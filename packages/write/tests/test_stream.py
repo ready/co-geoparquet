@@ -5,6 +5,7 @@ import pytest
 
 from cogp.build.feature import build
 from cogp.core.hilbert import xy_to_hilbert
+from cogp.core.quantize import lonlat_to_xy
 from cogp.manifest.format import read_manifest
 from cogp.build.stream import build_streaming
 
@@ -38,13 +39,25 @@ def _run_both(tmp_path, ingested, **kw):
 
 
 def test_streaming_matches_the_in_memory_build_row_for_row(tmp_path, ingested):
-    """The acceptance test: same rows, same order, not merely similar output."""
+    """The acceptance test: same rows, same order, not merely similar output.
+
+    `build` (a.parquet) publishes GeoArrow lon/lat doubles under a "geometry"
+    struct; `build_streaming` (b.parquet) still publishes the quantized int32
+    grid directly (it was never given a `compact` toggle — see io/writer.py).
+    Re-quantize a's coordinates back to the int32 grid (exact for values
+    already on the grid, see test_quantize.py) so the two are comparable.
+    """
     _run_both(tmp_path, ingested)
-    ta = pq.read_table(tmp_path / "a.parquet", columns=["x", "y", "lod_level"])
+    # pq.read_table's `columns` accepts dotted paths into a struct column and
+    # flattens the result to top-level "x"/"y" fields (unlike ParquetFile.read_row_group,
+    # which nests the result back under "geometry" — see docstring above).
+    ta = pq.read_table(tmp_path / "a.parquet", columns=["geometry.x", "geometry.y", "lod_level"])
     tb = pq.read_table(tmp_path / "b.parquet", columns=["x", "y", "lod_level"])
     assert ta.num_rows == tb.num_rows
-    for col in ("x", "y", "lod_level"):
-        assert np.array_equal(ta.column(col).to_numpy(), tb.column(col).to_numpy()), col
+    xa, ya = lonlat_to_xy(ta.column("x").to_numpy(), ta.column("y").to_numpy())
+    assert np.array_equal(xa, tb.column("x").to_numpy())
+    assert np.array_equal(ya, tb.column("y").to_numpy())
+    assert np.array_equal(ta.column("lod_level").to_numpy(), tb.column("lod_level").to_numpy())
 
 
 def test_streaming_carries_the_attribute_columns(tmp_path, ingested):

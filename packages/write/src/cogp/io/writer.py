@@ -1,7 +1,9 @@
 """Parquet write options and manifest-layer assembly.
 
-WRITE_OPTS is shared by the point-grain builders (build/feature.py, build/stream.py).
-build/vertex.py writes a `seq` column instead of `x`/`y` and uses its own encoding.
+WRITE_OPTS is the quantized int32 x/y encoding, used only by build/stream.py now
+that build/feature.py writes GeoArrow-encoded GeoParquet unconditionally (see
+GEOARROW_WRITE_OPTS). build/vertex.py writes a `seq` column instead of `x`/`y`
+and uses its own encoding.
 
 The dtypes in `make_layer` are a wire contract with `manifest.format._FIELDS`:
 byte_length_* and row_count are int32, everything else int64. They lived in three
@@ -27,12 +29,17 @@ GEOARROW_WRITE_OPTS = dict(
 
 
 def geo_metadata(bbox):
-    """GeoParquet 1.1 `geo` file metadata for a GeoArrow-encoded point column."""
+    """GeoParquet 1.1 `geo` file metadata for a GeoArrow-encoded point column.
+
+    No `crs` key: per the GeoParquet spec, an absent `crs` defaults to OGC:CRS84,
+    which is exactly what this pipeline produces — `core/quantize.py` quantizes
+    and de-quantizes lon/lat degrees. An explicit `"crs": None` would instead mean
+    "no CRS asserted", which understates what we actually know here.
+    """
     return {"version": "1.1.0", "primary_column": "geometry",
             "columns": {"geometry": {
                 "encoding": "point",
                 "geometry_types": ["Point"],
-                "crs": None,
                 "bbox": list(bbox)}}}
 
 

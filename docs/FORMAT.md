@@ -44,9 +44,74 @@ Keys written by `cogp` 0.1:
 | `rows`, `renderable_rows` | Total rows, and rows with valid geometry |
 | `parquet` | Basename of the companion Parquet file |
 | `kind` | `"geometry"` on vertex-grain artifacts; absent on feature-grain |
+| `encoding` | Parquet coordinate encoding on feature-grain artifacts. Currently always `"geoarrow"` (see "Output encoding" below). |
 
 Readers MUST ignore unknown keys. `layout` and `cell_order` were written by the earlier
 `gpq` implementation and are absent from `cogp` output; nothing reads them.
+
+**Backward compatibility — a missing `encoding` key is significant.** Feature-grain
+artifacts written before the `encoding` key existed have no `encoding` key at all, not a
+different value. A reader that finds no `encoding` key in the header MUST treat the
+Parquet's coordinate columns as the older quantized layout — `x: int32, y: int32` — rather
+than the `geometry: struct<x: double, y: double>` layout described below. `byte_offset_x`
+/ `byte_length_x` / `byte_offset_y` / `byte_length_y` still address the same conceptual
+x and y coordinate columns in either case, so only the decode of the fetched bytes
+changes, not the fetch mechanism.
+
+## Output encoding
+
+Feature-grain artifacts (`FeaturePipeline`, one row per point feature) are written as
+real GeoParquet. The Parquet file's schema is:
+
+- `geometry: struct<x: double, y: double>` — a GeoArrow-native point encoding,
+  de-quantized back to lon/lat degrees. Its `x` and `y` leaf columns are written with
+  Parquet's `BYTE_STREAM_SPLIT` encoding.
+- `lod_level: uint8` — the level of detail this row was assigned to.
+- any other columns from the input GeoParquet, carried through unchanged.
+
+The file also carries GeoParquet 1.1 `geo` file metadata (`version: "1.1.0"`,
+`primary_column: "geometry"`, `columns.geometry.encoding: "point"`), which is what makes
+the output readable as GeoParquet by DuckDB, GDAL and geopandas — not just by `cogp`.
+There is no `crs` key in this metadata: per the GeoParquet spec an absent `crs` defaults
+to OGC:CRS84, which matches what the pipeline actually produces.
+
+The manifest's `byte_offset_x` / `byte_length_x` / `byte_offset_y` / `byte_length_y`
+address the Parquet byte ranges of the `geometry` struct's `x` and `y` **leaf columns** —
+the same two coordinate columns a reader has always fetched, now nested one level under
+`geometry` instead of being top-level `x`/`y` columns. This is why the range-fetch
+mechanism is unchanged from the older quantized layout: only the column path and the
+decode (`double` vs `int32`, direct lon/lat vs quantized-then-dequantized) differ.
+
+Vertex-grain artifacts (`VertexPipeline`, lines and polygons) do not have any of the
+above — see "Point and vertex output are not the same kind of file" below.
+
+## Point and vertex output are not the same kind of file
+
+`cogp` has two build pipelines, chosen by the input geometry's nesting depth, and their
+Parquet outputs are not interchangeable:
+
+- **`FeaturePipeline` (points, depth 0)** — one row per feature. Output is the
+  `geometry: struct<x, y>` + `geo` metadata layout described in "Output encoding" above:
+  valid GeoParquet.
+- **`VertexPipeline` (lines and polygons, depth ≥ 1)** — one row per
+  `(feature, part, vertex level)`. Its schema is `feature_id: int64`, `part: int32`,
+  `lod_level: uint8`, and three integer list columns: `seq: list<int32>` (the original
+  vertex indices kept at this level, `DELTA_BINARY_PACKED`-encoded), `xs: list<int32>` and
+  `ys: list<int32>` (their quantized coordinates). This output carries **no `geo` file
+  metadata** — its header dict has no `encoding` key either — and is **not GeoParquet**.
+  It cannot be, because GeoParquet has no way to express "these several rows, at
+  increasing levels of detail, are all the same polygon."
+
+This asymmetry is a deliberate trade, not an oversight. Chunking a line or polygon across
+rows by vertex level — coarser levels holding fewer, more heavily simplified vertices, finer
+levels adding detail — is exactly what lets each vertex be stored once and reused at every
+zoom level a viewport might request, instead of the geometry being re-encoded whole at every
+level of detail. That per-vertex-level chunking is the central design property of this
+format; giving it up to stay strictly within GeoParquet would defeat the point.
+
+A reader must not assume "cogp output is GeoParquet" applies to both pipelines. Check the
+manifest header's `kind` key (`"geometry"` marks a vertex-grain artifact) before assuming a
+`geo`-metadata GeoParquet reader can open the companion Parquet file.
 
 ## Array encoding
 
@@ -133,11 +198,14 @@ Not adopted, for three reasons:
 3. The measured parity above is of *values*, not of the code path; adopting it deserves its own
    verification rather than riding along with an unrelated change.
 
-**When to revisit:** the compelling argument is memory, not speed. `ingest()` currently
-materialises an Arrow table and runs NumPy over it — O(N) in RAM, which `RESULTS.md` records as
+**When to revisit:** the compelling argument is memory, not speed. The current read path —
+`io/geoparquet.py`'s `read_geoparquet`, which calls `pq.read_table(path)`, then
+`io/prepare.py`'s `_coords_and_counts`, which decodes the WKB geometry column via GeoArrow —
+materialises the whole input table and its decoded lon/lat coordinate arrays in memory before
+quantization or Hilbert-indexing ever runs. That is O(N) in RAM, which `RESULTS.md` records as
 the pipeline's real ceiling ("125M rows of UUID strings would not fit"). Computing quantize and
-Hilbert *inside* the DuckDB query would make ingest streaming and remove that ceiling. That is a
-capability change, and it is the reason to reopen this.
+Hilbert *inside* the DuckDB query would let the read stream instead of materialising up front,
+removing that ceiling. That is a capability change, and it is the reason to reopen this.
 
 ## A.3 GeoArrow decode has no nesting for points
 
