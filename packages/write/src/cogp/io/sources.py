@@ -1,0 +1,38 @@
+"""DuckDB access to source files.
+
+Areas for the feature-selection ladder come from ST_Area rather than shapely,
+keeping the runtime stack to duckdb + geoarrow (see the benchmark in io/prepare.py
+that rejected shapely for coordinate decode).
+"""
+import duckdb
+import numpy as np
+
+
+def connect(threads=10, memory_limit="24GB", spatial=False):
+    """A configured DuckDB connection, optionally with the spatial extension."""
+    con = duckdb.connect()
+    con.execute(f"SET threads={threads}; SET memory_limit='{memory_limit}';")
+    con.execute("SET preserve_insertion_order=true;")
+    if spatial:
+        try:
+            con.execute("INSTALL spatial; LOAD spatial;")
+        except Exception as exc:
+            raise RuntimeError(
+                "the DuckDB 'spatial' extension is required to compute feature "
+                "areas; install it or pass precomputed areas instead"
+            ) from exc
+    return con
+
+
+def areas_from_wkb(src_path, wkb_col="wkb", threads=10, memory_limit="24GB"):
+    """Planar area per feature, in source coordinate units, in file row order.
+
+    `preserve_insertion_order=true` in connect() is what makes the returned array
+    align with the rows features_from_wkb will decode.
+    """
+    con = connect(threads=threads, memory_limit=memory_limit, spatial=True)
+    src = str(src_path).replace("'", "''")
+    rows = con.execute(
+        f"SELECT ST_Area(ST_GeomFromWKB({wkb_col})) AS a FROM read_parquet('{src}')"
+    ).fetchnumpy()
+    return np.asarray(rows["a"], dtype=np.float64)
