@@ -7,7 +7,7 @@ live in the sibling `render` package.
 __version__ = "0.1.0"
 
 from .pipeline import (BuildConfig, BuildResult, FeatureConfig,  # noqa: E402
-                       FeaturePipeline, VertexConfig, VertexPipeline)
+                       FeaturePipeline, VertexConfig, VertexPipeline, build)
 
 __all__ = ["BuildConfig", "BuildResult", "FeatureConfig", "FeaturePipeline",
-           "VertexConfig", "VertexPipeline", "__version__"]
+           "VertexConfig", "VertexPipeline", "build", "__version__"]

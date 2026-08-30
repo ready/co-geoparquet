@@ -25,9 +25,10 @@ def ingested(tmp_path):
 
 
 def _build(tmp_path, ingested, **kw):
+    kw.setdefault("targets", [1_000, 5_000, 20_000])
     return build(ingested, str(tmp_path / "A.parquet"),
                  str(tmp_path / "A.gpqm"),
-                 row_group_size=2_000, targets=[1_000, 5_000, 20_000], **kw)
+                 row_group_size=2_000, **kw)
 
 
 def test_build_produces_one_layer_per_lod_level(tmp_path, ingested):
@@ -131,3 +132,11 @@ def test_build_does_not_accept_a_layout_argument(tmp_path, ingested):
     with pytest.raises(TypeError):
         build(ingested, str(tmp_path / "z.parquet"),
               str(tmp_path / "z.gpqm"), layout="B")
+
+
+def test_a_skipped_lod_level_does_not_crash(tmp_path, ingested):
+    """assign_lod_levels can leave a level empty; the layer loop must skip it
+    rather than index an empty list. build/stream.py and build/vertex.py already do."""
+    stats = _build(tmp_path, ingested, targets=[100, 100])
+    assert stats["rows"] == 60_500
+    assert stats["layers"] >= 1

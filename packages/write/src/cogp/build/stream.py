@@ -2,7 +2,8 @@
 
 `cogp.build.feature.build` holds the whole table twice - `pq.read_table` plus the copy `take()`
 makes - so peak RSS is ~2x the table plus the permutation. Measured at 10.9 GB for a 10M-row
-California build (docs/RESULTS.md §15), and that is with 28 attribute columns; the same
+California build (the geoparquet-tiling research repo's docs/RESULTS.md §15), and that is
+with 28 attribute columns; the same
 approach cannot carry attributes at 125M.
 
 Here DuckDB does the ORDER BY with its spilling external sort under an explicit
@@ -23,7 +24,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ..core.hilbert import ORDER
-from ..io.writer import GEOM_ENCODING, NULL_LEVEL, column_spans, make_layer
+from ..io.writer import NULL_LEVEL, WRITE_OPTS, column_spans, make_layer
 from ..lod.density import LAYER_TARGETS, assign_lod_levels
 from ..manifest.format import _BASE_FIELDS, Manifest, write_manifest
 
@@ -87,9 +88,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
         tb = pa.Table.from_batches([batch])
         if writer is None:
             schema = tb.drop_columns(["_h"]).schema
-            writer = pq.ParquetWriter(out_parquet, schema, compression="zstd",
-                                      use_dictionary=False, data_page_version="2.0",
-                                      column_encoding=GEOM_ENCODING)
+            writer = pq.ParquetWriter(out_parquet, schema, **WRITE_OPTS)
         buf.append(tb)
         buf_rows += tb.num_rows
         while buf_rows >= row_group_size:

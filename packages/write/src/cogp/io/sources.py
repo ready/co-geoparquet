@@ -36,3 +36,22 @@ def areas_from_wkb(src_path, wkb_col="wkb", threads=10, memory_limit="24GB"):
         f"SELECT ST_Area(ST_GeomFromWKB({wkb_col})) AS a FROM read_parquet('{src}')"
     ).fetchnumpy()
     return np.asarray(rows["a"], dtype=np.float64)
+
+
+def areas_from_wkb_array(wkb, threads=10, memory_limit="24GB"):
+    """Planar area per feature, in source coordinate units, in array row order.
+
+    Same ST_Area computation as `areas_from_wkb`, but for WKB already decoded into
+    memory (a `GeoSource.table` column) rather than a file on disk — there is no
+    path left to hand DuckDB, so the array is registered as a view instead of read
+    with `read_parquet`.
+    """
+    import pyarrow as pa
+
+    con = connect(threads=threads, memory_limit=memory_limit, spatial=True)
+    tbl = pa.table({"wkb": pa.array(list(wkb), type=pa.binary())})
+    con.register("_areas_from_wkb_array", tbl)
+    rows = con.execute(
+        "SELECT ST_Area(ST_GeomFromWKB(wkb)) AS a FROM _areas_from_wkb_array"
+    ).fetchnumpy()
+    return np.asarray(rows["a"], dtype=np.float64)

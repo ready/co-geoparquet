@@ -25,7 +25,8 @@ def levels_by_area(areas, targets=None, n_levels=4, ratio=4):
     Los Angeles building footprints that demanded a feature span ~0.4% of the earth width to
     reach level 0 - a threshold 3.2e7x larger than a median building - so every one of
     2.96M features fell through to the finest level and a low-zoom view rendered nothing
-    (docs/RESULTS.md §21). LOD levels are not world zoom levels: level 0 is the coarsest
+    (the geoparquet-tiling research repo's docs/RESULTS.md §21). LOD levels are not world
+    zoom levels: level 0 is the coarsest
     view of *this* dataset, so the thresholds have to come from its own distribution.
     """
     areas = np.asarray(areas, dtype=np.float64)

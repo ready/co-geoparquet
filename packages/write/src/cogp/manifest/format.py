@@ -1,17 +1,13 @@
 """Binary manifest: per-layer row-group directory over a Hilbert-sorted Parquet file.
 
-Layout (whole file gzipped):
-    magic     8 bytes  b"GPQM1\0\0\0"
-    hdr_len   uint32   little-endian
-    header    hdr_len bytes of UTF-8 JSON
-    per layer:
-        n_rg  uint32
-        hilbert_start   int64 * (n_rg + 1)
-        byte_offset_x   int64 * n_rg
-        byte_length_x   int32 * n_rg
-        byte_offset_y   int64 * n_rg
-        byte_length_y   int32 * n_rg
-        row_count       int32 * n_rg
+This module reads and writes GPQM3: a gzip-compressed sidecar whose header is a JSON
+object carrying a `fields` list that names the per-row-group arrays each layer stores, in
+order (including `row_start`), so a new field can be added without changing the magic.
+Each array - `hilbert_start` plus one entry per `fields` name - is delta-encoded, then
+zigzag-encoded, then written as LEB128 varints, rather than as fixed-width ints.
+
+Full byte layout, the header schema, and the varint encoding are specified in
+`docs/FORMAT.md`.
 """
 import gzip
 import json
@@ -46,7 +42,8 @@ _BASE_FIELDS = (
 # Either way the values come free from GeoParquet 1.1's bbox covering: Parquet keeps
 # per-row-group min/max statistics on bbox.xmin/xmax/ymin/ymax, so the build reads them
 # rather than computing them. They are copied into the manifest because fetching the
-# Parquet footer to get them costs 33-198x the manifest (docs/RESULTS.md §18).
+# Parquet footer to get them costs 33-198x the manifest (the geoparquet-tiling research
+# repo's docs/RESULTS.md §18).
 _BBOX_FIELDS = (
     ("bbox_xmin", "<i8"),
     ("bbox_ymin", "<i8"),

@@ -14,20 +14,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from .build import feature as _build_feature
 from .build import stream as _build_stream
 from .build import vertex as _build_vertex
-from .io import ingest as _ingest
+from .core.hilbert import xy_to_hilbert
+from .core.quantize import lonlat_to_xy
 from .io import sources as _sources
 from .io.prepare import features_from_wkb
 from .lod.feature import levels_by_area, levels_by_class
-
-ROAD_ORDER = ("motorway", "trunk", "primary", "secondary", "tertiary", "residential",
-              "unclassified", "living_street", "service", "pedestrian", "footway",
-              "path", "track", "cycleway", "steps", "unknown")
-
 
 @dataclass(frozen=True)
 class BuildConfig:
@@ -36,6 +33,11 @@ class BuildConfig:
     row_group_size: int = 10_000
     threads: int = 10
     memory_limit: str = "24GB"
+    # Accepted here so `cogp.build(..., compact=...)` can pass it through to either
+    # pipeline's config uniformly. Not read by anything yet: the write path still
+    # always produces today's quantized int32 columns. Wiring `compact` into the
+    # builders (GeoArrow-native vs. quantized output) is a separate, later task.
+    compact: bool = False
 
 
 @dataclass(frozen=True)
@@ -62,41 +64,59 @@ class BuildResult:
 
 
 class FeaturePipeline:
-    """ingest -> build, for data whose features occupy one row each."""
+    """build -> write, for data whose features occupy one row each (GeoParquet points)."""
 
     def __init__(self, config: FeatureConfig):
         self.config = config
 
-    def ingest(self, src, *, types=None, dedup=True):
-        """Quantize and Hilbert-index a source into `<out_parquet>.ingested.parquet`.
+    def _quantize_and_index(self, source):
+        """Quantize lon/lat to the int32 grid and Hilbert-index it.
 
-        `dedup` is exposed uniformly for both source kinds, but CSV sources cannot
-        actually turn it off: `cogp.io.ingest.ingest` always applies
-        `SELECT DISTINCT *` with no toggle. `dedup=False` on a CSV source is
-        rejected with `ValueError` rather than silently deduplicating anyway.
-        Pass a Parquet source to control dedup.
+        Mirrors what the old CSV/Parquet `ingest` step did, but starting from an
+        already-decoded `GeoSource` instead of a file: a row with a non-finite
+        coordinate (e.g. a NaN point) is kept in the output but marked
+        unrenderable with `hilbert = -1`, exactly as `cogp.io.ingest` used to.
         """
-        cfg = self.config
-        out = Path(str(cfg.out_parquet) + ".ingested.parquet")
-        src = str(src)
-        common = dict(threads=cfg.threads, memory_limit=cfg.memory_limit)
+        lon = np.asarray(source.x, dtype=np.float64)
+        lat = np.asarray(source.y, dtype=np.float64)
+        good = np.isfinite(lon) & np.isfinite(lat)
 
-        if src.endswith(".parquet"):
-            stats = _ingest.ingest_parquet(src, str(out), dedup=dedup, **common)
-        else:
-            if not dedup:
-                raise ValueError(
-                    "dedup=False is not supported for CSV sources: cogp.io.ingest.ingest "
-                    "always applies SELECT DISTINCT *. Pass a Parquet source to control dedup."
-                )
-            stats = _ingest.ingest(src, str(out), types=types, **common)
+        x = np.zeros(len(lon), dtype=np.int32)
+        y = np.zeros(len(lon), dtype=np.int32)
+        x[good], y[good] = lonlat_to_xy(lon[good], lat[good])
 
-        self._ingest_stats = stats
-        return out
+        h = np.full(len(lon), -1, dtype=np.int64)
+        h[good] = xy_to_hilbert(x[good], y[good])
 
-    def build(self, ingested: Path) -> BuildResult:
+        table = source.table.drop_columns([source.geometry_column])
+        table = table.append_column("x", pa.array(x))
+        table = table.append_column("y", pa.array(y))
+        table = table.append_column("hilbert", pa.array(h))
+        # The source table's schema metadata still carries the GeoParquet `geo` key,
+        # which names `source.geometry_column` as the primary geometry column - a
+        # column this table no longer has. DuckDB's Parquet reader (build_streaming's
+        # path) auto-detects that key and errors on the dangling reference, so drop
+        # it: this temporary file is quantized ints, not GeoParquet.
+        return table.replace_schema_metadata(None)
+
+    def build_from_source(self, source) -> BuildResult:
+        """Build from an already-decoded `GeoSource` — no re-read of the GeoParquet file.
+
+        `source.depth` must be 0 (points): one row per feature is exactly what a
+        point occupies. Lines and polygons go through `VertexPipeline` instead.
+        """
+        if source.depth != 0:
+            raise ValueError(
+                f"FeaturePipeline handles points only (depth 0), got depth {source.depth}; "
+                "lines and polygons are chunked by VertexPipeline instead.")
+
         cfg = self.config
         t0 = time.perf_counter()
+
+        table = self._quantize_and_index(source)
+        ingested = Path(str(cfg.out_parquet) + ".ingested.parquet")
+        pq.write_table(table, ingested, compression="zstd")
+
         common = dict(row_group_size=cfg.row_group_size,
                       targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha)
 
@@ -110,18 +130,21 @@ class FeaturePipeline:
                 str(ingested), str(cfg.out_parquet), str(cfg.out_manifest), **common)
 
         seconds = time.perf_counter() - t0
-        stages = dict(getattr(self, "_ingest_stats", {}))
-        stages["build"] = seconds
 
         return BuildResult(
             parquet=Path(cfg.out_parquet), manifest=Path(cfg.out_manifest),
             rows=stats["rows"], features=None, levels=stats["layers"],
             parquet_bytes=stats["parquet_bytes"],
             manifest_bytes=stats["manifest_bytes"],
-            seconds=seconds, stages=stages)
+            seconds=seconds, stages={"build": seconds})
+
+    def build(self, src) -> BuildResult:
+        """Build from a GeoParquet path. Reads it, then delegates to `build_from_source`."""
+        from .io.geoparquet import read_geoparquet
+        return self.build_from_source(read_geoparquet(src))
 
     def run(self, src) -> BuildResult:
-        return self.build(self.ingest(src))
+        return self.build(src)
 
 
 @dataclass(frozen=True)
@@ -133,7 +156,7 @@ class VertexConfig(BuildConfig):
     min_vertices: int = 100
     oversize_span: int = 2**31 // 64
     selector: str = "area"
-    class_order: tuple = ROAD_ORDER
+    class_order: tuple[str, ...] | None = None
 
 
 class VertexPipeline:
@@ -145,7 +168,7 @@ class VertexPipeline:
     def levels(self, src):
         """One LOD level per feature, in file row order.
 
-        Areas come from DuckDB's ST_Area (C5); the class selector needs no geometry
+        Areas come from DuckDB's ST_Area; the class selector needs no geometry
         at all, only the class column.
         """
         cfg = self.config
@@ -154,16 +177,42 @@ class VertexPipeline:
                 src, threads=cfg.threads, memory_limit=cfg.memory_limit)
             return levels_by_area(areas, n_levels=cfg.n_feature_levels)
         if cfg.selector == "class":
+            if cfg.class_order is None:
+                raise ValueError(
+                    "selector='class' requires class_order: pass the class names in "
+                    "priority order, coarsest first. There is no default taxonomy."
+                )
             classes = pq.read_table(src, columns=["class"]).column("class").to_pylist()
             return levels_by_class(classes, list(cfg.class_order), cfg.n_feature_levels)
         raise ValueError(f"unknown selector {cfg.selector!r}; expected 'area' or 'class'")
 
-    def build(self, src) -> BuildResult:
+    def _levels_from_source(self, source):
+        """Same as `levels()`, but from an already-decoded `GeoSource` — no file to re-read."""
+        cfg = self.config
+        if cfg.selector == "area":
+            wkb = np.asarray(
+                source.table.column(source.geometry_column).to_pylist(), dtype=object)
+            areas = _sources.areas_from_wkb_array(
+                wkb, threads=cfg.threads, memory_limit=cfg.memory_limit)
+            return levels_by_area(areas, n_levels=cfg.n_feature_levels)
+        if cfg.selector == "class":
+            if cfg.class_order is None:
+                raise ValueError(
+                    "selector='class' requires class_order: pass the class names in "
+                    "priority order, coarsest first. There is no default taxonomy."
+                )
+            classes = source.table.column("class").to_pylist()
+            return levels_by_class(classes, list(cfg.class_order), cfg.n_feature_levels)
+        raise ValueError(f"unknown selector {cfg.selector!r}; expected 'area' or 'class'")
+
+    def build_from_source(self, source) -> BuildResult:
+        """Build from an already-decoded `GeoSource` — no re-read of the GeoParquet file."""
         cfg = self.config
         t0 = time.perf_counter()
-        lv = self.levels(src)
-        wkb = pq.read_table(src, columns=["wkb"]).column("wkb").to_pylist()
-        feats, _, _ = features_from_wkb(np.asarray(wkb, dtype=object), lv)
+        lv = self._levels_from_source(source)
+        wkb = np.asarray(
+            source.table.column(source.geometry_column).to_pylist(), dtype=object)
+        feats, _, _ = features_from_wkb(wkb, lv)
 
         stats = _build_vertex.build_geometry(
             feats, str(cfg.out_parquet), str(cfg.out_manifest),
@@ -179,5 +228,31 @@ class VertexPipeline:
             manifest_bytes=stats["manifest_bytes"],
             seconds=seconds, stages={"build": seconds})
 
+    def build(self, src) -> BuildResult:
+        """Build from a GeoParquet path. Reads it, then delegates to `build_from_source`."""
+        from .io.geoparquet import read_geoparquet
+        return self.build_from_source(read_geoparquet(src))
+
     def run(self, src) -> BuildResult:
         return self.build(src)
+
+
+def build(src, out_parquet, out_manifest=None, *, compact=False, **kw):
+    """Build a cloud-optimized artifact from a GeoParquet file.
+
+    The geometry's row grain selects the pipeline: points occupy one row each,
+    lines and polygons are chunked across rows by vertex level.
+    """
+    from .io.geoparquet import read_geoparquet
+
+    out_parquet = Path(out_parquet)
+    out_manifest = Path(out_manifest) if out_manifest else out_parquet.with_suffix(".gpqm")
+    source = read_geoparquet(src)
+
+    if source.depth == 0:
+        cfg = FeatureConfig(out_parquet=out_parquet, out_manifest=out_manifest,
+                            compact=compact, **kw)
+        return FeaturePipeline(cfg).build_from_source(source)
+    cfg = VertexConfig(out_parquet=out_parquet, out_manifest=out_manifest,
+                       compact=compact, **kw)
+    return VertexPipeline(cfg).build_from_source(source)

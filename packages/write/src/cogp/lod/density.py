@@ -11,7 +11,8 @@ def derive_targets(n_features, screen_budget=125_000, ratio=4):
 
       screen_budget  how many features you are willing to DRAW at once. This is a rendering
                      limit, not a data limit - measured at ~52 fps for 80k points and 20 fps
-                     for 500k (docs/RESULTS.md §8). Level 0 is sized to it, because at the
+                     for 500k (the geoparquet-tiling research repo's docs/RESULTS.md §8).
+                     Level 0 is sized to it, because at the
                      coarsest view the whole of L0 is on screen.
       ratio          how fast detail grows per level. 4 matches a zoom step, which doubles
                      linear scale and so quadruples area.

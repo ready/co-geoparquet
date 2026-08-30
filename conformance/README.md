@@ -7,9 +7,13 @@ keeps them from drifting.
 - `fixtures/*.gpqm` — real manifests
 - `expected/*.json` — the decoded header and per-layer arrays each must produce
 
-Generated from the frozen `gpq` reference implementation in the
-`geoparquet-tiling` repo, so they encode verified behaviour rather than either
-new implementation's opinion of it. Regenerate with
-`scripts_conformance/generate.py` there.
+Generated from the frozen `gpq` reference implementation in a separate,
+private research repo (`geoparquet-tiling`), so they encode verified
+behaviour rather than either new implementation's opinion of it.
+Regenerating them requires that research repo and its
+`scripts_conformance/generate.py`, which are not part of this public
+repository.
 
-Both suites assert against these files. Do not edit by hand.
+The Python suite (`packages/write`) asserts against these files today. The
+JavaScript suite will do the same once `packages/render` lands. Do not edit
+by hand.
