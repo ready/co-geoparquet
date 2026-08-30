@@ -16,7 +16,7 @@ import pyarrow.parquet as pq
 
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
-from ..io.writer import (GEOARROW_WRITE_OPTS, NULL_LEVEL, WRITE_OPTS,
+from ..io.writer import (GEOARROW_WRITE_OPTS, NULL_LEVEL,
                           column_spans, geo_metadata, make_layer)
 from ..lod.density import LAYER_TARGETS, assign_lod_levels
 from ..manifest.format import _BASE_FIELDS, Manifest, write_manifest
@@ -38,7 +38,10 @@ def _row_group_plan_a(level_sorted, n_good, row_group_size):
 
 
 def build(ingested_path, out_parquet, out_manifest,
-          row_group_size=10_000, targets=None, alpha=0.6, compact=True):
+          row_group_size=10_000, targets=None, alpha=0.6):
+    """Writes GeoParquet: a GeoArrow-encoded `geometry` struct<x: double, y: double>
+    column, plus `geo` file metadata so the output is real GeoParquet 1.1.
+    """
     targets = LAYER_TARGETS if targets is None else targets
     table = pq.read_table(ingested_path)
     h = table.column("hilbert").to_numpy()
@@ -66,23 +69,20 @@ def build(ingested_path, out_parquet, out_manifest,
     tail = [(NULL_LEVEL, lo, hi)
             for lo, hi in _chunk_bounds(n_good, len(h_sorted), row_group_size)]
 
-    if compact:
-        write_table, write_opts = table, WRITE_OPTS
-    else:
-        # GeoArrow native point encoding: struct<x: double, y: double>, de-quantized
-        # back to lon/lat because GeoParquet 1.1 mandates float64 coordinates.
-        xs = table.column("x").to_numpy()
-        ys = table.column("y").to_numpy()
-        lon_a, lat_a = xy_to_lonlat(xs, ys)
-        geom = pa.StructArray.from_arrays(
-            [pa.array(lon_a, pa.float64()), pa.array(lat_a, pa.float64())],
-            names=["x", "y"])
-        write_table = table.drop_columns(["x", "y"]).append_column("geometry", geom)
-        bbox = [float(lon_a.min()), float(lat_a.min()),
-                float(lon_a.max()), float(lat_a.max())]
-        write_table = write_table.replace_schema_metadata(
-            {"geo": json.dumps(geo_metadata(bbox))})
-        write_opts = GEOARROW_WRITE_OPTS
+    # GeoArrow native point encoding: struct<x: double, y: double>, de-quantized
+    # back to lon/lat because GeoParquet 1.1 mandates float64 coordinates.
+    xs = table.column("x").to_numpy()
+    ys = table.column("y").to_numpy()
+    lon_a, lat_a = xy_to_lonlat(xs, ys)
+    geom = pa.StructArray.from_arrays(
+        [pa.array(lon_a, pa.float64()), pa.array(lat_a, pa.float64())],
+        names=["x", "y"])
+    write_table = table.drop_columns(["x", "y"]).append_column("geometry", geom)
+    bbox = [float(lon_a.min()), float(lat_a.min()),
+            float(lon_a.max()), float(lat_a.max())]
+    write_table = write_table.replace_schema_metadata(
+        {"geo": json.dumps(geo_metadata(bbox))})
+    write_opts = GEOARROW_WRITE_OPTS
 
     with pq.ParquetWriter(out_parquet, write_table.schema, **write_opts) as writer:
         for _, lo, hi in plan + tail:
@@ -117,7 +117,7 @@ def build(ingested_path, out_parquet, out_manifest,
         "alpha": alpha, "targets": list(targets), "rows": int(len(h)),
         "renderable_rows": n_good,
         "parquet": os.path.basename(out_parquet),
-        "encoding": "compact" if compact else "geoarrow",
+        "encoding": "geoarrow",
     }
     manifest_bytes = write_manifest(Manifest(header=header, layers=layers),
                                     out_manifest, fields=_BASE_FIELDS)

@@ -33,11 +33,6 @@ class BuildConfig:
     row_group_size: int = 10_000
     threads: int = 10
     memory_limit: str = "24GB"
-    # Accepted here so `cogp.build(..., compact=...)` can pass it through to either
-    # pipeline's config uniformly. Not read by anything yet: the write path still
-    # always produces today's quantized int32 columns. Wiring `compact` into the
-    # builders (GeoArrow-native vs. quantized output) is a separate, later task.
-    compact: bool = False
 
 
 @dataclass(frozen=True)
@@ -127,7 +122,8 @@ class FeaturePipeline:
                 batch_rows=cfg.batch_rows, spill_dir=cfg.spill_dir, **common)
         else:
             stats = _build_feature.build(
-                str(ingested), str(cfg.out_parquet), str(cfg.out_manifest), **common)
+                str(ingested), str(cfg.out_parquet), str(cfg.out_manifest),
+                **common)
 
         seconds = time.perf_counter() - t0
 
@@ -237,7 +233,7 @@ class VertexPipeline:
         return self.build(src)
 
 
-def build(src, out_parquet, out_manifest=None, *, compact=False, **kw):
+def build(src, out_parquet, out_manifest=None, **kw):
     """Build a cloud-optimized artifact from a GeoParquet file.
 
     The geometry's row grain selects the pipeline: points occupy one row each,
@@ -250,9 +246,7 @@ def build(src, out_parquet, out_manifest=None, *, compact=False, **kw):
     source = read_geoparquet(src)
 
     if source.depth == 0:
-        cfg = FeatureConfig(out_parquet=out_parquet, out_manifest=out_manifest,
-                            compact=compact, **kw)
+        cfg = FeatureConfig(out_parquet=out_parquet, out_manifest=out_manifest, **kw)
         return FeaturePipeline(cfg).build_from_source(source)
-    cfg = VertexConfig(out_parquet=out_parquet, out_manifest=out_manifest,
-                       compact=compact, **kw)
+    cfg = VertexConfig(out_parquet=out_parquet, out_manifest=out_manifest, **kw)
     return VertexPipeline(cfg).build_from_source(source)

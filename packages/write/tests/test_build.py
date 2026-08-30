@@ -4,6 +4,7 @@ import pyarrow.parquet as pq
 import pytest
 from cogp.build.feature import build
 from cogp.core.hilbert import xy_to_hilbert
+from cogp.core.quantize import lonlat_to_xy
 from cogp.manifest.format import read_manifest, row_groups_for_ranges
 
 
@@ -42,19 +43,24 @@ def test_hilbert_column_is_not_published(tmp_path, ingested):
     _build(tmp_path, ingested)
     names = pq.ParquetFile(str(tmp_path / "A.parquet")).schema_arrow.names
     assert "hilbert" not in names
-    assert {"x", "y", "lod_level", "note"} <= set(names)
+    # x/y are no longer top-level columns: GeoParquet publishes a GeoArrow
+    # `geometry` struct<x: double, y: double> instead (see build/feature.py).
+    assert {"geometry", "lod_level", "note"} <= set(names)
 
 
-def test_geometry_columns_use_delta_binary_packed(tmp_path, ingested):
+def test_geometry_columns_use_byte_stream_split(tmp_path, ingested):
+    """GeoArrow output encodes geometry.x/geometry.y with BYTE_STREAM_SPLIT
+    (see io/writer.py's GEOARROW_WRITE_OPTS), not the compact int32 columns'
+    DELTA_BINARY_PACKED — compact was removed."""
     _build(tmp_path, ingested)
     md = pq.ParquetFile(str(tmp_path / "A.parquet")).metadata
     encodings = set()
     for i in range(md.num_row_groups):
         for c in range(md.num_columns):
             col = md.row_group(i).column(c)
-            if col.path_in_schema in ("x", "y"):
+            if col.path_in_schema in ("geometry.x", "geometry.y"):
                 encodings.update(col.encodings)
-    assert "DELTA_BINARY_PACKED" in encodings, f"got {encodings}"
+    assert "BYTE_STREAM_SPLIT" in encodings, f"got {encodings}"
 
 
 def test_manifest_byte_ranges_match_parquet_metadata(tmp_path, ingested):
@@ -102,8 +108,14 @@ def test_manifest_ranges_match_the_actual_data_in_the_file(tmp_path, ingested):
     layer = max(m.layers, key=lambda l: len(l.row_count))
     i = len(layer.row_count) // 2
     rg = by_offset[int(layer.byte_offset_x[i])]
-    t = pf.read_row_group(rg, columns=["x", "y"])
-    h = xy_to_hilbert(t.column("x").to_numpy(), t.column("y").to_numpy())
+    t = pf.read_row_group(rg, columns=["geometry.x", "geometry.y"])
+    # GeoArrow publishes lon/lat doubles under a "geometry" struct; re-quantize to
+    # the int32 grid (exact for values already on the grid) to recompute hilbert.
+    geom = t.column("geometry")
+    lon = geom.combine_chunks().field("x").to_numpy()
+    lat = geom.combine_chunks().field("y").to_numpy()
+    xg, yg = lonlat_to_xy(lon, lat)
+    h = xy_to_hilbert(xg, yg)
     lo, hi = int(layer.hilbert_start[i]), int(layer.hilbert_start[i + 1])
     assert h.min() >= lo and h.max() < hi
 
