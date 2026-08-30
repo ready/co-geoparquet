@@ -81,3 +81,44 @@ def test_projected_crs_input_is_rejected(tmp_path):
     pq.write_table(t, p)
     with pytest.raises(ValueError, match="not supported"):
         read_geoparquet(p)
+
+
+def _write_with_crs(path, crs):
+    meta = {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "crs": crs}}}
+    t = pa.table({"geometry": pa.array([to_wkb(Point(-118.2, 34.0))], pa.binary())}
+                 ).replace_schema_metadata({"geo": json.dumps(meta)})
+    pq.write_table(t, path)
+    return path
+
+
+def test_projjson_projected_crs_is_rejected(tmp_path):
+    """The regression test for the PROJJSON substring-match bug: EPSG:3857's PROJJSON
+    embeds its geographic base_crs, which is literally EPSG:4326 — a naive search over
+    the whole serialized blob would match "4326" inside it and wrongly accept a
+    projected CRS. Only the dict's own top-level `id`/`type` may decide this, never a
+    nested value, and `type == "ProjectedCRS"` must be rejected outright."""
+    crs = {"type": "ProjectedCRS", "name": "WGS 84 / Pseudo-Mercator",
+           "base_crs": {"type": "GeographicCRS", "name": "WGS 84",
+                        "id": {"authority": "EPSG", "code": 4326}},
+           "conversion": {"name": "Popular Visualisation Pseudo-Mercator"},
+           "id": {"authority": "EPSG", "code": 3857}}
+    p = _write_with_crs(tmp_path / "proj_projjson.parquet", crs)
+    with pytest.raises(ValueError, match="not supported"):
+        read_geoparquet(p)
+
+
+def test_projjson_wgs84_geographic_crs_is_accepted(tmp_path):
+    crs = {"type": "GeographicCRS", "name": "WGS 84",
+           "id": {"authority": "EPSG", "code": 4326}}
+    p = _write_with_crs(tmp_path / "wgs84_projjson.parquet", crs)
+    g = read_geoparquet(p)
+    assert g.depth == 0
+
+
+def test_projjson_ogc_crs84_is_accepted(tmp_path):
+    crs = {"type": "GeographicCRS", "name": "WGS 84 (CRS84)",
+           "id": {"authority": "OGC", "code": "CRS84"}}
+    p = _write_with_crs(tmp_path / "crs84_projjson.parquet", crs)
+    g = read_geoparquet(p)
+    assert g.depth == 0
