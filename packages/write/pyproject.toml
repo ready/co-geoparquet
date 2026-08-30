@@ -1,0 +1,20 @@
+[project]
+name = "cogp"
+version = "0.1.0"
+description = "Cloud-optimized GeoParquet: build LOD-pyramid artifacts with a Hilbert-indexed manifest"
+requires-python = ">=3.12"
+dependencies = ["numpy>=2.3", "pyarrow>=23", "duckdb>=1.1", "geoarrow-pyarrow>=0.2"]
+
+[project.optional-dependencies]
+dev = ["pytest>=9", "shapely>=2.1"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["cogp*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

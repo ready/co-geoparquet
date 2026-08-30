@@ -1,0 +1,11 @@
+{
+  "name": "@cogp/render",
+  "version": "0.1.0",
+  "description": "Cloud-optimized GeoParquet: manifest decode, query planning, deck.gl layer",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "license": "MIT"
+}

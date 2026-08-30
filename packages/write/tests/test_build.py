@@ -1,0 +1,133 @@
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from cogp.build.feature import build
+from cogp.core.hilbert import xy_to_hilbert
+from cogp.manifest.format import read_manifest, row_groups_for_ranges
+
+
+@pytest.fixture
+def ingested(tmp_path):
+    rng = np.random.default_rng(3)
+    n = 60_000
+    x = rng.integers(1_000_000_000, 1_100_000_000, n).astype(np.int32)
+    y = rng.integers(1_000_000_000, 1_100_000_000, n).astype(np.int32)
+    h = xy_to_hilbert(x, y)
+    x = np.concatenate([x, np.zeros(500, np.int32)])
+    y = np.concatenate([y, np.zeros(500, np.int32)])
+    h = np.concatenate([h, np.full(500, -1, np.int64)])
+    t = pa.table({"x": pa.array(x), "y": pa.array(y), "hilbert": pa.array(h),
+                  "note": pa.array(["n"] * len(x))})
+    p = tmp_path / "ing.parquet"
+    pq.write_table(t, p)
+    return str(p)
+
+
+def _build(tmp_path, ingested, **kw):
+    return build(ingested, str(tmp_path / "A.parquet"),
+                 str(tmp_path / "A.gpqm"),
+                 row_group_size=2_000, targets=[1_000, 5_000, 20_000], **kw)
+
+
+def test_build_produces_one_layer_per_lod_level(tmp_path, ingested):
+    stats = _build(tmp_path, ingested)
+    assert stats["layers"] == 4
+    assert stats["rows"] == 60_500
+    assert stats["null_geom_rows"] == 500
+
+
+def test_hilbert_column_is_not_published(tmp_path, ingested):
+    _build(tmp_path, ingested)
+    names = pq.ParquetFile(str(tmp_path / "A.parquet")).schema_arrow.names
+    assert "hilbert" not in names
+    assert {"x", "y", "lod_level", "note"} <= set(names)
+
+
+def test_geometry_columns_use_delta_binary_packed(tmp_path, ingested):
+    _build(tmp_path, ingested)
+    md = pq.ParquetFile(str(tmp_path / "A.parquet")).metadata
+    encodings = set()
+    for i in range(md.num_row_groups):
+        for c in range(md.num_columns):
+            col = md.row_group(i).column(c)
+            if col.path_in_schema in ("x", "y"):
+                encodings.update(col.encodings)
+    assert "DELTA_BINARY_PACKED" in encodings, f"got {encodings}"
+
+
+def test_manifest_byte_ranges_match_parquet_metadata(tmp_path, ingested):
+    _build(tmp_path, ingested)
+    m = read_manifest(str(tmp_path / "A.gpqm"))
+    md = pq.ParquetFile(str(tmp_path / "A.parquet")).metadata
+    xi = md.schema.names.index("x")
+    seen = []
+    for layer in m.layers:
+        seen.extend(zip(layer.byte_offset_x.tolist(), layer.byte_length_x.tolist()))
+    truth = []
+    for i in range(md.num_row_groups):
+        col = md.row_group(i).column(xi)
+        truth.append((col.data_page_offset, col.total_compressed_size))
+    for pair in seen:
+        assert pair in truth, f"manifest range {pair} not in parquet metadata"
+
+
+def test_layer_hilbert_starts_are_monotone_with_a_sentinel(tmp_path, ingested):
+    _build(tmp_path, ingested)
+    m = read_manifest(str(tmp_path / "A.gpqm"))
+    for layer in m.layers:
+        assert len(layer.hilbert_start) == len(layer.row_count) + 1
+        assert np.all(np.diff(layer.hilbert_start) >= 0)
+
+
+def test_layer_row_counts_sum_to_the_layer_size(tmp_path, ingested):
+    _build(tmp_path, ingested)
+    m = read_manifest(str(tmp_path / "A.gpqm"))
+    total = sum(int(layer.row_count.sum()) for layer in m.layers)
+    assert total == 60_000, "null-geometry rows must not appear in any layer"
+
+
+def test_manifest_ranges_match_the_actual_data_in_the_file(tmp_path, ingested):
+    """End-to-end: follow a manifest byte offset to a real row group and confirm the
+    points it holds really do fall in the Hilbert range the manifest advertises."""
+    _build(tmp_path, ingested)
+    m = read_manifest(str(tmp_path / "A.gpqm"))
+    pf = pq.ParquetFile(str(tmp_path / "A.parquet"))
+    md = pf.metadata
+    xi = md.schema.names.index("x")
+    by_offset = {md.row_group(i).column(xi).data_page_offset: i
+                 for i in range(md.num_row_groups)}
+
+    layer = max(m.layers, key=lambda l: len(l.row_count))
+    i = len(layer.row_count) // 2
+    rg = by_offset[int(layer.byte_offset_x[i])]
+    t = pf.read_row_group(rg, columns=["x", "y"])
+    h = xy_to_hilbert(t.column("x").to_numpy(), t.column("y").to_numpy())
+    lo, hi = int(layer.hilbert_start[i]), int(layer.hilbert_start[i + 1])
+    assert h.min() >= lo and h.max() < hi
+
+
+def test_row_group_lookup_finds_the_group_holding_a_known_range(tmp_path, ingested):
+    _build(tmp_path, ingested)
+    m = read_manifest(str(tmp_path / "A.gpqm"))
+    layer = max(m.layers, key=lambda l: len(l.row_count))
+    i = len(layer.row_count) // 2
+    lo, hi = int(layer.hilbert_start[i]), int(layer.hilbert_start[i + 1])
+    assert i in set(row_groups_for_ranges(layer, [(lo, hi)]).tolist())
+
+
+def test_header_declares_a_producer_version_and_no_layout(tmp_path, ingested):
+    """C6: layout is gone from the parameter surface and from the manifest."""
+    from cogp.manifest.format import read_manifest
+    _build(tmp_path, ingested)
+    m = read_manifest(str(tmp_path / "A.gpqm"))
+    assert m.header["version"] == "0.1"
+    assert "layout" not in m.header
+    assert "cell_order" not in m.header
+
+
+def test_build_does_not_accept_a_layout_argument(tmp_path, ingested):
+    import pytest
+    with pytest.raises(TypeError):
+        build(ingested, str(tmp_path / "z.parquet"),
+              str(tmp_path / "z.gpqm"), layout="B")
