@@ -2,37 +2,93 @@
 
 Every number it reports has to come from the primitives it calls, so these tests
 compare its output against calling build() directly.
+
+Input is GeoParquet (a `geometry` column plus `geo` file metadata), not the old
+pre-quantized `x`/`y`/`hilbert` shape: `FeaturePipeline.build()` now reads a
+GeoParquet path via `cogp.io.geoparquet.read_geoparquet` and does the
+quantize-and-Hilbert-index step itself (`build_from_source`), where it used to
+expect that step already done by `cogp.io.ingest`.
 """
 import dataclasses
+import json
 from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from shapely import Point, to_wkb
 
 from cogp.build.feature import build
 from cogp.core.hilbert import xy_to_hilbert
+from cogp.core.quantize import lonlat_to_xy
 from cogp.manifest.format import read_manifest
 from cogp.pipeline import BuildResult, FeatureConfig, FeaturePipeline
 
 TARGETS = [1_000, 5_000, 20_000]
 
 
+def _write_geoparquet_points(path, lon, lat, note):
+    meta = {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+    geoms = [to_wkb(Point(lo, la)) for lo, la in zip(lon, lat)]
+    t = pa.table({"geometry": pa.array(geoms, pa.binary()), "note": pa.array(note)})
+    t = t.replace_schema_metadata({"geo": json.dumps(meta)})
+    pq.write_table(t, path)
+    return path
+
+
 @pytest.fixture
 def ingested(tmp_path):
+    """A GeoParquet source: 60,000 renderable points plus 500 NaN ones.
+
+    The NaN points stand in for the old ingest path's "null geometry" rows —
+    kept in the output, but unrenderable (`hilbert = -1`) because their
+    coordinates are not finite.
+    """
     rng = np.random.default_rng(3)
     n = 60_000
-    x = rng.integers(1_000_000_000, 1_100_000_000, n).astype(np.int32)
-    y = rng.integers(1_000_000_000, 1_100_000_000, n).astype(np.int32)
-    h = xy_to_hilbert(x, y)
-    x = np.concatenate([x, np.zeros(500, np.int32)])
-    y = np.concatenate([y, np.zeros(500, np.int32)])
-    h = np.concatenate([h, np.full(500, -1, np.int64)])
-    t = pa.table({"x": pa.array(x), "y": pa.array(y), "hilbert": pa.array(h),
-                  "note": pa.array(["n"] * len(x))})
+    lon = rng.uniform(-130.0, -60.0, n)
+    lat = rng.uniform(20.0, 50.0, n)
+    lon = np.concatenate([lon, np.full(500, np.nan)])
+    lat = np.concatenate([lat, np.full(500, np.nan)])
+    note = ["n"] * len(lon)
     p = tmp_path / "ing.parquet"
-    pq.write_table(t, p)
+    _write_geoparquet_points(p, lon, lat, note)
+    return p
+
+
+def _ingested_equivalent(tmp_path, ingested_geoparquet):
+    """Reproduce the old pre-quantized `x`/`y`/`hilbert` shape by hand.
+
+    Used only to give `cogp.build.feature.build()` — the low-level primitive,
+    which still expects that shape — a direct point of comparison against
+    `FeaturePipeline.build()`, which now does this quantize step internally.
+    """
+    from cogp.io.geoparquet import read_geoparquet
+
+    source = read_geoparquet(ingested_geoparquet)
+    lon = np.asarray(source.x, dtype=np.float64)
+    lat = np.asarray(source.y, dtype=np.float64)
+    good = np.isfinite(lon) & np.isfinite(lat)
+
+    x = np.zeros(len(lon), dtype=np.int32)
+    y = np.zeros(len(lon), dtype=np.int32)
+    x[good], y[good] = lonlat_to_xy(lon[good], lat[good])
+    h = np.full(len(lon), -1, dtype=np.int64)
+    h[good] = xy_to_hilbert(x[good], y[good])
+
+    table = source.table.drop_columns([source.geometry_column])
+    table = table.append_column("x", pa.array(x))
+    table = table.append_column("y", pa.array(y))
+    table = table.append_column("hilbert", pa.array(h))
+    # Match FeaturePipeline._quantize_and_index: drop the stale `geo` schema
+    # metadata, which still names the geometry column this table no longer has,
+    # or the two paths' final output tables would end up with different footer
+    # metadata and stop being byte-identical.
+    table = table.replace_schema_metadata(None)
+    p = tmp_path / "ing_equiv.parquet"
+    pq.write_table(table, p)
     return p
 
 
@@ -68,8 +124,15 @@ def test_build_returns_a_typed_result(tmp_path, ingested):
 
 
 def test_pipeline_output_matches_calling_build_directly(tmp_path, ingested):
-    """The class orchestrates; it must not change what the primitive produces."""
-    direct = build(str(ingested), str(tmp_path / "d.parquet"),
+    """The class orchestrates; it must not change what the primitive produces.
+
+    `FeaturePipeline.build()` now does the quantize-and-Hilbert-index step itself
+    (there is no separate `ingest` primitive any more), so the comparison point is
+    calling `cogp.build.feature.build()` directly on that same quantized shape,
+    reproduced by hand from the same GeoParquet source.
+    """
+    equiv = _ingested_equivalent(tmp_path, ingested)
+    direct = build(str(equiv), str(tmp_path / "d.parquet"),
                    str(tmp_path / "d.gpqm"), row_group_size=2_000, targets=TARGETS)
     result = FeaturePipeline(_config(tmp_path)).build(ingested)
 
@@ -99,8 +162,35 @@ def test_stages_records_timings(tmp_path, ingested):
     assert result.stages["build"] >= 0
 
 
-def test_dedup_false_is_rejected_for_csv_sources(tmp_path):
-    """The CSV primitive cannot disable dedup, so asking for it must fail loudly."""
+def test_non_finite_coordinates_are_marked_unrenderable(tmp_path):
+    """A NaN point must survive into the output but be marked hilbert = -1.
+
+    Asserted against concrete values, not against a second copy of the same
+    logic: the byte-comparison test above proves two implementations agree,
+    which cannot catch a bug present in both.
+    """
+    geoms = [Point(-118.24, 34.05), Point(float("nan"), float("nan")),
+             Point(-122.42, 37.77)]
+    meta = {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+    t = pa.table({"geometry": pa.array([to_wkb(g) for g in geoms], pa.binary()),
+                  "name": pa.array(["la", "bad", "sf"])})
+    src = tmp_path / "withnan.parquet"
+    pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), src)
+
+    from cogp.io.geoparquet import read_geoparquet
+
     cfg = _config(tmp_path)
-    with pytest.raises(ValueError, match="dedup=False is not supported"):
-        FeaturePipeline(cfg).ingest(tmp_path / "nonexistent.csv", dedup=False)
+    pipe = FeaturePipeline(cfg)
+    quantized = pipe._quantize_and_index(read_geoparquet(src))
+
+    h = quantized.column("hilbert").to_numpy()
+    assert h[1] == -1, "the NaN point must be marked unrenderable"
+    assert h[0] != -1 and h[2] != -1, "valid points must keep a real index"
+
+    # the two valid rows must carry the independently-computed index
+    x0, y0 = lonlat_to_xy(np.array([-118.24]), np.array([34.05]))
+    assert h[0] == xy_to_hilbert(x0, y0)[0]
+
+    assert quantized.num_rows == 3, "the bad row is kept, not dropped"
+    assert quantized.column("name").to_pylist() == ["la", "bad", "sf"]

@@ -3,7 +3,7 @@
 Sorted by (lod_level, hilbert(centroid)) - the same layout as the point pipeline, so the
 manifest, layers and budget arithmetic carry over unchanged.
 
-Shaped by docs/RESULTS.md §20: real footprints have a median of 10 vertices and road
+Shaped by the geoparquet-tiling research repo's docs/RESULTS.md §20: real footprints have a median of 10 vertices and road
 segments 4, and below ~100 vertices chunking costs +10.8% for no compression gain. So
 storing a feature whole as a single level-0 chunk is the COMMON path, and vertex chunking
 is reserved for the long tail (coastlines, admin boundaries). Features below the threshold
@@ -43,14 +43,16 @@ def _feature_rows(features, tolerances, min_vertices):
     The Hilbert index is computed for ALL centroids in a single vectorised call. Calling
     xy_to_hilbert once per feature on a 1-element array costs 260 us - the order-31 loop is
     ~310 numpy operations, and on one element every one of them is pure dispatch overhead.
-    That single mistake was ~100% of the build time (docs/RESULTS.md §22); batching it is
+    That single mistake was ~100% of the build time (the geoparquet-tiling research repo's
+    docs/RESULTS.md §22); batching it is
     ~1,970x faster.
     """
     # Pass 1 keeps only three ints per feature - centroid and extent - never a second copy
     # of the geometry. An earlier version cached (feature, xs, ys) for every feature so it
     # could batch the Hilbert call; that held the coordinates twice and pushed peak RSS from
     # 1,209 to 2,272 B/feature, projecting 36.7 GB for California on a 36 GB machine
-    # (docs/RESULTS.md §23). Two cheap passes cost less than one expensive cache.
+    # (the geoparquet-tiling research repo's docs/RESULTS.md §23). Two cheap passes cost
+    # less than one expensive cache.
     n_feat = len(features)
     cx = np.empty(n_feat, dtype=np.int64)
     cy = np.empty(n_feat, dtype=np.int64)

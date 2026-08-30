@@ -1,4 +1,7 @@
-"""Parquet write options and manifest-layer assembly, shared by every build path.
+"""Parquet write options and manifest-layer assembly.
+
+WRITE_OPTS is shared by the point-grain builders (build/feature.py, build/stream.py).
+build/vertex.py writes a `seq` column instead of `x`/`y` and uses its own encoding.
 
 The dtypes in `make_layer` are a wire contract with `manifest.format._FIELDS`:
 byte_length_* and row_count are int32, everything else int64. They lived in three
@@ -17,6 +20,21 @@ GEOM_ENCODING = {"x": "DELTA_BINARY_PACKED", "y": "DELTA_BINARY_PACKED"}
 WRITE_OPTS = dict(compression="zstd", use_dictionary=False,
                   data_page_version="2.0", column_encoding=GEOM_ENCODING)
 
+GEOARROW_WRITE_OPTS = dict(
+    compression="zstd", use_dictionary=False, data_page_version="2.0",
+    column_encoding={"geometry.x": "BYTE_STREAM_SPLIT",
+                     "geometry.y": "BYTE_STREAM_SPLIT"})
+
+
+def geo_metadata(bbox):
+    """GeoParquet 1.1 `geo` file metadata for a GeoArrow-encoded point column."""
+    return {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {
+                "encoding": "point",
+                "geometry_types": ["Point"],
+                "crs": None,
+                "bbox": list(bbox)}}}
+
 
 def column_spans(md, rg_index, xi, yi):
     """(offset_x, length_x, offset_y, length_y) for one row group.
@@ -25,6 +43,11 @@ def column_spans(md, rg_index, xi, yi):
     """
     rg = md.row_group(rg_index)
     cx, cy = rg.column(xi), rg.column(yi)
+    # data_page_offset skips a dictionary page that total_compressed_size still
+    # counts, so a dictionary-encoded column would yield byte ranges that are
+    # silently wrong at read time. Every writer here sets use_dictionary=False.
+    assert cx.dictionary_page_offset is None and cy.dictionary_page_offset is None, (
+        "column_spans requires dictionary encoding to be disabled")
     return (cx.data_page_offset, cx.total_compressed_size,
             cy.data_page_offset, cy.total_compressed_size)
 

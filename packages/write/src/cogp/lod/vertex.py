@@ -16,7 +16,8 @@ def vertex_levels(errors, tolerances):
     return lv
 
 
-# Measured on 2.96M real Los Angeles building footprints (docs/RESULTS.md §20): vertex
+# Measured on 2.96M real Los Angeles building footprints (the geoparquet-tiling research
+# repo's docs/RESULTS.md §20): vertex
 # chunking pays nothing below ~100 vertices. At the median footprint size of 10 vertices,
 # 86% of vertices survive to the coarsest level anyway, and the seq index costs +10.8% for
 # no compression benefit. Chunk only the long tail; store everything else whole.

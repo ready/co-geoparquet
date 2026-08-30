@@ -1,7 +1,7 @@
 """WKB -> quantized per-feature coordinate arrays, via GeoArrow.
 
 Measured on 400k real California buildings, all three routes producing byte-identical
-coordinates (docs/RESULTS.md §24):
+coordinates (the geoparquet-tiling research repo's docs/RESULTS.md §24):
 
     geoarrow-pyarrow            0.08 s     2.36x
     shapely, batched            0.19 s     baseline
@@ -57,6 +57,11 @@ def _coords_from_array(arr):
         ) if len(counts) else child_counts
         cur = cur.flatten()
 
+    # Points have no list nesting at all, so the loop above never ran and `counts`
+    # is still None. One vertex per feature is exactly right for a point.
+    if counts is None:
+        counts = np.ones(len(cur), dtype=np.int64)
+
     if not pa.types.is_struct(cur.type):
         raise TypeError(
             f"GeoArrow produced {cur.type}, not a coordinate struct. The column mixes "
@@ -82,3 +87,22 @@ def features_from_wkb(wkb, levels, ids=None, min_vertices=2):
     return [{"id": int(ids[i]), "part": 0, "xs": xs_parts[i], "ys": ys_parts[i],
              "importance_level": int(levels[i])}
             for i in np.flatnonzero(keep)], None, nv
+
+
+def geometry_depth(wkb):
+    """GeoArrow list-nesting depth: 0 for points, 1 for lines, 2 for polygons.
+
+    This is the row-grain discriminator. A point occupies one row; a line or polygon
+    is chunked across rows by vertex level.
+    """
+    arr = pa.array(np.asarray(wkb, dtype=object), type=pa.large_binary())
+    if isinstance(arr, pa.ChunkedArray):
+        arr = arr.combine_chunks()
+    wkb_type = ga.large_wkb() if pa.types.is_large_binary(arr.type) else ga.wkb()
+    nat = ga.as_geoarrow(wkb_type.wrap_array(arr))
+    cur = nat.storage if hasattr(nat, "storage") else nat
+    depth = 0
+    while pa.types.is_list(cur.type) or pa.types.is_large_list(cur.type):
+        depth += 1
+        cur = cur.flatten()
+    return depth
