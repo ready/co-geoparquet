@@ -1,9 +1,9 @@
 """Configuration objects and pipeline classes over the build primitives.
 
-Named by row grain, which is the real difference between the two paths:
-
-    FeaturePipeline  one row per feature                        LOD selects features
-    VertexPipeline   one row per (feature, part, vertex level)  LOD also decimates vertices
+Both paths write one row per feature — FeaturePipeline for points, VertexPipeline
+for lines and polygons (named for history; it no longer chunks by vertex). LOD
+selects which features appear at a given level in both; neither decimates a
+feature's own vertices.
 
 These classes orchestrate and never compute. Every algorithm lives in `build/`
 and `lod/`; anything here that starts doing arithmetic on coordinates belongs
@@ -23,7 +23,6 @@ from .build import vertex as _build_vertex
 from .core.hilbert import xy_to_hilbert
 from .core.quantize import lonlat_to_xy
 from .io import sources as _sources
-from .io.prepare import features_from_wkb
 from .lod.feature import levels_by_area, levels_by_class
 
 @dataclass(frozen=True)
@@ -145,18 +144,18 @@ class FeaturePipeline:
 
 @dataclass(frozen=True)
 class VertexConfig(BuildConfig):
-    """One row per (feature, part, vertex level). LOD also decimates vertices."""
-    tolerances: tuple = (64.0, 16.0, 4.0, 1.0)
+    """One row per feature (GeoParquet line/polygon). LOD selects which features
+    appear, same as FeatureConfig; there is no vertex-level decimation anymore, so
+    unlike the old chunked path there is no `tolerances` or chunking threshold to
+    configure."""
     n_feature_levels: int = 4
-    target_bytes: int = 262_144
-    min_vertices: int = 100
     oversize_span: int = 2**31 // 64
     selector: str = "area"
     class_order: tuple[str, ...] | None = None
 
 
 class VertexPipeline:
-    """WKB -> feature levels -> chunked geometry artifact."""
+    """WKB -> feature levels -> one-row-per-feature GeoParquet geometry artifact."""
 
     def __init__(self, config: VertexConfig):
         self.config = config
@@ -206,15 +205,10 @@ class VertexPipeline:
         cfg = self.config
         t0 = time.perf_counter()
         lv = self._levels_from_source(source)
-        wkb = np.asarray(
-            source.table.column(source.geometry_column).to_pylist(), dtype=object)
-        feats, _, _ = features_from_wkb(wkb, lv)
 
         stats = _build_vertex.build_geometry(
-            feats, str(cfg.out_parquet), str(cfg.out_manifest),
-            tolerances=list(cfg.tolerances), n_feature_levels=cfg.n_feature_levels,
-            target_bytes=cfg.target_bytes, min_vertices=cfg.min_vertices,
-            oversize_span=cfg.oversize_span)
+            source, lv, str(cfg.out_parquet), str(cfg.out_manifest),
+            row_group_size=cfg.row_group_size, oversize_span=cfg.oversize_span)
 
         seconds = time.perf_counter() - t0
         return BuildResult(
@@ -236,8 +230,9 @@ class VertexPipeline:
 def build(src, out_parquet, out_manifest=None, **kw):
     """Build a cloud-optimized artifact from a GeoParquet file.
 
-    The geometry's row grain selects the pipeline: points occupy one row each,
-    lines and polygons are chunked across rows by vertex level.
+    The geometry's GeoArrow nesting depth selects the pipeline: depth 0 (points)
+    goes through FeaturePipeline, depth >= 1 (lines, polygons) through
+    VertexPipeline. Both write one row per feature.
     """
     from .io.geoparquet import read_geoparquet
 

@@ -62,9 +62,12 @@ def _config(tmp_path, **kw):
                         out_manifest=tmp_path / "g.gpqm", **kw)
 
 
-def test_defaults_carry_the_tolerance_ladder_and_no_taxonomy(tmp_path):
+def test_defaults_carry_no_taxonomy_and_no_vertex_tolerances(tmp_path):
+    """VertexConfig no longer has `tolerances`: there is no vertex-level decimation
+    left to configure now that a feature is written whole, one row each."""
     cfg = _config(tmp_path)
-    assert cfg.tolerances == (64.0, 16.0, 4.0, 1.0)
+    assert not hasattr(cfg, "tolerances")
+    assert cfg.n_feature_levels == 4
     assert cfg.selector == "area"
     assert cfg.class_order is None      # no provider taxonomy baked in
 

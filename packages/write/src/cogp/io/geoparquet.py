@@ -53,15 +53,52 @@ def _find_geometry_column(table, geometry_column):
         f"File has {table.column_names}.")
 
 
+def _crs_is_crs84(crs):
+    """Judge the TOP-LEVEL CRS identity only — never a nested value.
+
+    GeoParquet 1.1 specifies `crs` as PROJJSON, a nested dict. A *projected*
+    CRS's PROJJSON embeds its geographic base under `base_crs` — Web Mercator's
+    base_crs is literally EPSG:4326 — so a naive substring/recursive search over
+    the whole blob would match "4326" inside a projected CRS and wrongly accept
+    it. Only the dict's own top-level `id` (or, failing that, `type`/`name`)
+    counts; `base_crs`, `conversion`, etc. are never inspected.
+    """
+    if isinstance(crs, str):
+        return any(marker in crs for marker in _ACCEPTED_CRS_MARKERS)
+
+    if isinstance(crs, dict):
+        # A projected CRS is precisely what must not pass, regardless of what
+        # its base_crs says.
+        if crs.get("type") == "ProjectedCRS":
+            return False
+        ident = crs.get("id")
+        if isinstance(ident, dict):
+            authority = ident.get("authority")
+            code = ident.get("code")
+            if authority == "OGC" and code == "CRS84":
+                return True
+            if authority == "EPSG" and code in (4326, "4326"):
+                return True
+            return False
+        # Lenient fallback: no usable `id`, but a plain geographic CRS whose
+        # name says WGS 84.
+        if crs.get("type") == "GeographicCRS" and "WGS 84" in str(crs.get("name", "")):
+            return True
+        return False
+
+    return False
+
+
 def _check_crs(table, col):
     """Reject any declared CRS other than OGC:CRS84 / EPSG:4326.
 
     Accepts: no `geo` metadata, no per-column entry, an explicit `null`/`None`
-    (per the GeoParquet spec, absent-or-null both mean CRS84), or a CRS value
-    whose string form mentions "CRS84" or "4326". Anything else — most commonly
-    a projected CRS such as EPSG:3857 — is rejected: this pipeline assumes
-    lon/lat degrees (core/quantize.py's lonlat_to_xy does no reprojection) and
-    would otherwise silently quantize projected coordinates into garbage.
+    (per the GeoParquet spec, absent-or-null both mean CRS84), a CRS string
+    naming CRS84/4326, or a PROJJSON dict whose own top-level identity is
+    CRS84/4326 (see `_crs_is_crs84`). Anything else — most commonly a projected
+    CRS such as EPSG:3857 — is rejected: this pipeline assumes lon/lat degrees
+    (core/quantize.py's lonlat_to_xy does no reprojection) and would otherwise
+    silently quantize projected coordinates into garbage.
     """
     meta = table.schema.metadata or {}
     if GEO_METADATA_KEY not in meta:
@@ -70,7 +107,7 @@ def _check_crs(table, col):
     crs = geo.get("columns", {}).get(col, {}).get("crs")
     if crs is None:
         return
-    if any(marker in str(crs) for marker in _ACCEPTED_CRS_MARKERS):
+    if _crs_is_crs84(crs):
         return
     raise ValueError(
         f"input CRS {crs!r} is not supported: cogp assumes lon/lat degrees "

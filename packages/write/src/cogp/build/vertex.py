@@ -1,183 +1,232 @@
-"""Write a chunked geometry artifact: one row per (feature, part, vertex level).
+"""Write a GeoParquet geometry artifact: one row per feature, plus its manifest.
 
-Sorted by (lod_level, hilbert(centroid)) - the same layout as the point pipeline, so the
-manifest, layers and budget arithmetic carry over unchanged.
+Lines and polygons cannot be chunked across rows the way vertex.py used to and stay
+valid GeoParquet — the format has no way to say "these rows are one polygon at
+increasing detail." So each feature is written whole, as a real GeoArrow geometry
+column (`list<rings: list<vertices: struct<x, y>>>` for a polygon, `list<vertices:
+struct<x, y>>` for a line), matching whatever geometry family the input actually
+contains. Feature-level LOD is retained — `lod_level` still selects which features
+render at a given zoom — only the *vertex*-level decimation is gone.
 
-Shaped by the geoparquet-tiling research repo's docs/RESULTS.md §20: real footprints have a median of 10 vertices and road
-segments 4, and below ~100 vertices chunking costs +10.8% for no compression gain. So
-storing a feature whole as a single level-0 chunk is the COMMON path, and vertex chunking
-is reserved for the long tail (coastlines, admin boundaries). Features below the threshold
-skip the Douglas-Peucker pass entirely, which is also most of the build's speed.
+Sorted by (lod_level, hilbert(centroid)) and row-grouped uniformly per level, exactly
+as build/feature.py does for points: same manifest, same `column_spans`/`make_layer`
+machinery (Parquet flattens the nested geometry to leaf columns still named `x` and
+`y`, so `md.schema.names.index("x")` resolves exactly as it does for points), same
+null/unrenderable-row handling — a feature is never dropped, only pushed to a
+NULL_LEVEL tail with no manifest layer, one row per input feature either way.
+
+`core/simplify.py` and `lod/vertex.py` (vertex-level chunking) are no longer used
+here; they remain as tested, documented modules for possible future per-level
+simplification. BYTE_STREAM_SPLIT is not applied to the geometry columns: measured
+byte-identical with and without on nested geometry (RESULTS.md in the
+geoparquet-tiling research repo), so it buys nothing here unlike for points.
 """
+import json
 import os
 
+import geoarrow.pyarrow as ga
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from ..build.feature import _chunk_bounds, _row_group_plan_a
 from ..core.hilbert import ORDER, xy_to_hilbert
+from ..core.quantize import lonlat_to_xy
+from ..io.writer import NULL_LEVEL, column_spans, geo_metadata, make_layer
 from ..manifest.format import _DILATED_FIELDS, Manifest, write_manifest
-from ..core.simplify import vertex_errors
-from ..lod.vertex import MIN_CHUNK_VERTICES, chunk, vertex_levels
-from ..io.writer import column_spans, make_layer
 
-_ENC = {"seq": "DELTA_BINARY_PACKED"}
+WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
+
+# GeoArrow extension name -> (GeoParquet geometry_types entry, covering encoding name).
+_GEOM_TYPES = {
+    "geoarrow.point": "Point",
+    "geoarrow.linestring": "LineString",
+    "geoarrow.polygon": "Polygon",
+    "geoarrow.multipoint": "MultiPoint",
+    "geoarrow.multilinestring": "MultiLineString",
+    "geoarrow.multipolygon": "MultiPolygon",
+}
 
 
-def _leaf(md, name):
-    """Column index of a list column's leaf.
+def _geoarrow_geometry(wkb):
+    """Decode WKB to its native nested GeoArrow array, plus its GeoParquet type name.
 
-    `md.schema.names` is unusable here: pyarrow names every list leaf `element`, so two
-    list columns collide. The dotted path lives on the column-chunk metadata instead.
+    Unlike `io/prepare.py`'s `_coords_and_counts`, this keeps the full ring/part
+    nesting intact — it IS the column we write, not an input to further flattening.
     """
-    paths = [md.row_group(0).column(i).path_in_schema for i in range(md.num_columns)]
-    for i, path in enumerate(paths):
-        if path == name or path.startswith(name + "."):
-            return i
-    raise KeyError(f"no leaf column for {name!r} in {paths}")
+    arr = pa.array(np.asarray(wkb, dtype=object), type=pa.large_binary())
+    if isinstance(arr, pa.ChunkedArray):
+        arr = arr.combine_chunks()
+    wkb_type = ga.large_wkb() if pa.types.is_large_binary(arr.type) else ga.wkb()
+    nat = ga.as_geoarrow(wkb_type.wrap_array(arr))
+    ext_name = nat.type.extension_name
+    if ext_name not in _GEOM_TYPES:
+        raise ValueError(f"unsupported geometry type {ext_name!r}")
+    storage = nat.storage if hasattr(nat, "storage") else nat
+    return storage, _GEOM_TYPES[ext_name]
 
 
-def _feature_rows(features, tolerances, min_vertices):
-    """Emit one row per (feature, vertex level).
+def _flatten_with_feature_ids(cur, ids):
+    """Walk down list nesting, carrying which top-level feature each element
+    belongs to.
 
-    The Hilbert index is computed for ALL centroids in a single vectorised call. Calling
-    xy_to_hilbert once per feature on a 1-element array costs 260 us - the order-31 loop is
-    ~310 numpy operations, and on one element every one of them is pure dispatch overhead.
-    That single mistake was ~100% of the build time (the geoparquet-tiling research repo's
-    docs/RESULTS.md §22); batching it is
-    ~1,970x faster.
+    Deliberately not `io.prepare._coords_and_counts`'s `np.add.reduceat` composition:
+    reduceat's documented behaviour for adjacent equal indices returns the single
+    element at that index rather than an empty sum, which silently invents a
+    feature's worth of vertices out of the FOLLOWING feature whenever a ring, part,
+    or whole geometry is empty or null — exactly the case a null geometry produces.
+    Expanding parent ids with `np.repeat` instead has no such gotcha: a zero-length
+    segment repeats zero times, contributing nothing, by construction.
     """
-    # Pass 1 keeps only three ints per feature - centroid and extent - never a second copy
-    # of the geometry. An earlier version cached (feature, xs, ys) for every feature so it
-    # could batch the Hilbert call; that held the coordinates twice and pushed peak RSS from
-    # 1,209 to 2,272 B/feature, projecting 36.7 GB for California on a 36 GB machine
-    # (the geoparquet-tiling research repo's docs/RESULTS.md §23). Two cheap passes cost
-    # less than one expensive cache.
-    n_feat = len(features)
-    cx = np.empty(n_feat, dtype=np.int64)
-    cy = np.empty(n_feat, dtype=np.int64)
-    ext = np.empty(n_feat, dtype=np.int64)
+    while pa.types.is_list(cur.type) or pa.types.is_large_list(cur.type):
+        counts = np.diff(np.asarray(cur.offsets))
+        ids = np.repeat(ids, counts)
+        cur = cur.flatten()
+    return cur, ids
+
+
+def _feature_stats(geometry, min_vertices=2):
+    """Per-feature centroid, extent and renderability, batched Hilbert index.
+
+    A feature with fewer than `min_vertices` coordinates or a non-finite one is
+    unrenderable (mirrors build/feature.py's `good` mask for points) — kept as a
+    row, never dropped, just excluded from every manifest layer.
+    """
+    n_feat = len(geometry)
+    leaf, vids = _flatten_with_feature_ids(geometry, np.arange(n_feat))
+    lon = np.asarray(leaf.field(0))
+    lat = np.asarray(leaf.field(1))
+    counts = np.bincount(vids, minlength=n_feat)
+
+    x_all, y_all = lonlat_to_xy(lon, lat)
+    finite = np.isfinite(lon) & np.isfinite(lat)
+
+    offs = np.zeros(n_feat + 1, dtype=np.int64)
+    np.cumsum(counts, out=offs[1:])
+
+    cx = np.zeros(n_feat, dtype=np.int64)
+    cy = np.zeros(n_feat, dtype=np.int64)
+    ext = np.zeros(n_feat, dtype=np.int64)
     keep = np.zeros(n_feat, dtype=bool)
-    for i, f in enumerate(features):
-        xs, ys = f["xs"], f["ys"]
-        if len(xs) < 2:
+    for i in range(n_feat):
+        lo, hi = int(offs[i]), int(offs[i + 1])
+        if hi - lo < min_vertices or not finite[lo:hi].all():
             continue
+        xs, ys = x_all[lo:hi], y_all[lo:hi]
         x0, x1 = int(xs.min()), int(xs.max())
         y0, y1 = int(ys.min()), int(ys.max())
-        cx[i] = (x0 + x1) // 2
-        cy[i] = (y0 + y1) // 2
+        cx[i], cy[i] = (x0 + x1) // 2, (y0 + y1) // 2
         ext[i] = max(x1 - x0, y1 - y0)
         keep[i] = True
 
-    if not keep.any():
-        return
-    hs = np.zeros(n_feat, dtype=np.int64)
-    hs[keep] = xy_to_hilbert(cx[keep], cy[keep])
-
-    # Pass 2 re-reads the features and emits rows; nothing from pass 1 is retained but
-    # three small arrays.
-    for i, f in enumerate(features):
-        if not keep[i]:
-            continue
-        xs = np.asarray(f["xs"], dtype=np.int32)
-        ys = np.asarray(f["ys"], dtype=np.int32)
-        h, extent = int(hs[i]), int(ext[i])
-        n = len(xs)
-        flv = int(f.get("importance_level", 0))
-        if n <= min_vertices:
-            # the common path: no DP pass, no seq inflation, one row
-            chunks = [(0, np.arange(n, dtype=np.int32), xs, ys)]
-        else:
-            lv = vertex_levels(vertex_errors(xs, ys), tolerances)
-            chunks = chunk(xs, ys, lv, min_vertices=min_vertices)
-
-        for L, seq, vx, vy in chunks:
-            yield {"feature_id": int(f["id"]), "part": int(f.get("part", 0)),
-                   "lod_level": max(int(L), flv),
-                   "seq": seq, "xs": vx, "ys": vy,
-                   "_h": int(h), "_ext": extent}
+    h = np.full(n_feat, -1, dtype=np.int64)
+    if keep.any():
+        h[keep] = xy_to_hilbert(cx[keep], cy[keep])
+    return h, ext, keep, lon, lat, finite
 
 
-def build_geometry(features, out_parquet, out_manifest, tolerances,
-                   n_feature_levels, target_bytes=262_144,
-                   min_vertices=MIN_CHUNK_VERTICES, oversize_span=2**31 // 64):
-    rows = list(_feature_rows(features, tolerances, min_vertices))
-    if not rows:
-        raise ValueError("no renderable features")
+def build_geometry(source, levels, out_parquet, out_manifest,
+                    row_group_size=10_000, oversize_span=2**31 // 64):
+    """Writes GeoParquet: a GeoArrow-encoded `geometry` column (whatever line or
+    polygon family the input actually is) plus `geo` file metadata, plus a
+    `lod_level` column and any passthrough attribute columns. One row per feature.
 
-    lv = np.array([r["lod_level"] for r in rows], dtype=np.uint8)
-    hh = np.array([r["_h"] for r in rows], dtype=np.int64)
-    ext = np.array([r["_ext"] for r in rows], dtype=np.int64)
+    `levels` is the feature-level LOD, one entry per row of `source.table` (from
+    `lod.feature.levels_by_area`/`levels_by_class`), in file row order.
+    """
+    table = source.table
+    col = source.geometry_column
+    wkb = np.asarray(table.column(col).to_pylist(), dtype=object)
+    n_feat = len(wkb)
+    if n_feat != len(levels):
+        raise ValueError(f"{n_feat} features but {len(levels)} lod levels")
 
-    # A feature spanning much of the view is needed by every viewport it touches, and
-    # Hilbert ordering by centroid cannot place it usefully. Force it to level 0.
-    lv[ext > oversize_span] = 0
+    geometry, geom_type = _geoarrow_geometry(wkb)
+    h, ext, keep, lon, lat, finite = _feature_stats(geometry)
 
-    order = np.lexsort((hh, lv))
-    rows = [rows[i] for i in order]
-    lv, hh, ext = lv[order], hh[order], ext[order]
+    level = np.asarray(levels, dtype=np.uint8).copy()
+    level[~keep] = NULL_LEVEL
+    level[keep & (ext > oversize_span)] = 0
 
-    table = pa.table({
-        "feature_id": pa.array([r["feature_id"] for r in rows], pa.int64()),
-        "part": pa.array([r["part"] for r in rows], pa.int32()),
-        "lod_level": pa.array(lv),
-        "seq": pa.array([r["seq"] for r in rows], pa.list_(pa.int32())),
-        "xs": pa.array([r["xs"] for r in rows], pa.list_(pa.int32())),
-        "ys": pa.array([r["ys"] for r in rows], pa.list_(pa.int32())),
-    })
+    order = np.lexsort((h, level))
+    order = np.concatenate([order[level[order] != NULL_LEVEL],
+                            order[level[order] == NULL_LEVEL]])
 
-    # row groups sized by BYTES, not rows: a point is 8 B but a polygon chunk is 0.1-20 KB
-    est = np.array([12 * (len(r["seq"]) + 1) for r in rows], dtype=np.int64)
-    plan, start, acc = [], 0, 0
-    for i in range(len(rows)):
-        if i > start and (lv[i] != lv[start] or acc + est[i] > target_bytes):
-            plan.append((int(lv[start]), start, i))
-            start, acc = i, 0
-        acc += int(est[i])
-    plan.append((int(lv[start]), start, len(rows)))
+    h_sorted = h[order]
+    level_sorted = level[order]
+    ext_sorted = ext[order]
+    n_good = int(keep.sum())
 
-    with pq.ParquetWriter(out_parquet, table.schema, compression="zstd",
-                          use_dictionary=False, data_page_version="2.0",
-                          column_encoding=_ENC) as w:
-        for _, lo, hi in plan:
-            w.write_table(table.slice(lo, hi - lo), row_group_size=hi - lo)
+    plan, n_layers = _row_group_plan_a(level_sorted, n_good, row_group_size)
+    tail = [(NULL_LEVEL, lo, hi)
+            for lo, hi in _chunk_bounds(n_good, len(h_sorted), row_group_size)]
+
+    order_arr = pa.array(order)
+    attrs = table.drop_columns([col])
+    geom_sorted = geometry.take(order_arr)
+    if attrs.num_columns:
+        # A zero-column pyarrow Table has no row count of its own to `.take()` from
+        # (drop_columns([col]) on a geometry-only table leaves nothing to carry N
+        # rows), so only reorder attrs when there is at least one to reorder.
+        write_table = (attrs.take(order_arr)
+                       .append_column("lod_level", pa.array(level_sorted))
+                       .append_column("geometry", geom_sorted))
+    else:
+        write_table = pa.table({"lod_level": pa.array(level_sorted), "geometry": geom_sorted})
+
+    good_lonlat = finite
+    if good_lonlat.any():
+        bbox = [float(lon[good_lonlat].min()), float(lat[good_lonlat].min()),
+                float(lon[good_lonlat].max()), float(lat[good_lonlat].max())]
+    else:
+        bbox = [0.0, 0.0, 0.0, 0.0]
+    write_table = write_table.replace_schema_metadata(
+        {"geo": json.dumps(geo_metadata(
+            bbox, encoding=geom_type.lower(), geometry_types=[geom_type]))})
+
+    with pq.ParquetWriter(out_parquet, write_table.schema, **WRITE_OPTS) as writer:
+        for _, lo, hi in plan + tail:
+            writer.write_table(write_table.slice(lo, hi - lo), row_group_size=hi - lo)
 
     md = pq.ParquetFile(out_parquet).metadata
-    assert md.num_row_groups == len(plan), (
-        f"writer emitted {md.num_row_groups} row groups, plan had {len(plan)}")
-    xi, yi = _leaf(md, "xs"), _leaf(md, "ys")
+    assert md.num_row_groups == len(plan) + len(tail), (
+        f"writer emitted {md.num_row_groups} row groups, plan had {len(plan) + len(tail)}")
+    xi = md.schema.names.index("x")
+    yi = md.schema.names.index("y")
 
-    n_layers = int(lv.max()) + 1
+    per_layer = {L: [] for L in range(n_layers)}
+    for rg_idx, (L, lo, hi) in enumerate(plan):
+        per_layer[L].append((rg_idx, lo, hi))
+
     layers = []
     for L in range(n_layers):
-        idxs = [i for i, (l, _, _) in enumerate(plan) if l == L]
-        if not idxs:
+        entries = per_layer[L]
+        if not entries:
             continue
         starts, rs, spans, rc, mx = [], [], [], [], []
-        for i in idxs:
-            _, lo, hi = plan[i]
-            starts.append(int(hh[lo]))
+        for rg_idx, lo, hi in entries:
+            starts.append(int(h_sorted[lo]))
             rs.append(lo)
-            spans.append(column_spans(md, i, xi, yi))
+            spans.append(column_spans(md, rg_idx, xi, yi))
             rc.append(hi - lo)
-            mx.append(int(ext[lo:hi].max()))
-        starts.append(int(hh[plan[idxs[-1]][2] - 1]) + 1)
+            mx.append(int(ext_sorted[lo:hi].max()))
+        starts.append(int(h_sorted[entries[-1][2] - 1]) + 1)
         layers.append(make_layer(starts, rs, spans, rc, max_extent=mx))
 
-    header = {"kind": "geometry", "version": "0.1", "order": ORDER,
-              "tolerances": list(tolerances),
-              "feature_levels": n_feature_levels, "rows": len(rows),
-              "features": len(features), "min_vertices": min_vertices,
-              "parquet": os.path.basename(out_parquet)}
-    mb = write_manifest(Manifest(header=header, layers=layers), out_manifest,
-                        fields=_DILATED_FIELDS)
+    header = {
+        "kind": "geometry", "version": "0.1", "order": ORDER,
+        "row_group_size": row_group_size, "rows": n_feat, "features": n_feat,
+        "renderable_features": n_good, "geometry_types": [geom_type],
+        "parquet": os.path.basename(out_parquet), "encoding": "geoarrow",
+    }
+    manifest_bytes = write_manifest(Manifest(header=header, layers=layers),
+                                    out_manifest, fields=_DILATED_FIELDS)
 
-    vtx = int(sum(len(r["seq"]) for r in rows))
-    geom = sum(md.row_group(i).column(c).total_compressed_size
-               for i in range(md.num_row_groups) for c in (xi, yi))
-    whole = int(sum(1 for r in rows if len(r["seq"]) <= min_vertices))
-    return {"rows": len(rows), "features": len(features), "vertices": vtx,
-            "chunked_features": len(rows) - whole,
-            "layers": len(layers), "row_groups": md.num_row_groups,
-            "parquet_bytes": os.path.getsize(out_parquet), "manifest_bytes": mb,
-            "geom_bytes_per_vertex": geom / max(1, vtx)}
+    geom_bytes = sum(md.row_group(i).column(c).total_compressed_size
+                     for i in range(md.num_row_groups) for c in (xi, yi))
+    return {
+        "rows": n_feat, "features": n_feat, "renderable_features": n_good,
+        "layers": len(layers), "row_groups": md.num_row_groups,
+        "parquet_bytes": os.path.getsize(out_parquet), "manifest_bytes": manifest_bytes,
+        "geom_bytes_per_feature": geom_bytes / max(1, n_feat),
+    }

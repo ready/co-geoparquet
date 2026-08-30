@@ -28,8 +28,12 @@ GEOARROW_WRITE_OPTS = dict(
                      "geometry.y": "BYTE_STREAM_SPLIT"})
 
 
-def geo_metadata(bbox):
-    """GeoParquet 1.1 `geo` file metadata for a GeoArrow-encoded point column.
+def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
+    """GeoParquet 1.1 `geo` file metadata for a GeoArrow-encoded geometry column.
+
+    Defaults describe the point path unchanged. build/vertex.py passes the real
+    covering encoding ("linestring", "polygon", "multipolygon", ...) and
+    `geometry_types` for whatever GeoArrow actually produced.
 
     No `crs` key: per the GeoParquet spec, an absent `crs` defaults to OGC:CRS84,
     which is exactly what this pipeline produces — `core/quantize.py` quantizes
@@ -38,8 +42,8 @@ def geo_metadata(bbox):
     """
     return {"version": "1.1.0", "primary_column": "geometry",
             "columns": {"geometry": {
-                "encoding": "point",
-                "geometry_types": ["Point"],
+                "encoding": encoding,
+                "geometry_types": list(geometry_types),
                 "bbox": list(bbox)}}}
 
 
