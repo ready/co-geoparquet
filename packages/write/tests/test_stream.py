@@ -22,7 +22,7 @@ def ingested(tmp_path):
     x = np.concatenate([x, np.zeros(400, np.int32)])
     y = np.concatenate([y, np.zeros(400, np.int32)])
     h = np.concatenate([h, np.full(400, -1, np.int64)])
-    t = pa.table({"x": pa.array(x), "y": pa.array(y), "hilbert": pa.array(h),
+    t = pa.table({"__cogp_x": pa.array(x), "__cogp_y": pa.array(y), "__cogp_hilbert": pa.array(h),
                   "note": pa.array([f"n{i%97}" for i in range(len(x))])})
     p = tmp_path / "ing.parquet"
     pq.write_table(t, p)
@@ -103,6 +103,7 @@ def test_hilbert_is_dropped_and_lod_level_kept(tmp_path, ingested):
     _run_both(tmp_path, ingested)
     names = pq.ParquetFile(str(tmp_path / "b.parquet")).schema_arrow.names
     assert "hilbert" not in names and "_h" not in names and "_lv" not in names
+    assert "__cogp_hilbert" not in names and "__cogp_x" not in names and "__cogp_y" not in names
     assert {"x", "y", "lod_level", "note"} <= set(names)
 
 

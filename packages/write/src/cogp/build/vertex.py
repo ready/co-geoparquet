@@ -66,23 +66,28 @@ def _geoarrow_geometry(wkb):
     return storage, _GEOM_TYPES[ext_name]
 
 
-def _flatten_with_feature_ids(cur, ids):
-    """Walk down list nesting, carrying which top-level feature each element
-    belongs to.
+def _flatten_with_counts(cur):
+    """Walk down list nesting, composing the per-feature vertex count as we go.
 
-    Deliberately not `io.prepare._coords_and_counts`'s `np.add.reduceat` composition:
-    reduceat's documented behaviour for adjacent equal indices returns the single
-    element at that index rather than an empty sum, which silently invents a
-    feature's worth of vertices out of the FOLLOWING feature whenever a ring, part,
-    or whole geometry is empty or null — exactly the case a null geometry produces.
-    Expanding parent ids with `np.repeat` instead has no such gotcha: a zero-length
-    segment repeats zero times, contributing nothing, by construction.
+    Same cumulative-sum-lookup composition as `io.prepare._coords_from_array` —
+    not `np.add.reduceat`: reduceat's documented behaviour for adjacent equal
+    indices returns the single element at that index rather than an empty sum,
+    which silently invents a feature's worth of vertices out of the FOLLOWING
+    feature whenever a ring, part, or whole geometry is empty or null.
     """
+    counts = None
     while pa.types.is_list(cur.type) or pa.types.is_large_list(cur.type):
-        counts = np.diff(np.asarray(cur.offsets))
-        ids = np.repeat(ids, counts)
+        child = np.diff(np.asarray(cur.offsets)).astype(np.int64)
+        if counts is None:
+            counts = child
+        else:
+            csum = np.concatenate([[0], np.cumsum(child)]).astype(np.int64)
+            starts = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+            counts = np.diff(csum[starts])
         cur = cur.flatten()
-    return cur, ids
+    if counts is None:
+        counts = np.ones(len(cur), dtype=np.int64)
+    return cur, counts
 
 
 def _feature_stats(geometry, min_vertices=2):
@@ -93,10 +98,9 @@ def _feature_stats(geometry, min_vertices=2):
     row, never dropped, just excluded from every manifest layer.
     """
     n_feat = len(geometry)
-    leaf, vids = _flatten_with_feature_ids(geometry, np.arange(n_feat))
+    leaf, counts = _flatten_with_counts(geometry)
     lon = np.asarray(leaf.field(0))
     lat = np.asarray(leaf.field(1))
-    counts = np.bincount(vids, minlength=n_feat)
 
     x_all, y_all = lonlat_to_xy(lon, lat)
     finite = np.isfinite(lon) & np.isfinite(lat)

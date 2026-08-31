@@ -35,10 +35,10 @@ def _lod_sidecar(ingested_path, side_path, targets, alpha):
     The sidecar has exactly one row per source row, in source order, so it can be paired
     back with POSITIONAL JOIN without inventing a key.
     """
-    t = pq.read_table(ingested_path, columns=["x", "y", "hilbert"])
-    h = t.column("hilbert").to_numpy()
-    x = t.column("x").to_numpy()
-    y = t.column("y").to_numpy()
+    t = pq.read_table(ingested_path, columns=["__cogp_x", "__cogp_y", "__cogp_hilbert"])
+    h = t.column("__cogp_hilbert").to_numpy()
+    x = t.column("__cogp_x").to_numpy()
+    y = t.column("__cogp_y").to_numpy()
     good = h >= 0
     level = np.full(len(h), NULL_LEVEL, dtype=np.uint8)
     level[good] = assign_lod_levels(x[good], y[good], targets=targets, alpha=alpha)
@@ -62,12 +62,27 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
 
     src = str(ingested_path).replace("'", "''")
     sd = side.replace("'", "''")
+    # `ingested_path` carries the reserved __cogp_x/__cogp_y/__cogp_hilbert names
+    # (see pipeline.py), but this path's own published output schema is the
+    # quantized int32 x/y pair, unchanged from before that rename - so alias them
+    # straight back to their public names here rather than leaking the reserved
+    # ones into the artifact this function writes.
+    #
+    # NOTE: unlike build/feature.py's GeoArrow/WKB output, x/y are not dropped
+    # before writing here - they ARE this path's geometry encoding. If the source
+    # GeoParquet also has a passthrough attribute literally named "x" or "y", that
+    # still collides with this alias, exactly as it always would have; fixing
+    # that would mean changing this path's published column contract, which is
+    # out of scope here.
+    #
     # NULL_LEVEL rows sort last, which puts null geometry in a tail the manifest ignores.
     reader = con.execute(f"""
-        SELECT s.* EXCLUDE (hilbert), l.lod_level AS lod_level, s.hilbert AS _h
+        SELECT s.* EXCLUDE (__cogp_x, __cogp_y, __cogp_hilbert),
+               s.__cogp_x AS x, s.__cogp_y AS y,
+               l.lod_level AS lod_level, s.__cogp_hilbert AS _h
         FROM read_parquet('{src}') s
         POSITIONAL JOIN read_parquet('{sd}') l
-        ORDER BY l.lod_level, s.hilbert
+        ORDER BY l.lod_level, s.__cogp_hilbert
     """).fetch_record_batch(batch_rows)  # noqa: DeprecationWarning kept for duckdb 1.5 compat
 
     schema = None

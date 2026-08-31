@@ -63,30 +63,81 @@ def column_spans(md, rg_index, xi, yi):
             cy.data_page_offset, cy.total_compressed_size)
 
 
-def make_layer(hilbert_starts, row_starts, spans, row_counts, max_extent=None):
+def column_span_single(md, rg_index, ci):
+    """(offset, length) for one row group's single leaf column `ci`.
+
+    Same shape as `column_spans` but for a WKB build's one binary `geometry`
+    leaf, where there is no y counterpart.
+    """
+    rg = md.row_group(rg_index)
+    c = rg.column(ci)
+    assert c.dictionary_page_offset is None, (
+        "column_span_single requires dictionary encoding to be disabled")
+    return (c.data_page_offset, c.total_compressed_size)
+
+
+def resolve_leaf_index(md, path):
+    """The column index whose full dotted leaf path is exactly `path` (e.g.
+    "geometry.x"), NOT `md.schema.names.index(...)`.
+
+    `ParquetSchema.names` lists each leaf column by its own field name, dropping
+    the parent struct name -- so a nested `geometry: struct<x, y>` column's `x`
+    leaf shows up in that list simply as `"x"`, indistinguishable from a
+    top-level passthrough column that happens to also be named `x`. `.index()`
+    then returns the FIRST match, which is the passthrough column whenever one
+    exists (it is written before `geometry`), silently pointing the manifest's
+    byte ranges at the wrong column instead of failing loudly.
+    `ParquetColumnSchema.path` carries the full dotted path instead, so this
+    matches on that unambiguously.
+    """
+    for i in range(len(md.schema.names)):
+        if md.schema.column(i).path == path:
+            return i
+    raise ValueError(f"no Parquet leaf column at path {path!r}")
+
+
+def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
+              max_extent=None, geom_spans=None):
     """Assemble a Layer with the dtypes manifest.format._FIELDS requires.
 
     `hilbert_starts` holds one more entry than `row_counts`: the trailing sentinel
-    bounds the last row group. `spans` is an iterable of the 4-tuples column_spans
-    returns, one per row group.
+    bounds the last row group. Exactly one of `spans` (GeoArrow: an iterable of
+    the 4-tuples `column_spans` returns, one per row group) or `geom_spans` (WKB:
+    an iterable of the 2-tuples `column_span_single` returns) must be given.
     """
-    spans = list(spans)
-    if spans:
-        ox, lx, oy, ly = (list(v) for v in zip(*spans))
-    else:
-        ox, lx, oy, ly = [], [], [], []
+    if (spans is None) == (geom_spans is None):
+        raise ValueError("make_layer requires exactly one of spans or geom_spans")
 
     extra = {}
     if max_extent is not None:
         extra["max_extent"] = np.array(max_extent, dtype=np.int64)
 
+    if spans is not None:
+        spans = list(spans)
+        if spans:
+            ox, lx, oy, ly = (list(v) for v in zip(*spans))
+        else:
+            ox, lx, oy, ly = [], [], [], []
+        extra.update(
+            byte_offset_x=np.array(ox, dtype=np.int64),
+            byte_length_x=np.array(lx, dtype=np.int32),
+            byte_offset_y=np.array(oy, dtype=np.int64),
+            byte_length_y=np.array(ly, dtype=np.int32),
+        )
+    else:
+        geom_spans = list(geom_spans)
+        if geom_spans:
+            og, lg = (list(v) for v in zip(*geom_spans))
+        else:
+            og, lg = [], []
+        extra.update(
+            byte_offset_geom=np.array(og, dtype=np.int64),
+            byte_length_geom=np.array(lg, dtype=np.int32),
+        )
+
     return Layer(
         hilbert_start=np.array(hilbert_starts, dtype=np.int64),
         row_start=np.array(row_starts, dtype=np.int64),
-        byte_offset_x=np.array(ox, dtype=np.int64),
-        byte_length_x=np.array(lx, dtype=np.int32),
-        byte_offset_y=np.array(oy, dtype=np.int64),
-        byte_length_y=np.array(ly, dtype=np.int32),
         row_count=np.array(row_counts, dtype=np.int32),
         **extra,
     )

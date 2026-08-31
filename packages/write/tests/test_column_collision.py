@@ -1,0 +1,145 @@
+"""A passthrough attribute column named `x`/`y`/`hilbert` used to crash the build,
+or worse, silently shadow the real coordinate leaf in the manifest.
+
+`FeaturePipeline._quantize_and_index` (pipeline.py) appends internal columns to
+carry quantized coordinates and the Hilbert index into the low-level builder.
+Before the fix those were literally named `x`, `y`, `hilbert` - and `x`/`y` are
+extremely common attribute names, so a real-world input with its own `x`/`y`
+columns hit `pyarrow.lib.ArrowInvalid: Multiple matches for FieldRef.Name(x)`
+(or, downstream, a `KeyError` - the exact pyarrow error text varies by version,
+but a duplicate-named column is always broken somewhere).
+
+There was a second, quieter hazard even without a crash: build/feature.py used
+to resolve the manifest's coordinate columns with `md.schema.names.index("x")`.
+`ParquetSchema.names` lists each leaf column by its own field name, dropping the
+parent struct name, so a passthrough `x` attribute and the GeoArrow `geometry`
+column's `x` leaf are indistinguishable in that list - `.index()` returns the
+FIRST match, which is the passthrough column (written before `geometry`),
+silently pointing the manifest's byte ranges at the wrong column.
+
+Both are fixed by (1) renaming the internal columns to the reserved
+`__cogp_x`/`__cogp_y`/`__cogp_hilbert`, dropped before the artifact is written,
+and (2) resolving the manifest's coordinate leaves by full dotted Parquet path
+(`resolve_leaf_index`), not by bare name.
+"""
+import json
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from shapely import Point, to_wkb
+
+import cogp
+from cogp.core.quantize import lonlat_to_xy
+from cogp.io.geoparquet import read_geoparquet
+from cogp.pipeline import FeatureConfig, FeaturePipeline
+
+
+def _geoparquet_with_xyzabc(path, n=500, seed=0):
+    """A GeoParquet point file whose attribute columns are literally named
+    `x, y, z, a, b, c` - the exact reproduction case from the bug report -
+    plus a `geometry` column holding the real coordinates."""
+    rng = np.random.default_rng(seed)
+    lon = rng.uniform(-122.5, -117.9, n)
+    lat = rng.uniform(32.6, 38.0, n)
+    meta = {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+    t = pa.table({
+        "x": pa.array(rng.integers(0, 1000, n)),
+        "y": pa.array(rng.integers(0, 1000, n)),
+        "z": pa.array(rng.integers(0, 1000, n)),
+        "a": pa.array([f"a{i}" for i in range(n)]),
+        "b": pa.array(rng.uniform(size=n)),
+        "c": pa.array([i % 2 == 0 for i in range(n)]),
+        "geometry": pa.array([to_wkb(Point(lo, la)) for lo, la in zip(lon, lat)], pa.binary()),
+    })
+    pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), path)
+    return lon, lat
+
+
+def test_input_with_x_y_attribute_columns_builds_successfully(tmp_path):
+    """The exact reproduction case: a real input with `x`/`y` attribute columns
+    (extremely common names) must not crash the build."""
+    src = tmp_path / "src.parquet"
+    _geoparquet_with_xyzabc(src, n=500)
+    result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm")
+    assert result.rows == 500
+
+
+def test_output_columns_are_exactly_expected_with_no_internal_leakage(tmp_path):
+    src = tmp_path / "src.parquet"
+    _geoparquet_with_xyzabc(src, n=500)
+    result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm")
+    names = set(pq.ParquetFile(result.parquet).schema_arrow.names)
+    assert names == {"x", "y", "z", "a", "b", "c", "lod_level", "geometry"}
+    assert not any(n.startswith("__cogp_") for n in names)
+
+
+def test_passthrough_x_and_y_retain_their_original_values(tmp_path):
+    """The whole point: the user's `x`/`y` attributes must survive untouched,
+    not get overwritten with quantized coordinates."""
+    src = tmp_path / "src.parquet"
+    _geoparquet_with_xyzabc(src, n=500, seed=1)
+    original = pq.read_table(src, columns=["x", "y"])
+    result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm")
+
+    # Read the passthrough attrs and the nested geometry leaves separately:
+    # `columns=` flattens dotted paths to bare names, so asking for both "x"
+    # and "geometry.x" at once would itself be ambiguous.
+    out_attrs = pq.read_table(result.parquet, columns=["x", "y"])
+    out_geom = pq.read_table(result.parquet, columns=["geometry.x", "geometry.y"])
+    # Row order changes (Hilbert/LOD sort), so compare as multisets rather than
+    # position-by-position.
+    got = sorted(zip(out_attrs.column("x").to_pylist(), out_attrs.column("y").to_pylist()))
+    want = sorted(zip(original.column("x").to_pylist(), original.column("y").to_pylist()))
+    assert got == want
+
+    # And the geometry leaf really is the geographic coordinate, not the
+    # passthrough attribute's value.
+    lon = np.asarray(out_geom.column("x"))
+    lat = np.asarray(out_geom.column("y"))
+    assert lon.min() >= -122.5 - 1e-6 and lon.max() <= -117.9 + 1e-6
+    assert lat.min() >= 32.6 - 1e-6 and lat.max() <= 38.0 + 1e-6
+
+
+def test_manifest_byte_ranges_still_point_at_the_real_geometry_leaf(tmp_path):
+    """The quiet hazard: with a passthrough `x`/`y`, the manifest's byte ranges
+    must address `geometry.x`/`geometry.y`, not the passthrough columns."""
+    from cogp.manifest.format import read_manifest
+
+    src = tmp_path / "src.parquet"
+    _geoparquet_with_xyzabc(src, n=2_000, seed=2)
+    result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm",
+                        row_group_size=200)
+    m = read_manifest(str(result.manifest))
+    md = pq.ParquetFile(result.parquet).metadata
+    gi_x = [i for i in range(len(md.schema.names)) if md.schema.column(i).path == "geometry.x"][0]
+
+    truth = {(md.row_group(i).column(gi_x).data_page_offset,
+              md.row_group(i).column(gi_x).total_compressed_size)
+             for i in range(md.num_row_groups)}
+    for layer in m.layers:
+        for o, n in zip(layer.byte_offset_x.tolist(), layer.byte_length_x.tolist()):
+            assert (o, n) in truth, "manifest byte range does not match the geometry.x leaf"
+
+
+def test_a_column_named_with_the_reserved_prefix_raises(tmp_path):
+    """__cogp_x etc. are reserved; a user column with that literal name must
+    raise a clear error rather than being silently overwritten or colliding."""
+    rng = np.random.default_rng(9)
+    n = 10
+    lon = rng.uniform(-120, -118, n)
+    lat = rng.uniform(33, 35, n)
+    meta = {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+    t = pa.table({
+        "__cogp_x": pa.array(rng.integers(0, 10, n)),
+        "geometry": pa.array([to_wkb(Point(lo, la)) for lo, la in zip(lon, lat)], pa.binary()),
+    })
+    src = tmp_path / "reserved.parquet"
+    pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), src)
+
+    cfg = FeatureConfig(out_parquet=tmp_path / "o.parquet", out_manifest=tmp_path / "o.gpqm")
+    with pytest.raises(ValueError, match="__cogp_"):
+        FeaturePipeline(cfg).build_from_source(read_geoparquet(src))

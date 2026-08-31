@@ -25,6 +25,9 @@ from .core.quantize import lonlat_to_xy
 from .io import sources as _sources
 from .lod.feature import levels_by_area, levels_by_class
 
+_VALID_ENCODINGS = ("geoarrow", "wkb")
+
+
 @dataclass(frozen=True)
 class BuildConfig:
     out_parquet: Path
@@ -32,6 +35,12 @@ class BuildConfig:
     row_group_size: int = 10_000
     threads: int = 10
     memory_limit: str = "24GB"
+    encoding: str = "geoarrow"
+
+    def __post_init__(self):
+        if self.encoding not in _VALID_ENCODINGS:
+            raise ValueError(
+                f"encoding must be one of {_VALID_ENCODINGS!r}, got {self.encoding!r}")
 
 
 @dataclass(frozen=True)
@@ -57,6 +66,31 @@ class BuildResult:
     stages: dict = field(default_factory=dict)
 
 
+#: Internal columns FeaturePipeline appends to carry quantized coordinates and the
+#: Hilbert index into the low-level builder (build/feature.py, build/stream.py).
+#: Reserved so they can never collide with a passthrough attribute column from
+#: the input GeoParquet - `x` and `y` in particular are extremely common
+#: attribute names, and a plain "x"/"y" collision either crashes
+#: (ArrowInvalid: Multiple matches for FieldRef.Name(x)) or, worse, resolves
+#: silently to the wrong column later on. See build/feature.py's
+#: `resolve_leaf_index` for the other half of this fix.
+COGP_X = "__cogp_x"
+COGP_Y = "__cogp_y"
+COGP_HILBERT = "__cogp_hilbert"
+_RESERVED_INTERNAL_COLUMNS = (COGP_X, COGP_Y, COGP_HILBERT)
+_RESERVED_PREFIX = "__cogp_"
+
+
+def _check_no_reserved_columns(names):
+    collisions = [n for n in names if n.startswith(_RESERVED_PREFIX)]
+    if collisions:
+        raise ValueError(
+            f"input column(s) {collisions} use the {_RESERVED_PREFIX!r} prefix, "
+            "which cogp reserves for its own internal columns. Rename them in "
+            "the input before building."
+        )
+
+
 class FeaturePipeline:
     """build -> write, for data whose features occupy one row each (GeoParquet points)."""
 
@@ -71,6 +105,8 @@ class FeaturePipeline:
         coordinate (e.g. a NaN point) is kept in the output but marked
         unrenderable with `hilbert = -1`, exactly as `cogp.io.ingest` used to.
         """
+        _check_no_reserved_columns(source.table.column_names)
+
         lon = np.asarray(source.x, dtype=np.float64)
         lat = np.asarray(source.y, dtype=np.float64)
         good = np.isfinite(lon) & np.isfinite(lat)
@@ -83,9 +119,9 @@ class FeaturePipeline:
         h[good] = xy_to_hilbert(x[good], y[good])
 
         table = source.table.drop_columns([source.geometry_column])
-        table = table.append_column("x", pa.array(x))
-        table = table.append_column("y", pa.array(y))
-        table = table.append_column("hilbert", pa.array(h))
+        table = table.append_column(COGP_X, pa.array(x))
+        table = table.append_column(COGP_Y, pa.array(y))
+        table = table.append_column(COGP_HILBERT, pa.array(h))
         # The source table's schema metadata still carries the GeoParquet `geo` key,
         # which names `source.geometry_column` as the primary geometry column - a
         # column this table no longer has. DuckDB's Parquet reader (build_streaming's
@@ -115,6 +151,12 @@ class FeaturePipeline:
                       targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha)
 
         if cfg.streaming:
+            if cfg.encoding != "geoarrow":
+                raise NotImplementedError(
+                    f"encoding={cfg.encoding!r} is not supported with streaming=True; "
+                    "build/stream.py only implements the GeoArrow output path. Use "
+                    "streaming=False for a WKB build."
+                )
             stats = _build_stream.build_streaming(
                 str(ingested), str(cfg.out_parquet), str(cfg.out_manifest),
                 memory_limit=cfg.memory_limit, threads=cfg.threads,
@@ -122,7 +164,7 @@ class FeaturePipeline:
         else:
             stats = _build_feature.build(
                 str(ingested), str(cfg.out_parquet), str(cfg.out_manifest),
-                **common)
+                encoding=cfg.encoding, **common)
 
         seconds = time.perf_counter() - t0
 
@@ -203,6 +245,12 @@ class VertexPipeline:
     def build_from_source(self, source) -> BuildResult:
         """Build from an already-decoded `GeoSource` — no re-read of the GeoParquet file."""
         cfg = self.config
+        if cfg.encoding != "geoarrow":
+            raise NotImplementedError(
+                f"encoding={cfg.encoding!r} is not supported by VertexPipeline "
+                "(lines/polygons); build/vertex.py only implements the GeoArrow "
+                "output path."
+            )
         t0 = time.perf_counter()
         lv = self._levels_from_source(source)
 
@@ -227,12 +275,18 @@ class VertexPipeline:
         return self.build(src)
 
 
-def build(src, out_parquet, out_manifest=None, **kw):
+def build(src, out_parquet, out_manifest=None, *, encoding="geoarrow", **kw):
     """Build a cloud-optimized artifact from a GeoParquet file.
 
     The geometry's GeoArrow nesting depth selects the pipeline: depth 0 (points)
     goes through FeaturePipeline, depth >= 1 (lines, polygons) through
     VertexPipeline. Both write one row per feature.
+
+    `encoding` is `"geoarrow"` (default) or `"wkb"` — see `BuildConfig.encoding`.
+    This function does not resolve it independently: it is forwarded straight
+    into `FeatureConfig`/`VertexConfig`, whose own default is the same
+    `"geoarrow"`, so calling `cogp.build()` and constructing a config directly
+    always agree on the default with no separate resolution path to drift.
     """
     from .io.geoparquet import read_geoparquet
 
@@ -241,7 +295,9 @@ def build(src, out_parquet, out_manifest=None, **kw):
     source = read_geoparquet(src)
 
     if source.depth == 0:
-        cfg = FeatureConfig(out_parquet=out_parquet, out_manifest=out_manifest, **kw)
+        cfg = FeatureConfig(out_parquet=out_parquet, out_manifest=out_manifest,
+                           encoding=encoding, **kw)
         return FeaturePipeline(cfg).build_from_source(source)
-    cfg = VertexConfig(out_parquet=out_parquet, out_manifest=out_manifest, **kw)
+    cfg = VertexConfig(out_parquet=out_parquet, out_manifest=out_manifest,
+                       encoding=encoding, **kw)
     return VertexPipeline(cfg).build_from_source(source)
