@@ -141,13 +141,26 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     # `x`/`y`; neither publishes the quantized grid any more.
     #
     # NULL_LEVEL rows sort last, which puts null geometry in a tail the manifest ignores.
+    #
+    # Trailing `_pos` tie-break: plain `ORDER BY (lod_level, hilbert)` gives no
+    # stability guarantee for rows that share both - at production scale (~10M
+    # points) two points quantize to the exact same 31-bit grid cell often
+    # enough to matter (core/quantize.py: 18.7mm at the equator), and DuckDB
+    # can then emit them in either order. `build/feature.py`'s in-memory path
+    # sorts via `np.lexsort((h, level))`, which IS stable, so its ties fall
+    # back to original file order - matched here by carrying `s`'s row_number()
+    # position (the row's index in `ingested_path`, the exact array `np.lexsort`
+    # is itself stable over) as a final sort key, then excluding it from the
+    # output columns. See tests/test_stream_geoarrow_geoparquet.py's
+    # TestPointStreamingIsByteIdenticalWithHilbertTies for the fixture that
+    # exercises this (task 18).
     reader = con.execute(f"""
-        SELECT s.* EXCLUDE (__cogp_x, __cogp_y, __cogp_hilbert),
+        SELECT s.* EXCLUDE (__cogp_x, __cogp_y, __cogp_hilbert, _pos),
                s.__cogp_x AS x, s.__cogp_y AS y,
                l.lod_level AS lod_level, s.__cogp_hilbert AS _h
-        FROM read_parquet('{src}') s
+        FROM (SELECT row_number() OVER () - 1 AS _pos, * FROM read_parquet('{src}')) s
         POSITIONAL JOIN read_parquet('{sd}') l
-        ORDER BY l.lod_level, s.__cogp_hilbert
+        ORDER BY l.lod_level, s.__cogp_hilbert, s._pos
     """).fetch_record_batch(batch_rows)  # noqa: DeprecationWarning kept for duckdb 1.5 compat
 
     write_opts = GEOARROW_WRITE_OPTS if encoding == "geoarrow" else WKB_WRITE_OPTS
@@ -240,14 +253,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     header = {"version": "0.1", "order": ORDER, "row_group_size": row_group_size,
               "alpha": alpha, "targets": list(targets), "rows": written,
               "renderable_rows": n_good, "streaming": True,
-              "parquet": os.path.basename(out_parquet)}
-    # Existing quirk (predates this task, deliberately left unchanged): the
-    # GeoArrow branch never set an "encoding" header key at all - unlike
-    # build/feature.py, which always does. Only add it for WKB here, so the
-    # GeoArrow header's set of keys stays exactly what it was before this task
-    # gave the GeoArrow branch a real GeoParquet Parquet schema.
-    if encoding == "wkb":
-        header["encoding"] = "wkb"
+              "parquet": os.path.basename(out_parquet), "encoding": encoding}
     fields = _BASE_FIELDS if encoding == "geoarrow" else _WKB_BASE_FIELDS
     mb = write_manifest(Manifest(header=header, layers=layers),
                         out_manifest, fields=fields)

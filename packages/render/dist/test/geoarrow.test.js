@@ -15,7 +15,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as ga from "@geoarrow/geoarrow-js";
 import { DataType } from "apache-arrow";
-import { EXTENSION_NAME_BY_DEPTH, buildLineStringGeometry, buildMultiPolygonGeometry, buildPointGeometry, buildPolygonGeometry, buildRecordBatch, concatFeatureBatches, selectLevel, } from "../src/index.js";
+import { EXTENSION_NAME_BY_DEPTH, buildLineStringGeometry, buildMultiPolygonGeometry, buildPointGeometry, buildPolygonGeometry, buildRecordBatch, concatFeatureBatches, selectLevel, } from "../src/geoarrow.js";
 test("buildPointGeometry: depth 0, values round-trip, recognized as GeoArrow Point", () => {
     const x = new Float64Array([-118.24, -122.42, 151.21]);
     const y = new Float64Array([34.05, 37.77, -33.87]);

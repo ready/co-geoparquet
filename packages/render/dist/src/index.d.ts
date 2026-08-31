@@ -15,8 +15,5 @@ export type { Manifest, ManifestHeader, ManifestLayer, ManifestMagic, ManifestFi
 export { readManifest } from "./io.js";
 export { coveredFraction, rowGroupsForRanges, planView } from "./query.js";
 export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
-export { EXTENSION_NAME_BY_DEPTH, FAMILY_BY_DEPTH, buildLineStringGeometry, buildMultiPolygonGeometry, buildPointGeometry, buildPolygonGeometry, buildRecordBatch, concatFeatureBatches, selectLevel, } from "./geoarrow.js";
-export type { FeatureBatch, GeometryDepth, GeometryFamily } from "./geoarrow.js";
-export { loadViewPlan, runsForGroups } from "./view-plan.js";
-export type { LevelBatch, RowGroupFetcher, RowRun } from "./view-plan.js";
+export type { COGeoParquetLoadStats } from "./layer-support.js";
 //# sourceMappingURL=index.d.ts.map

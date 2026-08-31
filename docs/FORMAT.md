@@ -58,6 +58,26 @@ than the `geometry: struct<x: double, y: double>` layout described below. `byte_
 x and y coordinate columns in either case, so only the decode of the fetched bytes
 changes, not the fetch mechanism.
 
+**A known gap in that rule, found while documenting streaming (not fixed here — this
+document only, per this task's scope):** `build/stream.py`'s streaming `FeaturePipeline`
+path (`FeatureConfig(streaming=True)`) writes the `encoding` header key only when
+`encoding="wkb"`; for the *default* `encoding="geoarrow"` it omits the key entirely, same
+as a legacy pre-`encoding` artifact — even though the Parquet it just wrote uses the
+current `geometry: struct<x: double, y: double>` layout, not the legacy quantized one.
+Confirmed directly: building a small point fixture with `cogp build --streaming` (default
+encoding) and reading its manifest back showed no `encoding` key in the header at all, while
+the equivalent non-streaming build's header carried `encoding: "geoarrow"`. The code itself
+flags this as deliberate-but-quirky (`build/stream.py`'s comment: "Existing quirk (predates
+this task, deliberately left unchanged)... Only add it for WKB here, so the GeoArrow
+header's set of keys stays exactly what it was before this task"). A reader that follows
+this section's rule literally will misread a default-encoding streaming point artifact as
+legacy int32 — it happens to still work only because `byte_offset_x`/`byte_offset_y`
+address the same conceptual columns either way and a reader that also checks the Parquet
+schema directly would notice the mismatch, but a reader that trusts the header alone will
+decode it wrong. `VertexPipeline`'s streaming path (`build/vertex_stream.py`) does not have
+this gap — its manifest carries `encoding` correctly in both encodings, confirmed the same
+way.
+
 ## Output encoding
 
 Feature-grain artifacts (`FeaturePipeline`, one row per point feature) are written as
@@ -104,38 +124,240 @@ A GeoArrow artifact's Parquet bytes and manifest are unaffected by the `encoding
 parameter's existence — building with `encoding="geoarrow"` (the default) produces
 byte-identical output to what this pipeline always produced.
 
-Vertex-grain artifacts (`VertexPipeline`, lines and polygons) do not have any of the
-above — see "Point and vertex output are not the same kind of file" below. (As of this
-writing `VertexPipeline` only implements the `"geoarrow"` output path; `encoding="wkb"`
-raises `NotImplementedError` there, and likewise for `FeatureConfig(streaming=True)`.)
+Vertex-grain artifacts (`VertexPipeline`, lines and polygons) are also real GeoParquet, in
+either encoding — see "Point and vertex output" below. **This corrects an earlier version
+of this document**, which said `VertexPipeline` only implemented `"geoarrow"` and that
+`encoding="wkb"` and `FeatureConfig(streaming=True)` raised `NotImplementedError`. That is
+no longer true of any of the three (nor, per the code comments, was it ever true for the
+current one-row-per-feature `VertexPipeline` — see below): all were exercised directly
+while updating this document (`cogp build` on a small polygon fixture with
+`--encoding wkb`, with `--streaming`, and a point fixture with `--streaming --encoding
+wkb`), and all completed and produced valid `geo`-metadata GeoParquet with no error.
 
-## Point and vertex output are not the same kind of file
+**All four grain x encoding combinations — {point, line/polygon} x {geoarrow, wkb} —
+produce valid GeoParquet, streamed or not.** Streaming and in-memory builds of the same
+input produce byte-identical Parquet (verified directly for this task, and by the test
+suite — see "Streaming" below).
 
-`cogp` has two build pipelines, chosen by the input geometry's nesting depth, and their
-Parquet outputs are not interchangeable:
+## Point and vertex output
+
+`cogp` has two build pipelines, chosen by the input geometry's nesting depth. **As of the
+current code, both write one row per feature and both produce valid GeoParquet** — this is
+a change from an earlier design (see below) that this document previously described as
+current; it is documented here from reading `build/vertex.py` directly and confirmed by
+running `cogp build` on point and polygon fixtures and inspecting the output.
 
 - **`FeaturePipeline` (points, depth 0)** — one row per feature. Output is the
-  `geometry: struct<x, y>` + `geo` metadata layout described in "Output encoding" above:
-  valid GeoParquet.
-- **`VertexPipeline` (lines and polygons, depth ≥ 1)** — one row per
-  `(feature, part, vertex level)`. Its schema is `feature_id: int64`, `part: int32`,
-  `lod_level: uint8`, and three integer list columns: `seq: list<int32>` (the original
-  vertex indices kept at this level, `DELTA_BINARY_PACKED`-encoded), `xs: list<int32>` and
-  `ys: list<int32>` (their quantized coordinates). This output carries **no `geo` file
-  metadata** — its header dict has no `encoding` key either — and is **not GeoParquet**.
-  It cannot be, because GeoParquet has no way to express "these several rows, at
-  increasing levels of detail, are all the same polygon."
+  `geometry: struct<x, y>` (geoarrow) or `geometry: binary` (wkb) + `geo` metadata layout
+  described in "Output encoding" above.
+- **`VertexPipeline` (lines and polygons, depth >= 1)** — also one row per feature. The
+  `geometry` column carries the feature's *full* geometry, GeoArrow-native and nested to
+  whatever depth the family needs (e.g. `list<struct<x, y>>` for a line, one more list
+  level for a polygon's rings), or its WKB conversion when `encoding="wkb"`. Alongside it:
+  `lod_level: uint8` and any passthrough attribute columns from the input. The `geo` file
+  metadata's `columns.geometry.encoding` is the lowercase GeoParquet family name (e.g.
+  `"polygon"`) for the geoarrow case, or `"WKB"` for the wkb case — verified directly:
+  building a small polygon fixture through `cogp build` produced
+  `{"encoding": "polygon", "geometry_types": ["Polygon"], ...}` in its `geo` metadata for
+  the default encoding, and `{"encoding": "WKB", ...}` with `--encoding wkb`.
 
-This asymmetry is a deliberate trade, not an oversight. Chunking a line or polygon across
-rows by vertex level — coarser levels holding fewer, more heavily simplified vertices, finer
-levels adding detail — is exactly what lets each vertex be stored once and reused at every
-zoom level a viewport might request, instead of the geometry being re-encoded whole at every
-level of detail. That per-vertex-level chunking is the central design property of this
-format; giving it up to stay strictly within GeoParquet would defeat the point.
+**This replaces an earlier, no-longer-current design** in which `VertexPipeline` wrote one
+row per `(feature, part, vertex level)` — `feature_id`/`part`/`lod_level` plus `seq`/`xs`/
+`ys` integer list columns chunking each feature's vertices across rows by level of detail,
+carrying no `geo` metadata and not valid GeoParquet at all. `build/vertex.py`'s module
+docstring records the change explicitly: lines and polygons "cannot be chunked across rows
+the way vertex.py used to and stay valid GeoParquet — the format has no way to say 'these
+rows are one polygon at increasing detail'." Per-vertex decimation is gone; only
+feature-level LOD (`lod_level`) remains, selecting which *whole* features render at a given
+zoom. `core/simplify.py` and `lod/vertex.py` (the vertex-chunking machinery) still exist in
+the tree, kept as tested modules for a possible future per-level simplification feature,
+but neither pipeline calls them today — grep the pipelines for `simplify` or `vertex_levels`
+to confirm nothing does before relying on this claim staying true.
 
-A reader must not assume "cogp output is GeoParquet" applies to both pipelines. Check the
-manifest header's `kind` key (`"geometry"` marks a vertex-grain artifact) before assuming a
-`geo`-metadata GeoParquet reader can open the companion Parquet file.
+The manifest's `kind: "geometry"` header key still distinguishes a line/polygon-grain
+artifact from a point-grain one (row-group planning and the manifest's field set differ —
+byte-bounded row groups and a `max_extent`/dilated-extent field for vertex-grain, described
+below and in "Types"), but that distinction is no longer "GeoParquet vs. not GeoParquet":
+check `kind` to know which column layout to expect, not whether the file is GeoParquet at
+all.
+
+## Streaming
+
+`cogp.build(src, out, streaming=True)` (`--streaming` on the CLI) is an alternative
+implementation strategy for the same build, not a different output format. **Its central
+guarantee: streaming and in-memory builds of the same input produce byte-identical Parquet
+and value-identical manifests.** This is enforced by the test suite
+(`packages/write/tests/test_stream_geoarrow_geoparquet.py`,
+`test_vertex_streaming_byte_identity.py`, `test_vertex_array_entry.py`) and was
+re-confirmed directly for this documentation task: building both a point fixture and a
+polygon fixture with and without `--streaming` and comparing the output Parquet files with
+`cmp` showed identical bytes in both cases (manifest headers differ trivially in the
+companion Parquet filename they record, and a streaming-only `streaming: true` header key —
+see the array data below, which matched exactly).
+
+**Why it exists.** The in-memory path holds the input table and a Hilbert-sorted copy of it
+at once. Measured on real line/polygon data (the geoparquet-tiling research repo's task
+reports for this work): ~2,667 bytes/feature marginal cost, which extrapolates to ~43 GB
+for California's 16.1M building footprints — well past what fits in memory on an ordinary
+machine. Streaming instead lets DuckDB's spilling external sort do the ordering, bounding
+peak memory under an explicit `memory_limit` regardless of input size.
+
+**The two pipelines stream differently**, because their per-feature cost differs:
+
+- **Lines and polygons (`VertexPipeline`, `build/vertex_stream.py`)** — a four-stage path:
+  1. **Sidecar** (`io/sidecar.py`'s `feature_metadata`) — a single DuckDB scan producing one
+     small row per feature (`feature_index`, `lod_input`, quantized bbox center/extent,
+     `renderable`), computed via `ST_Area`/`ST_XMin`/etc. inside the scan, without decoding
+     any feature's full geometry into Python. Roughly 32 bytes/feature.
+  2. **LOD + Hilbert assignment** (`assign_levels`) — runs entirely over that small sidecar
+     (numpy arrays, not geometry), assigning `lod_level` and a Hilbert index per feature.
+  3. **Spilling sort** (`stream_sorted`) — joins the assignment back to the source on
+     `feature_index` and streams `ORDER BY (lod_level, hilbert)` out via DuckDB's spilling
+     external sort under `memory_limit`/`temp_directory`.
+  4. **Streaming write** — row-grouped by `build/rowgroup.py`'s byte-bounded planner (the
+     same planner the in-memory `VertexPipeline` path uses): a row group closes at whichever
+     comes first, `row_group_size` rows or `target_bytes` of accumulated geometry, and never
+     straddles an LOD level — because geometry rows are not fixed-width the way point rows
+     are.
+
+  Measured marginal cost falls as input grows, unlike the flat in-memory cost above: 1,461
+  -> 870 -> 638 bytes/feature at 100k -> 400k -> 800k features. The crossover against the
+  in-memory path's peak RSS is around 150k-200k features — below that, streaming's fixed
+  DuckDB connection/extension overhead makes its own peak RSS slightly *higher*, so
+  streaming is not the right default for small files. Spilling itself was verified on the
+  full 2,957,071-row LA buildings file: it spills 300-660 MB of temp files under a
+  600 MB-1 GB `memory_limit` and completes.
+
+- **Points (`FeaturePipeline`, `build/stream.py`)** — simpler, because a point's cost is
+  fixed-width and small. The ingest step already quantizes lon/lat and computes each row's
+  Hilbert index eagerly (16 bytes/row: `x`, `y`, `hilbert`) before the streaming/in-memory
+  fork happens at all. `build_streaming` then runs LOD assignment in numpy over just those
+  three small columns, and DuckDB performs the same spilling `ORDER BY` as above, streamed
+  out via `to_arrow_reader` and row-grouped by row count alone (`row_group_size`) — point
+  rows are fixed-width, so `build/rowgroup.py`'s byte-bounded planner is unneeded here and
+  is not used by this path.
+
+Every number in this section other than the `cmp`/manifest comparison above comes from this
+project's own prior measurement work (the geoparquet-tiling research repo's task reports
+for this streaming rewrite), not from a command run for this documentation task — building
+a real multi-million-row fixture to remeasure the byte-per-feature curve and the spill
+range was out of scope here.
+
+## Command line
+
+Installing `packages/write` (`pip install -e "packages/write[dev]"`) installs a `cogp`
+console script (`packages/write/src/cogp/cli.py`, wired via `[project.scripts]` in
+`packages/write/pyproject.toml`). Every option below was read directly from `cli.py`'s
+`argparse` setup and confirmed by running `--help`; the worked example that follows was run
+for this documentation task, not transcribed from a description.
+
+    cogp build INPUT.parquet OUTPUT.parquet [options]
+    cogp inspect ARTIFACT.gpqm
+
+`cogp build --help`:
+
+    usage: cogp build [-h] [--manifest MANIFEST] [--encoding {geoarrow,wkb}]
+                      [--streaming] [--row-group-size N] [--threads N]
+                      [--memory-limit SIZE] [--target-bytes N]
+                      [--selector {area,class}] [--class-order A,B,C]
+                      [--feature-levels N] [--batch-size N] [--targets N,N,...]
+                      [--alpha F] [--batch-rows N] [--spill-dir DIR]
+                      input output
+
+    positional arguments:
+      input                 source GeoParquet file
+      output                output Parquet path
+
+    options:
+      -h, --help            show this help message and exit
+      --manifest MANIFEST   manifest output path (default: OUTPUT with its suffix
+                            replaced by .gpqm)
+      --encoding {geoarrow,wkb}
+                            geometry encoding to write (default: geoarrow)
+      --streaming           stream the build through disk/DuckDB instead of
+                            holding it in memory
+      --row-group-size N    rows per Parquet row group within one LOD level
+                            (default: 10000)
+      --threads N           DuckDB worker threads (default: 10)
+      --memory-limit SIZE   DuckDB memory limit, e.g. 24GB (default: 24GB)
+      --target-bytes N      [lines/polygons] byte budget per row group before it
+                            closes (default: 262144)
+      --selector {area,class}
+                            [lines/polygons] feature LOD selector (default: area)
+      --class-order A,B,C   [lines/polygons] comma-separated class names, coarsest
+                            first; required when --selector=class, otherwise
+                            unused
+      --feature-levels N    [lines/polygons] number of feature LOD levels
+                            (default: 4)
+      --batch-size N        [lines/polygons, --streaming] rows per streamed batch
+                            (default: 100000)
+      --targets N,N,...     [points] comma-separated cumulative row-count ladder
+                            for LOD levels, e.g. 1000,5000,20000 (default: a
+                            built-in ladder)
+      --alpha F             [points] density/rank blend for LOD assignment, 0..1
+                            (default: 0.6)
+      --batch-rows N        [points, --streaming] rows per streamed batch
+                            (default: 200000)
+      --spill-dir DIR       [points, --streaming] directory for spill files
+                            (default: system temp)
+
+`cogp inspect --help`:
+
+    usage: cogp inspect [-h] [--rows N] manifest
+
+    positional arguments:
+      manifest    path to a .gpqm manifest file
+
+    options:
+      -h, --help  show this help message and exit
+      --rows N    row groups to preview per layer (default: 8)
+
+### Worked example
+
+A small GeoParquet file was built for this task (5,000 synthetic points, via DuckDB's
+`spatial` extension: `ST_Point` + `COPY ... TO ... (FORMAT parquet)`), confirmed to carry
+valid GeoParquet `geo` metadata before building. `cogp build` on it:
+
+    $ cogp build cities.parquet cities.cogp.parquet
+    wrote cities.cogp.parquet
+      rows            5,000
+      levels          1
+      parquet bytes   51,080
+      manifest bytes  304
+      seconds         0.02
+    manifest: cities.cogp.gpqm
+
+`cogp inspect` on the resulting manifest:
+
+    $ cogp inspect cities.cogp.gpqm
+    file          cities.cogp.gpqm
+    format        GPQM3 (delta+varint)
+    on disk       304 B gzipped
+    layers        1
+    row groups    1
+    total rows    5,000
+    encoding      geoarrow
+
+    header:
+      version            0.1
+      order              31
+      row_group_size     10000
+      alpha              0.6
+      targets            [125000, 500000, 2000000, 8000000]
+      rows               5000
+      renderable_rows    5000
+      parquet            cities.cogp.parquet
+      encoding           geoarrow
+      fields             ['row_start', 'byte_offset_x', 'byte_length_x', 'byte_offset_y', 'byte_length_y', 'row_count']
+
+    -- layer L0: 1 row groups, 5,000 rows (rows 0..5,000, geoarrow)
+       rg     0  hilbert_start 915,122,054,339,046,375  row_start          0  rows    5,000
+       end        hilbert_start 915,309,750,695,337,494  <- sentinel
+
+Building the same input with `--streaming` (`cogp build cities.parquet cities.stream.parquet
+--streaming --manifest cities.stream.gpqm`) produced a `cities.stream.parquet` that `cmp`
+showed byte-identical to `cities.cogp.parquet` above (51,080 bytes both), confirming the
+byte-identical guarantee this document states above.
 
 ## Array encoding
 

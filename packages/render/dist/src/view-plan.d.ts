@@ -8,6 +8,11 @@
  * no Parquet-reading dependency (see the module docstring in `geoarrow.ts`). The caller
  * supplies {@link RowGroupFetcher}, typically backed by a Parquet reader such as
  * hyparquet, and reports back already-decoded columns as a {@link FeatureBatch}.
+ *
+ * This module (like `geoarrow.ts`) is internal implementation detail, not exported from
+ * `index.ts`'s public barrel -- `layers.ts`'s `COGeoParquetLayer` is the intended public
+ * seam, and it deliberately does not surface geometry depth in its own props (see
+ * {@link loadViewPlan}'s docstring for how depth is inferred instead of passed around).
  */
 import type { Manifest } from "./manifest.js";
 import type { ViewPlan } from "./query.js";
@@ -49,9 +54,12 @@ export interface LevelBatch {
  * that `lod_level` (cogp's own semantics -- see `geoarrow.ts`'s `selectLevel`), merge the
  * runs, and build one RecordBatch.
  *
- * `depth` is the manifest's geometry nesting depth (0 Point .. 3 MultiPolygon; see
- * docs/FORMAT.md "Output encoding") -- fixed per dataset, so it is a parameter rather
- * than something inferred per row group.
+ * `depth` is normally left `undefined` so it is inferred from what `fetchRowGroup`
+ * actually returns (see {@link inferDepth}) -- this is what lets a caller (notably
+ * `layers.ts`'s `COGeoParquetLayer`) pick a geometry family without knowing the depth
+ * up front, keeping "depth" out of any public API. Passing it explicitly is still
+ * supported for callers that already know it (and is exercised by this module's own
+ * tests, which predate the inference and continue to pass an explicit depth).
  */
-export declare function loadViewPlan(manifest: Manifest, plan: ViewPlan, depth: GeometryDepth, fetchRowGroup: RowGroupFetcher): Promise<readonly LevelBatch[]>;
+export declare function loadViewPlan(manifest: Manifest, plan: ViewPlan, depth: GeometryDepth | undefined, fetchRowGroup: RowGroupFetcher): Promise<readonly LevelBatch[]>;
 //# sourceMappingURL=view-plan.d.ts.map

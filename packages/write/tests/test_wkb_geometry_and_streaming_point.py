@@ -225,16 +225,65 @@ def test_vertex_geoarrow_default_still_uses_dilated_fields(tmp_path, la_building
     assert m.header["encoding"] == "geoarrow"
 
 
-def test_point_streaming_geoarrow_default_unaffected(tmp_path, geoparquet_points):
+def test_point_streaming_geoarrow_default_carries_encoding_header(tmp_path, geoparquet_points):
     """streaming=True, encoding left at its "geoarrow" default: build_streaming's
-    header/manifest shape must be byte-for-byte what it was before this task -
-    no "encoding" header key (a pre-existing quirk this task must not touch),
-    and the plain `_BASE_FIELDS` manifest field set."""
+    manifest header MUST carry `encoding == "geoarrow"`, matching build/feature.py's
+    in-memory path (see docs/FORMAT.md's backward-compatibility rule: an absent
+    `encoding` key tells a reader to decode the Parquet's coordinate columns as
+    the legacy quantized `x: int32, y: int32` layout, which is not what this
+    GeoArrow-native `struct<x: double, y: double>` payload is). The plain
+    `_BASE_FIELDS` manifest field set is unaffected by this."""
     cfg = _fcfg(tmp_path, streaming=True)
     result = FeaturePipeline(cfg).build(geoparquet_points)
     m = read_manifest(str(result.manifest))
-    assert "encoding" not in m.header
+    assert m.header["encoding"] == "geoarrow"
     assert set(m.header["fields"]) == {n for n, _ in _BASE_FIELDS}
+
+
+@pytest.mark.parametrize("grain,streaming,encoding", [
+    ("feature", False, "geoarrow"),
+    ("feature", True, "geoarrow"),
+    ("feature", True, "wkb"),
+    ("vertex", False, "geoarrow"),
+    ("vertex", True, "geoarrow"),
+])
+def test_manifest_encoding_header_never_absent(tmp_path, geoparquet_points,
+                                                la_buildings_geoparquet, grain, streaming, encoding):
+    """Table-driven guard: every grain/streaming/encoding combination this
+    package can build must carry a non-absent `encoding` header key, so a
+    future path cannot silently omit it the way build_streaming's GeoArrow
+    branch used to (see docs/FORMAT.md's backward-compatibility rule)."""
+    if grain == "feature":
+        cfg = _fcfg(tmp_path, streaming=streaming, encoding=encoding)
+        result = FeaturePipeline(cfg).build(geoparquet_points)
+    else:
+        cfg = _vcfg(tmp_path, streaming=streaming, encoding=encoding)
+        result = VertexPipeline(cfg).build(la_buildings_geoparquet)
+    m = read_manifest(str(result.manifest))
+    assert "encoding" in m.header, f"{grain}/streaming={streaming}/{encoding}: no encoding key"
+    assert m.header["encoding"] == encoding
+
+
+def test_streaming_and_in_memory_point_manifests_agree_on_shared_header_keys(
+        tmp_path, geoparquet_points):
+    """Streaming and in-memory point builds must agree on every header key
+    they both carry - in particular `encoding`, which build_streaming's
+    GeoArrow branch used to omit entirely rather than disagree on."""
+    cfg_mem = _fcfg(tmp_path / "mem")
+    (tmp_path / "mem").mkdir()
+    r_mem = FeaturePipeline(cfg_mem).build(str(geoparquet_points))
+    cfg_stream = _fcfg(tmp_path / "stream", streaming=True)
+    (tmp_path / "stream").mkdir()
+    r_stream = FeaturePipeline(cfg_stream).build(str(geoparquet_points))
+
+    m_mem = read_manifest(str(cfg_mem.out_manifest))
+    m_stream = read_manifest(str(cfg_stream.out_manifest))
+    shared = set(m_mem.header) & set(m_stream.header)
+    assert "encoding" in shared
+    for key in shared:
+        assert m_mem.header[key] == m_stream.header[key], (
+            f"header[{key!r}] differs: in-memory={m_mem.header[key]!r} "
+            f"streaming={m_stream.header[key]!r}")
 
 
 # ---------------------------------------------------------------------------

@@ -8,7 +8,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { loadViewPlan, runsForGroups } from "../src/index.js";
+import { loadViewPlan, runsForGroups } from "../src/view-plan.js";
 function numberField(values) {
     return { representation: "number", values: Float64Array.from(values) };
 }
