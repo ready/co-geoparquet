@@ -689,7 +689,10 @@ async function loadDataset(id) {
     showChain();
     renderLayerButtons();
 
-    const base = await asyncBufferFromUrl({ url: ds.parquet });
+    // Explicit byteLength, so hyparquet does not fall back to its own HEAD -- see
+    // `remoteByteLength` for why HEAD cannot be trusted on a compressing server.
+    const byteLength = await remoteByteLength(ds.parquet);
+    const base = await asyncBufferFromUrl({ url: ds.parquet, byteLength });
     state.file = cachedAsyncBuffer(instrument(base, state.wire));
     state.metadata = await parquetMetadataAsync(state.file);
     // The file is authoritative about its own geometry nesting; `ds.depth` is only a
@@ -726,6 +729,45 @@ function renderDatasetButtons() {
       .join("");
   for (const b of el.querySelectorAll("button")) b.onclick = () => void loadDataset(b.dataset.d);
   markDatasetButtons();
+}
+
+/**
+ * True byte length of a remote file, taken from a Range response rather than HEAD.
+ *
+ * HEAD's `content-length` is the length of what the server would SEND, which is the
+ * COMPRESSED size whenever it applies `content-encoding`. GitHub Pages gzips
+ * `application/octet-stream`, so a browser (which always sends `Accept-Encoding`) is told
+ * a 47,558,256-byte Parquet is 46,661,322 bytes. hyparquet then computes the footer offset
+ * from that and reads ~900KB short of the end -- "parquet file invalid (footer != PAR1)".
+ * curl hid the problem by not requesting compression.
+ *
+ * A range request does not have this ambiguity: it is served uncompressed and its
+ * `Content-Range` total is the real entity size (`bytes 0-0/47558256`).
+ *
+ * Cross-origin, `Content-Range` is only readable if the server lists it in
+ * `Access-Control-Expose-Headers`, so HEAD remains the fallback -- with the caveat that a
+ * cross-origin compressing server cannot be detected and will still mis-size. Such a host
+ * cannot serve this format correctly anyway, since its ranges would address compressed
+ * bytes.
+ */
+async function remoteByteLength(url) {
+  try {
+    const r = await fetch(url, { headers: { Range: "bytes=0-0" } });
+    const cr = r.headers.get("content-range");
+    if (r.status === 206 && cr) {
+      const m = /\/\s*(\d+)\s*$/.exec(cr);
+      if (m) return Number(m[1]);
+    }
+  } catch {
+    /* fall through to HEAD */
+  }
+  const h = await fetch(url, { method: "HEAD" });
+  if (!h.ok) throw new Error(`could not size ${url} (HTTP ${h.status})`);
+  const len = Number(h.headers.get("content-length"));
+  if (!Number.isFinite(len) || len <= 0) {
+    throw new Error(`server did not report a usable size for ${url}`);
+  }
+  return len;
 }
 
 /**
