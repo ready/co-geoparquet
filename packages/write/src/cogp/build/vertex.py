@@ -29,13 +29,16 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from ..build.feature import _chunk_bounds, _row_group_plan_a
+from ..build.rowgroup import DEFAULT_TARGET_BYTES, plan_byte_bounded_row_groups
 from ..core.hilbert import ORDER, xy_to_hilbert
 from ..core.quantize import lonlat_to_xy
-from ..io.writer import NULL_LEVEL, column_spans, geo_metadata, make_layer
-from ..manifest.format import _DILATED_FIELDS, Manifest, write_manifest
+from ..io.writer import (NULL_LEVEL, column_span_single, column_spans, geo_metadata,
+                          make_layer, resolve_leaf_index)
+from ..manifest.format import _DILATED_FIELDS, _WKB_DILATED_FIELDS, Manifest, write_manifest
 
 WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
+
+_VALID_ENCODINGS = ("geoarrow", "wkb")
 
 # GeoArrow extension name -> (GeoParquet geometry_types entry, covering encoding name).
 _GEOM_TYPES = {
@@ -46,6 +49,35 @@ _GEOM_TYPES = {
     "geoarrow.multilinestring": "MultiLineString",
     "geoarrow.multipolygon": "MultiPolygon",
 }
+
+# GeoParquet type name -> the geoarrow-pyarrow constructor that re-attaches the
+# matching extension type to a bare nested storage array, so it can be handed to
+# `ga.as_wkb`. Inverse of `_GEOM_TYPES`.
+_GEOM_CTORS = {
+    "Point": ga.point,
+    "LineString": ga.linestring,
+    "Polygon": ga.polygon,
+    "MultiPoint": ga.multipoint,
+    "MultiLineString": ga.multilinestring,
+    "MultiPolygon": ga.multipolygon,
+}
+
+
+def _wkb_storage(nested_storage, geom_type):
+    """Convert a nested GeoArrow storage array (as `_geoarrow_geometry`/
+    `vertex_stream._decode_geometry_batch` return it, extension type already
+    stripped) back into a flat binary WKB `geometry` leaf.
+
+    Same conversion `build/feature.py` does for points
+    (`ga.point().wrap_array(...)` then `ga.as_wkb(...)`), generalised to
+    whichever of the six GeoParquet geometry families `geom_type` names -
+    including depth-3 MultiPolygon, which real building footprints are.
+    """
+    if geom_type not in _GEOM_CTORS:
+        raise ValueError(f"unsupported geometry type {geom_type!r} for WKB output")
+    native = _GEOM_CTORS[geom_type]().wrap_array(nested_storage)
+    wkb_arr = ga.as_wkb(native)
+    return wkb_arr.storage if hasattr(wkb_arr, "storage") else wkb_arr
 
 
 def _geoarrow_geometry(wkb):
@@ -130,14 +162,25 @@ def _feature_stats(geometry, min_vertices=2):
 
 
 def build_geometry(source, levels, out_parquet, out_manifest,
-                    row_group_size=10_000, oversize_span=2**31 // 64):
-    """Writes GeoParquet: a GeoArrow-encoded `geometry` column (whatever line or
-    polygon family the input actually is) plus `geo` file metadata, plus a
-    `lod_level` column and any passthrough attribute columns. One row per feature.
+                    row_group_size=10_000, oversize_span=2**31 // 64,
+                    target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow"):
+    """Writes GeoParquet: a `geometry` column (whatever line or polygon family
+    the input actually is, GeoArrow-native by default or WKB when
+    `encoding="wkb"`) plus `geo` file metadata, plus a `lod_level` column and
+    any passthrough attribute columns. One row per feature.
 
     `levels` is the feature-level LOD, one entry per row of `source.table` (from
     `lod.feature.levels_by_area`/`levels_by_class`), in file row order.
+
+    `target_bytes` bounds each row group's accumulated geometry bytes, in
+    addition to `row_group_size` bounding its row count - see
+    `_write_geometry_artifact`/`build.rowgroup` for why: geometry rows are not
+    fixed-width the way point rows are, so a row-count-only plan produces
+    wildly uneven row groups, and the row group is the atomic fetch unit.
     """
+    if encoding not in _VALID_ENCODINGS:
+        raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+
     table = source.table
     col = source.geometry_column
     wkb = np.asarray(table.column(col).to_pylist(), dtype=object)
@@ -146,6 +189,119 @@ def build_geometry(source, levels, out_parquet, out_manifest,
         raise ValueError(f"{n_feat} features but {len(levels)} lod levels")
 
     geometry, geom_type = _geoarrow_geometry(wkb)
+    attrs = table.drop_columns([col])
+    return _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
+                                     out_parquet, out_manifest, row_group_size,
+                                     oversize_span, target_bytes, encoding=encoding)
+
+
+# GeoArrow extension name -> extra list-nesting levels below the per-feature vertex
+# list that `build_geometry_from_arrays` can rebuild from a flat per-feature vertex
+# count alone: 0 for a line (one ring, i.e. no separate ring level), 1 for a polygon
+# whose every feature is a single ring with no holes. MultiPoint/MultiLineString/
+# MultiPolygon and any polygon with a hole need a part- or ring-level offset array a
+# flat per-feature count cannot carry, and are out of scope for this entry point --
+# `build_geometry` (the table/WKB path) remains the only way to write those.
+_SIMPLE_NESTING = {"LineString": 0, "Polygon": 1}
+
+
+def _reconstruct_simple_geometry(x, y, counts, geom_type):
+    """Rebuild the nested GeoArrow array `_geoarrow_geometry` would have decoded,
+    from flat per-vertex `x`/`y` (as `io.prepare._coords_and_counts` returns them)
+    plus a per-feature vertex count -- without ever building a WKB column or a
+    per-feature Python object. Only valid for `geom_type` in `_SIMPLE_NESTING`
+    (see its docstring for why).
+    """
+    if geom_type not in _SIMPLE_NESTING:
+        raise ValueError(
+            f"build_geometry_from_arrays does not support geom_type={geom_type!r}; "
+            f"expected one of {tuple(_SIMPLE_NESTING)} (a Multi* type or a polygon "
+            "with holes needs a part/ring offset array a flat per-feature vertex "
+            "count cannot carry -- use build_geometry instead)")
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    counts = np.asarray(counts, dtype=np.int64)
+
+    vertex_struct = pa.StructArray.from_arrays(
+        [pa.array(x), pa.array(y)],
+        fields=[pa.field("x", pa.float64(), nullable=False),
+                pa.field("y", pa.float64(), nullable=False)])
+    vertex_field = pa.field("vertices", vertex_struct.type, nullable=False)
+    vertex_offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int32)
+    cur = pa.ListArray.from_arrays(pa.array(vertex_offsets, type=pa.int32()),
+                                    vertex_struct, type=pa.list_(vertex_field))
+
+    for _ in range(_SIMPLE_NESTING[geom_type]):
+        # One ring (or part) per feature: offsets are just 0..n_feat, each list
+        # element holding exactly the one child list built at the level below.
+        ring_field = pa.field("rings", cur.type, nullable=False)
+        outer_offsets = np.arange(len(counts) + 1, dtype=np.int32)
+        cur = pa.ListArray.from_arrays(pa.array(outer_offsets, type=pa.int32()),
+                                        cur, type=pa.list_(ring_field))
+    return cur
+
+
+def build_geometry_from_arrays(x, y, counts, levels, ids, geom_type, out_parquet, out_manifest,
+                                row_group_size=10_000, oversize_span=2**31 // 64,
+                                target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow"):
+    """Array-based entry point: same output as `build_geometry`, without ever
+    materialising `io.prepare.features_from_wkb`'s list of per-feature dicts.
+
+    `x`, `y`: flat per-vertex coordinate arrays, in feature order (lon/lat --
+        full precision, not the quantized grid `core.quantize.lonlat_to_xy`
+        produces; those are computed internally, exactly as `build_geometry` does).
+    `counts`: per-feature vertex count, same length as `levels`/`ids`. Together
+        with `x`/`y` this is exactly what `io.prepare._coords_and_counts` returns.
+    `levels`: per-feature LOD level, one entry per feature (as `build_geometry`
+        takes for `source.table`'s rows).
+    `ids`: per-feature identity, one entry per feature. Not written to the output
+        today -- `build_geometry` has no id column either -- carried so a
+        streaming caller can track which output row came from which input batch.
+    `geom_type`: the GeoParquet geometry type name to reconstruct; see
+        `_SIMPLE_NESTING` for what is supported.
+    `target_bytes`: see `build_geometry`.
+
+    A plain function over arrays, not a batch API: a later streaming task decides
+    how batches are assembled and flushed.
+    """
+    if encoding not in _VALID_ENCODINGS:
+        raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+
+    counts = np.asarray(counts, dtype=np.int64)
+    n_feat = len(counts)
+    if len(levels) != n_feat:
+        raise ValueError(f"{n_feat} features but {len(levels)} lod levels")
+    if len(ids) != n_feat:
+        raise ValueError(f"{n_feat} features but {len(ids)} ids")
+
+    geometry = _reconstruct_simple_geometry(x, y, counts, geom_type)
+    attrs = pa.table({})
+    return _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
+                                     out_parquet, out_manifest, row_group_size,
+                                     oversize_span, target_bytes, encoding=encoding)
+
+
+def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
+                              out_parquet, out_manifest, row_group_size, oversize_span,
+                              target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow"):
+    """Shared tail of `build_geometry` and `build_geometry_from_arrays`: sort,
+    row-group, write Parquet + manifest. `attrs` is any passthrough attribute
+    table (zero columns is fine); `geometry` is the full-fidelity nested GeoArrow
+    array to write, already decoded (from WKB, or reconstructed from arrays).
+
+    Row groups are planned by `build.rowgroup.plan_byte_bounded_row_groups` --
+    the SAME closing rule `build/vertex_stream.py`'s streaming path uses (close
+    on EITHER `row_group_size` rows or `target_bytes` accumulated geometry
+    bytes, whichever comes first, never straddling an LOD level) -- not the
+    point path's row-count-only `build/feature.py::_row_group_plan_a`. Real LA
+    buildings measured up to 7.1x `target_bytes` per row group under a
+    row-count-only plan (1.85 MB against a 256 KB budget); the row group is
+    the atomic fetch unit, so that leaked exactly the bandwidth this format
+    exists to save.
+    """
+    if encoding not in _VALID_ENCODINGS:
+        raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+
     h, ext, keep, lon, lat, finite = _feature_stats(geometry)
 
     level = np.asarray(levels, dtype=np.uint8).copy()
@@ -160,23 +316,43 @@ def build_geometry(source, levels, out_parquet, out_manifest,
     level_sorted = level[order]
     ext_sorted = ext[order]
     n_good = int(keep.sum())
-
-    plan, n_layers = _row_group_plan_a(level_sorted, n_good, row_group_size)
-    tail = [(NULL_LEVEL, lo, hi)
-            for lo, hi in _chunk_bounds(n_good, len(h_sorted), row_group_size)]
+    n_layers = int(level_sorted[:n_good].max()) + 1 if n_good else 0
 
     order_arr = pa.array(order)
-    attrs = table.drop_columns([col])
     geom_sorted = geometry.take(order_arr)
+
+    # Per-row raw geometry byte volume - 16 B/vertex (two float64: x, y) -
+    # the same unit `target_bytes` is compared against on the streaming path.
+    # Computed from the NESTED storage regardless of output encoding: this is
+    # what decides row-group boundaries, not what gets written to disk.
+    _, counts_sorted = _flatten_with_counts(geom_sorted)
+    byte_per_row = counts_sorted.astype(np.int64) * 16
+
+    # The column actually written: the nested GeoArrow storage for
+    # encoding="geoarrow", or its flat binary WKB conversion for
+    # encoding="wkb" - see `_wkb_storage`. Only the WRITTEN column differs;
+    # every stat above (h, ext, keep, byte_per_row) comes from the nested
+    # array either way.
+    geom_out = geom_sorted if encoding == "geoarrow" else _wkb_storage(geom_sorted, geom_type)
+
+    # One plan over the WHOLE sorted array (real levels 0..n_layers-1 AND the
+    # NULL_LEVEL tail together): NULL_LEVEL is just another "level" value to
+    # the planner, so the tail is byte-bounded too, for free, with no separate
+    # `_chunk_bounds` call - a NULL_LEVEL feature can still have many vertices
+    # (e.g. a large polygon with one non-finite coordinate), so that matters.
+    full_plan = plan_byte_bounded_row_groups(level_sorted, byte_per_row,
+                                             row_group_size, target_bytes)
+    plan = [entry for entry in full_plan if entry[0] != NULL_LEVEL]
+    tail = [entry for entry in full_plan if entry[0] == NULL_LEVEL]
     if attrs.num_columns:
         # A zero-column pyarrow Table has no row count of its own to `.take()` from
         # (drop_columns([col]) on a geometry-only table leaves nothing to carry N
         # rows), so only reorder attrs when there is at least one to reorder.
         write_table = (attrs.take(order_arr)
                        .append_column("lod_level", pa.array(level_sorted))
-                       .append_column("geometry", geom_sorted))
+                       .append_column("geometry", geom_out))
     else:
-        write_table = pa.table({"lod_level": pa.array(level_sorted), "geometry": geom_sorted})
+        write_table = pa.table({"lod_level": pa.array(level_sorted), "geometry": geom_out})
 
     good_lonlat = finite
     if good_lonlat.any():
@@ -184,9 +360,10 @@ def build_geometry(source, levels, out_parquet, out_manifest,
                 float(lon[good_lonlat].max()), float(lat[good_lonlat].max())]
     else:
         bbox = [0.0, 0.0, 0.0, 0.0]
+    geo_encoding = "WKB" if encoding == "wkb" else geom_type.lower()
     write_table = write_table.replace_schema_metadata(
         {"geo": json.dumps(geo_metadata(
-            bbox, encoding=geom_type.lower(), geometry_types=[geom_type]))})
+            bbox, encoding=geo_encoding, geometry_types=[geom_type]))})
 
     with pq.ParquetWriter(out_parquet, write_table.schema, **WRITE_OPTS) as writer:
         for _, lo, hi in plan + tail:
@@ -195,8 +372,11 @@ def build_geometry(source, levels, out_parquet, out_manifest,
     md = pq.ParquetFile(out_parquet).metadata
     assert md.num_row_groups == len(plan) + len(tail), (
         f"writer emitted {md.num_row_groups} row groups, plan had {len(plan) + len(tail)}")
-    xi = md.schema.names.index("x")
-    yi = md.schema.names.index("y")
+    if encoding == "geoarrow":
+        xi = md.schema.names.index("x")
+        yi = md.schema.names.index("y")
+    else:
+        gi = resolve_leaf_index(md, "geometry")
 
     per_layer = {L: [] for L in range(n_layers)}
     for rg_idx, (L, lo, hi) in enumerate(plan):
@@ -211,23 +391,35 @@ def build_geometry(source, levels, out_parquet, out_manifest,
         for rg_idx, lo, hi in entries:
             starts.append(int(h_sorted[lo]))
             rs.append(lo)
-            spans.append(column_spans(md, rg_idx, xi, yi))
+            if encoding == "geoarrow":
+                spans.append(column_spans(md, rg_idx, xi, yi))
+            else:
+                spans.append(column_span_single(md, rg_idx, gi))
             rc.append(hi - lo)
             mx.append(int(ext_sorted[lo:hi].max()))
         starts.append(int(h_sorted[entries[-1][2] - 1]) + 1)
-        layers.append(make_layer(starts, rs, spans, rc, max_extent=mx))
+        if encoding == "geoarrow":
+            layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx))
+        else:
+            layers.append(make_layer(starts, rs, row_counts=rc, max_extent=mx, geom_spans=spans))
 
     header = {
         "kind": "geometry", "version": "0.1", "order": ORDER,
-        "row_group_size": row_group_size, "rows": n_feat, "features": n_feat,
+        "row_group_size": row_group_size, "target_bytes": target_bytes,
+        "rows": n_feat, "features": n_feat,
         "renderable_features": n_good, "geometry_types": [geom_type],
-        "parquet": os.path.basename(out_parquet), "encoding": "geoarrow",
+        "parquet": os.path.basename(out_parquet), "encoding": encoding,
     }
+    fields = _DILATED_FIELDS if encoding == "geoarrow" else _WKB_DILATED_FIELDS
     manifest_bytes = write_manifest(Manifest(header=header, layers=layers),
-                                    out_manifest, fields=_DILATED_FIELDS)
+                                    out_manifest, fields=fields)
 
-    geom_bytes = sum(md.row_group(i).column(c).total_compressed_size
-                     for i in range(md.num_row_groups) for c in (xi, yi))
+    if encoding == "geoarrow":
+        geom_bytes = sum(md.row_group(i).column(c).total_compressed_size
+                         for i in range(md.num_row_groups) for c in (xi, yi))
+    else:
+        geom_bytes = sum(md.row_group(i).column(gi).total_compressed_size
+                         for i in range(md.num_row_groups))
     return {
         "rows": n_feat, "features": n_feat, "renderable_features": n_good,
         "layers": len(layers), "row_groups": md.num_row_groups,

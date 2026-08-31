@@ -56,3 +56,24 @@ def test_areas_from_wkb_array_matches_the_path_based_version(polygons):
     from cogp.io.sources import areas_from_wkb_array
     wkb = np.asarray(pq.read_table(polygons).column("wkb").to_pylist(), dtype=object)
     assert np.allclose(areas_from_wkb_array(wkb), areas_from_wkb(polygons))
+
+
+def test_areas_from_wkb_handles_geoparquet_without_geometry_types(tmp_path):
+    """`geometry_types` is optional in GeoParquet metadata. DuckDB's spatial
+    extension auto-converts geometry columns on read, which collides with our
+    explicit ST_GeomFromWKB; enable_geoparquet_conversion=false is what prevents
+    that, and this is the case that regressed without it.
+    """
+    import json
+    from shapely import Polygon, area, to_wkb
+
+    polys = [Polygon([(0, 0), (0, s), (s, s), (0, 0)]) for s in (1.0, 2.0, 3.0)]
+    meta = {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB"}}}   # NOTE: no geometry_types
+    p = tmp_path / "no_types.parquet"
+    pq.write_table(
+        pa.table({"geometry": pa.array([to_wkb(g) for g in polys], pa.binary())}
+                 ).replace_schema_metadata({"geo": json.dumps(meta)}), p)
+
+    got = areas_from_wkb(p, wkb_col="geometry")
+    assert np.allclose(got, area(polys))
