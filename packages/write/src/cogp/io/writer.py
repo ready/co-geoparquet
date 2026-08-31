@@ -39,6 +39,29 @@ def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
     which is exactly what this pipeline produces — `core/quantize.py` quantizes
     and de-quantizes lon/lat degrees. An explicit `"crs": None` would instead mean
     "no CRS asserted", which understates what we actually know here.
+
+    Kept hand-rolled rather than delegated to `geoarrow-pyarrow`'s own GeoParquet
+    metadata (investigated, not used): its public route,
+    `geoarrow.pyarrow.io.write_geoparquet_table`, only produces the `geo` dict as
+    a side effect of actually writing a Parquet file — exactly the "write a
+    throwaway file and read it back" hack this was checked against. Its private
+    `_geoparquet_metadata_from_schema` builds the dict with no write, but (a)
+    always adds `"crs": None`, which — per the note above — is not the same
+    assertion as omitting the key; (b) derives `version` from the encoding
+    (`"1.0.0"` for pure WKB, vs. the `"1.1.0"` this pipeline always writes,
+    encoding notwithstanding); and (c) only derives `geometry_types` from a
+    column that already carries a concrete GeoArrow extension type in its
+    schema — our WKB output writes the unwrapped flat-binary storage, so that
+    column never has one. Every call site already knows its own `encoding` and
+    `geometry_types` exactly (build/vertex.py and build/vertex_stream.py
+    additionally cross-validate single-geometry-type consistency across the
+    whole file, stricter than what the library infers) and bbox is never
+    covered by this path either way — it needs a real aggregate over the
+    written data (`_ga.box_agg`), which every build here already computes more
+    cheaply from the quantized ints already in memory. Net: delegating would
+    trade a private-API dependency plus two silent-behavior-change fields to
+    patch back for zero previously-unknown information — not worth it for the
+    byte-identical output this format requires.
     """
     return {"version": "1.1.0", "primary_column": "geometry",
             "columns": {"geometry": {

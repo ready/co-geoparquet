@@ -10,6 +10,9 @@ dependencies = ["numpy>=2.3", "pyarrow>=23", "duckdb>=1.1", "geoarrow-pyarrow>=0
 [project.optional-dependencies]
 dev = ["pytest>=9", "shapely>=2.1"]
 
+[project.scripts]
+cogp = "cogp.cli:main"
+
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
