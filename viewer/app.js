@@ -95,48 +95,25 @@ const fmtB = (b) => (b > 1e6 ? (b / 1e6).toFixed(2) + " MB" : (b / 1e3).toFixed(
 // The two `guard-*` entries are real manifests built to intentionally trip the Part 1
 // safety guard (`assertRenderableEncoding`) -- selecting them proves the guard fires live
 // in this viewer, not just in `packages/render`'s unit tests.
-// Published artifacts, served from S3 with anonymous Range reads and CORS that allows
-// the `Range` header (verified: 206 + Content-Range, Access-Control-Allow-Headers: range).
-// These are the real GB10 builds, not fixtures -- a synthetic 212 KB file makes the "how
-// much of the file did we fetch" indicator read ~100% no matter what, because the Parquet
-// footer alone covers most of it, which misrepresents the entire point of the format.
-const COGP_BASE = "https://data.example.com/cogp";
-
-// `depth` is the GeoArrow list nesting of the `geometry` column and MUST match the
-// artifact: 0 Point, 1 LineString, 2 Polygon, 3 MultiPolygon. Overture buildings are
-// MultiPolygon (depth 3), NOT Polygon -- read off the written schema, not assumed.
+// Datasets shipped with the repo, so the published viewer needs no external storage and
+// no bucket name is baked into a public page. Anything larger is loaded by URL at runtime
+// (see `loadRemote` below) rather than being hardcoded here.
 const DATASETS = {
-  // Only the large artifacts. Small files misrepresent the format: at a few hundred KB the
-  // Parquet footer read alone covers most of the file, so "how much did we actually fetch"
-  // reads ~100% no matter what the planner does. LA buildings/segments and the local
-  // fixtures were dropped for that reason -- they are still in the bucket, just not offered
-  // here.
-  "ca-fabric": {
-    label: "CA fabric — 10.1M points (86.7 MB)",
-    manifest: `${COGP_BASE}/ca-fabric.gpqm`, parquet: `${COGP_BASE}/ca-fabric.parquet`,
+  tx: {
+    label: "Texas — 5M points (47.6 MB)",
+    manifest: "./data/tx.gpqm",
+    parquet: "./data/tx.parquet",
     depth: 0,
   },
-  "ca-segments": {
-    label: "CA segments — 5.2M lines (754 MB)",
-    manifest: `${COGP_BASE}/ca-segments.gpqm`, parquet: `${COGP_BASE}/ca-segments.parquet`,
-    depth: 1,
-  },
-  "ca-buildings": {
-    label: "CA buildings — 16.1M polygons (2.0 GB)",
-    manifest: `${COGP_BASE}/ca-buildings.gpqm`, parquet: `${COGP_BASE}/ca-buildings.parquet`,
-    depth: 3,
-  },
-  "overture-us": {
-    label: "Overture US — 125M points (3.4 GB)",
-    manifest: `${COGP_BASE}/overture-us.gpqm`, parquet: `${COGP_BASE}/overture-us.parquet`,
-    depth: 0,
-  },
-  // Not datasets to browse: two deliberately malformed manifests that trip the Part 1 safety
-  // guard (`assertRenderableEncoding`). Kept because selecting them proves the guard fires in
-  // the live viewer, not only in `packages/render`'s unit tests. Say the word and they go too.
+  // Not datasets to browse: two deliberately malformed manifests that trip the Part 1
+  // safety guard (`assertRenderableEncoding`). Selecting them proves the guard fires in
+  // the live viewer, not only in `packages/render`'s unit tests.
   "guard-wkb": { label: "guard: wkb", manifest: "./data/guard-demo/points_wkb.gpqm", guard: true },
   "guard-legacy": { label: "guard: no encoding", manifest: "./data/guard-demo/points_legacy_no_encoding.gpqm", guard: true },
 };
+
+/** Key under which a URL-loaded artifact is registered, replacing any previous one. */
+const REMOTE_ID = "remote";
 
 // ---- Layer registry, keyed by GeoArrow geometry family ----------------------------
 //
@@ -644,7 +621,10 @@ async function loadDataset(id) {
   state.datasetId = id;
   markDatasetButtons();
   try {
-    const manifest = await readManifest(ds.manifest);
+    // `preloaded` is set by `loadRemote`, which has already fetched this manifest to
+    // discover the companion Parquet name; re-fetching it here would be a second
+    // round trip for no new information.
+    const manifest = ds.preloaded ?? await readManifest(ds.manifest);
     // Same guard `COGeoParquetLayer` runs internally (`layers.ts#_openManifest`) -- called
     // explicitly here because this demo builds its own render loop (to support switching
     // sublayer type, which `COGeoParquetLayer` does not expose) rather than constructing
@@ -698,6 +678,68 @@ function renderDatasetButtons() {
       .join("");
   for (const b of el.querySelectorAll("button")) b.onclick = () => void loadDataset(b.dataset.d);
   markDatasetButtons();
+}
+
+/**
+ * Load an artifact from an arbitrary URL typed into the HUD.
+ *
+ * Only the MANIFEST url is asked for. The companion Parquet is read from the manifest's
+ * own `parquet` header field and resolved relative to the manifest's URL -- which is
+ * exactly what that field is for, and means a correctly-built artifact pair needs one
+ * input rather than two. `depth` is deliberately left undefined so `loadViewPlan` infers
+ * the GeoArrow nesting from the data itself; a pasted artifact could be points, lines,
+ * polygons or multipolygons and the viewer should not have to be told which.
+ *
+ * The host must serve HTTP Range requests and allow the `Range` header via CORS. Those
+ * failures surface as opaque network errors in the browser, so they are called out
+ * explicitly in the message rather than shown raw.
+ */
+async function loadRemote(rawUrl) {
+  const url = String(rawUrl || "").trim();
+  $("err").textContent = "";
+  if (!url) return;
+  if (!/^https?:\/\//i.test(url)) {
+    $("err").textContent = "enter an http(s) URL to a .gpqm manifest";
+    return;
+  }
+
+  const go = $("remoteGo");
+  const label0 = go.textContent;
+  go.textContent = "loading…";
+  go.disabled = true;
+  try {
+    let manifest;
+    try {
+      manifest = await readManifest(url);
+    } catch (e) {
+      throw new Error(
+        `could not read the manifest at ${url} -- ${String((e && e.message) || e)}. ` +
+        "If the host is another origin it must allow CORS and the Range header.");
+    }
+
+    const companion = manifest.header && manifest.header.parquet;
+    if (!companion) {
+      throw new Error("manifest has no `parquet` field, so its companion file cannot be " +
+                      "resolved; this artifact was written by a producer that omits it.");
+    }
+    const parquetUrl = new URL(companion, url).href;
+
+    DATASETS[REMOTE_ID] = {
+      label: `URL: ${companion}`,
+      manifest: url,
+      parquet: parquetUrl,
+      depth: undefined,          // inferred from the data by loadViewPlan
+      preloaded: manifest,
+      remote: true,
+    };
+    renderDatasetButtons();
+    await loadDataset(REMOTE_ID);
+  } catch (e) {
+    $("err").textContent = String((e && e.message) || e);
+  } finally {
+    go.textContent = label0;
+    go.disabled = false;
+  }
 }
 
 function renderLayerButtons() {
@@ -787,4 +829,17 @@ showChain();
 $("note").textContent =
   "Parquet reads: hyparquet, via HTTP Range requests. Colors are by lod_level (this format's own field) -- " +
   "@cogp/render's pipeline carries only geometry + lod_level through, not other passthrough attributes.";
-void loadDataset("ca-buildings");   // largest polygon artifact; INITIAL_VIEW_STATE sits over LA inside it
+// ---- remote-URL loader wiring ------------------------------------------------------
+$("remoteGo").onclick = () => void loadRemote($("remoteUrl").value);
+$("remoteUrl").onkeydown = (e) => {
+  if (e.key === "Enter") void loadRemote($("remoteUrl").value);
+};
+// A `?url=` query parameter loads an artifact directly, so a link can point at one
+// without the recipient having to paste anything.
+const _q = new URLSearchParams(location.search).get("url");
+if (_q) {
+  $("remoteUrl").value = _q;
+  void loadRemote(_q);
+} else {
+  void loadDataset("tx");
+}
