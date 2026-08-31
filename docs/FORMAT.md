@@ -195,6 +195,25 @@ polygon fixture with and without `--streaming` and comparing the output Parquet 
 companion Parquet filename they record, and a streaming-only `streaming: true` header key —
 see the array data below, which matched exactly).
 
+**"Value-identical", not "byte-identical", is deliberate for the manifest, and a raw byte
+comparison of two `.gpqm` files is always wrong.** The gzip container carries two fields
+that have nothing to do with the content. `gzip.open(path, "wb")` sets the `FNAME` flag and
+embeds the output filename in the header, and it writes the current clock into the 4-byte
+`MTIME` field at offset 4. So two manifests with identical content differ raw on every
+rebuild, and differ in *size* as well, because gzip compresses two different filename
+strings to two different lengths — a 2-4 byte delta is the normal, expected result for
+manifests whose arrays match exactly. A comparison that reports those as content
+differences is measuring the clock and the output path. (This is not hypothetical: a
+`byte_identity_report.json` produced during this work reported
+`manifest_bytes_identical: false` for every dataset on exactly that basis, while every
+manifest's decompressed content was in fact identical.)
+
+To compare two manifests, decompress first, then split the 8-byte magic, the `uint32`
+header length and the JSON header, and compare the header field-by-field and the varint
+body. Two fields are expected to differ and must be excluded: `parquet`, which records each
+build's own companion filename, and `streaming`, present only on streaming builds. The
+Parquet files themselves have no such container and *are* compared byte-for-byte.
+
 **Why it exists.** The in-memory path holds the input table and a Hilbert-sorted copy of it
 at once. Measured on real line/polygon data (the geoparquet-tiling research repo's task
 reports for this work): ~2,667 bytes/feature marginal cost, which extrapolates to ~43 GB
@@ -496,10 +515,37 @@ Not adopted, for three reasons:
 `io/geoparquet.py`'s `read_geoparquet`, which calls `pq.read_table(path)`, then
 `io/prepare.py`'s `_coords_and_counts`, which decodes the WKB geometry column via GeoArrow —
 materialises the whole input table and its decoded lon/lat coordinate arrays in memory before
-quantization or Hilbert-indexing ever runs. That is O(N) in RAM, which `RESULTS.md` records as
-the pipeline's real ceiling ("125M rows of UUID strings would not fit"). Computing quantize and
-Hilbert *inside* the DuckDB query would let the read stream instead of materialising up front,
-removing that ceiling. That is a capability change, and it is the reason to reopen this.
+quantization or Hilbert-indexing ever runs. That is O(N) in RAM. Computing quantize and Hilbert
+*inside* the DuckDB query would let the read stream instead of materialising up front. That is
+a capability change, and it is the reason to reopen this.
+
+**Correction — the "125M rows would not fit" ceiling was a bug, not a memory limit.** An
+earlier version of this section, and `RESULTS.md`, recorded that an in-memory build of 125M
+Overture points "would not fit" and cited it as the pipeline's real ceiling. That was wrong,
+and wrong in a way that flattered the streaming path. The failure was
+`ArrowInvalid: offset overflow`, raised from the whole-table `take` in `build/feature.py`:
+`string`/`binary` carry int32 offsets, so no single such array can exceed 2GB, and a 125M-row
+attribute column does. It had nothing to do with available RAM. `build/feature.py` now widens
+those columns to their 64-bit-offset variants for the reorder and casts each row-group-sized
+chunk straight back (see `_WIDE_OFFSETS` there, and
+`tests/test_feature_take_chunking.py`).
+
+Re-measured on gx10 (10x Cortex-X925, 121.6 GiB), 125,449,230 Overture points, 3 repeats:
+
+| variant   | median s | peak RSS  | parquet bytes |
+|-----------|----------|-----------|---------------|
+| in-memory | 403.63   | 44.21 GB  | 3,600,260,308 |
+| streaming | 435.74   | 36.27 GB  | 3,600,260,308 |
+
+The in-memory build completes, and is *faster* than streaming at this scale. Both outputs are
+byte-identical (sha256 `6db943a2ebbdf4e6...` for both), which is this document's central
+streaming guarantee verified at the largest scale measured.
+
+So streaming's justification is what it always claimed to be and no more: it bounds peak
+memory under an explicit `memory_limit` regardless of input size, using ~8GB less here. It is
+not a workaround for an in-memory path that cannot reach this scale — that path reaches it.
+Any future claim of a hard scale ceiling for the in-memory path needs a measurement showing
+memory exhaustion specifically, not an exception that merely occurred at large N.
 
 ## A.3 GeoArrow decode has no nesting for points
 

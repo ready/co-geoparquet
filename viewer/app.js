@@ -95,14 +95,45 @@ const fmtB = (b) => (b > 1e6 ? (b / 1e6).toFixed(2) + " MB" : (b / 1e3).toFixed(
 // The two `guard-*` entries are real manifests built to intentionally trip the Part 1
 // safety guard (`assertRenderableEncoding`) -- selecting them proves the guard fires live
 // in this viewer, not just in `packages/render`'s unit tests.
+// Published artifacts, served from S3 with anonymous Range reads and CORS that allows
+// the `Range` header (verified: 206 + Content-Range, Access-Control-Allow-Headers: range).
+// These are the real GB10 builds, not fixtures -- a synthetic 212 KB file makes the "how
+// much of the file did we fetch" indicator read ~100% no matter what, because the Parquet
+// footer alone covers most of it, which misrepresents the entire point of the format.
+const COGP_BASE = "https://data.example.com/cogp";
+
+// `depth` is the GeoArrow list nesting of the `geometry` column and MUST match the
+// artifact: 0 Point, 1 LineString, 2 Polygon, 3 MultiPolygon. Overture buildings are
+// MultiPolygon (depth 3), NOT Polygon -- read off the written schema, not assumed.
 const DATASETS = {
-  // 2M points / 19.1 MB, not the original 20k/212 KB fixture: at 212 KB the Parquet footer
-  // read alone covers most of the file, so the "how much of the file did we actually fetch"
-  // indicator never reads as anything but ~100% -- which misrepresents this format's whole
-  // point. At this size a single view's fetch is a small, legible fraction of the file.
-  points: { label: "points (2M)", manifest: "./data/points_big.gpqm", parquet: "./data/points_big.parquet", depth: 0 },
-  lines: { label: "lines (3k)", manifest: "./data/lines.gpqm", parquet: "./data/lines.parquet", depth: 1 },
-  polygons: { label: "polygons (4k)", manifest: "./data/polygons.gpqm", parquet: "./data/polygons.parquet", depth: 2 },
+  // Only the large artifacts. Small files misrepresent the format: at a few hundred KB the
+  // Parquet footer read alone covers most of the file, so "how much did we actually fetch"
+  // reads ~100% no matter what the planner does. LA buildings/segments and the local
+  // fixtures were dropped for that reason -- they are still in the bucket, just not offered
+  // here.
+  "ca-fabric": {
+    label: "CA fabric — 10.1M points (86.7 MB)",
+    manifest: `${COGP_BASE}/ca-fabric.gpqm`, parquet: `${COGP_BASE}/ca-fabric.parquet`,
+    depth: 0,
+  },
+  "ca-segments": {
+    label: "CA segments — 5.2M lines (754 MB)",
+    manifest: `${COGP_BASE}/ca-segments.gpqm`, parquet: `${COGP_BASE}/ca-segments.parquet`,
+    depth: 1,
+  },
+  "ca-buildings": {
+    label: "CA buildings — 16.1M polygons (2.0 GB)",
+    manifest: `${COGP_BASE}/ca-buildings.gpqm`, parquet: `${COGP_BASE}/ca-buildings.parquet`,
+    depth: 3,
+  },
+  "overture-us": {
+    label: "Overture US — 125M points (3.4 GB)",
+    manifest: `${COGP_BASE}/overture-us.gpqm`, parquet: `${COGP_BASE}/overture-us.parquet`,
+    depth: 0,
+  },
+  // Not datasets to browse: two deliberately malformed manifests that trip the Part 1 safety
+  // guard (`assertRenderableEncoding`). Kept because selecting them proves the guard fires in
+  // the live viewer, not only in `packages/render`'s unit tests. Say the word and they go too.
   "guard-wkb": { label: "guard: wkb", manifest: "./data/guard-demo/points_wkb.gpqm", guard: true },
   "guard-legacy": { label: "guard: no encoding", manifest: "./data/guard-demo/points_legacy_no_encoding.gpqm", guard: true },
 };
@@ -460,7 +491,14 @@ function repaint() {
 }
 
 async function update() {
-  if (!state.manifest) return;
+  // All three, not just the manifest: `loadDataset` sets `state.manifest` and only THEN
+  // awaits the Parquet buffer and its footer, so there is a real window where a manifest
+  // is present and the file is not. `onViewStateChange` debounces update() by 180ms, which
+  // local fixtures beat and a cross-origin 477MB artifact does not -- that window is how
+  // "parquet expected AsyncBuffer" got thrown the moment the viewer was pointed at S3.
+  // loadDataset calls update() itself once everything is ready, so returning early here
+  // drops nothing.
+  if (!state.manifest || !state.file || !state.metadata) return;
   const gen = ++state.generation;
   const bbox = bboxOf(currentViewState);
   const plan = planView(state.manifest, bbox, state.budget);
@@ -749,4 +787,4 @@ showChain();
 $("note").textContent =
   "Parquet reads: hyparquet, via HTTP Range requests. Colors are by lod_level (this format's own field) -- " +
   "@cogp/render's pipeline carries only geometry + lod_level through, not other passthrough attributes.";
-void loadDataset("points");
+void loadDataset("ca-buildings");   // largest polygon artifact; INITIAL_VIEW_STATE sits over LA inside it
