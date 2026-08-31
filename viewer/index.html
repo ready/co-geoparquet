@@ -1,0 +1,151 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>@cogp/render demo — GeoArrow deck.gl layers</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #121826; color: #e6e9ef;
+               font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  #map { position: absolute; inset: 0; }
+  #hud, #insp { position: absolute; top: 12px; z-index: 10;
+         max-height: calc(100vh - 24px); overflow-y: auto;
+         background: rgba(14,18,26,.90); border: 1px solid #232a36; border-radius: 8px;
+         padding: 12px 14px; backdrop-filter: blur(8px); }
+  #hud { left: 12px; width: 340px; }
+  #insp { right: 12px; width: 290px; }
+  h1 { font-size: 12px; margin: 0 0 4px; letter-spacing: .08em; text-transform: uppercase;
+       color: #7d8797; font-weight: 600; }
+  h2 { font-size: 10px; margin: 12px 0 6px; letter-spacing: .06em; text-transform: uppercase;
+       color: #5d6675; font-weight: 600; border-top: 1px solid #232a36; padding-top: 10px; }
+  table { width: 100%; border-collapse: collapse; }
+  td { padding: 1px 0; }
+  td.k { color: #7d8797; }
+  td.v { text-align: right; font-variant-numeric: tabular-nums; }
+  .hi { color: #6ee7a8; }
+  .warn { color: #f0a868; }
+  .bar { display: flex; gap: 2px; margin: 6px 0 2px; }
+  .bar i { height: 5px; flex: 1; border-radius: 2px; background: #232a36; }
+  .bar i.on { background: #6ee7a8; }
+  #sub { color: #5d6675; font-size: 11px; margin-bottom: 8px; }
+  .row { display: flex; align-items: center; gap: 4px; margin-top: 6px; flex-wrap: wrap; }
+  .row span.lbl { color: #7d8797; font-size: 11px; margin-right: 2px; flex: 0 0 auto; }
+  .row button { background: #1a2130; color: #b8c0cd; cursor: pointer;
+                border: 1px solid #2b3444; border-radius: 5px; padding: 3px 7px;
+                font: inherit; font-size: 10.5px; }
+  .row button:hover { background: #232c3d; color: #e6e9ef; }
+  .row button.sel { background: #1e4436; border-color: #2f6b52; color: #6ee7a8; }
+  .row button.guard { border-color: #5a2f2f; }
+  .row button.guard.sel { background: #442020; border-color: #6b2f2f; color: #ff9a9a; }
+  #err { color: #ff8080; white-space: pre-wrap; font-size: 11px; margin-top: 8px; }
+  #note { color: #7d8797; font-size: 11px; }
+  #layerNote { color: #5d6675; font-size: 10.5px; margin-top: 4px; }
+  .row select { background: #1a2130; color: #b8c0cd; border: 1px solid #2b3444;
+                border-radius: 5px; padding: 3px 5px; font: inherit; font-size: 10.5px; }
+  .row input[type=number] { flex: 1; background: #0d1117; border: 1px solid #222a36;
+                color: #e8eefc; font: inherit; font-size: 10.5px; padding: 3px 7px;
+                border-radius: 5px; min-width: 0; }
+  #hinfo { min-width: 92px; text-align: right; color: #5d6675; font-size: 10.5px; }
+  .lv { display: flex; align-items: center; gap: 6px; font-size: 10.5px; margin: 2px 0; }
+  .lv b { font-weight: 400; color: #7d8797; width: 18px; }
+  .lv u { text-decoration: none; flex: 1; height: 4px; background: #232a36; border-radius: 2px; overflow: hidden; }
+  .lv u s { display: block; height: 100%; background: #47b3f0; text-decoration: none; }
+  .lv em { font-style: normal; color: #8fa0b8; min-width: 118px; text-align: right; font-variant-numeric: tabular-nums; }
+  .prog { height: 6px; border-radius: 3px; background: #232a36; overflow: hidden; margin-top: 8px; }
+  .prog i { display: block; height: 100%; width: 0; border-radius: 3px;
+            background: linear-gradient(90deg, #6ee7a8, #47b3f0); transition: width .25s ease; }
+  #dlpct { color: #7d8797; font-size: 11px; margin-top: 3px; }
+  details#rginspect { margin-top: 10px; border-top: 1px solid #232a36; padding-top: 9px; }
+  details#rginspect summary { cursor: pointer; color: #7d8797; font-size: 10px; letter-spacing: .06em;
+                text-transform: uppercase; font-weight: 600; }
+  details#rginspect .row { margin-top: 8px; }
+</style>
+<div id="map"><canvas id="deck-canvas" style="width:100%;height:100%;display:block"></canvas></div>
+<div id="hud">
+  <h1>@cogp/render demo</h1>
+  <div id="sub">GeoArrow deck.gl layers over a Hilbert-ordered cloud-optimized GeoParquet artifact</div>
+
+  <div class="row" id="datasets">
+    <span class="lbl">dataset</span>
+  </div>
+  <div id="layerNote"></div>
+  <div class="row" id="layers"></div>
+
+  <h2>plan</h2>
+  <div class="bar" id="levels"></div>
+  <table>
+    <tr><td class="k">geometry family</td><td class="v hi" id="family">–</td></tr>
+    <tr><td class="k">LOD level</td><td class="v hi" id="lvl">–</td></tr>
+    <tr><td class="k">features drawn</td><td class="v" id="feats">–</td></tr>
+    <tr><td class="k">row groups fetched</td><td class="v" id="rgs">–</td></tr>
+    <tr><td class="k">hilbert ranges</td><td class="v" id="rng">–</td></tr>
+  </table>
+  <!-- Per-level breakdown of the CURRENT view: which levels are contributing, and how many
+       row groups / rows from each. Reuses ManifestInspector's own `perLevel` computation
+       (see app.js's updateHud) rather than recomputing it separately. -->
+  <div id="levelBreakdown"></div>
+
+  <h2>downloaded</h2>
+  <table>
+    <tr><td class="k">fetched this view</td><td class="v" id="bytes">–</td></tr>
+    <tr><td class="k">requests this view</td><td class="v" id="reqs">–</td></tr>
+    <tr><td class="k">downloaded (session)</td><td class="v hi" id="total">–</td></tr>
+    <tr><td class="k">whole parquet is</td><td class="v dim" id="filetotal">–</td></tr>
+    <tr><td class="k">row-group cache</td><td class="v" id="cache">–</td></tr>
+  </table>
+  <div class="prog"><i id="dlfill"></i></div>
+  <div id="dlpct">–</div>
+
+  <h2>budget</h2>
+  <div class="row" id="budgets">
+    <button data-b="1500">1.5k</button>
+    <button data-b="5000">5k</button>
+    <button data-b="500000">unlimited</button>
+  </div>
+
+  <h2>basemap</h2>
+  <div class="row" id="basemaps">
+    <button data-m="vector">vector</button>
+    <button data-m="raster">raster</button>
+    <button data-m="none">none</button>
+  </div>
+
+  <h2>hilbert curve</h2>
+  <div class="row" id="hilbert">
+    <span class="lbl">show</span>
+    <button data-h="off">off</button>
+    <button data-h="curve">curve</button>
+    <button data-h="both">curve+ranges</button>
+    <button data-h="rowgroups">row groups</button>
+  </div>
+  <div class="row">
+    <span class="lbl">labels</span>
+    <button id="hlabels" data-on="0">off</button>
+    <span id="hinfo">–</span>
+  </div>
+
+  <div id="err"></div>
+  <div id="note"></div>
+</div>
+
+<div id="insp">
+  <h1>manifest queries</h1>
+  <div id="mi"></div>
+  <!-- "rg 37" on its own is not actionable -- everything needed to turn it into a byte
+       range is already in the manifest (see manifest-inspector.js's rowGroupChain
+       docstring). Collapsed by default: it's a drill-down, not a primary readout. -->
+  <details id="rginspect">
+    <summary>row-group inspector</summary>
+    <div class="row">
+      <span class="lbl">inspect rg</span>
+      <input id="rgin" type="number" min="0" step="1" placeholder="row group #">
+    </div>
+    <div id="chain"></div>
+  </details>
+</div>
+
+<script type="importmap">
+{
+  "imports": {
+    "apache-arrow": "https://esm.sh/apache-arrow@17.0.0"
+  }
+}
+</script>
+<script type="module" src="./app.js"></script>

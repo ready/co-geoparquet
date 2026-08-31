@@ -9,8 +9,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import type { FeatureBatch, ManifestFieldArray, ManifestLayer, ViewPlan } from "../src/index.js";
-import { loadViewPlan, runsForGroups } from "../src/index.js";
+import type { ManifestFieldArray, ManifestLayer } from "../src/manifest.js";
+import type { ViewPlan } from "../src/query.js";
+import type { FeatureBatch } from "../src/geoarrow.js";
+import { loadViewPlan, runsForGroups } from "../src/view-plan.js";
 
 function numberField(values: number[]): ManifestFieldArray {
   return { representation: "number", values: Float64Array.from(values) };

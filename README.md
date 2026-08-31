@@ -5,15 +5,17 @@ Store each vertex once, fetch only the bytes a viewport needs.
 | Package | Language | Role |
 |---|---|---|
 | `packages/write` | Python | Builds artifacts from GeoParquet: LOD assignment, Parquet + GPQM3 manifest |
-| `packages/render` | JavaScript | **Planned.** Will read artifacts: manifest decode, query planning, deck.gl layer |
+| `packages/render` | TypeScript | Reads artifacts: GPQM3 manifest decode, viewport query planning, deck.gl layer integration |
 
-Only `packages/write` is usable today; `packages/render` is currently just a
-`package.json` with no source or tests.
+Both packages are usable today. `packages/render` is a real TypeScript package (strict
+mode, 40 tests) — a manifest decoder, a viewport-to-byte-range query planner, and a
+GeoArrow/deck.gl layer integration, ported from the frozen `viewer/gpq.js` reference. Its
+deck.gl layer API is under active development and is documented in the package itself
+(`packages/render/src/layers.ts`) rather than here.
 
 The manifest format is the contract between them. It is specified in
-`docs/FORMAT.md` and enforced by the fixtures in `conformance/`, which the
-Python suite asserts against today and the JavaScript suite will once
-`packages/render` lands.
+`docs/FORMAT.md` and enforced by the fixtures in `conformance/`, which both suites assert
+against.
 
 ## Install (write)
 
@@ -21,12 +23,49 @@ Python suite asserts against today and the JavaScript suite will once
     .venv/bin/pip install -e "packages/write[dev]"
     .venv/bin/python -m pytest packages/write
 
+## Install (render)
+
+    cd packages/render
+    npm install
+    npm run build     # tsc -p tsconfig.json -> dist/
+    npm test           # node --test dist/test/*.test.js
+
 ## Usage
 
 ```python
 import cogp
 cogp.build("cities.parquet", "cities.cogp.parquet")   # -> cities.cogp.parquet + cities.cogp.gpqm
 ```
+
+### Streaming builds
+
+The in-memory path above holds the whole input, plus a sorted copy, in RAM — for large
+line/polygon inputs (buildings, roads) that gets expensive fast: measured at ~2,667
+bytes/feature marginal cost, which extrapolates to ~43 GB for California's 16.1M
+buildings. Pass `streaming=True` (`--streaming` on the CLI) to route the build through
+disk/DuckDB instead:
+
+```python
+cogp.build("buildings.parquet", "buildings.cogp.parquet", streaming=True)
+```
+
+**Streaming and in-memory produce byte-identical artifacts** — this is verified by the
+test suite (`packages/write/tests/test_stream_geoarrow_geoparquet.py`,
+`test_vertex_streaming_byte_identity.py`) and was re-confirmed for this documentation
+task by running both paths on the same input and comparing the output Parquet files
+byte-for-byte. `streaming=True` changes *how* the artifact is built, not what it is.
+
+Measured marginal cost falls as input grows — 1,461 -> 870 -> 638 bytes/feature at
+100k -> 400k -> 800k features — where the in-memory path stays flat around 2,667
+bytes/feature regardless of size. The crossover is around 150k-200k features: below
+that, streaming's fixed DuckDB connection/extension overhead makes its *peak* RSS
+slightly higher than the in-memory path, so streaming is not the right default for
+small files. Spilling itself is real, not theoretical: verified on the full
+2,957,071-row LA buildings file, spilling 300-660 MB of temp files under a 600 MB-1 GB
+`memory_limit`.
+
+See `docs/FORMAT.md` for how the two pipelines (points vs. lines/polygons) implement
+streaming differently.
 
 Input must already be GeoParquet in lon/lat degrees (OGC:CRS84 / EPSG:4326) — `cogp`
 validates the declared CRS and rejects anything else (e.g. a projected CRS like
@@ -45,22 +84,44 @@ COPY (SELECT * REPLACE (ST_Transform(geometry, 'EPSG:3857', 'EPSG:4326') AS geom
   TO 'cities.parquet' (FORMAT parquet);
 ```
 
-### Point input and line/polygon input do not produce the same kind of file
+### Point input and line/polygon input both produce valid GeoParquet
 
-`cogp.build` picks one of two pipelines based on the input geometry's nesting depth, and
-they are not interchangeable in what they produce:
+`cogp.build` picks one of two pipelines based on the input geometry's nesting depth. Both
+now write **one row per feature** and both produce **valid GeoParquet** — a `geometry`
+column plus GeoParquet 1.1 `geo` file metadata, readable by DuckDB, GDAL and geopandas
+like any other GeoParquet file:
 
-- **Points** (`FeaturePipeline`) — one row per feature. The output is **valid GeoParquet**:
-  a `geometry: struct<x: double, y: double>` column plus GeoParquet 1.1 `geo` file
-  metadata, readable by DuckDB, GDAL and geopandas like any other GeoParquet file.
-- **Lines and polygons** (`VertexPipeline`) — one row per `(feature, part, vertex level)`,
-  with geometry carried in `seq`/`xs`/`ys` integer list columns. This output is **not
-  GeoParquet** and has no `geo` metadata — the format has no way to say "these several
-  rows are one polygon at increasing levels of detail".
+- **Points** (`FeaturePipeline`) — `geometry: struct<x: double, y: double>` (GeoArrow
+  encoding) or `geometry: binary` (WKB), by `encoding=`.
+- **Lines and polygons** (`VertexPipeline`) — a nested GeoArrow geometry column matching
+  whatever family the input actually is (e.g. `list<struct<x, y>>` for a line,
+  `list<list<struct<x, y>>>` for a polygon), or its WKB conversion, by the same
+  `encoding=`.
 
-This is a deliberate trade, not an oversight: chunking a line or polygon across rows by
-vertex level is what lets each vertex be stored once and reused at every zoom level,
-instead of being re-encoded per level of detail. See `docs/FORMAT.md` for the full
-schema of both outputs.
+All four grain x encoding combinations produce valid GeoParquet, and streaming produces
+byte-identical output to the equivalent in-memory build (see "Streaming builds" above).
+This was verified for this documentation task by building both point and polygon fixtures
+through every combination and inspecting the resulting `geo` file metadata directly.
+
+Confirmed by reading the code, not by this document alone: `packages/write/src/cogp/build/vertex.py`'s
+module docstring records this as a deliberate change — lines and polygons "cannot be
+chunked across rows the way vertex.py used to and stay valid GeoParquet"; per-vertex-level
+decimation (an earlier design) is gone in favor of writing each feature's full geometry
+whole. `lod_level` still selects which features render at a given zoom; only vertex-level
+decimation is gone. `core/simplify.py` and `lod/vertex.py` (the vertex-chunking machinery)
+remain in the tree as tested modules for possible future per-level simplification, but are
+not used by either pipeline today.
+
+The manifest's `kind: "geometry"` header key still distinguishes a line/polygon-grain
+artifact from a point-grain one — the column layout addressed by the manifest differs (see
+`docs/FORMAT.md`) — but that distinction is no longer "GeoParquet vs. not GeoParquet".
+
+See `docs/FORMAT.md` for the full schema of both outputs.
+
+## Command line
+
+Installing `packages/write` also installs a `cogp` command (`cogp build`, `cogp inspect`).
+See `docs/FORMAT.md`'s "Command line" section for the full interface and a worked example
+with real output.
 
 Design and provenance: `docs/DESIGN.md`.

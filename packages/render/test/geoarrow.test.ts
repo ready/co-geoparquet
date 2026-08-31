@@ -25,8 +25,8 @@ import {
   buildRecordBatch,
   concatFeatureBatches,
   selectLevel,
-} from "../src/index.js";
-import type { FeatureBatch } from "../src/index.js";
+} from "../src/geoarrow.js";
+import type { FeatureBatch } from "../src/geoarrow.js";
 
 test("buildPointGeometry: depth 0, values round-trip, recognized as GeoArrow Point", () => {
   const x = new Float64Array([-118.24, -122.42, 151.21]);

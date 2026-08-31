@@ -203,3 +203,139 @@ class TestStreamingIsByteIdenticalWithDegenerateGeometry:
                     f"layer {i} field {field!r} differs between in-memory and "
                     f"streaming builds with degenerate geometry present:\n"
                     f"  in-memory: {va}\n  streaming:  {vb}")
+
+
+# ---------------------------------------------------------------------------
+# Task 18: Hilbert-tie sort stability, vertex path. `build/vertex.py`'s
+# in-memory path sorts via `np.lexsort((h, level))`, stable; the streaming
+# path's `stream_sorted` (build/vertex_stream.py) already carries an explicit
+# `s.feature_index` tie-break in its `ORDER BY` (see that function's
+# docstring) precisely to match that stability - this fixture is a direct
+# test of that claim, not a fix. Two features here get the exact same
+# quantized bbox center (hence the same Hilbert index, via `cx`/`cy` in
+# `assign_levels`) by being exact WKB duplicates of one another, and the
+# smallest-area buildings in the dataset are picked as duplication sources so
+# both twins fall to the same LOD level (the "no explicit level, in the
+# oversize_span- and target-based ranking" fallback bucket) regardless of how
+# `levels_by_area`'s stable-argsort tie-break lands - see that function's
+# `np.argsort(-areas, kind="stable")` call, which would otherwise risk
+# splitting a duplicate pair across two DIFFERENT levels if their area
+# happened to straddle a target-count cutoff, which would make this fixture
+# prove nothing about the (lod_level, hilbert) tie-break at all.
+# ---------------------------------------------------------------------------
+
+#: (source_index, target_index) pairs into a 300-row, smallest-area-first
+#: slice of BUILDINGS_LA: the feature at source_index is duplicated onto
+#: target_index, scattered far from it, so nothing about array adjacency
+#: does the tie-break's job by accident.
+_VERTEX_HILBERT_TIE_PAIRS = [(0, 210), (1, 260), (2, 5), (3, 240), (4, 20), (5, 290)]
+
+
+def _make_la_wkb_with_ties(n=300, pairs=_VERTEX_HILBERT_TIE_PAIRS):
+    """`n` real LA building footprints, smallest-area-first (so duplicated
+    features are guaranteed to rank outside any `levels_by_area` target
+    bucket -- see the module comment above), with `pairs` duplicated at
+    scattered positions. Returns the WKB list AND a parallel `fid` list (a
+    distinguishing attribute -- geometry alone can't reveal a tie-break
+    disagreement between two rows that are otherwise byte-identical twins).
+    """
+    con = duckdb.connect()
+    con.execute("INSTALL spatial; LOAD spatial; SET enable_geoparquet_conversion=false;")
+    wkb = con.execute(f"""
+        SELECT wkb FROM read_parquet('{BUILDINGS_LA}')
+        ORDER BY ST_Area(ST_GeomFromWKB(wkb)) ASC LIMIT {n}
+    """).fetchnumpy()["wkb"].tolist()
+
+    fid = list(range(len(wkb)))
+    # Insert duplicates from highest target index to lowest so earlier
+    # insertions don't shift the positions later ones are meant to land at.
+    for src_i, tgt_i in sorted(pairs, key=lambda p: -p[1]):
+        wkb.insert(tgt_i, wkb[src_i])
+        fid.insert(tgt_i, fid[src_i])
+    return wkb, fid
+
+
+@pytest.fixture(scope="module")
+def la_slice_with_hilbert_ties(tmp_path_factory):
+    """300 of the smallest-area real LA building footprints, with 6 exact
+    duplicate features spliced in at scattered positions (see
+    `_VERTEX_HILBERT_TIE_PAIRS`) plus a per-row `fid` attribute column."""
+    p = tmp_path_factory.mktemp("vertex_hilbert_ties") / "la_ties.parquet"
+    wkb, fid = _make_la_wkb_with_ties()
+    t = pa.table({"geometry": pa.array(wkb, type=pa.binary()),
+                  "fid": pa.array(fid, type=pa.int64())})
+    meta = {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+    pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), p)
+    return p
+
+
+def test_vertex_fixture_actually_creates_hilbert_ties():
+    """Prove the fixture's collisions are real -- and land in the same LOD
+    level -- before trusting it as a test, exactly as
+    test_fixture_actually_creates_hilbert_ties does for the point path."""
+    from cogp.build.vertex_stream import assign_levels
+
+    wkb, fid = _make_la_wkb_with_ties()
+    t = pa.table({"geometry": pa.array(wkb, type=pa.binary())})
+    meta = {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        p = f"{d}/la_ties.parquet"
+        pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), p)
+        lut = assign_levels(p, selector="area")
+
+    level = np.asarray(lut.column("lod_level").to_pylist())
+    hilbert = np.asarray(lut.column("hilbert").to_pylist())
+    fid_arr = np.asarray(fid)
+
+    # Locate each duplicated pair by matching fid values (fid is duplicated
+    # in lockstep with the geometry it was spliced next to).
+    surplus = 0
+    for value, count in zip(*np.unique(fid_arr, return_counts=True)):
+        if count > 1:
+            idxs = np.flatnonzero(fid_arr == value)
+            assert len(set(hilbert[idxs].tolist())) == 1, (
+                f"fid {value}'s duplicated rows do not share a Hilbert index")
+            assert len(set(level[idxs].tolist())) == 1, (
+                f"fid {value}'s duplicated rows do not share an LOD level -- "
+                "the fixture's duplicated features must be small enough to "
+                "all land in the same fallback level, see module comment"
+            )
+            surplus += count - 1
+    print(f"vertex hilbert ties: surplus rows = {surplus}")
+    assert surplus == len(_VERTEX_HILBERT_TIE_PAIRS), (
+        f"expected exactly {len(_VERTEX_HILBERT_TIE_PAIRS)} surplus rows, got {surplus}")
+
+
+class TestVertexStreamingIsByteIdenticalWithHilbertTies:
+    """The same byte-identity contract as
+    TestStreamingIsByteIdenticalToInMemory, but on a fixture with genuine
+    (lod_level, hilbert) ties -- confirms `stream_sorted`'s existing
+    `s.feature_index` tie-break (build/vertex_stream.py) actually holds,
+    rather than merely being asserted in a docstring."""
+
+    def test_parquet_bytes_and_manifest_layers_are_identical(
+            self, tmp_path, la_slice_with_hilbert_ties):
+        cfg_mem, r_mem, cfg_stream, r_stream = _build_both(
+            tmp_path, la_slice_with_hilbert_ties,
+            row_group_size=50, target_bytes=1 << 30)
+
+        pb_mem = cfg_mem.out_parquet.read_bytes()
+        pb_stream = cfg_stream.out_parquet.read_bytes()
+        first_diff = next((i for i, (a, b) in enumerate(zip(pb_mem, pb_stream)) if a != b), None)
+        assert pb_mem == pb_stream, (
+            f"Parquet bytes differ with Hilbert ties present: in-memory "
+            f"{len(pb_mem)} B vs streaming {len(pb_stream)} B, first differing "
+            f"byte {first_diff}")
+
+        m_mem = read_manifest(str(cfg_mem.out_manifest))
+        m_stream = read_manifest(str(cfg_stream.out_manifest))
+        assert len(m_mem.layers) == len(m_stream.layers)
+        for i, (la, lb) in enumerate(zip(m_mem.layers, m_stream.layers)):
+            for field in _LAYER_FIELDS:
+                va, vb = getattr(la, field), getattr(lb, field)
+                assert np.array_equal(va, vb), (
+                    f"layer {i} field {field!r} differs between in-memory and "
+                    f"streaming builds with Hilbert ties present")

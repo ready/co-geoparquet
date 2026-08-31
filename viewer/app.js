@@ -1,0 +1,752 @@
+/**
+ * Demo viewer for @cogp/render: loads a cloud-optimized GeoParquet artifact (manifest +
+ * companion Parquet), plans a viewport into row-group fetches via `planView`/
+ * `loadViewPlan`, and renders the result with a caller-selectable `@geoarrow/deck.gl-geoarrow`
+ * layer -- switching between layer types that make sense for whatever geometry family the
+ * loaded artifact actually turns out to be (derived from the data via `familyForRecordBatch`,
+ * not hardcoded per dataset).
+ *
+ * ## Where things come from
+ *
+ * - `@cogp/render` itself: consumed by RELATIVE PATH from its compiled output
+ *   (`../packages/render/dist/src/*.js`), no npm publish, per this demo's brief. Note the
+ *   actual build output lives at `dist/src/*.js`, not `dist/*.js` as package.json's
+ *   `main`/`types` claim (tsconfig.json's `rootDir: "."` + `include: ["src/**", "test/**"]`
+ *   makes tsc preserve the `src/` subfolder under `outDir: "dist"`) -- a pre-existing
+ *   mismatch in that package's package.json, not something this viewer needed to fix since
+ *   it never goes through package resolution at all.
+ * - deck.gl (`@deck.gl/core`, `@deck.gl/layers`, `@deck.gl/geo-layers`,
+ *   `@deck.gl/aggregation-layers`) and `@geoarrow/deck.gl-geoarrow` + its `apache-arrow` /
+ *   `@geoarrow/geoarrow-js` peers: loaded from **esm.sh**, not jsdelivr's `/+esm`. Both
+ *   bundle an npm package into a browser-ready ES module with no build step, but jsdelivr's
+ *   `/+esm` resolves each package's dependencies INDEPENDENTLY, and for this exact package
+ *   set that produces two different modules both named `@luma.gl/core` at slightly
+ *   different versions (one via `@deck.gl/core`'s own direct dependency, another via
+ *   `@luma.gl/engine`'s nested one) -- confirmed directly: even `import "@deck.gl/core"`
+ *   ALONE from jsdelivr's `/+esm`, nothing else, throws `luma.gl - multiple versions
+ *   detected` at construction time, across every 9.3.x patch tried. esm.sh's `?deps=`
+ *   query param lets a caller pin shared/nested dependencies explicitly so the whole
+ *   graph converges on one version each; `DEPS` below does that for every package shared
+ *   across this import graph (`@deck.gl/*` and `apache-arrow`), confirmed empirically (a
+ *   `Deck` instance constructs and a `GeoArrowScatterplotLayer` renders real data with this
+ *   exact set). This matters beyond just avoiding a thrown error: the browser's module
+ *   cache treats two `import`s of the identical resolved URL as one singleton module, so
+ *   `@cogp/render`'s own `apache-arrow`-built `RecordBatch` (via the import map below) and
+ *   `@geoarrow/geoarrow-js`'s internal `instanceof Struct`/`instanceof List` runtime type
+ *   checks need to share the same class identities -- a version mismatch here would fail
+ *   silently (no thrown error, just geometry nobody recognizes) rather than loudly.
+ * - Parquet reading: `hyparquet` + `hyparquet-compressors` (cogp writes zstd-compressed
+ *   Parquet), same choice and CDN as the reference viewer
+ *   (`geoparquet-tiling/viewer/index.html`), also loaded from jsdelivr's `/+esm`.
+ *
+ * `@cogp/render`'s own compiled `dist/src/view-plan.js` (via `geoarrow.js`) has exactly one
+ * bare specifier at runtime: `"apache-arrow"`. `index.html`'s `<script type="importmap">`
+ * maps it to that same pinned `esm.sh/apache-arrow@17.0.0` URL. `layer-support.js` has NO
+ * runtime bare specifiers at all (its one `apache-arrow` import is `import type`, erased by
+ * tsc) -- so that is the only import-map entry this page needs.
+ */
+import { readManifest, planView } from "../packages/render/dist/src/index.js";
+import { loadViewPlan } from "../packages/render/dist/src/view-plan.js";
+import { familyForRecordBatch, assertRenderableEncoding } from "../packages/render/dist/src/layer-support.js";
+
+// Every package below that can appear more than once in the dependency graph (deck.gl's
+// own family, plus apache-arrow) is pinned to the SAME set via esm.sh's `?deps=` query
+// param -- see the docstring above for why. Static `import ... from` specifiers must be
+// string literals (unlike dynamic `import()`), hence the query string is spelled out in
+// full on each line rather than built from a shared constant -- keep these five in sync
+// by hand if a version ever changes.
+import { Deck, WebMercatorViewport } from "https://esm.sh/@deck.gl/core@9.3.2?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0";
+import { BitmapLayer, PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "https://esm.sh/@deck.gl/layers@9.3.2?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0";
+import { TileLayer, MVTLayer } from "https://esm.sh/@deck.gl/geo-layers@9.3.2?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0";
+import {
+  GeoArrowScatterplotLayer,
+  GeoArrowPathLayer,
+  GeoArrowPolygonLayer,
+  GeoArrowSolidPolygonLayer,
+  GeoArrowHeatmapLayer,
+  GeoArrowColumnLayer,
+  GeoArrowPointCloudLayer,
+} from "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.1?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0";
+
+import { parquetRead, parquetMetadataAsync, asyncBufferFromUrl, cachedAsyncBuffer } from "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/+esm";
+import { compressors } from "https://cdn.jsdelivr.net/npm/hyparquet-compressors@1.1.1/+esm";
+
+// Two more independently-deletable, decoupled panels, ported from the reference viewer's
+// `manifest-inspector.js` / `hilbert-overlay.js` (see those files' own docstrings for what
+// changed in the port). Neither imports anything deck.gl/GeoArrow-specific except the three
+// plain layer classes `hilbertLayers` draws with -- passed in below, not read off a global.
+import { ManifestInspector, INSPECTOR_CSS, rowGroupChainHTML } from "./manifest-inspector.js";
+import { hilbertLayers } from "./hilbert-overlay.js";
+
+document.head.appendChild(Object.assign(document.createElement("style"), { textContent: INSPECTOR_CSS }));
+
+const $ = (id) => document.getElementById(id);
+const fmtB = (b) => (b > 1e6 ? (b / 1e6).toFixed(2) + " MB" : (b / 1e3).toFixed(1) + " KB");
+
+// ---- Datasets ---------------------------------------------------------------------
+//
+// `depth` is the GeoArrow nesting depth of THIS demo dataset's `geometry` column (0
+// point .. 3 multipolygon; docs/FORMAT.md "Output encoding") -- needed only so
+// `rowsToFeatureBatch` below knows how many levels deep to walk hyparquet's decoded JS
+// value. It is a fact about how to read *this* Parquet file, not a hardcoded UI choice:
+// which LAYERS get offered is derived from `familyForRecordBatch` on the actual decoded
+// data (see `onFamilyKnown`), not from this field.
+//
+// The two `guard-*` entries are real manifests built to intentionally trip the Part 1
+// safety guard (`assertRenderableEncoding`) -- selecting them proves the guard fires live
+// in this viewer, not just in `packages/render`'s unit tests.
+const DATASETS = {
+  // 2M points / 19.1 MB, not the original 20k/212 KB fixture: at 212 KB the Parquet footer
+  // read alone covers most of the file, so the "how much of the file did we actually fetch"
+  // indicator never reads as anything but ~100% -- which misrepresents this format's whole
+  // point. At this size a single view's fetch is a small, legible fraction of the file.
+  points: { label: "points (2M)", manifest: "./data/points_big.gpqm", parquet: "./data/points_big.parquet", depth: 0 },
+  lines: { label: "lines (3k)", manifest: "./data/lines.gpqm", parquet: "./data/lines.parquet", depth: 1 },
+  polygons: { label: "polygons (4k)", manifest: "./data/polygons.gpqm", parquet: "./data/polygons.parquet", depth: 2 },
+  "guard-wkb": { label: "guard: wkb", manifest: "./data/guard-demo/points_wkb.gpqm", guard: true },
+  "guard-legacy": { label: "guard: no encoding", manifest: "./data/guard-demo/points_legacy_no_encoding.gpqm", guard: true },
+};
+
+// ---- Layer registry, keyed by GeoArrow geometry family ----------------------------
+//
+// This IS a hardcoded correspondence table -- but from FAMILY to which deck.gl layer
+// CLASSES are geometrically valid for it (you cannot feed lines to a Scatterplot
+// layer), not from dataset to a fixed set of layers. Which family applies to the
+// CURRENTLY loaded artifact is derived from the data (see `onFamilyKnown`); this table
+// only answers "given that family, which layers make sense" -- exactly the axis the task
+// asks not to hardcode (no polygon layer offered for point data, etc).
+//
+// Arc / Trips / Geohash (also shipped by @geoarrow/deck.gl-geoarrow) are deliberately
+// NOT offered for any family here: Arc needs source+target position columns, Trips needs
+// per-vertex timestamps, and Geohash needs a geohash-string column -- none of which
+// cogp's manifest/Parquet schema produces (docs/FORMAT.md "Output encoding": `geometry` +
+// `lod_level` only). Offering them would mean fabricating data to feed them, not
+// "deriving what's sensible from the data actually loaded".
+//
+// GeoArrowTextLayer is also omitted: unlike every other accessor here (a plain callback,
+// `{index, data} => value`), its `getText` prop is typed as a literal
+// `arrow.Data<arrow.Utf8>` -- a materialized Arrow Utf8 column, not an accessor function.
+// Wiring it would mean building that column by hand (Utf8 offset + UTF-8 byte buffers)
+// purely for this demo; skipped as out of scope, noted here rather than silently dropped.
+const LOD_COLORS = [
+  [253, 231, 37], [144, 215, 67], [53, 183, 121],
+  [33, 145, 140], [59, 82, 139], [124, 96, 190],
+];
+
+/** Every accessor below reads `lod_level` straight off the built RecordBatch (rather than
+ *  a passthrough attribute like the source data's `category` column) because
+ *  `@cogp/render`'s `geoarrow.ts#buildRecordBatch` only ever carries `lod_level` +
+ *  `geometry` through its pipeline (see `view-plan.ts`/`geoarrow.ts`) -- passthrough
+ *  attribute columns are not part of this package's `FeatureBatch` shape at all. Coloring
+ *  by LOD level is arguably the more on-topic choice for this format anyway. */
+function lodColor({ index, data }) {
+  const lvl = data.data.getChild("lod_level").get(index);
+  return LOD_COLORS[lvl % LOD_COLORS.length];
+}
+function lodElevation({ index, data }) {
+  const lvl = data.data.getChild("lod_level").get(index);
+  return 60 + lvl * 45;
+}
+
+function buildLayerRegistry() {
+  const registry = {
+    Point: [
+      {
+        id: "scatterplot", label: "Scatterplot",
+        build: (batch, level) => new GeoArrowScatterplotLayer({
+          id: `scatter-L${level}`, data: batch, pickable: true, opacity: 0.85,
+          getFillColor: lodColor, radiusUnits: "pixels", getRadius: 3,
+          radiusMinPixels: 1.5, radiusMaxPixels: 6,
+        }),
+      },
+      {
+        id: "heatmap", label: "Heatmap",
+        build: (batch, level) => new GeoArrowHeatmapLayer({
+          id: `heatmap-L${level}`, data: batch, radiusPixels: 40, intensity: 1, threshold: 0.02,
+        }),
+      },
+      {
+        id: "column", label: "Column (extruded)",
+        build: (batch, level) => new GeoArrowColumnLayer({
+          id: `column-L${level}`, data: batch, pickable: true,
+          diskResolution: 6, radius: 18, extruded: true,
+          getElevation: lodElevation, getFillColor: lodColor,
+        }),
+      },
+      {
+        id: "pointcloud", label: "Point cloud",
+        build: (batch, level) => new GeoArrowPointCloudLayer({
+          id: `pointcloud-L${level}`, data: batch, pickable: true,
+          pointSize: 3, getColor: lodColor,
+        }),
+      },
+    ],
+    LineString: [
+      {
+        id: "path", label: "Path",
+        build: (batch, level) => new GeoArrowPathLayer({
+          id: `path-L${level}`, data: batch, pickable: true,
+          getColor: lodColor, getWidth: 2, widthUnits: "pixels", widthMinPixels: 1,
+        }),
+      },
+    ],
+    Polygon: [
+      {
+        id: "polygon", label: "Polygon (outline)",
+        build: (batch, level) => new GeoArrowPolygonLayer({
+          id: `polygon-L${level}`, data: batch, pickable: true,
+          stroked: true, filled: false,
+          getLineColor: lodColor, getLineWidth: 1, lineWidthUnits: "pixels", lineWidthMinPixels: 1,
+        }),
+      },
+      {
+        id: "solid", label: "Solid polygon (filled)",
+        build: (batch, level) => new GeoArrowSolidPolygonLayer({
+          id: `solid-L${level}`, data: batch, pickable: true,
+          filled: true, getFillColor: lodColor,
+        }),
+      },
+    ],
+  };
+  registry.MultiPolygon = registry.Polygon;
+  return registry;
+}
+const LAYER_REGISTRY = buildLayerRegistry();
+
+// ---- hyparquet -> FeatureBatch adapter ---------------------------------------------
+//
+// hyparquet decodes a GeoArrow `struct<x,y>` column to a plain JS object `{x, y}`, and a
+// `list<...>` column to a plain JS array of children (verified by reading hyparquet's
+// `assemble.js`: `invertStruct` builds a named object per struct row, `isListLike`
+// handling produces an array per list row) -- so a LineString's `geometry` value is an
+// array of `{x,y}` objects, a Polygon's is an array of arrays of `{x,y}`, etc. This walks
+// that nested JS value generically to the known `depth` and produces the flat
+// `x`/`y`/`offsets` arrays `@cogp/render`'s `FeatureBatch` shape wants (geoarrow.ts),
+// mirroring the OUTERMOST-FIRST offsets convention its own `buildLineStringGeometry` /
+// `buildPolygonGeometry` / `buildMultiPolygonGeometry` expect. Depth-generic on purpose,
+// same reasoning as `geoarrow.ts#selectLevel`'s own docstring: hand-special-casing 1-2
+// only, then hitting a real depth-3 dataset, is exactly the bug class this avoids.
+function rowsToFeatureBatch(rows, depth) {
+  const lodLevel = new Uint8Array(rows.length);
+  const offsets = Array.from({ length: depth }, () => [0]);
+  const xs = [];
+  const ys = [];
+  function recurse(node, level) {
+    if (level === depth) {
+      xs.push(node.x);
+      ys.push(node.y);
+      return;
+    }
+    for (const child of node) recurse(child, level + 1);
+    const count = level + 1 === depth ? xs.length : offsets[level + 1].length - 1;
+    offsets[level].push(count);
+  }
+  for (let i = 0; i < rows.length; i++) {
+    const [geometry, lod_level] = rows[i];
+    lodLevel[i] = lod_level;
+    recurse(geometry, 0);
+  }
+  return {
+    lodLevel,
+    x: Float64Array.from(xs),
+    y: Float64Array.from(ys),
+    offsets: offsets.map((a) => Int32Array.from(a)),
+  };
+}
+
+// Count what actually crosses the wire (cache misses only), same instrumentation trick
+// as the reference viewer -- wraps hyparquet's AsyncBuffer.slice.
+function instrument(buf, wire) {
+  return {
+    byteLength: buf.byteLength,
+    async slice(start, end) {
+      wire.requests++;
+      wire.bytes += (end ?? buf.byteLength) - start;
+      return buf.slice(start, end);
+    },
+  };
+}
+
+// ---- App state ----------------------------------------------------------------------
+
+const state = {
+  datasetId: null,
+  manifest: null,
+  file: null,
+  metadata: null,
+  depth: null,
+  family: null,
+  layerId: null,
+  budget: 5000,
+  // Vector is the default basemap, not raster: the reference viewer's own comment on its
+  // raster strategy explains why ("flashes on a big zoom jump because the TileLayer has no
+  // tiles cached for the destination zoom; the other three never do") -- vector is the
+  // better default behavior, not just a preference.
+  basemap: "vector",
+  cache: new Map(), // "level:start:end" -> FeatureBatch
+  wire: { bytes: 0, requests: 0 },
+  fileBytes: 0,
+  generation: 0,
+  // Hilbert overlay + manifest inspector state (see hilbert-overlay.js / manifest-inspector.js).
+  hilbert: "off", // 'off' | 'curve' | 'both' | 'rowgroups'
+  hilbertLabels: false,
+  hilbertOrder: null, // null = auto (orderForBounds)
+  lastPlan: null, // { bbox, plan } from the most recent planView() call, for the overlay
+  lastDataLayers: [],
+  pickedRg: null,
+};
+
+/** Observes every `planView` call via the same `{ bbox, plan, manifest }` shape
+ *  `COGeoParquetLayer`'s own `onPlan` prop already uses (`layers.ts`'s `COGeoParquetPlanInfo`)
+ *  -- this demo doesn't construct `COGeoParquetLayer` itself (see module docstring), but its
+ *  own render loop calls `planView` at exactly the same point, so the inspector observes it
+ *  the same way it would observe a real `onPlan` callback. */
+const inspector = new ManifestInspector("mi");
+
+function makeFetchRowGroup() {
+  return async ({ level, start, end }) => {
+    const key = `${level}:${start}:${end}`;
+    const cached = state.cache.get(key);
+    if (cached) return cached;
+    let rows;
+    await parquetRead({
+      file: state.file,
+      metadata: state.metadata,
+      columns: ["geometry", "lod_level"],
+      rowStart: start,
+      rowEnd: end,
+      compressors,
+      onComplete: (d) => {
+        rows = d;
+      },
+    });
+    const batch = rowsToFeatureBatch(rows, state.depth);
+    state.cache.set(key, batch);
+    return batch;
+  };
+}
+
+// ---- deck.gl setup --------------------------------------------------------------------
+
+const INITIAL_VIEW_STATE = { longitude: -118.25, latitude: 34.05, zoom: 11.2, pitch: 0, bearing: 0 };
+let currentViewState = INITIAL_VIEW_STATE;
+let pendingUpdate = null;
+
+function bboxOf(viewState) {
+  const vp = new WebMercatorViewport({ ...viewState, width: innerWidth, height: innerHeight });
+  const b = vp.getBounds();
+  return [b[0], b[1], b[2], b[3]];
+}
+
+// Basemap strategies, ported from the reference viewer's `basemap()` (`viewer/index.html`).
+// OSM shortbread v1 schema, verified there by decoding real tiles: water_polygons (Polygon)
+// · water_lines (LineString) · streets (LineString, .kind/.rail) · boundaries (LineString) ·
+// buildings (Polygon) · *_labels (skipped). binary:false so accessors see plain GeoJSON with
+// properties.layerName.
+const WATER = [15, 27, 45, 255];
+const LAND = [24, 32, 46, 255];
+const WATER_EDGE = [38, 62, 96, 200];
+const STREET = [64, 78, 100, 210];
+const TRANSPARENT = [0, 0, 0, 0];
+const STREET_WIDTH = {
+  motorway: 2.6, trunk: 2.2, primary: 1.8, secondary: 1.4, tertiary: 1.1,
+  residential: 0.7, unclassified: 0.7, living_street: 0.6, service: 0.5, track: 0.4, rail: 0.6,
+};
+
+function basemapLayers() {
+  if (state.basemap === "none") return [];
+
+  if (state.basemap === "raster") {
+    // Kept as an option, but NOT the default: it flashes on a big zoom jump because the
+    // TileLayer has no tiles cached for the destination zoom; vector never does.
+    return [
+      new TileLayer({
+        id: "raster-base",
+        minZoom: 0,
+        maxZoom: 19,
+        tileSize: 256,
+        data: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
+        renderSubLayers: (props) =>
+          new BitmapLayer(props, {
+            data: null,
+            image: props.data,
+            opacity: 0.35,
+            bounds: [props.tile.boundingBox[0][0], props.tile.boundingBox[0][1], props.tile.boundingBox[1][0], props.tile.boundingBox[1][1]],
+          }),
+      }),
+    ];
+  }
+
+  // vector (default): shortbread ships no land polygon below ~z6, so a background paint
+  // layer goes underneath -- every real vector style does this.
+  const background = new SolidPolygonLayer({
+    id: "base-vector-bg",
+    data: [{ polygon: [[-180, -85], [180, -85], [180, 85], [-180, 85]] }],
+    getPolygon: (d) => d.polygon,
+    getFillColor: LAND,
+    filled: true,
+    stroked: false,
+    pickable: false,
+  });
+  return [
+    background,
+    new MVTLayer({
+      id: "base-vector",
+      data: "https://vector.openstreetmap.org/shortbread_v1/{z}/{x}/{y}.mvt",
+      binary: false,
+      minZoom: 0,
+      maxZoom: 14,
+      refinementStrategy: "best-available",
+      maxCacheSize: 600,
+      stroked: true,
+      filled: true,
+      pickable: false,
+      getFillColor: (f) => {
+        const l = f.properties.layerName;
+        if (l === "ocean" || l === "water_polygons") return WATER;
+        if (l === "land") return LAND;
+        if (l === "buildings") return [34, 42, 56, 255];
+        return TRANSPARENT;
+      },
+      getLineColor: (f) => {
+        const l = f.properties.layerName;
+        if (l === "ocean" || l === "water_polygons" || l === "water_lines") return WATER_EDGE;
+        if (l === "boundaries") return [104, 120, 146, 170];
+        if (l === "streets") return f.properties.rail ? [56, 66, 84, 130] : STREET;
+        return TRANSPARENT;
+      },
+      getLineWidth: (f) => {
+        const l = f.properties.layerName;
+        if (l === "streets") return STREET_WIDTH[f.properties.kind] ?? 0.7;
+        if (l === "water_lines") return 0.8;
+        if (l === "boundaries") return 1.2;
+        return 0;
+      },
+      lineWidthUnits: "pixels",
+      lineWidthMinPixels: 0.4,
+      lineWidthMaxPixels: 4,
+      pointType: "circle",
+      getPointRadius: 0,
+      pointRadiusMaxPixels: 0,
+      updateTriggers: { getFillColor: 1, getLineColor: 1, getLineWidth: 1 },
+    }),
+  ];
+}
+
+const deckInstance = new Deck({
+  canvas: "deck-canvas",
+  initialViewState: INITIAL_VIEW_STATE,
+  controller: true,
+  onViewStateChange: ({ viewState }) => {
+    currentViewState = viewState;
+    clearTimeout(pendingUpdate);
+    pendingUpdate = setTimeout(() => void update(), 180);
+    return viewState;
+  },
+  onError: (err) => {
+    $("err").textContent = "deck.gl layer error: " + String(err && err.message ? err.message : err);
+    console.error(err);
+  },
+  layers: basemapLayers(),
+});
+
+// ---- Core update loop -----------------------------------------------------------------
+
+/** Redraw with whatever data layers and overlay layers are currently current, without
+ *  re-planning or re-fetching -- used both at the end of `update()` and by UI controls
+ *  (hilbert toggle, labels, draw order) that only change how the SAME plan is drawn. */
+function repaint() {
+  deckInstance.setProps({ layers: [...basemapLayers(), ...state.lastDataLayers, ...overlayLayers()] });
+}
+
+async function update() {
+  if (!state.manifest) return;
+  const gen = ++state.generation;
+  const bbox = bboxOf(currentViewState);
+  const plan = planView(state.manifest, bbox, state.budget);
+
+  // Observe the plan the same way COGeoParquetLayer's own `onPlan` prop would (see
+  // `state.lastPlan`'s docstring) -- BEFORE the fetch, same as the layer does.
+  state.lastPlan = { bbox, plan };
+  inspector.observe({ bbox, plan, manifest: state.manifest });
+
+  if (plan.level < 0) {
+    state.lastDataLayers = [];
+    repaint();
+    return;
+  }
+
+  const b0 = state.wire.bytes;
+  const r0 = state.wire.requests;
+  const batches = await loadViewPlan(state.manifest, plan, state.depth, makeFetchRowGroup());
+  if (gen !== state.generation) return; // superseded by a newer view change
+
+  if (state.family === null && batches.length > 0) {
+    onFamilyKnown(familyForRecordBatch(batches[0].batch));
+  }
+
+  updateHud(plan, batches, state.wire.bytes - b0, state.wire.requests - r0);
+
+  const defs = state.family ? LAYER_REGISTRY[state.family] ?? [] : [];
+  const chosen = defs.find((d) => d.id === state.layerId) ?? defs[0];
+  state.lastDataLayers = chosen ? batches.map(({ level, batch }) => chosen.build(batch, level)) : [];
+  repaint();
+}
+
+// ---- Hilbert curve overlay + row-group inspector ---------------------------------------
+//
+// Ported from the reference viewer's `hilbert-overlay.js` / the row-group-picking half of
+// `co-demo.html`. Rebuilt from `state.lastPlan` on every repaint (curve+ranges mode needs
+// the current plan's `ranges`; row-groups mode needs its `level`) -- cheap enough to do
+// inline, same as the original (~1,000 cells at the adaptive draw order).
+function overlayLayers() {
+  if (state.hilbert === "off" || !state.manifest) {
+    $("hinfo").textContent = "–";
+    return [];
+  }
+  const bounds = bboxOf(currentViewState);
+  const level = state.lastPlan?.plan.level ?? -1;
+  const ranges = state.hilbert === "both" ? state.lastPlan?.plan.ranges ?? [] : [];
+  const r = hilbertLayers(
+    { PathLayer, ScatterplotLayer, TextLayer },
+    {
+      bounds,
+      order: state.hilbertOrder,
+      ranges,
+      showCurve: state.hilbert === "rowgroups" ? "rowgroups" : true,
+      manifest: state.manifest,
+      level,
+      levelColor: LOD_COLORS[Math.max(0, level) % LOD_COLORS.length],
+      onPickRowGroup: (rg) => {
+        state.pickedRg = rg;
+        $("rgin").value = rg;
+        showChain();
+      },
+      labels: state.hilbertLabels,
+    },
+  );
+  $("hinfo").textContent = r.truncated
+    ? `o${r.order} too busy`
+    : `o${r.order} · ${r.cells.toLocaleString()} cells` +
+      (state.hilbert === "both" ? ` · ${r.hits} lit` : "") +
+      (state.hilbert === "rowgroups" ? ` · L${level} · ${r.groups} row groups` : "");
+  return r.layers;
+}
+
+function showChain() {
+  const level = state.lastPlan?.plan.level ?? -1;
+  $("chain").innerHTML =
+    state.manifest && state.pickedRg != null
+      ? rowGroupChainHTML(state.manifest, level, state.pickedRg)
+      : '<div class="mi-d">row-group mode: click the curve to trace one to its rows</div>';
+}
+
+function onFamilyKnown(family) {
+  state.family = family;
+  const defs = LAYER_REGISTRY[family] ?? [];
+  state.layerId = defs[0]?.id ?? null;
+  renderLayerButtons();
+}
+
+// ---- HUD ------------------------------------------------------------------------------
+
+function updateHud(plan, batches, dBytes, dReqs) {
+  const feats = batches.reduce((a, b) => a + b.batch.numRows, 0);
+  $("family").textContent = state.family ?? "–";
+  $("lvl").textContent = `L${plan.level} of ${state.manifest.layers.length - 1}`;
+  $("feats").textContent = feats.toLocaleString();
+  $("rgs").textContent = plan.picked.reduce((a, p) => a + p.groups.length, 0);
+  $("rng").textContent = plan.ranges.length;
+  $("bytes").textContent = fmtB(dBytes);
+  $("reqs").textContent = dReqs;
+  $("total").textContent = fmtB(state.wire.bytes);
+  $("cache").textContent = `${state.cache.size} runs`;
+  $("levels").innerHTML = state.manifest.layers.map((_, i) => `<i class="${i <= plan.level ? "on" : ""}"></i>`).join("");
+
+  // Per-level breakdown of THIS view: reuses `ManifestInspector`'s own `perLevel`
+  // computation (`inspector.log[0]`, already populated by the `inspector.observe(...)` call
+  // in `update()` right before this function runs) rather than recomputing it here --
+  // exactly the same numbers the "3 · budget → level" panel on the right shows, just laid
+  // out as a per-level bar chart in the primary HUD instead of prose.
+  const entry = inspector.log[0];
+  if (entry) {
+    const maxRows = Math.max(1, ...entry.perLevel.map((p) => p.rows));
+    $("levelBreakdown").innerHTML = entry.perLevel
+      .map(
+        (p) => `<div class="lv"><b>L${p.level}</b>
+        <u><s style="width:${(100 * p.rows) / maxRows}%"></s></u>
+        <em>${p.n} rg → ${p.rows.toLocaleString()} rows</em>
+      </div>`,
+      )
+      .join("");
+  } else {
+    $("levelBreakdown").innerHTML = "";
+  }
+
+  // Actual file size vs. bytes actually fetched this session (the format's whole argument,
+  // made concrete). `state.fileBytes` comes from hyparquet's `asyncBufferFromUrl`, which
+  // resolves the TRUE Content-Length of the companion Parquet file via a HEAD/range probe
+  // (see `loadDataset`) -- not a manifest-declared estimate (docs/FORMAT.md's header has no
+  // total-file-size key; `rows`/`renderable_rows` count rows, not bytes). `state.wire.bytes`
+  // counts only genuine cache-miss network reads (see `instrument()`'s docstring below) --
+  // repeated fetches of an already-cached row-group range are NOT recounted, so this ratio
+  // cannot be inflated by redundant reads.
+  const pct = state.fileBytes ? (100 * state.wire.bytes) / state.fileBytes : 0;
+  $("dlfill").style.width = Math.min(100, pct).toFixed(2) + "%";
+  $("dlpct").textContent = state.fileBytes
+    ? `${pct.toFixed(3)}% of the ${fmtB(state.fileBytes)} file fetched so far (${fmtB(state.wire.bytes)})`
+    : "–";
+}
+
+// ---- Dataset / layer / budget / basemap controls --------------------------------------
+
+async function loadDataset(id) {
+  const ds = DATASETS[id];
+  $("err").textContent = "";
+  state.datasetId = id;
+  markDatasetButtons();
+  try {
+    const manifest = await readManifest(ds.manifest);
+    // Same guard `COGeoParquetLayer` runs internally (`layers.ts#_openManifest`) -- called
+    // explicitly here because this demo builds its own render loop (to support switching
+    // sublayer type, which `COGeoParquetLayer` does not expose) rather than constructing
+    // `COGeoParquetLayer` itself. For the two `guard-*` entries this is EXPECTED to throw;
+    // that thrown message, shown below, IS the demonstration.
+    assertRenderableEncoding(manifest.header);
+
+    if (ds.guard) {
+      $("err").textContent = "expected this manifest to be rejected by the Part 1 guard, but it decoded fine -- this is a bug.";
+      return;
+    }
+
+    state.manifest = manifest;
+    state.depth = ds.depth;
+    state.family = null;
+    state.layerId = null;
+    state.cache = new Map();
+    state.wire = { bytes: 0, requests: 0 };
+    state.lastPlan = null;
+    state.pickedRg = null;
+    inspector.reset();
+    showChain();
+    renderLayerButtons();
+
+    const base = await asyncBufferFromUrl({ url: ds.parquet });
+    state.file = cachedAsyncBuffer(instrument(base, state.wire));
+    state.metadata = await parquetMetadataAsync(state.file);
+    state.fileBytes = base.byteLength;
+    $("filetotal").textContent = fmtB(state.fileBytes);
+
+    await update();
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    $("err").textContent = ds.guard ? `(expected) ${msg}` : msg;
+    if (!ds.guard) console.error(e);
+  }
+}
+
+function markDatasetButtons() {
+  for (const b of document.querySelectorAll("#datasets button")) {
+    b.classList.toggle("sel", b.dataset.d === state.datasetId);
+  }
+}
+
+function renderDatasetButtons() {
+  const el = $("datasets");
+  el.innerHTML =
+    '<span class="lbl">dataset</span>' +
+    Object.entries(DATASETS)
+      .map(([id, ds]) => `<button data-d="${id}" class="${ds.guard ? "guard" : ""}">${ds.label}</button>`)
+      .join("");
+  for (const b of el.querySelectorAll("button")) b.onclick = () => void loadDataset(b.dataset.d);
+  markDatasetButtons();
+}
+
+function renderLayerButtons() {
+  const el = $("layers");
+  const defs = state.family ? LAYER_REGISTRY[state.family] ?? [] : [];
+  $("layerNote").textContent = state.family
+    ? `layers offered for ${state.family} geometry (derived from the loaded artifact, not hardcoded)`
+    : "";
+  el.innerHTML =
+    (defs.length ? '<span class="lbl">layer</span>' : "") +
+    defs.map((d) => `<button data-l="${d.id}" class="${d.id === state.layerId ? "sel" : ""}">${d.label}</button>`).join("");
+  for (const b of el.querySelectorAll("button")) {
+    b.onclick = () => {
+      state.layerId = b.dataset.l;
+      renderLayerButtons();
+      void update();
+    };
+  }
+}
+
+function markBudgetButtons() {
+  for (const b of document.querySelectorAll("#budgets button")) {
+    b.classList.toggle("sel", Number(b.dataset.b) === state.budget);
+  }
+}
+
+function markBasemapButtons() {
+  for (const b of document.querySelectorAll("#basemaps button")) {
+    b.classList.toggle("sel", b.dataset.m === state.basemap);
+  }
+}
+
+for (const b of document.querySelectorAll("#budgets button")) {
+  b.onclick = () => {
+    state.budget = Number(b.dataset.b);
+    markBudgetButtons();
+    void update();
+  };
+}
+for (const b of document.querySelectorAll("#basemaps button")) {
+  b.onclick = () => {
+    state.basemap = b.dataset.m;
+    markBasemapButtons();
+    void update();
+  };
+}
+
+function markHilbertButtons() {
+  for (const b of document.querySelectorAll("#hilbert button")) {
+    b.classList.toggle("sel", b.dataset.h === state.hilbert);
+  }
+}
+for (const b of document.querySelectorAll("#hilbert button")) {
+  b.onclick = () => {
+    state.hilbert = b.dataset.h;
+    markHilbertButtons();
+    repaint(); // pure redraw -- no re-plan/re-fetch needed for a display-only toggle
+  };
+}
+$("hlabels").onclick = (e) => {
+  state.hilbertLabels = !state.hilbertLabels;
+  e.target.dataset.on = state.hilbertLabels ? "1" : "0";
+  e.target.textContent = state.hilbertLabels ? "on" : "off";
+  e.target.classList.toggle("sel", state.hilbertLabels);
+  repaint();
+};
+// No user-facing draw-order control: `hilbertOrder` stays `null` (automatic --
+// `hilbert-overlay.js`'s `orderForBounds` picks an order where the visible box holds a
+// legible number of cells, raising it on zoom). Per docs/CONCEPTS.md, exposing this as a
+// knob confused readers into thinking it was the manifest's `order = 31` (a different
+// concept entirely, shown right next to it in the "manifest queries" panel); the automatic
+// selection logic is correct and stays, only the manual override control is gone. `#hinfo`
+// still reports the order/cell count it chose, for anyone curious.
+$("rgin").oninput = (e) => {
+  const v = e.target.value.trim();
+  state.pickedRg = v === "" ? null : Math.max(0, parseInt(v, 10));
+  showChain();
+};
+
+// ---- Boot -------------------------------------------------------------------------
+
+renderDatasetButtons();
+markBudgetButtons();
+markBasemapButtons();
+markHilbertButtons();
+showChain();
+$("note").textContent =
+  "Parquet reads: hyparquet, via HTTP Range requests. Colors are by lod_level (this format's own field) -- " +
+  "@cogp/render's pipeline carries only geometry + lod_level through, not other passthrough attributes.";
+void loadDataset("points");
