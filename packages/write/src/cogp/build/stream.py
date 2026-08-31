@@ -16,17 +16,28 @@ LOD assignment still runs in numpy over coordinates only - x, y and hilbert, 16 
 than the full row. That is O(N) but on a small constant; making it O(1) needs the histogram
 approach in the streaming design note and is not done here.
 """
+import json
 import os
 
 import duckdb
+import geoarrow.pyarrow as ga
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ..core.hilbert import ORDER
-from ..io.writer import NULL_LEVEL, WRITE_OPTS, column_spans, make_layer
+from ..core.quantize import xy_to_lonlat
+from ..io.writer import (GEOARROW_WRITE_OPTS, NULL_LEVEL, column_span_single, column_spans,
+                          geo_metadata, make_layer, resolve_leaf_index)
 from ..lod.density import LAYER_TARGETS, assign_lod_levels
-from ..manifest.format import _BASE_FIELDS, Manifest, write_manifest
+from ..manifest.format import _BASE_FIELDS, _WKB_BASE_FIELDS, Manifest, write_manifest
+
+_VALID_ENCODINGS = ("geoarrow", "wkb")
+
+# Same shape as build/feature.py's WKB_WRITE_OPTS: a flat binary `geometry`
+# leaf has no `.x`/`.y` children for DELTA_BINARY_PACKED/BYTE_STREAM_SPLIT to
+# attach to, so this carries no column_encoding entry.
+WKB_WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
 
 
 def _lod_sidecar(ingested_path, side_path, targets, alpha):
@@ -34,6 +45,11 @@ def _lod_sidecar(ingested_path, side_path, targets, alpha):
 
     The sidecar has exactly one row per source row, in source order, so it can be paired
     back with POSITIONAL JOIN without inventing a key.
+
+    Also returns the de-quantized lon/lat bbox of the renderable (`good`) rows -
+    cheap here since x/y are already loaded, and needed by both output
+    branches' `geo` file metadata (GeoParquet 1.1 requires it) - computing it
+    costs nothing extra neither branch wasn't already paying for loading x/y.
     """
     t = pq.read_table(ingested_path, columns=["__cogp_x", "__cogp_y", "__cogp_hilbert"])
     h = t.column("__cogp_hilbert").to_numpy()
@@ -43,16 +59,70 @@ def _lod_sidecar(ingested_path, side_path, targets, alpha):
     level = np.full(len(h), NULL_LEVEL, dtype=np.uint8)
     level[good] = assign_lod_levels(x[good], y[good], targets=targets, alpha=alpha)
     pq.write_table(pa.table({"lod_level": pa.array(level)}), side_path, compression="zstd")
-    return int(good.sum()), int((~good).sum()), int(level[good].max()) + 1
+    if good.any():
+        lon, lat = xy_to_lonlat(x[good], y[good])
+        bbox = [float(lon.min()), float(lat.min()), float(lon.max()), float(lat.max())]
+    else:
+        bbox = [0.0, 0.0, 0.0, 0.0]
+    return int(good.sum()), int((~good).sum()), int(level[good].max()) + 1, bbox
+
+
+def _to_wkb_table(chunk, bbox):
+    """Convert a chunk's quantized int32 `x`/`y` columns to a flat binary WKB
+    `geometry` column, dropping `x`/`y` - the same de-quantize-then-`ga.as_wkb`
+    conversion `build/feature.py` does for points, applied per row group here
+    instead of once over the whole table.
+    """
+    x = chunk.column("x").to_numpy()
+    y = chunk.column("y").to_numpy()
+    lon, lat = xy_to_lonlat(x, y)
+    point_struct = pa.StructArray.from_arrays(
+        [pa.array(lon, pa.float64()), pa.array(lat, pa.float64())], names=["x", "y"])
+    native = ga.point().wrap_array(point_struct)
+    wkb_arr = ga.as_wkb(native)
+    wkb_storage = wkb_arr.storage if hasattr(wkb_arr, "storage") else wkb_arr
+    out = chunk.drop_columns(["x", "y"]).append_column("geometry", wkb_storage)
+    return out.replace_schema_metadata({"geo": json.dumps(geo_metadata(bbox, encoding="WKB"))})
+
+
+def _to_geoarrow_table(chunk, bbox):
+    """Convert a chunk's quantized int32 `x`/`y` columns to a GeoArrow-native
+    `geometry` column - `struct<x: double, y: double>` - dropping `x`/`y`.
+
+    The same de-quantize-then-struct conversion `build/feature.py` does for
+    points (GeoParquet 1.1 mandates float64 coordinates), applied per row
+    group here instead of once over the whole table, so the two paths write
+    byte-identical output.
+    """
+    x = chunk.column("x").to_numpy()
+    y = chunk.column("y").to_numpy()
+    lon, lat = xy_to_lonlat(x, y)
+    geom = pa.StructArray.from_arrays(
+        [pa.array(lon, pa.float64()), pa.array(lat, pa.float64())], names=["x", "y"])
+    out = chunk.drop_columns(["x", "y"]).append_column("geometry", geom)
+    return out.replace_schema_metadata({"geo": json.dumps(geo_metadata(bbox))})
 
 
 def build_streaming(ingested_path, out_parquet, out_manifest,
                     targets=None, alpha=0.6, row_group_size=10_000,
                     memory_limit="8GB", threads=10, batch_rows=200_000,
-                    spill_dir=None):
+                    spill_dir=None, encoding="geoarrow"):
+    """Writes GeoParquet, streaming: a `geometry` column - GeoArrow-native
+    `struct<x: double, y: double>` by default, or a flat binary WKB leaf when
+    `encoding="wkb"` - plus `geo` file metadata, matching `build/feature.py`'s
+    in-memory output byte-for-byte for the same input. Both branches de-quantize
+    the int32 grid back to float64 lon/lat per row group rather than publishing
+    the quantized grid directly, which is what this path used to do for
+    `encoding="geoarrow"` - that quantized-grid output was never valid
+    GeoParquet (no `geo` metadata, integer coordinates) and is not produced
+    any more.
+    """
+    if encoding not in _VALID_ENCODINGS:
+        raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+
     targets = LAYER_TARGETS if targets is None else targets
     side = str(out_parquet) + ".lod.tmp"
-    n_good, n_null, n_layers = _lod_sidecar(ingested_path, side, targets, alpha)
+    n_good, n_null, n_layers, bbox = _lod_sidecar(ingested_path, side, targets, alpha)
 
     con = duckdb.connect()
     con.execute(f"SET threads={threads}; SET memory_limit='{memory_limit}';")
@@ -63,17 +133,12 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     src = str(ingested_path).replace("'", "''")
     sd = side.replace("'", "''")
     # `ingested_path` carries the reserved __cogp_x/__cogp_y/__cogp_hilbert names
-    # (see pipeline.py), but this path's own published output schema is the
-    # quantized int32 x/y pair, unchanged from before that rename - so alias them
-    # straight back to their public names here rather than leaking the reserved
-    # ones into the artifact this function writes.
-    #
-    # NOTE: unlike build/feature.py's GeoArrow/WKB output, x/y are not dropped
-    # before writing here - they ARE this path's geometry encoding. If the source
-    # GeoParquet also has a passthrough attribute literally named "x" or "y", that
-    # still collides with this alias, exactly as it always would have; fixing
-    # that would mean changing this path's published column contract, which is
-    # out of scope here.
+    # (see pipeline.py); alias them straight back to the plain `x`/`y` names here
+    # so the per-chunk `_to_geoarrow_table`/`_to_wkb_table` conversion below - the
+    # same de-quantize-then-convert dance `build/feature.py` does once over the
+    # whole table - can find them, rather than leaking the reserved ones into the
+    # artifact this function writes. Both output branches consume and then drop
+    # `x`/`y`; neither publishes the quantized grid any more.
     #
     # NULL_LEVEL rows sort last, which puts null geometry in a tail the manifest ignores.
     reader = con.execute(f"""
@@ -85,6 +150,9 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
         ORDER BY l.lod_level, s.__cogp_hilbert
     """).fetch_record_batch(batch_rows)  # noqa: DeprecationWarning kept for duckdb 1.5 compat
 
+    write_opts = GEOARROW_WRITE_OPTS if encoding == "geoarrow" else WKB_WRITE_OPTS
+    _to_output_table = _to_geoarrow_table if encoding == "geoarrow" else _to_wkb_table
+
     schema = None
     writer = None
     groups = []          # (level, first_hilbert, last_hilbert, row_start, row_count)
@@ -95,6 +163,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
         lv = chunk.column("lod_level").to_numpy(zero_copy_only=False)
         hh = chunk.column("_h").to_numpy(zero_copy_only=False)
         out = chunk.drop_columns(["_h"])
+        out = _to_output_table(out, bbox)
         writer.write_table(out, row_group_size=len(out))
         groups.append((int(lv[0]), int(hh[0]), int(hh[-1]), written, len(out)))
         written += len(out)
@@ -102,8 +171,9 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     for batch in reader:
         tb = pa.Table.from_batches([batch])
         if writer is None:
-            schema = tb.drop_columns(["_h"]).schema
-            writer = pq.ParquetWriter(out_parquet, schema, **WRITE_OPTS)
+            base = tb.drop_columns(["_h"])
+            schema = _to_output_table(base, bbox).schema
+            writer = pq.ParquetWriter(out_parquet, schema, **write_opts)
         buf.append(tb)
         buf_rows += tb.num_rows
         while buf_rows >= row_group_size:
@@ -133,8 +203,15 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     md = pq.ParquetFile(out_parquet).metadata
     assert md.num_row_groups == len(groups), (
         f"writer emitted {md.num_row_groups} row groups, tracked {len(groups)}")
-    xi = md.schema.names.index("x")
-    yi = md.schema.names.index("y")
+    # Resolved by the geometry column's full dotted leaf path (e.g. "geometry.x"),
+    # NOT `md.schema.names.index("x")` - see build/feature.py's `resolve_leaf_index`
+    # docstring for why that would silently prefer a passthrough attribute column
+    # also named "x" over the real coordinate leaf.
+    if encoding == "geoarrow":
+        xi = resolve_leaf_index(md, "geometry.x")
+        yi = resolve_leaf_index(md, "geometry.y")
+    else:
+        gi = resolve_leaf_index(md, "geometry")
 
     layers = []
     for L in range(n_layers):
@@ -146,23 +223,41 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
             _, h0, _h1, row_start, count = groups[i]
             starts.append(h0)
             rs.append(row_start)
-            spans.append(column_spans(md, i, xi, yi))
+            if encoding == "geoarrow":
+                spans.append(column_spans(md, i, xi, yi))
+            else:
+                spans.append(column_span_single(md, i, gi))
             rc.append(count)
         # Sentinel bounds the last row group. It must be this layer's largest hilbert
         # plus one - NOT the next layer's first value, since layers restart at low
         # hilbert and that would invert the final range.
         starts.append(groups[idxs[-1]][2] + 1)
-        layers.append(make_layer(starts, rs, spans, rc))
+        if encoding == "geoarrow":
+            layers.append(make_layer(starts, rs, spans=spans, row_counts=rc))
+        else:
+            layers.append(make_layer(starts, rs, row_counts=rc, geom_spans=spans))
 
     header = {"version": "0.1", "order": ORDER, "row_group_size": row_group_size,
               "alpha": alpha, "targets": list(targets), "rows": written,
               "renderable_rows": n_good, "streaming": True,
               "parquet": os.path.basename(out_parquet)}
+    # Existing quirk (predates this task, deliberately left unchanged): the
+    # GeoArrow branch never set an "encoding" header key at all - unlike
+    # build/feature.py, which always does. Only add it for WKB here, so the
+    # GeoArrow header's set of keys stays exactly what it was before this task
+    # gave the GeoArrow branch a real GeoParquet Parquet schema.
+    if encoding == "wkb":
+        header["encoding"] = "wkb"
+    fields = _BASE_FIELDS if encoding == "geoarrow" else _WKB_BASE_FIELDS
     mb = write_manifest(Manifest(header=header, layers=layers),
-                        out_manifest, fields=_BASE_FIELDS)
+                        out_manifest, fields=fields)
 
-    geom = sum(md.row_group(i).column(c).total_compressed_size
-               for i in range(md.num_row_groups) for c in (xi, yi))
+    if encoding == "geoarrow":
+        geom = sum(md.row_group(i).column(c).total_compressed_size
+                   for i in range(md.num_row_groups) for c in (xi, yi))
+    else:
+        geom = sum(md.row_group(i).column(gi).total_compressed_size
+                   for i in range(md.num_row_groups))
     return {"rows": written, "null_geom_rows": n_null, "layers": len(layers),
             "row_groups": md.num_row_groups,
             "parquet_bytes": os.path.getsize(out_parquet), "manifest_bytes": mb,

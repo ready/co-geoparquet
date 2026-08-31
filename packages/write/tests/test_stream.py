@@ -5,7 +5,6 @@ import pytest
 
 from cogp.build.feature import build
 from cogp.core.hilbert import xy_to_hilbert
-from cogp.core.quantize import lonlat_to_xy
 from cogp.manifest.format import read_manifest
 from cogp.build.stream import build_streaming
 
@@ -41,22 +40,22 @@ def _run_both(tmp_path, ingested, **kw):
 def test_streaming_matches_the_in_memory_build_row_for_row(tmp_path, ingested):
     """The acceptance test: same rows, same order, not merely similar output.
 
-    `build` (a.parquet) publishes GeoArrow lon/lat doubles under a "geometry"
-    struct; `build_streaming` (b.parquet) still publishes the quantized int32
-    grid directly (it was never given a `compact` toggle — see io/writer.py).
-    Re-quantize a's coordinates back to the int32 grid (exact for values
-    already on the grid, see test_quantize.py) so the two are comparable.
+    Both `build` (a.parquet) and `build_streaming` (b.parquet) now publish
+    GeoArrow lon/lat doubles under a "geometry" struct - `build_streaming`'s
+    GeoArrow branch used to publish the quantized int32 grid directly instead
+    (never valid GeoParquet: integer coordinates, no `geo` metadata), fixed to
+    match `build`'s output byte-for-byte. So the two are directly comparable
+    with no re-quantization step needed.
     """
     _run_both(tmp_path, ingested)
     # pq.read_table's `columns` accepts dotted paths into a struct column and
     # flattens the result to top-level "x"/"y" fields (unlike ParquetFile.read_row_group,
     # which nests the result back under "geometry" — see docstring above).
     ta = pq.read_table(tmp_path / "a.parquet", columns=["geometry.x", "geometry.y", "lod_level"])
-    tb = pq.read_table(tmp_path / "b.parquet", columns=["x", "y", "lod_level"])
+    tb = pq.read_table(tmp_path / "b.parquet", columns=["geometry.x", "geometry.y", "lod_level"])
     assert ta.num_rows == tb.num_rows
-    xa, ya = lonlat_to_xy(ta.column("x").to_numpy(), ta.column("y").to_numpy())
-    assert np.array_equal(xa, tb.column("x").to_numpy())
-    assert np.array_equal(ya, tb.column("y").to_numpy())
+    assert np.array_equal(ta.column("x").to_numpy(), tb.column("x").to_numpy())
+    assert np.array_equal(ta.column("y").to_numpy(), tb.column("y").to_numpy())
     assert np.array_equal(ta.column("lod_level").to_numpy(), tb.column("lod_level").to_numpy())
 
 
@@ -104,7 +103,9 @@ def test_hilbert_is_dropped_and_lod_level_kept(tmp_path, ingested):
     names = pq.ParquetFile(str(tmp_path / "b.parquet")).schema_arrow.names
     assert "hilbert" not in names and "_h" not in names and "_lv" not in names
     assert "__cogp_hilbert" not in names and "__cogp_x" not in names and "__cogp_y" not in names
-    assert {"x", "y", "lod_level", "note"} <= set(names)
+    # x/y live nested under "geometry" (a struct<x, y>), not as top-level columns.
+    assert "x" not in names and "y" not in names
+    assert {"geometry", "lod_level", "note"} <= set(names)
 
 
 def test_null_geometry_lands_in_no_layer(tmp_path, ingested):
@@ -130,8 +131,8 @@ def test_batch_size_does_not_change_the_output(tmp_path, ingested):
         for f in ("hilbert_start", "row_start", "row_count",
                   "byte_offset_x", "byte_length_x", "byte_offset_y", "byte_length_y"):
             assert np.array_equal(getattr(a, f), getattr(b, f)), f
-    t1 = pq.read_table(tmp_path / "s1.parquet", columns=["x", "y"])
-    t2 = pq.read_table(tmp_path / "s2.parquet", columns=["x", "y"])
+    t1 = pq.read_table(tmp_path / "s1.parquet", columns=["geometry.x", "geometry.y"])
+    t2 = pq.read_table(tmp_path / "s2.parquet", columns=["geometry.x", "geometry.y"])
     assert np.array_equal(t1.column("x").to_numpy(), t2.column("x").to_numpy())
 
 

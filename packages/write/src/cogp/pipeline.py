@@ -12,6 +12,7 @@ one layer down.
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pyarrow as pa
@@ -23,6 +24,7 @@ from .build import vertex as _build_vertex
 from .core.hilbert import xy_to_hilbert
 from .core.quantize import lonlat_to_xy
 from .io import sources as _sources
+from .io.geoparquet import _find_geometry_column
 from .lod.feature import levels_by_area, levels_by_class
 
 _VALID_ENCODINGS = ("geoarrow", "wkb")
@@ -91,6 +93,34 @@ def _check_no_reserved_columns(names):
         )
 
 
+def _resolve_geometry_column(src):
+    """The geometry column name for a GeoParquet file, via the same precedence
+    `io/geoparquet.py`'s `_find_geometry_column` already uses for `.build()`
+    (explicit arg, then `geo` metadata's primary_column, then a literal
+    'geometry') - reused rather than duplicated, so `.levels()` (which reads a
+    raw path straight through DuckDB) and `.build()` (which reads via
+    `read_geoparquet`) cannot silently disagree on which column is geometry.
+
+    Reads only the Parquet schema, not any row data - `.levels()` stays a cheap
+    DuckDB scan, it does not materialise coordinates the way `.build()` does.
+
+    Falls back to a literal 'wkb' column, if present, when `_find_geometry_column`
+    finds nothing: plain Parquet with a `wkb` column and no `geo` metadata at all
+    is `.levels()`'s own pre-existing convention (matching `areas_from_wkb`'s old
+    hardcoded default, and the convention `io/sources.py`'s own tests use) and
+    must keep working, not just the GeoParquet case this fix adds.
+    """
+    schema = pq.ParquetFile(str(src)).schema_arrow
+    table_like = SimpleNamespace(column_names=schema.names,
+                                 schema=SimpleNamespace(metadata=schema.metadata))
+    try:
+        return _find_geometry_column(table_like, None)
+    except ValueError:
+        if "wkb" in schema.names:
+            return "wkb"
+        raise
+
+
 class FeaturePipeline:
     """build -> write, for data whose features occupy one row each (GeoParquet points)."""
 
@@ -151,16 +181,11 @@ class FeaturePipeline:
                       targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha)
 
         if cfg.streaming:
-            if cfg.encoding != "geoarrow":
-                raise NotImplementedError(
-                    f"encoding={cfg.encoding!r} is not supported with streaming=True; "
-                    "build/stream.py only implements the GeoArrow output path. Use "
-                    "streaming=False for a WKB build."
-                )
             stats = _build_stream.build_streaming(
                 str(ingested), str(cfg.out_parquet), str(cfg.out_manifest),
                 memory_limit=cfg.memory_limit, threads=cfg.threads,
-                batch_rows=cfg.batch_rows, spill_dir=cfg.spill_dir, **common)
+                batch_rows=cfg.batch_rows, spill_dir=cfg.spill_dir,
+                encoding=cfg.encoding, **common)
         else:
             stats = _build_feature.build(
                 str(ingested), str(cfg.out_parquet), str(cfg.out_manifest),
@@ -194,6 +219,9 @@ class VertexConfig(BuildConfig):
     oversize_span: int = 2**31 // 64
     selector: str = "area"
     class_order: tuple[str, ...] | None = None
+    streaming: bool = False
+    target_bytes: int = 262_144
+    batch_size: int = 100_000
 
 
 class VertexPipeline:
@@ -210,8 +238,9 @@ class VertexPipeline:
         """
         cfg = self.config
         if cfg.selector == "area":
+            wkb_col = _resolve_geometry_column(src)
             areas = _sources.areas_from_wkb(
-                src, threads=cfg.threads, memory_limit=cfg.memory_limit)
+                src, wkb_col=wkb_col, threads=cfg.threads, memory_limit=cfg.memory_limit)
             return levels_by_area(areas, n_levels=cfg.n_feature_levels)
         if cfg.selector == "class":
             if cfg.class_order is None:
@@ -245,18 +274,13 @@ class VertexPipeline:
     def build_from_source(self, source) -> BuildResult:
         """Build from an already-decoded `GeoSource` — no re-read of the GeoParquet file."""
         cfg = self.config
-        if cfg.encoding != "geoarrow":
-            raise NotImplementedError(
-                f"encoding={cfg.encoding!r} is not supported by VertexPipeline "
-                "(lines/polygons); build/vertex.py only implements the GeoArrow "
-                "output path."
-            )
         t0 = time.perf_counter()
         lv = self._levels_from_source(source)
 
         stats = _build_vertex.build_geometry(
             source, lv, str(cfg.out_parquet), str(cfg.out_manifest),
-            row_group_size=cfg.row_group_size, oversize_span=cfg.oversize_span)
+            row_group_size=cfg.row_group_size, oversize_span=cfg.oversize_span,
+            target_bytes=cfg.target_bytes, encoding=cfg.encoding)
 
         seconds = time.perf_counter() - t0
         return BuildResult(
@@ -267,12 +291,74 @@ class VertexPipeline:
             seconds=seconds, stages={"build": seconds})
 
     def build(self, src) -> BuildResult:
-        """Build from a GeoParquet path. Reads it, then delegates to `build_from_source`."""
+        """Build from a GeoParquet path.
+
+        `cfg.streaming=False` (default): reads the whole file through
+        `read_geoparquet`, then delegates to `build_from_source` - the
+        in-memory path.
+
+        `cfg.streaming=True`: routes straight to `build/vertex_stream.py`'s
+        `build_geometry_streaming` over `src` itself, never calling
+        `read_geoparquet` - that call decodes every feature's full coordinate
+        array up front (`io.prepare._coords_and_counts`), exactly the cost the
+        streaming path exists to avoid for large line/polygon inputs (a road
+        segment reaches 4,057 vertices). Points don't have this problem
+        (`FeaturePipeline`'s own streaming path still reads through
+        `read_geoparquet` - see its docstring) so this branch is specific to
+        `VertexPipeline`.
+        """
+        if self.config.streaming:
+            return self._build_streaming(src)
         from .io.geoparquet import read_geoparquet
         return self.build_from_source(read_geoparquet(src))
 
+    def _build_streaming(self, src) -> BuildResult:
+        cfg = self.config
+        from .build import vertex_stream as _build_vertex_stream
+
+        t0 = time.perf_counter()
+        class_column = "class" if cfg.selector == "class" else None
+        stats = _build_vertex_stream.build_geometry_streaming(
+            str(src), str(cfg.out_parquet), str(cfg.out_manifest),
+            selector=cfg.selector, class_column=class_column,
+            n_levels=cfg.n_feature_levels, class_order=cfg.class_order,
+            oversize_span=cfg.oversize_span, row_group_size=cfg.row_group_size,
+            target_bytes=cfg.target_bytes, threads=cfg.threads,
+            sidecar_memory_limit=cfg.memory_limit, sort_memory_limit=cfg.memory_limit,
+            batch_size=cfg.batch_size, encoding=cfg.encoding)
+        seconds = time.perf_counter() - t0
+
+        return BuildResult(
+            parquet=Path(cfg.out_parquet), manifest=Path(cfg.out_manifest),
+            rows=stats["rows"], features=stats["features"], levels=stats["layers"],
+            parquet_bytes=stats["parquet_bytes"],
+            manifest_bytes=stats["manifest_bytes"],
+            seconds=seconds, stages={"build": seconds})
+
     def run(self, src) -> BuildResult:
         return self.build(src)
+
+
+def _peek_geometry_depth(src, threads=10, memory_limit="24GB"):
+    """The GeoArrow nesting depth of `src`'s geometry column, without decoding
+    the file's geometry: a `LIMIT 1` DuckDB scan, same convention as
+    `io/sidecar.py`'s own geometry-column auto-detection. Lets `build()`'s
+    `streaming=True` branch pick FeaturePipeline vs VertexPipeline the way
+    `source.depth == 0` does for the non-streaming path, without paying
+    `read_geoparquet`'s full-file decode first - the very cost `streaming=True`
+    exists to avoid for line/polygon input.
+    """
+    from .io.prepare import geometry_depth
+    from .io.sidecar import _detect_geometry_column
+    from .io.sources import connect
+
+    geom_col = _detect_geometry_column(src, None)
+    con = connect(threads=threads, memory_limit=memory_limit, spatial=False)
+    src_str = str(src).replace("'", "''")
+    t = con.execute(f'SELECT "{geom_col}" FROM read_parquet(\'{src_str}\') LIMIT 1'
+                    ).to_arrow_table()
+    wkb = np.asarray(t.column(0).to_pylist(), dtype=object)
+    return geometry_depth(wkb)
 
 
 def build(src, out_parquet, out_manifest=None, *, encoding="geoarrow", **kw):
@@ -288,10 +374,27 @@ def build(src, out_parquet, out_manifest=None, *, encoding="geoarrow", **kw):
     `"geoarrow"`, so calling `cogp.build()` and constructing a config directly
     always agree on the default with no separate resolution path to drift.
     """
-    from .io.geoparquet import read_geoparquet
-
     out_parquet = Path(out_parquet)
     out_manifest = Path(out_manifest) if out_manifest else out_parquet.with_suffix(".gpqm")
+
+    if kw.get("streaming", False):
+        # Peek the depth cheaply (a LIMIT-1 scan) instead of `read_geoparquet`'s
+        # full decode - for line/polygon input that decode is exactly what
+        # streaming=True exists to avoid. Points stay on `read_geoparquet` (see
+        # `VertexPipeline.build`'s docstring: FeaturePipeline's own streaming
+        # path already reads through it, and a point's decode is cheap - one
+        # coordinate per feature, not one per vertex).
+        from .io.geoparquet import read_geoparquet
+        depth = _peek_geometry_depth(src)
+        if depth == 0:
+            cfg = FeatureConfig(out_parquet=out_parquet, out_manifest=out_manifest,
+                               encoding=encoding, **kw)
+            return FeaturePipeline(cfg).build_from_source(read_geoparquet(src))
+        cfg = VertexConfig(out_parquet=out_parquet, out_manifest=out_manifest,
+                           encoding=encoding, **kw)
+        return VertexPipeline(cfg).build(src)
+
+    from .io.geoparquet import read_geoparquet
     source = read_geoparquet(src)
 
     if source.depth == 0:

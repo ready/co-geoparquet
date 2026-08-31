@@ -160,6 +160,41 @@ a wire contract — a wrong width produces a manifest that fails only at read ti
 | `byte_offset_geom` | int64 |
 | `byte_length_geom` | int32 |
 
+This table describes the wire format, not what a reader must hold each value in.
+"int64" means the field is encoded and must be *decoded* as a 64-bit signed integer — it
+does not mean every reader has to keep every such field in a 64-bit type once decoded.
+The int64-declared fields fall into two groups that a reader should treat differently:
+
+- **`hilbert_start` is the one field with no structural bound.** It is a 62-bit Hilbert
+  curve index (order 31: see Appendix A) — nothing about row count, file size, or the
+  quantization grid keeps it small, and a real production manifest has been observed with
+  `hilbert_start` values around 1.0 x 10^18 (~111x past 2^53, where IEEE-754 doubles — and
+  so JS `number`, Python `float`, and any other double-backed numeric type — start losing
+  integer precision). A reader MUST keep `hilbert_start` in a 64-bit-exact integer type
+  (e.g. `bigint` in JS/TS, Python's native arbitrary-precision `int`) all the way through
+  any comparison or binary search over it. Narrowing it is a correctness bug, not a
+  rounding nicety, because the whole per-row-group range lookup depends on exact ordering.
+- **Every other int64-declared field is structurally bounded by something outside the wire
+  format itself**, and MAY be narrowed to a 53-bit-exact numeric type (e.g. JS `number`) by
+  a reader that either knows its deployment can't approach the bound, or checks the bound
+  at decode time and fails loudly if it's ever violated:
+  - `row_start` is bounded by the total row count of the companion Parquet file.
+  - `byte_offset_x`, `byte_offset_y`, `byte_offset_geom` are bounded by that Parquet
+    file's size — reaching 2^53 needs a file over 9 petabytes.
+  - `bbox_xmin`, `bbox_ymin`, `bbox_xmax`, `bbox_ymax`, `max_extent` are quantized
+    coordinates on the order-31 grid (see Appendix A), whose maximum value is 2^31 - 1 —
+    over 4,000x below 2^53 with no dependence on file size or row count at all.
+
+  A reader that narrows these fields without checking is taking on real (if currently
+  unrealized) risk, not a free simplification: **the reference implementation,
+  `viewer/gpq.js`, does exactly this** — every field above other than `hilbert_start` is
+  narrowed to a JS `number` unconditionally, with no bound check. That is safe at every
+  scale seen so far (see the per-field bounds above), but the wire format does not
+  guarantee it, and this document does not license it as a general reader strategy: a
+  reader that wants the convenience of narrowing without inheriting `gpq.js`'s silent
+  failure mode should check the bound at decode time (throwing, not rounding, if it's ever
+  violated) rather than assuming it the way `gpq.js` does.
+
 ## Other magics
 
 | Magic | Format |
@@ -191,8 +226,12 @@ one index, the manifest could not discriminate row groups, and the plan would de
 fetching everything. The 18.7 mm cell is not surplus precision; it is what keeps `hilbert_start`
 discriminating at every zoom level.
 
-Measured: 76 M points/sec vs 5.4 M/s for the NumPy implementation — 14x faster, and irrelevant,
-because the resolution is unusable.
+An early measurement compared `ST_Hilbert` (76 M points/sec) against NumPy (5.4 M/s) and called
+`ST_Hilbert` many times faster — but that pit `ST_Hilbert` running on rows already resident in a
+DuckDB table against NumPy running on plain arrays, not a like-for-like comparison for a drop-in
+replacement (see A.2, which redoes this measurement honestly for `lindel` and gets a materially
+smaller, roughly 1.2x, answer). None of that matters for the verdict here regardless — the
+resolution is unusable, so no speed number, honest or not, would make `ST_Hilbert` viable.
 
 ## A.2 `lindel` community extension — VIABLE, not adopted
 
@@ -216,8 +255,15 @@ fits `int64`, preserves the `-1` sentinel, and requires no format change.
 
 Not adopted, for three reasons:
 
-1. **Speed is not the bottleneck.** Quantize + Hilbert is 1.06 s for 5 M points against a ~40 s
-   build — roughly 3% of the pipeline. A 14x speedup on 3% saves under 3%.
+1. **There is barely a speedup to give up.** The larger figure cited in A.1 does not apply here —
+   it compared `ST_Hilbert` running on rows already resident in a DuckDB table against NumPy
+   running on arrays, which is not the shape of a drop-in replacement. Measured honestly, as a
+   drop-in replacement with Arrow data in and values back out, the round trip dominates and the
+   real number is 0.27 s for the NumPy implementation vs 0.22 s through `lindel` — about **1.2x**
+   — for 2,000,000 points. Quantize + Hilbert is 1.06 s for 5 M points against a ~40 s build —
+   roughly 3% of the pipeline — so a 1.2x speedup on that 3% saves well under 1% of total build
+   time. That is not "a big speedup on a small slice"; it is barely a speedup at all, which makes
+   the case for taking on a community-extension dependency weaker still, not stronger.
 2. **It is a community extension.** `INSTALL lindel FROM community` is third-party and needs
    network access at install time — a real dependency cost for a library whose stated stack is
    duckdb + geoarrow.
