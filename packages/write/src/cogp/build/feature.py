@@ -48,6 +48,15 @@ def _resolve_coord_columns(table):
     return "x", "y", "hilbert"
 
 
+# 32-bit-offset types and their 64-bit counterparts. Any single array of these
+# is capped at 2GB, which a whole-file attribute column can exceed; see the
+# widening cast in build() below.
+_WIDE_OFFSETS = {
+    pa.string(): pa.large_string(),
+    pa.binary(): pa.large_binary(),
+}
+
+
 def _chunk_bounds(lo, hi, size):
     return [(s, min(s + size, hi)) for s in range(lo, hi, size)]
 
@@ -111,22 +120,51 @@ def build(ingested_path, out_parquet, out_manifest,
             for lo, hi in _chunk_bounds(n_good, len(h_sorted), row_group_size)]
 
     # Reorder in row-group-aligned chunks instead of one whole-table take().
-    # A single take() materialises each column as ONE array, so a `string`
-    # attribute column whose total bytes exceed 2GB overflows Arrow's int32
-    # offsets and raises ArrowInvalid: offset overflow - which is what 125M
-    # Overture points hit, while the streaming path (which never holds the
-    # whole table) succeeded on the same input. Taking per row group bounds
-    # each chunk's byte count by row_group_size rather than by file size.
     #
-    # The boundaries deliberately match `plan + tail` exactly, so every slice
-    # the writer below takes lands on a single contiguous chunk - the same
-    # shape a whole-table take produced. That is what keeps the emitted pages
+    # `string`/`binary` carry int32 offsets, so no single such array can hold
+    # more than 2GB. A 125M-row Overture points build hit exactly that in
+    # memory - ArrowInvalid: offset overflow - while the streaming path, which
+    # never holds the whole table, succeeded on the same input.
+    #
+    # Chunking the OUTPUT is not enough on its own: `take` concatenates the
+    # source chunks into one array before selecting, so the ceiling applies to
+    # the input regardless of how few indices are requested. The offending
+    # columns are therefore widened to their 64-bit-offset variants for the
+    # take, and each gathered chunk is cast straight back, so the written
+    # schema is unchanged. Only offsets are rewritten by the widening cast -
+    # the values buffer is shared - so this costs 4 bytes per row, not a copy
+    # of the text.
+    #
+    # The boundaries deliberately match `plan + tail`, so every slice the
+    # writer takes below lands on one contiguous chunk, exactly the shape a
+    # whole-table take produced. That is what keeps the emitted pages
     # byte-identical to the code this replaces; test_feature_take_chunking.py
-    # pins that.
+    # pins both the byte-for-byte shape and the row order.
+    # combine_chunks() before the loop is load-bearing, not tidying: `take` on a
+    # CHUNKED column concatenates every source chunk before selecting, so taking
+    # per row group against a freshly-read (many-chunk) table re-concatenates the
+    # whole column once per row group. Measured at 2M rows / 40 chunks that is 94x
+    # slower per take, and a 125M-row build makes ~12,500 of them. Combining once
+    # is safe only AFTER widening, which is the other reason the widen comes first:
+    # a single narrow `string` array is exactly what cannot hold the whole column.
+    narrow_schema = table.schema
+    wide_schema = pa.schema([f.with_type(_WIDE_OFFSETS[f.type])
+                             if f.type in _WIDE_OFFSETS else f
+                             for f in narrow_schema])
     idx = pa.array(order)
     bounds = [(lo, hi) for _, lo, hi in plan + tail]
-    table = pa.concat_tables(
-        [table.take(idx.slice(lo, hi - lo)) for lo, hi in bounds])
+    if wide_schema != narrow_schema:
+        wide = table.cast(wide_schema).combine_chunks()
+        table = pa.concat_tables(
+            [wide.take(idx.slice(lo, hi - lo)).cast(narrow_schema)
+             for lo, hi in bounds])
+        del wide
+    else:
+        # No 32-bit-offset column here, so combining cannot overflow.
+        flat = table.combine_chunks()
+        table = pa.concat_tables(
+            [flat.take(idx.slice(lo, hi - lo)) for lo, hi in bounds])
+        del flat
 
     # De-quantized back to lon/lat because GeoParquet 1.1 mandates float64
     # coordinates, for either output encoding.

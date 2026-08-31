@@ -166,8 +166,24 @@ class Manifest:
     layers: list
 
 
+def _fields_from_header(header):
+    """The field list a manifest declares, decoded the same way read_manifest does."""
+    names = header.get("fields")
+    if not names:
+        return None
+    return [(n, _DTYPE.get(n, "<i8")) for n in names]
+
+
 def write_manifest(m, path, fields=None):
-    fields = _FIELDS if fields is None else fields
+    # When the caller does not say, believe the manifest over the default. A
+    # DILATED manifest carries `max_extent` and no bbox arrays; the old
+    # unconditional `_FIELDS` default (base + bbox) meant a plain
+    # read_manifest -> write_manifest round-trip silently declared the wrong
+    # field set and wrote zeros over real `max_extent` values, with no error.
+    # Every build call site passes `fields` explicitly and is unaffected; this
+    # only changes the round-trip case, which was broken.
+    if fields is None:
+        fields = _fields_from_header(m.header) or _FIELDS
     header = dict(m.header)
     header["fields"] = [n for n, _ in fields]
     hdr = json.dumps(header, separators=(",", ":")).encode()
