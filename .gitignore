@@ -13,10 +13,5 @@ node_modules/
 # identically, and with the UUID `id` column dropped -- that column is high-entropy
 # and alone accounts for most of Overture's 28.7 B/row, versus 9.5 B/row without it.
 # 45.4 MiB, under GitHub's 50 MiB warning threshold.
-#
-# The two guard fixtures are ~450-byte manifests, deliberately malformed to trip
-# `assertRenderableEncoding`; they are tracked so the published viewer can show the
-# guard firing live, not just in unit tests.
 !viewer/data/tx.parquet
 !viewer/data/tx.gpqm
-!viewer/data/guard-demo/*.gpqm

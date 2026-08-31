@@ -92,9 +92,6 @@ const fmtB = (b) => (b > 1e6 ? (b / 1e6).toFixed(2) + " MB" : (b / 1e3).toFixed(
 // which LAYERS get offered is derived from `familyForRecordBatch` on the actual decoded
 // data (see `onFamilyKnown`), not from this field.
 //
-// The two `guard-*` entries are real manifests built to intentionally trip the Part 1
-// safety guard (`assertRenderableEncoding`) -- selecting them proves the guard fires live
-// in this viewer, not just in `packages/render`'s unit tests.
 // Datasets shipped with the repo, so the published viewer needs no external storage and
 // no bucket name is baked into a public page. Anything larger is loaded by URL at runtime
 // (see `loadRemote` below) rather than being hardcoded here.
@@ -105,11 +102,6 @@ const DATASETS = {
     parquet: "./data/tx.parquet",
     depth: 0,
   },
-  // Not datasets to browse: two deliberately malformed manifests that trip the Part 1
-  // safety guard (`assertRenderableEncoding`). Selecting them proves the guard fires in
-  // the live viewer, not only in `packages/render`'s unit tests.
-  "guard-wkb": { label: "guard: wkb", manifest: "./data/guard-demo/points_wkb.gpqm", guard: true },
-  "guard-legacy": { label: "guard: no encoding", manifest: "./data/guard-demo/points_legacy_no_encoding.gpqm", guard: true },
 };
 
 /** Key under which a URL-loaded artifact is registered, replacing any previous one. */
@@ -140,6 +132,14 @@ const LOD_COLORS = [
   [253, 231, 37], [144, 215, 67], [53, 183, 121],
   [33, 145, 140], [59, 82, 139], [124, 96, 190],
 ];
+
+/** The same palette as a CSS colour, so the HUD's level indicators can be read against
+ *  the map instead of against a legend. A flat accent colour here meant "level 2" in the
+ *  breakdown had no visual connection to the teal points actually on screen. */
+function lodCss(level, alpha = 1) {
+  const [r, g, b] = LOD_COLORS[Math.max(0, level) % LOD_COLORS.length];
+  return alpha === 1 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${alpha})`;
+}
 
 /** Every accessor below reads `lod_level` straight off the built RecordBatch (rather than
  *  a passthrough attribute like the source data's `category` column) because
@@ -234,6 +234,41 @@ const LAYER_REGISTRY = buildLayerRegistry();
 // `buildPolygonGeometry` / `buildMultiPolygonGeometry` expect. Depth-generic on purpose,
 // same reasoning as `geoarrow.ts#selectLevel`'s own docstring: hand-special-casing 1-2
 // only, then hitting a real depth-3 dataset, is exactly the bug class this avoids.
+/**
+ * GeoArrow list-nesting depth of the `geometry` column, read from the Parquet file's own
+ * GeoParquet `geo` metadata rather than configured per dataset.
+ *
+ * `rowsToFeatureBatch` needs a CONCRETE depth before it can walk hyparquet's decoded rows,
+ * so leaving it undefined is not an option here -- `loadViewPlan`'s `depth ?? inferDepth`
+ * happens later, downstream of this. A URL-loaded artifact could be any of the four
+ * shapes and the viewer has no business being told which, so it asks the file.
+ *
+ * `encoding` here is the GeoParquet geometry encoding (`point`, `linestring`, ...) that
+ * `io/writer.py`'s `geo_metadata()` writes, NOT the manifest's `encoding` header, which
+ * says `geoarrow` vs `wkb`. The two are different fields with the same name.
+ */
+const GEOARROW_DEPTH = {
+  point: 0,
+  linestring: 1, multipoint: 1,
+  polygon: 2, multilinestring: 2,
+  multipolygon: 3,
+};
+
+function depthFromParquet(metadata) {
+  const kv = (metadata && metadata.key_value_metadata) || [];
+  const raw = kv.find((e) => e.key === "geo");
+  if (!raw || !raw.value) return undefined;
+  let geo;
+  try {
+    geo = JSON.parse(raw.value);
+  } catch {
+    return undefined;
+  }
+  const col = geo.primary_column || "geometry";
+  const enc = geo.columns && geo.columns[col] && geo.columns[col].encoding;
+  return enc ? GEOARROW_DEPTH[String(enc).toLowerCase()] : undefined;
+}
+
 function rowsToFeatureBatch(rows, depth) {
   const lodLevel = new Uint8Array(rows.length);
   const offsets = Array.from({ length: depth }, () => [0]);
@@ -336,7 +371,10 @@ function makeFetchRowGroup() {
 
 // ---- deck.gl setup --------------------------------------------------------------------
 
-const INITIAL_VIEW_STATE = { longitude: -118.25, latitude: 34.05, zoom: 11.2, pitch: 0, bearing: 0 };
+// Dallas-Fort Worth: dense enough that the LOD ladder is visible immediately, and
+// inside the Texas artifact. Opening statewide instead shows the budget capping at
+// a coarse level, which reads as "sparse" before you know why.
+const INITIAL_VIEW_STATE = { longitude: -96.85, latitude: 32.78, zoom: 9.2, pitch: 0, bearing: 0 };
 let currentViewState = INITIAL_VIEW_STATE;
 let pendingUpdate = null;
 
@@ -576,7 +614,13 @@ function updateHud(plan, batches, dBytes, dReqs) {
   $("reqs").textContent = dReqs;
   $("total").textContent = fmtB(state.wire.bytes);
   $("cache").textContent = `${state.cache.size} runs`;
-  $("levels").innerHTML = state.manifest.layers.map((_, i) => `<i class="${i <= plan.level ? "on" : ""}"></i>`).join("");
+  $("levels").innerHTML = state.manifest.layers
+    .map((_, i) => {
+      const on = i <= plan.level;
+      return `<i class="${on ? "on" : ""}" title="L${i}${on ? "" : " (not in this plan)"}"
+                 style="background:${on ? lodCss(i) : lodCss(i, 0.16)}"></i>`;
+    })
+    .join("");
 
   // Per-level breakdown of THIS view: reuses `ManifestInspector`'s own `perLevel`
   // computation (`inspector.log[0]`, already populated by the `inspector.observe(...)` call
@@ -588,8 +632,8 @@ function updateHud(plan, batches, dBytes, dReqs) {
     const maxRows = Math.max(1, ...entry.perLevel.map((p) => p.rows));
     $("levelBreakdown").innerHTML = entry.perLevel
       .map(
-        (p) => `<div class="lv"><b>L${p.level}</b>
-        <u><s style="width:${(100 * p.rows) / maxRows}%"></s></u>
+        (p) => `<div class="lv"><b style="color:${lodCss(p.level)}">L${p.level}</b>
+        <u><s style="width:${(100 * p.rows) / maxRows}%;background:${lodCss(p.level)}"></s></u>
         <em>${p.n} rg → ${p.rows.toLocaleString()} rows</em>
       </div>`,
       )
@@ -628,17 +672,13 @@ async function loadDataset(id) {
     // Same guard `COGeoParquetLayer` runs internally (`layers.ts#_openManifest`) -- called
     // explicitly here because this demo builds its own render loop (to support switching
     // sublayer type, which `COGeoParquetLayer` does not expose) rather than constructing
-    // `COGeoParquetLayer` itself. For the two `guard-*` entries this is EXPECTED to throw;
-    // that thrown message, shown below, IS the demonstration.
+    // `COGeoParquetLayer` itself. It matters most for URL-loaded artifacts: paste a
+    // WKB-encoded one and this throws an explanatory message instead of failing deep
+    // inside a deck.gl layer that has no idea what WKB is.
     assertRenderableEncoding(manifest.header);
 
-    if (ds.guard) {
-      $("err").textContent = "expected this manifest to be rejected by the Part 1 guard, but it decoded fine -- this is a bug.";
-      return;
-    }
-
     state.manifest = manifest;
-    state.depth = ds.depth;
+    state.depth = ds.depth;   // provisional; replaced by depthFromParquet below
     state.family = null;
     state.layerId = null;
     state.cache = new Map();
@@ -652,14 +692,22 @@ async function loadDataset(id) {
     const base = await asyncBufferFromUrl({ url: ds.parquet });
     state.file = cachedAsyncBuffer(instrument(base, state.wire));
     state.metadata = await parquetMetadataAsync(state.file);
+    // The file is authoritative about its own geometry nesting; `ds.depth` is only a
+    // fallback for an artifact whose `geo` metadata is missing or unrecognised.
+    const derived = depthFromParquet(state.metadata);
+    if (derived === undefined && ds.depth === undefined) {
+      throw new Error(
+        "cannot determine the geometry nesting depth: the Parquet has no readable " +
+        "GeoParquet `geo` metadata and no depth was configured for this dataset.");
+    }
+    state.depth = derived !== undefined ? derived : ds.depth;
     state.fileBytes = base.byteLength;
     $("filetotal").textContent = fmtB(state.fileBytes);
 
     await update();
   } catch (e) {
-    const msg = String((e && e.message) || e);
-    $("err").textContent = ds.guard ? `(expected) ${msg}` : msg;
-    if (!ds.guard) console.error(e);
+    $("err").textContent = String((e && e.message) || e);
+    console.error(e);
   }
 }
 
@@ -674,7 +722,7 @@ function renderDatasetButtons() {
   el.innerHTML =
     '<span class="lbl">dataset</span>' +
     Object.entries(DATASETS)
-      .map(([id, ds]) => `<button data-d="${id}" class="${ds.guard ? "guard" : ""}">${ds.label}</button>`)
+      .map(([id, ds]) => `<button data-d="${id}">${ds.label}</button>`)
       .join("");
   for (const b of el.querySelectorAll("button")) b.onclick = () => void loadDataset(b.dataset.d);
   markDatasetButtons();
@@ -724,8 +772,12 @@ async function loadRemote(rawUrl) {
     }
     const parquetUrl = new URL(companion, url).href;
 
+    // Labelled with the manifest basename -- the thing that was actually pasted. Labelling
+    // it with the companion Parquet name meant loading `tx.gpqm` produced a button reading
+    // "tx.parquet", sitting next to the shipped "Texas" button, which read as two datasets.
+    const shown = decodeURIComponent(url.split("/").pop().split("?")[0]) || url;
     DATASETS[REMOTE_ID] = {
-      label: `URL: ${companion}`,
+      label: `URL: ${shown}`,
       manifest: url,
       parquet: parquetUrl,
       depth: undefined,          // inferred from the data by loadViewPlan
