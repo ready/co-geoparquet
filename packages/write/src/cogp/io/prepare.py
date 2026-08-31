@@ -43,18 +43,31 @@ def _coords_from_array(arr):
     # The extension type must match the array's offset width: ga.wkb() is int32-offset and
     # silently misreads a large_binary buffer ("Expected endian byte but found end of buffer").
     wkb_type = ga.large_wkb() if pa.types.is_large_binary(arr.type) else ga.wkb()
-    nat = ga.as_geoarrow(wkb_type.wrap_array(arr))
+    try:
+        nat = ga.as_geoarrow(wkb_type.wrap_array(arr))
+    except Exception as exc:
+        raise ValueError(
+            "could not decode the geometry column: GeoArrow could not determine a "
+            "geometry type. This happens when every geometry in the input is empty "
+            "or null. Filter those rows out before building."
+        ) from exc
     cur = nat.storage if hasattr(nat, "storage") else nat
 
     # Walk down the nesting, carrying the per-feature vertex count with us. Each list level
     # maps parent element -> child range; composing the offsets gives vertices per feature.
     counts = None
     while pa.types.is_list(cur.type) or pa.types.is_large_list(cur.type):
-        offs = np.asarray(cur.offsets)
-        child_counts = np.diff(offs)
-        counts = child_counts if counts is None else np.add.reduceat(
-            child_counts, np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.int64)
-        ) if len(counts) else child_counts
+        child = np.diff(np.asarray(cur.offsets)).astype(np.int64)
+        if counts is None:
+            counts = child
+        else:
+            # Compose one nesting level onto the next. Deliberately NOT np.add.reduceat:
+            # for an empty group its start index equals the next one and it returns that
+            # element instead of 0, so an empty geometry silently inherits the following
+            # feature's vertex count. Indexing a cumulative sum has no such edge case.
+            csum = np.concatenate([[0], np.cumsum(child)]).astype(np.int64)
+            starts = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+            counts = np.diff(csum[starts])
         cur = cur.flatten()
 
     # Points have no list nesting at all, so the loop above never ran and `counts`

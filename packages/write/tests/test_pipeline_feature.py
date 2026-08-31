@@ -79,9 +79,9 @@ def _ingested_equivalent(tmp_path, ingested_geoparquet):
     h[good] = xy_to_hilbert(x[good], y[good])
 
     table = source.table.drop_columns([source.geometry_column])
-    table = table.append_column("x", pa.array(x))
-    table = table.append_column("y", pa.array(y))
-    table = table.append_column("hilbert", pa.array(h))
+    table = table.append_column("__cogp_x", pa.array(x))
+    table = table.append_column("__cogp_y", pa.array(y))
+    table = table.append_column("__cogp_hilbert", pa.array(h))
     # Match FeaturePipeline._quantize_and_index: drop the stale `geo` schema
     # metadata, which still names the geometry column this table no longer has,
     # or the two paths' final output tables would end up with different footer
@@ -184,7 +184,7 @@ def test_non_finite_coordinates_are_marked_unrenderable(tmp_path):
     pipe = FeaturePipeline(cfg)
     quantized = pipe._quantize_and_index(read_geoparquet(src))
 
-    h = quantized.column("hilbert").to_numpy()
+    h = quantized.column("__cogp_hilbert").to_numpy()
     assert h[1] == -1, "the NaN point must be marked unrenderable"
     assert h[0] != -1 and h[2] != -1, "valid points must keep a real index"
 

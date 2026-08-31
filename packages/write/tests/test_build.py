@@ -18,7 +18,7 @@ def ingested(tmp_path):
     x = np.concatenate([x, np.zeros(500, np.int32)])
     y = np.concatenate([y, np.zeros(500, np.int32)])
     h = np.concatenate([h, np.full(500, -1, np.int64)])
-    t = pa.table({"x": pa.array(x), "y": pa.array(y), "hilbert": pa.array(h),
+    t = pa.table({"__cogp_x": pa.array(x), "__cogp_y": pa.array(y), "__cogp_hilbert": pa.array(h),
                   "note": pa.array(["n"] * len(x))})
     p = tmp_path / "ing.parquet"
     pq.write_table(t, p)
@@ -43,6 +43,8 @@ def test_hilbert_column_is_not_published(tmp_path, ingested):
     _build(tmp_path, ingested)
     names = pq.ParquetFile(str(tmp_path / "A.parquet")).schema_arrow.names
     assert "hilbert" not in names
+    assert "__cogp_hilbert" not in names
+    assert "__cogp_x" not in names and "__cogp_y" not in names
     # x/y are no longer top-level columns: GeoParquet publishes a GeoArrow
     # `geometry` struct<x: double, y: double> instead (see build/feature.py).
     assert {"geometry", "lod_level", "note"} <= set(names)

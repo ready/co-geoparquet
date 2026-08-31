@@ -51,10 +51,27 @@ _BBOX_FIELDS = (
     ("bbox_ymax", "<i8"),
 )
 _EXTENT_FIELDS = (("max_extent", "<i8"),)
+# WKB artifacts have one binary `geometry` leaf column, not an x/y pair - there is
+# nothing for byte_offset_y to address. Added as its own field-pair group, exactly
+# how _BBOX_FIELDS/_EXTENT_FIELDS are declared, and threaded through the same
+# `fields=` mechanism so GPQM3's magic never needs to change (docs/FORMAT.md).
+_GEOM_FIELDS = (
+    ("byte_offset_geom", "<i8"),
+    ("byte_length_geom", "<i4"),
+)
 _FIELDS = _BASE_FIELDS + _BBOX_FIELDS
 _EXACT_FIELDS = _FIELDS
 _DILATED_FIELDS = _BASE_FIELDS + _EXTENT_FIELDS
-_DTYPE = dict(_FIELDS + _EXTENT_FIELDS)
+# WKB counterparts of the field groups above: same shape, x/y pair swapped for the
+# single geom pair.
+_WKB_BASE_FIELDS = (
+    ("row_start", "<i8"),
+    ("byte_offset_geom", "<i8"),
+    ("byte_length_geom", "<i4"),
+    ("row_count", "<i4"),
+)
+_WKB_DILATED_FIELDS = _WKB_BASE_FIELDS + _EXTENT_FIELDS
+_DTYPE = dict(_FIELDS + _EXTENT_FIELDS + _GEOM_FIELDS)
 
 
 def _zigzag(a):
@@ -105,21 +122,31 @@ def decode_varints(buf, pos, count):
 class Layer:
     hilbert_start: np.ndarray
     row_start: np.ndarray
-    byte_offset_x: np.ndarray
-    byte_length_x: np.ndarray
-    byte_offset_y: np.ndarray
-    byte_length_y: np.ndarray
     row_count: np.ndarray
+    # GeoArrow builds populate these (a real x/y coordinate pair); WKB builds
+    # populate byte_offset_geom/byte_length_geom instead and leave these zeroed.
+    byte_offset_x: np.ndarray = None
+    byte_length_x: np.ndarray = None
+    byte_offset_y: np.ndarray = None
+    byte_length_y: np.ndarray = None
     bbox_xmin: np.ndarray = None
     bbox_ymin: np.ndarray = None
     bbox_xmax: np.ndarray = None
     bbox_ymax: np.ndarray = None
     max_extent: np.ndarray = None
+    # WKB builds populate these instead of byte_offset_x/y; GeoArrow builds leave
+    # them zeroed. See _GEOM_FIELDS.
+    byte_offset_geom: np.ndarray = None
+    byte_length_geom: np.ndarray = None
 
     def __post_init__(self):
-        """Point builds carry neither; zeros keep the array shapes uniform."""
+        """Whichever of these a given build doesn't populate; zeros keep the array
+        shapes uniform so every Layer has every attribute regardless of which
+        field group its manifest actually serialises."""
         n = len(self.row_count)
-        for f, _ in _BBOX_FIELDS + _EXTENT_FIELDS:
+        for f, _ in (("byte_offset_x", None), ("byte_length_x", None),
+                     ("byte_offset_y", None), ("byte_length_y", None)) + \
+                _BBOX_FIELDS + _EXTENT_FIELDS + _GEOM_FIELDS:
             if getattr(self, f) is None:
                 setattr(self, f, np.zeros(n, dtype=np.int64))
 
@@ -128,6 +155,9 @@ class Layer:
 
     def has_extent(self):
         return bool(np.any(self.max_extent > 0))
+
+    def has_geom_field(self):
+        return bool(np.any(self.byte_length_geom > 0))
 
 
 @dataclass

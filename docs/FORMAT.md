@@ -44,7 +44,7 @@ Keys written by `cogp` 0.1:
 | `rows`, `renderable_rows` | Total rows, and rows with valid geometry |
 | `parquet` | Basename of the companion Parquet file |
 | `kind` | `"geometry"` on vertex-grain artifacts; absent on feature-grain |
-| `encoding` | Parquet coordinate encoding on feature-grain artifacts. Currently always `"geoarrow"` (see "Output encoding" below). |
+| `encoding` | Parquet coordinate encoding on feature-grain artifacts: `"geoarrow"` (default) or `"wkb"` (see "Output encoding" below). |
 
 Readers MUST ignore unknown keys. `layout` and `cell_order` were written by the earlier
 `gpq` implementation and are absent from `cogp` output; nothing reads them.
@@ -61,29 +61,53 @@ changes, not the fetch mechanism.
 ## Output encoding
 
 Feature-grain artifacts (`FeaturePipeline`, one row per point feature) are written as
-real GeoParquet. The Parquet file's schema is:
+real GeoParquet, in one of two encodings (`cogp.build(..., encoding=...)`,
+`BuildConfig.encoding`, default `"geoarrow"`):
 
-- `geometry: struct<x: double, y: double>` — a GeoArrow-native point encoding,
-  de-quantized back to lon/lat degrees. Its `x` and `y` leaf columns are written with
-  Parquet's `BYTE_STREAM_SPLIT` encoding.
+- **`"geoarrow"`** (default) — `geometry: struct<x: double, y: double>`, a GeoArrow-native
+  point encoding, de-quantized back to lon/lat degrees. Its `x` and `y` leaf columns are
+  written with Parquet's `BYTE_STREAM_SPLIT` encoding. Chosen by default because the
+  renderer (deck.gl via `@geoarrow/deck.gl-layers`) reads it natively and it is smaller.
+- **`"wkb"`** — `geometry: binary`, standard WKB. Exists for tooling that only reads plain
+  WKB geometry (e.g. DuckDB's core `spatial` extension via `ST_GeometryType`); the
+  GeoArrow form needs a GeoArrow-aware reader (e.g. the `duck_geoarrow` community
+  extension's `ST_GeomFromGeoArrowPoint`).
+
+Either way, the schema also carries:
+
 - `lod_level: uint8` — the level of detail this row was assigned to.
 - any other columns from the input GeoParquet, carried through unchanged.
 
 The file also carries GeoParquet 1.1 `geo` file metadata (`version: "1.1.0"`,
-`primary_column: "geometry"`, `columns.geometry.encoding: "point"`), which is what makes
-the output readable as GeoParquet by DuckDB, GDAL and geopandas — not just by `cogp`.
-There is no `crs` key in this metadata: per the GeoParquet spec an absent `crs` defaults
-to OGC:CRS84, which matches what the pipeline actually produces.
+`primary_column: "geometry"`, `columns.geometry.encoding: "point"` or `"WKB"`), which is
+what makes the output readable as GeoParquet by DuckDB, GDAL and geopandas — not just by
+`cogp`. There is no `crs` key in this metadata: per the GeoParquet spec an absent `crs`
+defaults to OGC:CRS84, which matches what the pipeline actually produces.
 
-The manifest's `byte_offset_x` / `byte_length_x` / `byte_offset_y` / `byte_length_y`
-address the Parquet byte ranges of the `geometry` struct's `x` and `y` **leaf columns** —
-the same two coordinate columns a reader has always fetched, now nested one level under
-`geometry` instead of being top-level `x`/`y` columns. This is why the range-fetch
-mechanism is unchanged from the older quantized layout: only the column path and the
-decode (`double` vs `int32`, direct lon/lat vs quantized-then-dequantized) differ.
+**The manifest's column model differs by encoding**, because GeoArrow has two coordinate
+leaf columns and WKB has one:
+
+- `"geoarrow"` — `byte_offset_x` / `byte_length_x` / `byte_offset_y` / `byte_length_y`
+  address the Parquet byte ranges of the `geometry` struct's `x` and `y` **leaf columns** —
+  the same two coordinate columns a reader has always fetched, now nested one level under
+  `geometry` instead of being top-level `x`/`y` columns. This is why the range-fetch
+  mechanism is unchanged from the older quantized layout: only the column path and the
+  decode (`double` vs `int32`, direct lon/lat vs quantized-then-dequantized) differ.
+- `"wkb"` — there is only one binary `geometry` leaf, so there is nothing for
+  `byte_offset_y` to address. Instead the field table carries `byte_offset_geom` (int64)
+  / `byte_length_geom` (int32), addressing that single leaf. This is a new field-pair
+  group declared exactly like `_BBOX_FIELDS`/`_EXTENT_FIELDS` above and threaded through
+  `header.fields` — a WKB manifest's `fields` list has `byte_offset_geom`/
+  `byte_length_geom` in place of the x/y pair, so GPQM3's magic did not need to change.
+
+A GeoArrow artifact's Parquet bytes and manifest are unaffected by the `encoding`
+parameter's existence — building with `encoding="geoarrow"` (the default) produces
+byte-identical output to what this pipeline always produced.
 
 Vertex-grain artifacts (`VertexPipeline`, lines and polygons) do not have any of the
-above — see "Point and vertex output are not the same kind of file" below.
+above — see "Point and vertex output are not the same kind of file" below. (As of this
+writing `VertexPipeline` only implements the `"geoarrow"` output path; `encoding="wkb"`
+raises `NotImplementedError` there, and likewise for `FeatureConfig(streaming=True)`.)
 
 ## Point and vertex output are not the same kind of file
 
@@ -133,6 +157,8 @@ a wire contract — a wrong width produces a manifest that fails only at read ti
 | `hilbert_start`, `row_start`, `byte_offset_x`, `byte_offset_y`, `max_extent` | int64 |
 | `byte_length_x`, `byte_length_y`, `row_count` | int32 |
 | `bbox_xmin`, `bbox_ymin`, `bbox_xmax`, `bbox_ymax` | int64 |
+| `byte_offset_geom` | int64 |
+| `byte_length_geom` | int32 |
 
 ## Other magics
 
