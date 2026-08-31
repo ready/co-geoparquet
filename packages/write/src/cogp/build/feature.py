@@ -100,7 +100,6 @@ def build(ingested_path, out_parquet, out_manifest,
 
     table = table.drop_columns([hcol])
     table = table.append_column("lod_level", pa.array(level))
-    table = table.take(pa.array(order))
 
     h_sorted = h[order]
     level_sorted = level[order]
@@ -110,6 +109,24 @@ def build(ingested_path, out_parquet, out_manifest,
     # Null-geometry rows: their own row groups at the tail, in no manifest layer.
     tail = [(NULL_LEVEL, lo, hi)
             for lo, hi in _chunk_bounds(n_good, len(h_sorted), row_group_size)]
+
+    # Reorder in row-group-aligned chunks instead of one whole-table take().
+    # A single take() materialises each column as ONE array, so a `string`
+    # attribute column whose total bytes exceed 2GB overflows Arrow's int32
+    # offsets and raises ArrowInvalid: offset overflow - which is what 125M
+    # Overture points hit, while the streaming path (which never holds the
+    # whole table) succeeded on the same input. Taking per row group bounds
+    # each chunk's byte count by row_group_size rather than by file size.
+    #
+    # The boundaries deliberately match `plan + tail` exactly, so every slice
+    # the writer below takes lands on a single contiguous chunk - the same
+    # shape a whole-table take produced. That is what keeps the emitted pages
+    # byte-identical to the code this replaces; test_feature_take_chunking.py
+    # pins that.
+    idx = pa.array(order)
+    bounds = [(lo, hi) for _, lo, hi in plan + tail]
+    table = pa.concat_tables(
+        [table.take(idx.slice(lo, hi - lo)) for lo, hi in bounds])
 
     # De-quantized back to lon/lat because GeoParquet 1.1 mandates float64
     # coordinates, for either output encoding.
