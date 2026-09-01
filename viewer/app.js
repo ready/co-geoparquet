@@ -344,6 +344,61 @@ function rowsToFeatureBatch(rows, depth) {
 
 // Count what actually crosses the wire (cache misses only), same instrumentation trick
 // as the reference viewer -- wraps hyparquet's AsyncBuffer.slice.
+// A read-ahead / range-coalescing layer was tried here and REMOVED. Recorded because the
+// idea is an obvious one to retry:
+//
+//   attempt                     wall clock   bytes fetched
+//   baseline (no coalescing)         22.1s         31.5 MB
+//   coalesce nearby ranges           42.4s        281.6 MB
+//   2MB forward read-ahead           42.2s       1000.3 MB   (file is 790 MB)
+//
+// Both lost badly. hyparquet does not request bytes in ascending file order -- it walks
+// column chunks -- so a forward read-ahead is discarded before the next request needs it,
+// and widening a request to span cached blocks re-downloads what is already held. Any
+// future attempt needs to coalesce with knowledge of the FULL set of ranges up front (the
+// manifest has them) rather than reacting to one `slice` at a time.
+//
+// The dominant cost is not transfer. At a 5.8s median request duration for 66KB chunks,
+// almost all of it is queueing behind per-origin concurrency limits and, cross-origin,
+// CORS preflights -- the bucket serving these artifacts sets no `Access-Control-Max-Age`,
+// so no preflight is cacheable and every range read costs two round trips.
+
+/**
+ * A range-reading AsyncBuffer whose in-flight reads can be cancelled.
+ *
+ * Zooming fires a new plan every 180ms, and each plan can issue hundreds of range reads
+ * (159 row groups x 3 column chunks for a statewide line view). Nothing used to cancel the
+ * previous plan's reads: `update()` discarded their RESULTS via the generation check, but
+ * the requests themselves ran to completion, holding connections and buffers. A few
+ * seconds of zooming stacks thousands of live fetches and the tab dies.
+ *
+ * The signal is read per call rather than captured, so one controller can cancel every read
+ * belonging to a superseded plan without rebuilding the buffer.
+ */
+function abortableBuffer(url, byteLength, wire, getSignal) {
+  return {
+    byteLength,
+    async slice(start, end) {
+      const hi = end ?? byteLength;
+      wire.requests++;
+      wire.bytes += hi - start;
+      const res = await fetch(url, {
+        headers: { Range: `bytes=${start}-${hi - 1}` },
+        signal: getSignal(),
+      });
+      if (res.status !== 206 && res.status !== 200) {
+        throw new Error(`range read failed: HTTP ${res.status} for bytes=${start}-${hi - 1}`);
+      }
+      return res.arrayBuffer();
+    },
+  };
+}
+
+/** True for the DOMException a cancelled fetch rejects with, at any nesting depth. */
+function isAbort(e) {
+  return !!e && (e.name === "AbortError" || /aborted|abort/i.test(String(e.message || "")));
+}
+
 function instrument(buf, wire) {
   return {
     byteLength: buf.byteLength,
@@ -372,7 +427,9 @@ const state = {
   // better default behavior, not just a preference.
   basemap: "vector",
   cache: new Map(), // "level:start:end" -> FeatureBatch
-  wire: { bytes: 0, requests: 0 },
+  wire: { bytes: 0, requests: 0, wasted: 0 },
+  /** Cancels the in-flight plan's range reads when a newer plan supersedes it. */
+  abort: null,
   fileBytes: 0,
   generation: 0,
   // Hilbert overlay + manifest inspector state (see hilbert-overlay.js / manifest-inspector.js).
@@ -559,6 +616,13 @@ async function update() {
   // loadDataset calls update() itself once everything is ready, so returning early here
   // drops nothing.
   if (!state.manifest || !state.file || !state.metadata) return;
+  // Cancel the superseded plan's reads. The generation check below already discards their
+  // RESULTS; without this the requests still run to completion, and a few seconds of
+  // zooming leaves thousands of live fetches holding connections and buffers.
+  if (state.abort) state.abort.abort();
+  const controller = new AbortController();
+  state.abort = controller;
+
   const gen = ++state.generation;
   const bbox = bboxOf(currentViewState);
   const plan = planView(state.manifest, bbox, state.budget);
@@ -576,7 +640,15 @@ async function update() {
 
   const b0 = state.wire.bytes;
   const r0 = state.wire.requests;
-  const batches = await loadViewPlan(state.manifest, plan, state.depth, makeFetchRowGroup());
+  let batches;
+  try {
+    batches = await loadViewPlan(state.manifest, plan, state.depth, makeFetchRowGroup());
+  } catch (e) {
+    // An abort here is this function cancelling ITSELF from a newer call -- expected, and
+    // not something to surface. Anything else is a real failure.
+    if (isAbort(e) || controller.signal.aborted) return;
+    throw e;
+  }
   if (gen !== state.generation) return; // superseded by a newer view change
 
   if (state.family === null && batches.length > 0) {
@@ -727,7 +799,9 @@ async function loadDataset(id) {
     state.family = null;
     state.layerId = null;
     state.cache = new Map();
-    state.wire = { bytes: 0, requests: 0 };
+    state.wire = { bytes: 0, requests: 0, wasted: 0 };
+    if (state.abort) state.abort.abort();
+    state.abort = null;
     state.lastPlan = null;
     state.pickedRg = null;
     inspector.reset();
@@ -737,8 +811,11 @@ async function loadDataset(id) {
     // Explicit byteLength, so hyparquet does not fall back to its own HEAD -- see
     // `remoteByteLength` for why HEAD cannot be trusted on a compressing server.
     const byteLength = await remoteByteLength(ds.parquet);
-    const base = await asyncBufferFromUrl({ url: ds.parquet, byteLength });
-    state.file = cachedAsyncBuffer(instrument(base, state.wire));
+    // Not `asyncBufferFromUrl`: its reads cannot be cancelled, and a superseded plan's
+    // hundreds of reads must be. `cachedAsyncBuffer` is still applied on top for byte-level
+    // reuse -- `state.cache` above only memoises fully decoded row runs.
+    state.file = cachedAsyncBuffer(
+      abortableBuffer(ds.parquet, byteLength, state.wire, () => state.abort && state.abort.signal));
     state.metadata = await parquetMetadataAsync(state.file);
     // The file is authoritative about its own geometry nesting; `ds.depth` is only a
     // fallback for an artifact whose `geo` metadata is missing or unrecognised.
@@ -749,7 +826,7 @@ async function loadDataset(id) {
         "GeoParquet `geo` metadata and no depth was configured for this dataset.");
     }
     state.depth = derived !== undefined ? derived : ds.depth;
-    state.fileBytes = base.byteLength;
+    state.fileBytes = byteLength;
     fitToArtifact(bboxFromParquet(state.metadata));
     // `fitToArtifact` moves the camera, which fires `onViewStateChange` and schedules a
     // debounced update. That update would bump `state.generation` mid-flight and make the
