@@ -15,3 +15,4 @@ node_modules/
 # 45.4 MiB, under GitHub's 50 MiB warning threshold.
 !viewer/data/tx.parquet
 !viewer/data/tx.gpqm
+*.log

@@ -477,7 +477,10 @@ const state = {
   // raster strategy explains why ("flashes on a big zoom jump because the TileLayer has no
   // tiles cached for the destination zoom; the other three never do") -- vector is the
   // better default behavior, not just a preference.
-  basemap: "vector",
+  // `?basemap=none|raster|vector` so a leak can be bisected without clicking: the basemap
+  // is a deck.gl TileLayer whose cache this app does not own, and a crash log showing heap
+  // growth with `none` selected would rule it out.
+  basemap: new URLSearchParams(location.search).get("basemap") || "vector",
   cache: new Map(), // "level:start:end" -> FeatureBatch
   wire: { bytes: 0, requests: 0, wasted: 0, inflight: 0, peakInflight: 0, completed: 0, aborted: 0, failed: 0 },
   /** Cancels the in-flight plan's range reads when a newer plan supersedes it. */
@@ -498,10 +501,47 @@ const state = {
  *  -- this demo doesn't construct `COGeoParquetLayer` itself (see module docstring), but its
  *  own render loop calls `planView` at exactly the same point, so the inspector observes it
  *  the same way it would observe a real `onPlan` callback. */
+const NO_RENDER = new URLSearchParams(location.search).has("norender");
+
 const inspector = new ManifestInspector("mi");
 
+/** Rough retained size of a decoded batch, for bounding the cache by bytes not entries. */
+function batchBytes(b) {
+  if (!b) return 0;
+  let n = (b.x?.byteLength ?? 0) + (b.y?.byteLength ?? 0) + (b.lodLevel?.byteLength ?? 0);
+  for (const o of b.offsets ?? []) n += o?.byteLength ?? o?.length * 4 ?? 0;
+  return n;
+}
+
+/**
+ * Row-run cache, bounded by BYTES.
+ *
+ * This was an unbounded `Map`, which is fine while a view keeps re-selecting the same row
+ * groups -- 36 entries in a logged session -- and fatal once panning makes every plan select
+ * DIFFERENT ones. Each entry retains a fully decoded batch: float64 x/y plus offsets, far
+ * larger than the compressed bytes that produced it. A continental pan crashed the tab with
+ * rendering disabled and the basemap off, which is what isolated it to here.
+ *
+ * Bounded by bytes rather than entry count because run sizes vary by two orders of
+ * magnitude: 24 entries of 10k rows and 24 of 1M rows are not the same commitment.
+ * Insertion order is eviction order (Map preserves it), which for a pan is close enough to
+ * LRU without tracking access times.
+ */
+const CACHE_BYTE_BUDGET = 192 * 1024 * 1024;
+
+function cachePut(key, batch) {
+  state.cache.set(key, batch);
+  state.cacheBytes = (state.cacheBytes ?? 0) + batchBytes(batch);
+  while (state.cacheBytes > CACHE_BYTE_BUDGET && state.cache.size > 1) {
+    const oldest = state.cache.keys().next().value;
+    state.cacheBytes -= batchBytes(state.cache.get(oldest));
+    state.cache.delete(oldest);
+    state.cacheEvicted = (state.cacheEvicted ?? 0) + 1;
+  }
+}
+
 function makeFetchRowGroup() {
-  return async ({ level, start, end }) => {
+  return async ({ level, start, end, signal }) => {
     const key = `${level}:${start}:${end}`;
     const cached = state.cache.get(key);
     if (cached) return cached;
@@ -517,8 +557,13 @@ function makeFetchRowGroup() {
         rows = d;
       },
     });
+    if (signal?.aborted) {
+      const e = new Error("aborted");
+      e.name = "AbortError";
+      throw e;
+    }
     const batch = rowsToFeatureBatch(rows, state.depth);
-    state.cache.set(key, batch);
+    cachePut(key, batch);
     return batch;
   };
 }
@@ -597,7 +642,13 @@ function basemapLayers() {
       minZoom: 0,
       maxZoom: 14,
       refinementStrategy: "best-available",
-      maxCacheSize: 600,
+      // 600 was far too many. With `binary: false` each cached tile is a set of GeoJSON
+      // FEATURE OBJECTS, not typed arrays, and a dense OSM shortbread tile runs to several
+      // MB in that form -- so the cache alone could hold multiple GB. A logged zoom session
+      // reached 3042 MB of heap against a 4192 MB limit while this viewer's own artifact
+      // data accounted for 9.4 MB of it, which is the profile of a basemap cache, not a
+      // data-path leak. A viewport shows tens of tiles; a few screens' worth is ample.
+      maxCacheSize: 40,
       stroked: true,
       filled: true,
       pickable: false,
@@ -715,7 +766,13 @@ async function update() {
 
   const defs = state.family ? LAYER_REGISTRY[state.family] ?? [] : [];
   const chosen = defs.find((d) => d.id === state.layerId) ?? defs[0];
-  state.lastDataLayers = chosen ? batches.map(({ level, batch }) => chosen.build(batch, level)) : [];
+  // `?norender=1` bisects a memory leak: fetching, decoding and Arrow batch construction
+  // all still run, but no deck.gl layer is built from the result. If heap still climbs with
+  // this on, the leak is in fetch/decode/cache; if it goes flat, it is the render layers
+  // holding onto batches or GPU buffers.
+  state.lastDataLayers = (chosen && !NO_RENDER)
+    ? batches.map(({ level, batch }) => chosen.build(batch, level))
+    : [];
   repaint();
 }
 
@@ -855,6 +912,8 @@ async function loadDataset(id) {
     state.family = null;
     state.layerId = null;
     state.cache = new Map();
+    state.cacheBytes = 0;
+    state.cacheEvicted = 0;
     state.wire = { bytes: 0, requests: 0, wasted: 0, inflight: 0, peakInflight: 0, completed: 0, aborted: 0, failed: 0 };
     if (state.abort) state.abort.abort();
     state.abort = null;
@@ -1125,6 +1184,14 @@ window.__cogpDiag = () => ({
   failed: state.wire.failed,
   fetchedMB: +(state.wire.bytes / 1048576).toFixed(1),
   cachedRuns: state.cache.size,
+  cacheMB: +(((state.cacheBytes ?? 0) / 1048576).toFixed(1)),
+  cacheEvicted: state.cacheEvicted ?? 0,
+  // Basemap tiles are fetched by deck.gl, not by this app, so they never appear in
+  // `state.wire`. Counting them here is what distinguishes "our data leaks" from "the
+  // basemap cache is eating the heap" in a crash log.
+  basemap: state.basemap,
+  basemapTiles: performance.getEntriesByType("resource")
+    .filter((e) => e.name.includes("openstreetmap.org")).length,
   heapMB: performance.memory
     ? Math.round(performance.memory.usedJSHeapSize / 1048576) : "n/a",
   heapLimitMB: performance.memory
@@ -1132,6 +1199,54 @@ window.__cogpDiag = () => ({
   lastError: document.getElementById("err")?.textContent.trim() || null,
 });
 console.info("cogp: call __cogpDiag() in the console for fetch/abort/heap counters");
+
+// A programmatic zoom, for reproducing view-change bugs without a real pointer.
+// Synthetic WheelEvents do not reach deck.gl's controller and Playwright's trusted wheel
+// events did not either, so automated stress tests of the zoom path measured nothing. This
+// drives the SAME path a real zoom does -- set the view state, run a plan -- so a leak or a
+// pileup reproduces identically.
+window.__cogpZoom = async (deltaZoom, opts = {}) => {
+  currentViewState = {
+    ...currentViewState,
+    zoom: Math.max(1, Math.min(18, currentViewState.zoom + deltaZoom)),
+    longitude: currentViewState.longitude + (opts.dLon ?? 0),
+    latitude: currentViewState.latitude + (opts.dLat ?? 0),
+  };
+  deckInstance.setProps({ initialViewState: currentViewState });
+  clearTimeout(pendingUpdate);
+  await update();
+  return { zoom: currentViewState.zoom, ...window.__cogpDiag() };
+};
+
+// ---- ?log=1 : stream diagnostics to devserver.mjs ------------------------------------
+// A crashing tab cannot report what killed it: the console dies with the page. Beacons are
+// sent with `navigator.sendBeacon`, which the browser flushes during teardown, so the last
+// line the server records is the state immediately before the crash.
+if (new URLSearchParams(location.search).has("log")) {
+  const send = (kind, extra) => {
+    try {
+      const body = JSON.stringify({ kind, diag: window.__cogpDiag(), ...extra });
+      // sendBeacon survives teardown; fetch(keepalive) is the fallback for older engines.
+      if (!navigator.sendBeacon?.("/log", new Blob([body], { type: "application/json" }))) {
+        void fetch("/log", { method: "POST", body, keepalive: true });
+      }
+    } catch { /* diagnostics must never break the thing they observe */ }
+  };
+
+  send("open", { url: location.href });
+  // 500ms: fast enough to catch the ramp into a crash, slow enough not to distort it.
+  setInterval(() => send("tick"), 500);
+  window.addEventListener("error", (e) => send("error", { error: String(e.message) }));
+  window.addEventListener("unhandledrejection", (e) =>
+    send("rejection", { error: String((e.reason && e.reason.message) || e.reason) }));
+  // Fires on tab close AND on the browser killing the page, which is the case that matters.
+  window.addEventListener("pagehide", () => send("pagehide"));
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") send("hidden");
+  });
+  console.info("cogp: ?log=1 active - streaming diagnostics to the dev server");
+}
+
 
 // ---- remote-URL loader wiring ------------------------------------------------------
 $("remoteGo").onclick = () => void loadRemote($("remoteUrl").value);
