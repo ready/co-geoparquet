@@ -375,21 +375,73 @@ function rowsToFeatureBatch(rows, depth) {
  * The signal is read per call rather than captured, so one controller can cancel every read
  * belonging to a superseded plan without rebuilding the buffer.
  */
-function abortableBuffer(url, byteLength, wire, getSignal) {
+/**
+ * Cap how many range reads are in flight at once.
+ *
+ * One plan can coalesce 159 row groups into a single contiguous run, and the Parquet reader
+ * then issues every column chunk in that run concurrently -- measured at 477 simultaneous
+ * fetches for one statewide view. A browser only opens ~6 connections per origin, so the
+ * other ~470 sit in the connection pool holding promises and buffers. Zoom a few times
+ * before they drain and there are thousands live; that is what kills the tab, and
+ * cancellation alone cannot help because the damage is done at issue time.
+ *
+ * Capping also makes cancellation far more effective: reads that never started are simply
+ * never issued when the plan is superseded, instead of being started and then aborted.
+ */
+function limiter(max) {
+  let active = 0;
+  const queue = [];
+  const pump = () => {
+    while (active < max && queue.length) {
+      const job = queue.shift();
+      active++;
+      job().finally(() => { active--; pump(); });
+    }
+  };
+  return (fn) => new Promise((resolve, reject) => {
+    queue.push(() => fn().then(resolve, reject));
+    pump();
+  });
+}
+
+function abortableBuffer(url, byteLength, wire, getSignal, maxConcurrent = 8) {
+  const gate = limiter(maxConcurrent);
   return {
     byteLength,
-    async slice(start, end) {
+    slice(start, end) {
+      return gate(async () => {
       const hi = end ?? byteLength;
       wire.requests++;
       wire.bytes += hi - start;
-      const res = await fetch(url, {
-        headers: { Range: `bytes=${start}-${hi - 1}` },
-        signal: getSignal(),
-      });
-      if (res.status !== 206 && res.status !== 200) {
-        throw new Error(`range read failed: HTTP ${res.status} for bytes=${start}-${hi - 1}`);
+      wire.inflight++;
+      wire.peakInflight = Math.max(wire.peakInflight, wire.inflight);
+      try {
+        // Checked HERE, not before queueing: a read can sit in the gate for seconds while
+        // the plan that wanted it is superseded, and issuing it then is pure waste.
+        const signal = getSignal();
+        if (signal && signal.aborted) {
+          const e = new Error("aborted before issue");
+          e.name = "AbortError";
+          throw e;
+        }
+        const res = await fetch(url, {
+          headers: { Range: `bytes=${start}-${hi - 1}` },
+          signal,
+        });
+        if (res.status !== 206 && res.status !== 200) {
+          throw new Error(`range read failed: HTTP ${res.status} for bytes=${start}-${hi - 1}`);
+        }
+        const buf = await res.arrayBuffer();
+        wire.completed++;
+        return buf;
+      } catch (e) {
+        if (isAbort(e)) wire.aborted++;
+        else wire.failed++;
+        throw e;
+      } finally {
+        wire.inflight--;
       }
-      return res.arrayBuffer();
+      });
     },
   };
 }
@@ -427,7 +479,7 @@ const state = {
   // better default behavior, not just a preference.
   basemap: "vector",
   cache: new Map(), // "level:start:end" -> FeatureBatch
-  wire: { bytes: 0, requests: 0, wasted: 0 },
+  wire: { bytes: 0, requests: 0, wasted: 0, inflight: 0, peakInflight: 0, completed: 0, aborted: 0, failed: 0 },
   /** Cancels the in-flight plan's range reads when a newer plan supersedes it. */
   abort: null,
   fileBytes: 0,
@@ -803,7 +855,7 @@ async function loadDataset(id) {
     state.family = null;
     state.layerId = null;
     state.cache = new Map();
-    state.wire = { bytes: 0, requests: 0, wasted: 0 };
+    state.wire = { bytes: 0, requests: 0, wasted: 0, inflight: 0, peakInflight: 0, completed: 0, aborted: 0, failed: 0 };
     if (state.abort) state.abort.abort();
     state.abort = null;
     state.lastPlan = null;
@@ -1058,6 +1110,29 @@ showChain();
 $("note").textContent =
   "Parquet reads: hyparquet, via HTTP Range requests. Colors are by lod_level (this format's own field) -- " +
   "@cogp/render's pipeline carries only geometry + lod_level through, not other passthrough attributes.";
+// ---- diagnostics ---------------------------------------------------------------------
+// Exposed for manual reproduction of the zoom crash. The interesting number is `inflight`:
+// if it climbs without bound while zooming, superseded plans are still fetching and the
+// abort path is not working. `aborted` climbing instead is the fix doing its job.
+window.__cogpDiag = () => ({
+  dataset: state.datasetId,
+  plans: state.generation,
+  inflightNow: state.wire.inflight,
+  peakInflight: state.wire.peakInflight,
+  requests: state.wire.requests,
+  completed: state.wire.completed,
+  aborted: state.wire.aborted,
+  failed: state.wire.failed,
+  fetchedMB: +(state.wire.bytes / 1048576).toFixed(1),
+  cachedRuns: state.cache.size,
+  heapMB: performance.memory
+    ? Math.round(performance.memory.usedJSHeapSize / 1048576) : "n/a",
+  heapLimitMB: performance.memory
+    ? Math.round(performance.memory.jsHeapSizeLimit / 1048576) : "n/a",
+  lastError: document.getElementById("err")?.textContent.trim() || null,
+});
+console.info("cogp: call __cogpDiag() in the console for fetch/abort/heap counters");
+
 // ---- remote-URL loader wiring ------------------------------------------------------
 $("remoteGo").onclick = () => void loadRemote($("remoteUrl").value);
 $("remoteUrl").onkeydown = (e) => {

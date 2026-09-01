@@ -535,7 +535,7 @@ Re-measured on gx10 (10x Cortex-X925, 121.6 GiB), 125,449,230 Overture points, 3
 | variant   | median s | peak RSS  | parquet bytes |
 |-----------|----------|-----------|---------------|
 | in-memory | 403.63   | 44.21 GB  | 3,600,260,308 |
-| streaming | 435.74   | 36.27 GB  | 3,600,260,308 |
+| streaming | 440.12   | 36.38 GB  | 3,600,260,308 |
 
 The in-memory build completes, and is *faster* than streaming at this scale. Both outputs are
 byte-identical (sha256 `6db943a2ebbdf4e6...` for both), which is this document's central
