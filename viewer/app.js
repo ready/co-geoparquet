@@ -751,6 +751,14 @@ async function loadDataset(id) {
     state.depth = derived !== undefined ? derived : ds.depth;
     state.fileBytes = base.byteLength;
     fitToArtifact(bboxFromParquet(state.metadata));
+    // `fitToArtifact` moves the camera, which fires `onViewStateChange` and schedules a
+    // debounced update. That update would bump `state.generation` mid-flight and make the
+    // `await update()` below return early as "superseded" -- so the caller's await resolves
+    // in ~2s while the real fetch runs for another ~20s, and any UI tracking that await
+    // (the load button) reports the wrong thing. Cancel it: the awaited update below is the
+    // one that should run, and it already uses the camera fitToArtifact just set.
+    clearTimeout(pendingUpdate);
+    pendingUpdate = null;
     $("filetotal").textContent = fmtB(state.fileBytes);
 
     await update();
