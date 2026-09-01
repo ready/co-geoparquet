@@ -135,6 +135,8 @@ export declare class COGeoParquetLayer<ExtraPropsT extends object = object> exte
     };
     private _timer;
     private _generation;
+    /** Cancels the in-flight plan's row-group reads when a newer plan supersedes it. */
+    private _abort;
     initializeState(): void;
     finalizeState(): void;
     shouldUpdateState({ changeFlags }: UpdateParameters<this>): boolean;

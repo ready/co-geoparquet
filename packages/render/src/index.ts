@@ -27,6 +27,11 @@ export type {
 export { readManifest } from "./io.js";
 
 export { coveredFraction, rowGroupsForRanges, planView } from "./query.js";
+
+// Cancellation surface: a consumer driving `loadViewPlan` itself needs these to tell a
+// superseded plan apart from a real failure. `COGeoParquetLayer` handles it internally.
+export { PlanAbortedError, isPlanAborted } from "./view-plan.js";
+export type { RowGroupFetcher, LevelBatch } from "./view-plan.js";
 export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
 
 // `geoarrow.ts` and `view-plan.ts` are deliberately NOT re-exported from this barrel.

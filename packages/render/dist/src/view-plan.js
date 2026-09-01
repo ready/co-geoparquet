@@ -22,6 +22,22 @@ export function runsForGroups(rowStart, rowCount, groups) {
     }
     return runs;
 }
+/** Thrown by {@link loadViewPlan} when its `signal` aborts. Distinguishable from a real
+ *  failure so a caller can drop it silently: a superseded plan is expected, not an error. */
+export class PlanAbortedError extends Error {
+    name = "PlanAbortedError";
+    constructor(message = "view plan aborted") {
+        super(message);
+    }
+}
+/** True for both {@link PlanAbortedError} and the `AbortError` a cancelled `fetch` rejects
+ *  with, so a caller can test one thing instead of two. */
+export function isPlanAborted(e) {
+    if (e instanceof PlanAbortedError)
+        return true;
+    return typeof e === "object" && e !== null && "name" in e &&
+        e.name === "AbortError";
+}
 function rowFields(layer) {
     return {
         rowStart: requireField(layer, "row_start", "number"),
@@ -61,7 +77,17 @@ function inferDepth(offsetsLength) {
  * supported for callers that already know it (and is exercised by this module's own
  * tests, which predate the inference and continue to pass an explicit depth).
  */
-export async function loadViewPlan(manifest, plan, depth, fetchRowGroup) {
+export async function loadViewPlan(manifest, plan, depth, fetchRowGroup, signal) {
+    // A plan can be hundreds of row-group reads (a statewide line view is ~160 groups x 3
+    // column chunks). Panning or zooming supersedes it immediately, and without cancellation
+    // every one of those reads still runs to completion, holding connections and buffers --
+    // a few seconds of zooming can exhaust the tab. Checking between runs stops the loop, and
+    // forwarding `signal` to the fetcher lets already-issued reads be cancelled too.
+    const abortIfCancelled = () => {
+        if (signal?.aborted)
+            throw new PlanAbortedError();
+    };
+    abortIfCancelled();
     const out = [];
     for (const { level, groups } of plan.picked) {
         if (groups.length === 0)
@@ -73,9 +99,12 @@ export async function loadViewPlan(manifest, plan, depth, fetchRowGroup) {
         const runs = runsForGroups(rowStart, rowCount, groups);
         const parts = [];
         for (const run of runs) {
-            const rows = await fetchRowGroup({ level, start: run.start, end: run.end });
+            abortIfCancelled();
+            const rows = await fetchRowGroup(signal ? { level, start: run.start, end: run.end, signal }
+                : { level, start: run.start, end: run.end });
             parts.push(selectLevel(rows, level));
         }
+        abortIfCancelled();
         if (parts.length === 0)
             continue;
         const merged = concatFeatureBatches(parts);

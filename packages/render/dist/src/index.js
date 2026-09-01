@@ -11,4 +11,7 @@ export { decodeManifest, requireField } from "./manifest.js";
 export { toSafeNumber } from "./manifest.js";
 export { readManifest } from "./io.js";
 export { coveredFraction, rowGroupsForRanges, planView } from "./query.js";
+// Cancellation surface: a consumer driving `loadViewPlan` itself needs these to tell a
+// superseded plan apart from a real failure. `COGeoParquetLayer` handles it internally.
+export { PlanAbortedError, isPlanAborted } from "./view-plan.js";
 //# sourceMappingURL=index.js.map

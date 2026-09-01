@@ -61,7 +61,7 @@ import { readManifest } from "./io.js";
 import type { Bbox, ViewPlan } from "./query.js";
 import { planView } from "./query.js";
 import type { RowGroupFetcher } from "./view-plan.js";
-import { loadViewPlan } from "./view-plan.js";
+import { loadViewPlan, isPlanAborted } from "./view-plan.js";
 import type { COGeoParquetLoadStats } from "./layer-support.js";
 import { assertRenderableEncoding, familyForRecordBatch, resolveManifestSource, viewportBoundsToBbox } from "./layer-support.js";
 
@@ -168,6 +168,8 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
 
   private _timer: ReturnType<typeof setTimeout> | undefined;
   private _generation = 0;
+  /** Cancels the in-flight plan's row-group reads when a newer plan supersedes it. */
+  private _abort: AbortController | undefined;
 
   override initializeState(): void {
     this.state = { manifest: null, batches: null };
@@ -176,6 +178,9 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
 
   override finalizeState(): void {
     if (this._timer !== undefined) clearTimeout(this._timer);
+    // Removing the layer must not leave its reads running: a plan can be hundreds of range
+    // requests, and a layer that is gone will never consume any of them.
+    this._abort?.abort();
   }
 
   override shouldUpdateState({ changeFlags }: UpdateParameters<this>): boolean {
@@ -218,6 +223,14 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     if (!manifest) return;
     const generation = (this._generation += 1);
 
+    // Cancel the superseded plan's reads. The `generation` check below already discards
+    // their RESULTS, but without this the requests themselves run to completion: a plan can
+    // be hundreds of range reads, and panning or zooming for a few seconds stacks thousands
+    // of live fetches. Discarding a result is not the same as not doing the work.
+    this._abort?.abort();
+    const controller = new AbortController();
+    this._abort = controller;
+
     const bbox = viewportBoundsToBbox(this.context.viewport.getBounds());
     const plan = planView(manifest, bbox, this.props.budget, { maxRanges: this.props.maxRanges });
     this.props.onPlan?.({ bbox, plan, manifest });
@@ -229,7 +242,16 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     // `depth` is left undefined: it is inferred per level from what `fetchRowGroup`
     // actually returns (see `view-plan.ts`'s `loadViewPlan` docstring) -- this layer
     // never needs to know it, let alone expose it as a prop.
-    const batches = await loadViewPlan(manifest, plan, undefined, this.props.fetchRowGroup);
+    let batches;
+    try {
+      batches = await loadViewPlan(
+        manifest, plan, undefined, this.props.fetchRowGroup, controller.signal);
+    } catch (e) {
+      // An abort here is this layer cancelling its own superseded load -- expected, and not
+      // something to surface to the app. Anything else is a real failure and propagates.
+      if (isPlanAborted(e) || controller.signal.aborted) return;
+      throw e;
+    }
     if (generation !== this._generation) return; // superseded by a newer view change
     this.setState({ batches });
 

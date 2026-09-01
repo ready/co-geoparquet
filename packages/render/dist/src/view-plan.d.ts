@@ -35,12 +35,26 @@ export interface RowRun {
 export declare function runsForGroups(rowStart: Float64Array, rowCount: Float64Array, groups: readonly number[]): RowRun[];
 /** Fetch and decode one contiguous row run at a given LOD level. The caller (backed by
  *  whichever Parquet reader it chooses) is responsible for turning Parquet bytes into
- *  this shape -- see {@link FeatureBatch}'s docstring for exactly what that shape is. */
+ *  this shape -- see {@link FeatureBatch}'s docstring for exactly what that shape is.
+ *
+ *  `signal` is whatever was passed to {@link loadViewPlan}, forwarded unchanged. A fetcher
+ *  that reads over the network should pass it to `fetch` so a superseded plan's reads are
+ *  actually cancelled rather than merely ignored. */
 export type RowGroupFetcher = (run: {
     level: number;
     start: number;
     end: number;
+    signal?: AbortSignal;
 }) => Promise<FeatureBatch>;
+/** Thrown by {@link loadViewPlan} when its `signal` aborts. Distinguishable from a real
+ *  failure so a caller can drop it silently: a superseded plan is expected, not an error. */
+export declare class PlanAbortedError extends Error {
+    readonly name = "PlanAbortedError";
+    constructor(message?: string);
+}
+/** True for both {@link PlanAbortedError} and the `AbortError` a cancelled `fetch` rejects
+ *  with, so a caller can test one thing instead of two. */
+export declare function isPlanAborted(e: unknown): boolean;
 /** One LOD level's contribution to a drawable view: the level index and the Arrow
  *  RecordBatch a GeoArrow-consuming deck.gl layer draws for it. */
 export interface LevelBatch {
@@ -61,5 +75,5 @@ export interface LevelBatch {
  * supported for callers that already know it (and is exercised by this module's own
  * tests, which predate the inference and continue to pass an explicit depth).
  */
-export declare function loadViewPlan(manifest: Manifest, plan: ViewPlan, depth: GeometryDepth | undefined, fetchRowGroup: RowGroupFetcher): Promise<readonly LevelBatch[]>;
+export declare function loadViewPlan(manifest: Manifest, plan: ViewPlan, depth: GeometryDepth | undefined, fetchRowGroup: RowGroupFetcher, signal?: AbortSignal): Promise<readonly LevelBatch[]>;
 //# sourceMappingURL=view-plan.d.ts.map

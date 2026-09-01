@@ -14,6 +14,8 @@ export { toSafeNumber } from "./manifest.js";
 export type { Manifest, ManifestHeader, ManifestLayer, ManifestMagic, ManifestFieldArray, FieldRepresentation, } from "./manifest.js";
 export { readManifest } from "./io.js";
 export { coveredFraction, rowGroupsForRanges, planView } from "./query.js";
+export { PlanAbortedError, isPlanAborted } from "./view-plan.js";
+export type { RowGroupFetcher, LevelBatch } from "./view-plan.js";
 export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
 export type { COGeoParquetLoadStats } from "./layer-support.js";
 //# sourceMappingURL=index.d.ts.map

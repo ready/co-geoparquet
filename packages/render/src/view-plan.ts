@@ -60,8 +60,31 @@ export function runsForGroups(
 
 /** Fetch and decode one contiguous row run at a given LOD level. The caller (backed by
  *  whichever Parquet reader it chooses) is responsible for turning Parquet bytes into
- *  this shape -- see {@link FeatureBatch}'s docstring for exactly what that shape is. */
-export type RowGroupFetcher = (run: { level: number; start: number; end: number }) => Promise<FeatureBatch>;
+ *  this shape -- see {@link FeatureBatch}'s docstring for exactly what that shape is.
+ *
+ *  `signal` is whatever was passed to {@link loadViewPlan}, forwarded unchanged. A fetcher
+ *  that reads over the network should pass it to `fetch` so a superseded plan's reads are
+ *  actually cancelled rather than merely ignored. */
+export type RowGroupFetcher = (
+  run: { level: number; start: number; end: number; signal?: AbortSignal },
+) => Promise<FeatureBatch>;
+
+/** Thrown by {@link loadViewPlan} when its `signal` aborts. Distinguishable from a real
+ *  failure so a caller can drop it silently: a superseded plan is expected, not an error. */
+export class PlanAbortedError extends Error {
+  override readonly name = "PlanAbortedError";
+  constructor(message = "view plan aborted") {
+    super(message);
+  }
+}
+
+/** True for both {@link PlanAbortedError} and the `AbortError` a cancelled `fetch` rejects
+ *  with, so a caller can test one thing instead of two. */
+export function isPlanAborted(e: unknown): boolean {
+  if (e instanceof PlanAbortedError) return true;
+  return typeof e === "object" && e !== null && "name" in e &&
+    (e as { name?: unknown }).name === "AbortError";
+}
 
 /** One LOD level's contribution to a drawable view: the level index and the Arrow
  *  RecordBatch a GeoArrow-consuming deck.gl layer draws for it. */
@@ -118,7 +141,18 @@ export async function loadViewPlan(
   plan: ViewPlan,
   depth: GeometryDepth | undefined,
   fetchRowGroup: RowGroupFetcher,
+  signal?: AbortSignal,
 ): Promise<readonly LevelBatch[]> {
+  // A plan can be hundreds of row-group reads (a statewide line view is ~160 groups x 3
+  // column chunks). Panning or zooming supersedes it immediately, and without cancellation
+  // every one of those reads still runs to completion, holding connections and buffers --
+  // a few seconds of zooming can exhaust the tab. Checking between runs stops the loop, and
+  // forwarding `signal` to the fetcher lets already-issued reads be cancelled too.
+  const abortIfCancelled = (): void => {
+    if (signal?.aborted) throw new PlanAbortedError();
+  };
+
+  abortIfCancelled();
   const out: LevelBatch[] = [];
   for (const { level, groups } of plan.picked) {
     if (groups.length === 0) continue;
@@ -130,9 +164,13 @@ export async function loadViewPlan(
 
     const parts: FeatureBatch[] = [];
     for (const run of runs) {
-      const rows = await fetchRowGroup({ level, start: run.start, end: run.end });
+      abortIfCancelled();
+      const rows = await fetchRowGroup(
+        signal ? { level, start: run.start, end: run.end, signal }
+               : { level, start: run.start, end: run.end });
       parts.push(selectLevel(rows, level));
     }
+    abortIfCancelled();
     if (parts.length === 0) continue;
     const merged = concatFeatureBatches(parts);
     const mergedDepth = depth ?? inferDepth(merged.offsets.length);

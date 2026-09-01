@@ -46,7 +46,7 @@
  * tsc) -- so that is the only import-map entry this page needs.
  */
 import { readManifest, planView } from "../packages/render/dist/src/index.js";
-import { loadViewPlan } from "../packages/render/dist/src/view-plan.js";
+import { loadViewPlan, isPlanAborted } from "../packages/render/dist/src/view-plan.js";
 import { familyForRecordBatch, assertRenderableEncoding } from "../packages/render/dist/src/layer-support.js";
 
 // Every package below that can appear more than once in the dependency graph (deck.gl's
@@ -642,11 +642,15 @@ async function update() {
   const r0 = state.wire.requests;
   let batches;
   try {
-    batches = await loadViewPlan(state.manifest, plan, state.depth, makeFetchRowGroup());
+    // The signal goes to `loadViewPlan` as well as to the buffer: the buffer cancels reads
+    // already in flight, while `loadViewPlan` stops ISSUING the rest -- a plan is hundreds
+    // of row-group reads and most of them have not started yet when a view change lands.
+    batches = await loadViewPlan(
+      state.manifest, plan, state.depth, makeFetchRowGroup(), controller.signal);
   } catch (e) {
     // An abort here is this function cancelling ITSELF from a newer call -- expected, and
     // not something to surface. Anything else is a real failure.
-    if (isAbort(e) || controller.signal.aborted) return;
+    if (isPlanAborted(e) || isAbort(e) || controller.signal.aborted) return;
     throw e;
   }
   if (gen !== state.generation) return; // superseded by a newer view change
