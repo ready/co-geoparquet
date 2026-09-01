@@ -254,19 +254,64 @@ const GEOARROW_DEPTH = {
   multipolygon: 3,
 };
 
-function depthFromParquet(metadata) {
+function geoMetadata(metadata) {
   const kv = (metadata && metadata.key_value_metadata) || [];
   const raw = kv.find((e) => e.key === "geo");
-  if (!raw || !raw.value) return undefined;
-  let geo;
+  if (!raw || !raw.value) return null;
   try {
-    geo = JSON.parse(raw.value);
+    return JSON.parse(raw.value);
   } catch {
-    return undefined;
+    return null;
   }
+}
+
+function depthFromParquet(metadata) {
+  const geo = geoMetadata(metadata);
+  if (!geo) return undefined;
   const col = geo.primary_column || "geometry";
   const enc = geo.columns && geo.columns[col] && geo.columns[col].encoding;
   return enc ? GEOARROW_DEPTH[String(enc).toLowerCase()] : undefined;
+}
+
+/** `[west, south, east, north]` the artifact covers, from its GeoParquet `geo` metadata. */
+function bboxFromParquet(metadata) {
+  const geo = geoMetadata(metadata);
+  if (!geo) return null;
+  const col = geo.primary_column || "geometry";
+  const bbox = geo.columns && geo.columns[col] && geo.columns[col].bbox;
+  return Array.isArray(bbox) && bbox.length === 4 && bbox.every(Number.isFinite) ? bbox : null;
+}
+
+/**
+ * Frame a newly loaded artifact: centre on its bbox and zoom to fit its full extent.
+ *
+ * Runs on every dataset load. Without it, loading a California artifact while the map sits
+ * over Texas plans and fetches perfectly correctly and draws nothing, because none of the
+ * fetched rows are on screen -- which reads as "broken" rather than "you are looking at the
+ * wrong state". Framing the whole extent is also the view that shows what this format is
+ * for: the coarsest LOD level over the entire dataset, one round trip.
+ *
+ * The bbox comes from the artifact's own GeoParquet `geo` metadata, so this works for a
+ * pasted URL with nothing known about it in advance. Artifacts without a readable bbox
+ * simply keep the current camera.
+ */
+function fitToArtifact(bbox) {
+  if (!bbox) return;
+  const [w, s, e, n] = bbox;
+
+  const spanLon = Math.max(1e-6, e - w);
+  const spanLat = Math.max(1e-6, n - s);
+  // Mercator latitude spans stretch, so compare against a widened latitude span rather
+  // than degrees directly; the 0.4 backs the zoom off enough to leave a margin.
+  const zoom = Math.max(0, Math.min(14,
+    Math.log2(360 / Math.max(spanLon, spanLat * 1.6)) - 0.4));
+  currentViewState = {
+    ...currentViewState,
+    longitude: (w + e) / 2,
+    latitude: (s + n) / 2,
+    zoom,
+  };
+  deckInstance.setProps({ initialViewState: currentViewState });
 }
 
 function rowsToFeatureBatch(rows, depth) {
@@ -705,6 +750,7 @@ async function loadDataset(id) {
     }
     state.depth = derived !== undefined ? derived : ds.depth;
     state.fileBytes = base.byteLength;
+    fitToArtifact(bboxFromParquet(state.metadata));
     $("filetotal").textContent = fmtB(state.fileBytes);
 
     await update();
