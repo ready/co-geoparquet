@@ -62,8 +62,9 @@ export interface COGeoParquetFetcher {
 }
 /** Where a fetcher's byte offsets came from: `"manifest"` when a manifest layout 0.2
  *  manifest supplied them and the Parquet footer was never read, `"footer"` when it was.
- *  Surfaced rather than internal because the difference is 11 MB on a real artifact, and a
- *  HUD claiming a footer-free read should be able to prove it. */
+ *  Surfaced rather than internal because the difference is 10.40 MB on a real artifact
+ *  (ca-buildings' Parquet footer), and a HUD claiming a footer-free read should be able to
+ *  prove it. */
 export type GeometrySource = "manifest" | "footer";
 /** One top-level column of the companion Parquet, as {@link COGeoParquetFetcher.schema}
  *  reports it -- what a column picker lists. */

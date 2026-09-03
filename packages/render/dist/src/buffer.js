@@ -36,19 +36,23 @@
  *
  * ## Concurrency: why the default is 8, and when to raise it
  *
- * One plan can select 159 row groups, and a Parquet reader then issues every column chunk
- * of every one of them concurrently -- measured at 477 simultaneous fetches for one
- * statewide line view. A browser opens only ~6 connections per origin over HTTP/1.1, so
- * the other ~470 sit in the connection pool holding promises and response buffers; zoom a
- * few times before they drain and there are thousands live, which is what killed the tab.
+ * One plan can select hundreds of row groups, and a Parquet reader then issues every column
+ * chunk of every one of them concurrently. The largest plan measured on today's artifacts
+ * is 512 row groups (a statewide California buildings view at the viewer's unlimited
+ * 500,000-row budget), i.e. 1,024 simultaneous fetches for its two geometry leaves; the
+ * 0.1-era artifacts hit 477 for a statewide line view. A browser opens only ~6 connections
+ * per origin over HTTP/1.1, so the other thousand-odd sit in the connection pool holding
+ * promises and response buffers; zoom a few times before they drain and there are thousands
+ * live, which is what killed the tab.
  * The default cap of 8 sits just ABOVE that ~6 so a connection never idles waiting for the
  * queue to release the next read, and low enough that a superseded plan's unissued reads
  * are simply never issued rather than issued and then aborted (cancellation cannot undo
  * work already dispatched).
  *
  * The reason request COUNT is what the coalescer and this gate are both aimed at, rather
- * than transferred bytes: at a measured 5.8s median request duration for 66KB chunks,
- * almost all of it is queueing behind that per-origin limit, not transfer. Cross-origin
+ * than transferred bytes: at a measured 5.8s median request duration for 66KB chunks -- a
+ * browser session against S3 over HTTP/1.1, back when a statewide line plan was 477
+ * requests -- almost all of it is queueing behind that per-origin limit, not transfer. Cross-origin
  * there is also a CORS preflight, but the bucket serving these artifacts returns
  * `Access-Control-Max-Age: 3000`, so a preflight IS cacheable and only the first range
  * read of a session pays the extra round trip.
@@ -85,8 +89,12 @@
  * caller asked for -- and cogp writes those leaf columns adjacently at the end of every row
  * group, so each row group costs one range request per chunk (`geometry.x`, `geometry.y`,
  * and the ~2KB `lod_level` chunk where present) when one request over a contiguous span
- * would do. Statewide first paints measured in Node, on artifacts that still carried
- * `lod_level`: ca-buildings L0 = 98 row groups -> 294 requests, ca-segments L0 = 159 -> 477.
+ * would do. Statewide first paints measured in Node on the current artifacts:
+ * ca-buildings L0 = 8 row groups -> 16 requests, ca-segments L0 = 8 -> 16. The same reads
+ * before the byte-capped ladder, on artifacts that also carried `lod_level`, were
+ * 98 row groups -> 294 requests and 159 -> 477 -- the ratio is what this fixes, and it
+ * grows with the plan: 512 row groups -> 1,024 requests for a statewide buildings view at
+ * the unlimited budget.
  *
  * Dropping `columns` to get hyparquet's own coalescing is not an option: it would also
  * decode every passthrough attribute column in the file (the bulk of the bytes).
@@ -99,6 +107,11 @@
  *     baseline (no coalescing)         22.1s         31.5 MB
  *     coalesce nearby ranges           42.4s        281.6 MB
  *     2MB forward read-ahead           42.2s       1000.3 MB   (file is 790 MB)
+ *
+ * (A 0.1-era measurement, on the ca-segments artifact whose statewide L0 was then 31.5 MB
+ * across 159 row groups; the byte-capped ladder has since made that first paint 1.87 MB
+ * across 8. Kept because the ORDERING is the finding, and two of the three strategies no
+ * longer exist to re-measure.)
  *
  * hyparquet does not request bytes in ascending file order -- it walks column chunks -- so
  * a forward read-ahead is discarded before the next request needs it, and widening a
@@ -201,32 +214,34 @@ function sortAndMergeRuns(spans, runBytes) {
  * How many bytes of CONSECUTIVE row-group spans {@link coalescedBuffer} may bridge into a
  * single request; 0 coalesces within a row group only, which is the default and why.
  *
- * Measured in Node against the S3-hosted California artifacts (requests/bytes are the L0
- * statewide first paint, then the same read for a downtown-LA viewport at a 5,000-row
- * budget):
+ * Measured in Node against the S3-hosted California artifacts, geometry only (requests/bytes
+ * are the L0 statewide first paint, then the same read for a downtown-LA viewport at a
+ * 5,000-row budget). Every configuration decodes byte-identically -- the harness asserts
+ * equal row, vertex and depth counts across all four before comparing anything:
  *
  *   dataset        setting        statewide L0                zoom to a city
  *                                 reqs     bytes    wall      reqs     bytes    wall
- *   ca-fabric      baseline         39   1.30 MB    0.4s         6   0.19 MB    0.1s
- *                  runBytes 0       13   1.30 MB    0.2s         2   0.19 MB    0.1s
- *                  1 MB runs         2   1.97 MB    0.2s         2   1.96 MB    0.1s
- *                  2 MB runs         1   2.08 MB    0.2s         2   4.15 MB    0.2s
- *   ca-buildings   baseline        294  20.24 MB    1.9s        24   1.62 MB    0.4s
- *                  runBytes 0       98  20.24 MB    0.8s         8   1.62 MB    0.3s
- *                  1 MB runs        24  21.89 MB    0.9s         4   3.63 MB    0.3s
- *                  2 MB runs        12  23.70 MB    0.9s         3   6.09 MB    0.3s
- *   ca-segments    baseline        477  31.48 MB    3.4s       108   6.87 MB    0.9s
- *                  runBytes 0      159  31.48 MB    1.4s        36   6.87 MB    0.5s
- *                  1 MB runs        40  38.79 MB    1.3s        10   9.72 MB    0.6s
- *                  2 MB runs        20  39.99 MB    1.4s         7  14.04 MB    0.8s
+ *   ca-fabric      baseline         26   1.16 MB    0.4s         4   0.18 MB    0.1s
+ *                  runBytes 0       13   1.16 MB    0.2s         2   0.18 MB    0.1s
+ *                  1 MB runs         2   1.96 MB    0.2s         2   1.96 MB    0.2s
+ *                  2 MB runs         1   2.05 MB    0.3s         2   4.13 MB    0.3s
+ *   ca-buildings   baseline         16   1.70 MB    0.2s        28   2.84 MB    0.7s
+ *                  runBytes 0        8   1.70 MB    0.1s        14   2.84 MB    0.5s
+ *                  1 MB runs         2   1.82 MB    0.2s         8   7.38 MB    0.7s
+ *                  2 MB runs         1   2.08 MB    0.3s         5  10.03 MB    0.8s
+ *   ca-segments    baseline         16   1.87 MB    0.2s         8   0.93 MB    0.1s
+ *                  runBytes 0        8   1.87 MB    0.1s         4   0.93 MB    0.1s
+ *                  1 MB runs         2   1.99 MB    0.2s         2   1.99 MB    0.1s
+ *                  2 MB runs         1   2.02 MB    0.2s         1   2.02 MB    0.1s
  *
- * `runBytes = 0` is the whole win and none of the cost: it cuts requests by exactly 3x (the
- * three leaf chunks become one) for BYTE-IDENTICAL transfers, and more than halves wall
- * clock on every dataset. Merging further does buy another 4-8x on requests, but never once
- * beat `runBytes = 0` on wall clock here, and the bytes it adds are worst exactly where a
- * viewer spends most of its time: zoomed in, a plan selects a few scattered row groups, so
- * a merged run bridges neighbours nobody asked for -- 10x the bytes for ca-fabric's city
- * view at 1 MB, 22x at 2 MB, for no reduction in requests at all (2 either way). Left as a
+ * `runBytes = 0` is the whole win and none of the cost: it cuts requests by exactly 2x here
+ * (the two geometry leaf chunks become one; 3x on an artifact that also carries `lod_level`)
+ * for BYTE-IDENTICAL transfers, and halves wall clock on every dataset. Merging further does
+ * buy another 4-8x on requests, but never once beat `runBytes = 0` on wall clock here, and
+ * the bytes it adds are worst exactly where a viewer spends most of its time: zoomed in, a
+ * plan selects a few scattered row groups, so a merged run bridges neighbours nobody asked
+ * for -- 11x the bytes for ca-fabric's city view at 1 MB, 23x at 2 MB, for no reduction in
+ * requests at all (2 either way). Left as a
  * knob rather than deleted because the balance flips for a high-latency origin without a
  * cacheable preflight, where a request costs more than the bytes it drags along; 1 MB is
  * the setting to try first if so.
@@ -450,8 +465,9 @@ export const DEFAULT_CONCURRENCY = 8;
  *
  * Capping is not just about politeness to the origin: it makes cancellation far more
  * effective. A read that never started is simply never issued when its plan is superseded,
- * instead of being started and then aborted -- and the damage a 477-fetch plan does is done
- * at issue time, which cancellation cannot undo. See the module docstring for the numbers.
+ * instead of being started and then aborted -- and the damage a 1,024-fetch plan does is
+ * done at issue time, which cancellation cannot undo. See the module docstring for the
+ * numbers.
  */
 export function limiter(max) {
     let active = 0;
@@ -499,7 +515,9 @@ const defaultFetch = (url, init) => {
  * HEAD's `content-length` is the length of what the server would SEND, which is the
  * COMPRESSED size whenever it applies `content-encoding`. GitHub Pages gzips
  * `application/octet-stream`, so a browser (which always sends `Accept-Encoding`) is told
- * a 47,558,256-byte Parquet is 46,661,322 bytes. A Parquet reader then computes the footer
+ * a 47,558,256-byte Parquet is 46,661,322 bytes (measured on the Texas artifact while it
+ * still carried the opt-in `lod_level` column; it is 47,483,050 bytes without it, and the
+ * failure mode is a property of the header, not of the size). A Parquet reader then computes the footer
  * offset from that and reads ~900KB short of the end -- "parquet file invalid (footer !=
  * PAR1)". curl hid the problem by not requesting compression.
  *

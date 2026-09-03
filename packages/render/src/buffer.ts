@@ -50,8 +50,9 @@
  * work already dispatched).
  *
  * The reason request COUNT is what the coalescer and this gate are both aimed at, rather
- * than transferred bytes: at a measured 5.8s median request duration for 66KB chunks,
- * almost all of it is queueing behind that per-origin limit, not transfer. Cross-origin
+ * than transferred bytes: at a measured 5.8s median request duration for 66KB chunks -- a
+ * browser session against S3 over HTTP/1.1, back when a statewide line plan was 477
+ * requests -- almost all of it is queueing behind that per-origin limit, not transfer. Cross-origin
  * there is also a CORS preflight, but the bucket serving these artifacts returns
  * `Access-Control-Max-Age: 3000`, so a preflight IS cacheable and only the first range
  * read of a session pays the extra round trip.

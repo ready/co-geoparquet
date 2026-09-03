@@ -124,8 +124,10 @@ const defaultProps = {
  *
  * `_load` consumes `view-plan.ts`'s `streamViewPlan` rather than awaiting a whole plan, so
  * the first row group is on screen while the rest are still downloading -- a statewide
- * buildings view is ~100 row groups / 20 MB, and waiting for the last one is the
- * difference between one second and twenty before anything is visible. Each row group
+ * California buildings view is 8 row groups / 1.70 MB at the viewer's default 5,000-row
+ * budget and 512 row groups / 103.90 MB at its unlimited one, where waiting for the last
+ * one is the difference between 137 ms and five and a half seconds before anything is
+ * visible. Each row group
  * becomes its own sublayer under the stable id `L{level}:{group}`, which is what makes a
  * view change cheap in the ordinary case: deck.gl matches sublayers by id, so the row
  * groups a pan still selects keep their sublayers AND their `data` prop object (see
@@ -301,8 +303,9 @@ export class COGeoParquetLayer extends CompositeLayer {
     /**
      * Coalesce a burst of arrivals into ONE state update per animation frame.
      *
-     * A statewide plan is ~100 row groups and a zoomed-out line view ~160, most of which
-     * land within a few frames of each other once the reads ahead of them drain; calling
+     * A statewide plan is 8 row groups at the viewer's default budget and up to 512 at its
+     * unlimited one (128 for the same view of the line artifact), most of which land within a
+     * few frames of each other once the reads ahead of them drain; calling
      * `setState` + `setNeedsUpdate` per arrival would rebuild the whole sublayer list that
      * many times per frame for one visible result. A frame is the natural quantum because
      * that is the resolution at which anything can be SEEN -- coalescing beyond it would

@@ -237,8 +237,10 @@ export declare function planManifestGeometry(manifest: Manifest, { runBytes }?: 
  *
  * Bounded by BYTES rather than entry count because row-group sizes vary by two orders of
  * magnitude: 24 entries of 10k rows and 24 of 1M rows are not the same commitment. 192 MiB
- * is comfortably more than any single view needs (a statewide buildings view decodes to
- * ~20 MB) and comfortably less than a tab's budget.
+ * (201 MB) holds the largest single view measured with room to spare -- a statewide
+ * California buildings plan at the viewer's unlimited budget is 512 row groups, 103.90 MB
+ * fetched and 140.42 MB decoded, against 1.70 MB / 2.16 MB for the same view at the default
+ * 5,000-row budget -- and is comfortably less than a tab's budget.
  */
 export declare const CACHE_BYTE_BUDGET: number;
 /** The byte-bounded per-row-group decode cache. See {@link CACHE_BYTE_BUDGET}. */

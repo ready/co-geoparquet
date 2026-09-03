@@ -108,7 +108,9 @@ export interface RowGroupBatch {
 /**
  * Turn a `ViewPlan` into one drawable Arrow RecordBatch PER ROW GROUP, yielded in arrival
  * order, so a caller can draw each row group the moment it lands instead of waiting for
- * the whole plan (~100 row groups / 20 MB for a statewide buildings view).
+ * the whole plan -- 8 row groups / 1.70 MB for a statewide California buildings view at the
+ * viewer's default 5,000-row budget, and 512 row groups / 103.90 MB at its unlimited one,
+ * where waiting for the last one is several seconds of blank map.
  *
  * This is the streaming counterpart of {@link loadViewPlan}, which is now implemented on
  * top of it. An async generator rather than an `onRowGroup` callback because a caller's
@@ -139,8 +141,8 @@ export declare function streamViewPlan(manifest: Manifest, plan: ViewPlan, depth
  * The concurrency is not this module's to bound: whatever the fetcher reads over is
  * already gated by the buffer layer (`buffer.ts`'s `rangeBuffer`, 8 reads in flight by
  * default), while awaiting
- * each group in turn would serialise a statewide plan's ~100 row groups behind each other
- * for no gain. Concatenation follows `plan.picked[..].groups` -- ascending file order --
+ * each group in turn would serialise a statewide plan's row groups behind each other for no
+ * gain -- 512 of them, one round trip each, for a buildings view at the unlimited budget. Concatenation follows `plan.picked[..].groups` -- ascending file order --
  * not completion order, so the result is the same whichever fetch resolves first.
  *
  * Implemented on {@link streamViewPlan}'s engine (`streamParts`), which changes one thing

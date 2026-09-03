@@ -12,7 +12,7 @@
  *   2. **The byte-bounded decode cache**, whose absence crashed the tab on a continental
  *      pan: it must evict by BYTES, oldest first, and never drop its last entry.
  *   3. **The whole stack, end to end, against a real cogp artifact** -- `viewer/data`'s
- *      shipped `tx.parquet` (5M points, 501 row groups, 47.6 MB) read through a
+ *      shipped `tx.parquet` (5M points, 501 row groups, 47.5 MB) read through a
  *      file-backed `fetchImpl` that honours Range and HEAD exactly as S3 does. This is
  *      what pins down the properties nothing smaller can: one range request per row group,
  *      an `If-Match` on every one of them, a decode cache hit costing zero requests, a

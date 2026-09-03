@@ -45,9 +45,11 @@
  * ## Footer-free geometry reads
  *
  * The footer used to be the source of every byte offset this module read, which meant a
- * viewer downloaded and thrift-parsed it before the first pixel: 11.08 MB for ca-buildings,
- * 3.6 MB for ca-segments -- while the manifest that exists precisely to avoid that read sat
- * in memory carrying every range the read would use.
+ * viewer downloaded and thrift-parsed it before the first pixel: 10.40 MB for ca-buildings,
+ * 3.42 MB for ca-segments -- while the manifest that exists precisely to avoid that read sat
+ * in memory carrying every range the read would use. Measured over S3 on the same bytes read
+ * both ways, that footer is the difference between first pixels at 699 ms / 10.61 MB and at
+ * 137 ms / 218 KB.
  *
  * Manifest layout 0.2 closes the gap. It records the geometry column group's single byte
  * range per row group (`manifest.ts`'s `geometrySpan`) plus the handful of Parquet-internal
@@ -728,8 +730,10 @@ function headerBbox(bbox) {
  *
  * Bounded by BYTES rather than entry count because row-group sizes vary by two orders of
  * magnitude: 24 entries of 10k rows and 24 of 1M rows are not the same commitment. 192 MiB
- * is comfortably more than any single view needs (a statewide buildings view decodes to
- * ~20 MB) and comfortably less than a tab's budget.
+ * (201 MB) holds the largest single view measured with room to spare -- a statewide
+ * California buildings plan at the viewer's unlimited budget is 512 row groups, 103.90 MB
+ * fetched and 140.42 MB decoded, against 1.70 MB / 2.16 MB for the same view at the default
+ * 5,000-row budget -- and is comfortably less than a tab's budget.
  */
 export const CACHE_BYTE_BUDGET = 192 * 1024 * 1024;
 /**
@@ -854,7 +858,7 @@ export function createHyparquetFetcher(options) {
     let spans = [];
     let source = "footer";
     /** Bytes the footer read asked for -- 0 on the footer-free path, which is the number the
-     *  0.2 rebuild of an artifact removes (11.08 MB for ca-buildings). */
+     *  0.2 rebuild of an artifact removes (10.40 MB for ca-buildings). */
     let footerBytes = 0;
     /** Aborted by {@link HyparquetFetcher.dispose}: outranks the current plan's signal, so a
      *  disposed fetcher issues nothing even if the last plan it saw is still live. */
