@@ -1,0 +1,177 @@
+#!/usr/bin/env python
+"""Regenerate the conformance fixtures that cogp itself produces.
+
+    .venv/bin/python conformance/generate.py
+
+Writes, for every fixture named in `FIXTURES`:
+
+    conformance/fixtures/<name>.gpqm    the manifest, as cogp wrote it
+    conformance/expected/<name>.json    its decoded header + per-layer arrays
+
+The companion Parquet of each build is deliberately NOT kept: it is an order of
+magnitude larger than the manifest and nothing in the conformance suite reads it, so
+every build runs in a temp directory and only the `.gpqm` is copied out. The manifest's
+`parquet` header key still records the basename it was built against, which is why each
+build uses `<name>.parquet` rather than a random temp name — the header has to stay
+stable across regenerations.
+
+`fixtures/small_points.gpqm` is NOT generated here. It predates cogp (see README) and is
+kept exactly as it is; this script never touches it.
+
+Determinism: every input is numpy with a fixed seed, and point LOD assignment is keyed on
+coordinates rather than row order (`lod/density.py::_stable_uniform`), so re-running this
+reproduces the same header and the same arrays. The `.gpqm` *bytes* still change, because
+`write_manifest` gzips through `gzip.open`, which stamps the current mtime into the gzip
+header — a regenerated fixture will show as modified in git even when every decoded value
+is identical. Compare `expected/*.json`, not the compressed bytes.
+"""
+import json
+import os
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+import cogp
+from cogp.manifest.format import read_manifest
+
+ROOT = Path(__file__).resolve().parent
+FIXTURES_DIR = ROOT / "fixtures"
+EXPECTED_DIR = ROOT / "expected"
+
+_GEO_META = {"version": "1.1.0", "primary_column": "geometry",
+             "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+
+# Point fixtures: 400 points and cumulative LOD targets well below that, so the build
+# produces three layers (120 / 140 / 140 features) rather than the one layer the default
+# LAYER_TARGETS would give at this size, and a 64-row row group so each layer holds
+# several. Small on purpose - the point of a conformance fixture is to be read by hand.
+N_POINTS = 400
+POINT_TARGETS = (120, 260)
+POINT_ROW_GROUP = 64
+
+# Polygon fixture: 300 axis-aligned quads, sized over two orders of magnitude so the
+# area selector has something to spread across levels and so `max_extent` varies from
+# row group to row group (a constant one would not exercise a reader's dilation).
+N_POLYGONS = 300
+POLYGON_ROW_GROUP = 64
+POLYGON_LEVELS = 3
+
+
+def _write_geoparquet(path, geometry_wkb, extra=None):
+    """A minimal, valid GeoParquet file: one WKB `geometry` column plus `geo` metadata."""
+    columns = {"geometry": pa.array(geometry_wkb, type=pa.binary())}
+    columns.update(extra or {})
+    table = pa.table(columns).replace_schema_metadata({"geo": json.dumps(_GEO_META)})
+    pq.write_table(table, path)
+    return path
+
+
+def _points_source(path):
+    from shapely import Point, to_wkb
+    rng = np.random.default_rng(20250902)
+    lon = rng.uniform(-122.5, -117.9, N_POINTS)
+    lat = rng.uniform(32.6, 38.0, N_POINTS)
+    return _write_geoparquet(path, [to_wkb(Point(a, b)) for a, b in zip(lon, lat)])
+
+
+def _polygons_source(path):
+    from shapely import Polygon, to_wkb
+    rng = np.random.default_rng(20250903)
+    wkb = []
+    for _ in range(N_POLYGONS):
+        cx, cy = rng.uniform(-118.5, -118.1), rng.uniform(33.8, 34.2)
+        s = 10 ** rng.uniform(-4, -2.0)
+        wkb.append(to_wkb(Polygon([(cx, cy), (cx, cy + s), (cx + s, cy + s),
+                                   (cx + s, cy), (cx, cy)])))
+    return _write_geoparquet(path, wkb)
+
+
+def _points_geoarrow(work, name):
+    src = _points_source(work / "points_src.parquet")
+    return cogp.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
+                      row_group_size=POINT_ROW_GROUP)
+
+
+def _points_streaming(work, name):
+    src = _points_source(work / "points_src.parquet")
+    return cogp.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
+                      row_group_size=POINT_ROW_GROUP, streaming=True)
+
+
+def _points_wkb(work, name):
+    src = _points_source(work / "points_src.parquet")
+    return cogp.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
+                      row_group_size=POINT_ROW_GROUP, encoding="wkb")
+
+
+def _polygon_geoarrow(work, name):
+    src = _polygons_source(work / "polygons_src.parquet")
+    return cogp.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
+                      n_feature_levels=POLYGON_LEVELS)
+
+
+#: name -> (builder, one-line description of what this fixture is here to pin down)
+FIXTURES = {
+    "points_geoarrow": (_points_geoarrow,
+                        "FeaturePipeline, in-memory, default encoding: the x/y byte-range "
+                        "field set (_BASE_FIELDS)"),
+    "points_streaming": (_points_streaming,
+                         "the same input built through build/stream.py: identical arrays, "
+                         "header carries streaming: true"),
+    "points_wkb": (_points_wkb,
+                   "encoding=wkb: byte_offset_geom/byte_length_geom in place of the x/y "
+                   "pair (_WKB_BASE_FIELDS)"),
+    "polygon_geoarrow": (_polygon_geoarrow,
+                         "VertexPipeline: kind=geometry and the dilated field set "
+                         "(_DILATED_FIELDS), including max_extent"),
+}
+
+
+def _expected_doc(manifest_path, name, description):
+    """Header + every array a reader must reproduce, as exact JSON integers.
+
+    Only `hilbert_start` and the arrays `header.fields` names are written: those are the
+    arrays the format says a layer carries, in that order, and hardcoding any other set
+    here would re-introduce exactly the assumption GPQM3's `fields` list exists to kill.
+    """
+    m = read_manifest(str(manifest_path))
+    layers = []
+    for layer in m.layers:
+        entry = {"hilbert_start": layer.hilbert_start.tolist()}
+        for field in m.header["fields"]:
+            entry[field] = getattr(layer, field).tolist()
+        layers.append(entry)
+    return {
+        "generated_by": f"cogp {cogp.__version__} via conformance/generate.py",
+        "fixture": description,
+        "header": m.header,
+        "layers": layers,
+    }
+
+
+def generate(names=None):
+    selected = list(FIXTURES) if not names else names
+    for name in selected:
+        builder, description = FIXTURES[name]
+        with tempfile.TemporaryDirectory(prefix=f"cogp-conformance-{name}-") as tmp:
+            work = Path(tmp)
+            builder(work, name)
+            manifest = work / f"{name}.gpqm"
+            doc = _expected_doc(manifest, name, description)
+            shutil.copyfile(manifest, FIXTURES_DIR / f"{name}.gpqm")
+        (EXPECTED_DIR / f"{name}.json").write_text(json.dumps(doc, indent=2) + "\n")
+        print(f"{name}: {len(doc['layers'])} layers, "
+              f"{sum(len(l['row_count']) for l in doc['layers'])} row groups, "
+              f"{os.path.getsize(FIXTURES_DIR / f'{name}.gpqm')} manifest bytes")
+
+
+if __name__ == "__main__":
+    unknown = [a for a in sys.argv[1:] if a not in FIXTURES]
+    if unknown:
+        sys.exit(f"unknown fixture(s) {unknown}; choose from {sorted(FIXTURES)}")
+    generate(sys.argv[1:])

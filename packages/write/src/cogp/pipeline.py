@@ -79,7 +79,16 @@ class BuildResult:
 COGP_X = "__cogp_x"
 COGP_Y = "__cogp_y"
 COGP_HILBERT = "__cogp_hilbert"
-_RESERVED_INTERNAL_COLUMNS = (COGP_X, COGP_Y, COGP_HILBERT)
+# The SOURCE lon/lat, carried through so the writer never has to reconstruct a coordinate
+# from its quantized form. `__cogp_x`/`__cogp_y` are index inputs -- they feed the Hilbert
+# key and the density quota, both of which work in grid space -- and they are lossy by
+# construction (18.7mm). Writing the de-quantized grid value back out made every point
+# artifact unfaithful to its source for no benefit: the output is float64 either way, so it
+# was paying 16 bytes per vertex to store ~31 bits per axis. See build/vertex.py, which has
+# always read source coordinates and is bit-faithful as a result.
+COGP_LON = "__cogp_lon"
+COGP_LAT = "__cogp_lat"
+_RESERVED_INTERNAL_COLUMNS = (COGP_X, COGP_Y, COGP_HILBERT, COGP_LON, COGP_LAT)
 _RESERVED_PREFIX = "__cogp_"
 
 
@@ -152,6 +161,11 @@ class FeaturePipeline:
         table = table.append_column(COGP_X, pa.array(x))
         table = table.append_column(COGP_Y, pa.array(y))
         table = table.append_column(COGP_HILBERT, pa.array(h))
+        # Exact source coordinates, for the writer to emit verbatim. A non-finite input
+        # stays non-finite here rather than being coerced: those rows are already marked
+        # unrenderable by `hilbert = -1` and land in the NULL_LEVEL tail.
+        table = table.append_column(COGP_LON, pa.array(lon))
+        table = table.append_column(COGP_LAT, pa.array(lat))
         # The source table's schema metadata still carries the GeoParquet `geo` key,
         # which names `source.geometry_column` as the primary geometry column - a
         # column this table no longer has. DuckDB's Parquet reader (build_streaming's

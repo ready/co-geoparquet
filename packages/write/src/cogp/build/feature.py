@@ -48,6 +48,21 @@ def _resolve_coord_columns(table):
     return "x", "y", "hilbert"
 
 
+def _exact_coord_columns(table):
+    """(lon_col, lat_col) if the ingested file carries source coordinates, else None.
+
+    `FeaturePipeline` writes these; a caller invoking `build()` directly with its own
+    pre-quantized x/y/hilbert file does not, and must still work. When they are absent the
+    writer falls back to de-quantizing the grid, which is lossy at 18.7mm -- correct for
+    that legacy contract, since the exact values no longer exist by then, but never the
+    path taken for a pipeline-produced artifact.
+    """
+    names = table.column_names
+    if "__cogp_lon" in names and "__cogp_lat" in names:
+        return "__cogp_lon", "__cogp_lat"
+    return None
+
+
 # 32-bit-offset types and their 64-bit counterparts. Any single array of these
 # is capped at 2GB, which a whole-file attribute column can exceed; see the
 # widening cast in build() below.
@@ -166,14 +181,26 @@ def build(ingested_path, out_parquet, out_manifest,
             [flat.take(idx.slice(lo, hi - lo)) for lo, hi in bounds])
         del flat
 
-    # De-quantized back to lon/lat because GeoParquet 1.1 mandates float64
-    # coordinates, for either output encoding.
-    xs = table.column(xcol).to_numpy()
-    ys = table.column(ycol).to_numpy()
-    lon_a, lat_a = xy_to_lonlat(xs, ys)
-    bbox = [float(lon_a.min()), float(lat_a.min()),
-            float(lon_a.max()), float(lat_a.max())]
-    attrs_table = table.drop_columns([xcol, ycol])
+    # GeoParquet 1.1 mandates float64 coordinates for either output encoding. Emit the
+    # SOURCE values when the pipeline carried them through, so the artifact is bit-faithful
+    # to its input; de-quantizing the grid is the fallback for the legacy direct-call
+    # contract only (see `_exact_coord_columns`).
+    exact = _exact_coord_columns(table)
+    if exact is not None:
+        lon_a = table.column(exact[0]).to_numpy()
+        lat_a = table.column(exact[1]).to_numpy()
+    else:
+        lon_a, lat_a = xy_to_lonlat(table.column(xcol).to_numpy(),
+                                    table.column(ycol).to_numpy())
+    # Unrenderable rows carry non-finite coordinates; they must not poison the bbox.
+    finite = np.isfinite(lon_a) & np.isfinite(lat_a)
+    if finite.any():
+        bbox = [float(lon_a[finite].min()), float(lat_a[finite].min()),
+                float(lon_a[finite].max()), float(lat_a[finite].max())]
+    else:
+        bbox = [0.0, 0.0, 0.0, 0.0]
+    drop = [xcol, ycol] + (list(exact) if exact is not None else [])
+    attrs_table = table.drop_columns(drop)
 
     if encoding == "geoarrow":
         # GeoArrow native point encoding: struct<x: double, y: double>.

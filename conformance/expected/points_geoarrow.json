@@ -1,0 +1,135 @@
+{
+  "generated_by": "cogp 0.1.0 via conformance/generate.py",
+  "fixture": "FeaturePipeline, in-memory, default encoding: the x/y byte-range field set (_BASE_FIELDS)",
+  "header": {
+    "version": "0.1",
+    "order": 31,
+    "row_group_size": 64,
+    "alpha": 0.6,
+    "targets": [
+      120,
+      260
+    ],
+    "rows": 400,
+    "renderable_rows": 400,
+    "parquet": "points_geoarrow.parquet",
+    "encoding": "geoarrow",
+    "fields": [
+      "row_start",
+      "byte_offset_x",
+      "byte_length_x",
+      "byte_offset_y",
+      "byte_length_y",
+      "row_count"
+    ]
+  },
+  "layers": [
+    {
+      "hilbert_start": [
+        914840244313384425,
+        915962710879330338,
+        918054068593574654
+      ],
+      "row_start": [
+        0,
+        64
+      ],
+      "byte_offset_x": [
+        69,
+        1104
+      ],
+      "byte_length_x": [
+        484,
+        449
+      ],
+      "byte_offset_y": [
+        553,
+        1553
+      ],
+      "byte_length_y": [
+        490,
+        448
+      ],
+      "row_count": [
+        64,
+        56
+      ]
+    },
+    {
+      "hilbert_start": [
+        914819892708000587,
+        915886189464651036,
+        916435181756212446,
+        917984385533486696
+      ],
+      "row_start": [
+        120,
+        184,
+        248
+      ],
+      "byte_offset_x": [
+        2068,
+        3119,
+        4179
+      ],
+      "byte_length_x": [
+        490,
+        508,
+        164
+      ],
+      "byte_offset_y": [
+        2558,
+        3627,
+        4343
+      ],
+      "byte_length_y": [
+        494,
+        491,
+        168
+      ],
+      "row_count": [
+        64,
+        64,
+        12
+      ]
+    },
+    {
+      "hilbert_start": [
+        914818209917235073,
+        915938881154595735,
+        916433194420849940,
+        918054054629933262
+      ],
+      "row_start": [
+        260,
+        324,
+        388
+      ],
+      "byte_offset_x": [
+        4578,
+        5621,
+        6679
+      ],
+      "byte_length_x": [
+        488,
+        501,
+        164
+      ],
+      "byte_offset_y": [
+        5066,
+        6122,
+        6843
+      ],
+      "byte_length_y": [
+        488,
+        496,
+        168
+      ],
+      "row_count": [
+        64,
+        64,
+        12
+      ]
+    }
+  ]
+}

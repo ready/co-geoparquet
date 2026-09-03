@@ -82,6 +82,12 @@ def _ingested_equivalent(tmp_path, ingested_geoparquet):
     table = table.append_column("__cogp_x", pa.array(x))
     table = table.append_column("__cogp_y", pa.array(y))
     table = table.append_column("__cogp_hilbert", pa.array(h))
+    # The exact source coordinates, which `_quantize_and_index` also carries so the writer
+    # can emit them verbatim instead of de-quantizing the grid. Omitting them here would
+    # send the primitive down its lossy fallback path and the two outputs would differ by
+    # up to the 18.7mm grid step -- which is a real difference, not a test artifact.
+    table = table.append_column("__cogp_lon", pa.array(lon))
+    table = table.append_column("__cogp_lat", pa.array(lat))
     # Match FeaturePipeline._quantize_and_index: drop the stale `geo` schema
     # metadata, which still names the geometry column this table no longer has,
     # or the two paths' final output tables would end up with different footer
