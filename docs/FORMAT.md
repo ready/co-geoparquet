@@ -34,17 +34,27 @@ A reader must use `header.fields` rather than assuming a fixed set.
 
 Keys written by `cogp` 0.1:
 
-| Key | Meaning |
-|---|---|
-| `version` | Producer version, `"0.1"` |
-| `order` | Hilbert curve order, always 31 |
-| `fields` | Ordered names of the per-row-group arrays |
-| `row_group_size` | Target rows per row group |
-| `alpha`, `targets` | LOD assignment parameters |
-| `rows`, `renderable_rows` | Total rows, and rows with valid geometry |
-| `parquet` | Basename of the companion Parquet file |
-| `kind` | `"geometry"` on vertex-grain artifacts; absent on feature-grain |
-| `encoding` | Parquet coordinate encoding on feature-grain artifacts: `"geoarrow"` (default) or `"wkb"` (see "Output encoding" below). |
+| Key | Meaning | Written by |
+|---|---|---|
+| `version` | Producer version, `"0.1"` | both |
+| `order` | Hilbert curve order, always 31 | both |
+| `fields` | Ordered names of the per-row-group arrays | both |
+| `row_group_size` | Target rows per row group | both |
+| `rows` | Total rows in the companion Parquet | both |
+| `parquet` | Basename of the companion Parquet file | both |
+| `encoding` | Geometry encoding of the companion Parquet: `"geoarrow"` (default) or `"wkb"` (see "Output encoding" below) | both |
+| `streaming` | `true` on an artifact built by a streaming path (`--streaming`); absent otherwise, never `false` | both, streaming only |
+| `alpha`, `targets` | LOD assignment parameters (the point pipeline's density quota; the geometry pipeline levels by feature area or class instead) | points only |
+| `renderable_rows` | Rows with valid geometry | points only |
+| `kind` | `"geometry"` on vertex-grain artifacts; absent on feature-grain | geometry only |
+| `features` | Features written — one row per feature, so equal to `rows` today; kept because the two were once different (see "Point and vertex output") | geometry only |
+| `renderable_features` | Features with renderable geometry, i.e. `>= 2` finite vertices | geometry only |
+| `geometry_types` | GeoParquet geometry family names present, e.g. `["Polygon"]` | geometry only |
+| `target_bytes` | Geometry-byte budget that closes a row group early (the vertex path's row groups are byte-bounded as well as row-bounded) | geometry only |
+
+"points" is `build/feature.py` (in-memory) and `build/stream.py` (streaming); "geometry" is
+`build/vertex.py` and `build/vertex_stream.py`. The two streaming paths write exactly their
+in-memory counterpart's keys plus `streaming: true`.
 
 Readers MUST ignore unknown keys. `layout` and `cell_order` were written by the earlier
 `gpq` implementation and are absent from `cogp` output; nothing reads them.
@@ -58,25 +68,17 @@ than the `geometry: struct<x: double, y: double>` layout described below. `byte_
 x and y coordinate columns in either case, so only the decode of the fetched bytes
 changes, not the fetch mechanism.
 
-**A known gap in that rule, found while documenting streaming (not fixed here — this
-document only, per this task's scope):** `build/stream.py`'s streaming `FeaturePipeline`
-path (`FeatureConfig(streaming=True)`) writes the `encoding` header key only when
-`encoding="wkb"`; for the *default* `encoding="geoarrow"` it omits the key entirely, same
-as a legacy pre-`encoding` artifact — even though the Parquet it just wrote uses the
-current `geometry: struct<x: double, y: double>` layout, not the legacy quantized one.
-Confirmed directly: building a small point fixture with `cogp build --streaming` (default
-encoding) and reading its manifest back showed no `encoding` key in the header at all, while
-the equivalent non-streaming build's header carried `encoding: "geoarrow"`. The code itself
-flags this as deliberate-but-quirky (`build/stream.py`'s comment: "Existing quirk (predates
-this task, deliberately left unchanged)... Only add it for WKB here, so the GeoArrow
-header's set of keys stays exactly what it was before this task"). A reader that follows
-this section's rule literally will misread a default-encoding streaming point artifact as
-legacy int32 — it happens to still work only because `byte_offset_x`/`byte_offset_y`
-address the same conceptual columns either way and a reader that also checks the Parquet
-schema directly would notice the mismatch, but a reader that trusts the header alone will
-decode it wrong. `VertexPipeline`'s streaming path (`build/vertex_stream.py`) does not have
-this gap — its manifest carries `encoding` correctly in both encodings, confirmed the same
-way.
+**Earlier versions had a gap in that rule; a reader may still meet its output.** The
+streaming point path (`build/stream.py`, `FeatureConfig(streaming=True)`) once wrote the
+`encoding` key only for `encoding="wkb"`, omitting it for the default `"geoarrow"` — so a
+default-encoding streaming point artifact looked exactly like a legacy pre-`encoding` one
+while its Parquet already used the current `geometry: struct<x: double, y: double>` layout.
+That is fixed: `build/stream.py` now writes `"encoding": encoding` unconditionally, as
+`build/feature.py`, `build/vertex.py` and `build/vertex_stream.py` always did. Artifacts
+built before the fix are still out there and are indistinguishable from genuinely legacy
+ones by header alone, so a reader that wants to be sure can check the companion Parquet's
+coordinate column types (`int32` for the legacy quantized layout, `double` for the current
+one) rather than trusting the missing key.
 
 ## Output encoding
 
@@ -180,6 +182,29 @@ byte-bounded row groups and a `max_extent`/dilated-extent field for vertex-grain
 below and in "Types"), but that distinction is no longer "GeoParquet vs. not GeoParquet":
 check `kind` to know which column layout to expect, not whether the file is GeoParquet at
 all.
+
+### `max_extent`: readers MUST dilate the query box
+
+A vertex-grain layer's `hilbert_start` breakpoints index each feature by the **centre** of
+its quantized bounding box, not by the box itself, so the curve position of a large
+polygon says nothing about how far it reaches. `max_extent` is what closes that gap: one
+int64 per row group, in order-31 grid units, holding `max(bbox_width, bbox_height)` over
+every feature in that row group (`build/vertex.py`'s `_feature_stats`). Storing the
+per-row-group bounding box instead would cost +72% on the manifest against this field's
++17% — the four-vs-one array trade recorded in `manifest/format.py` — and the cheaper half
+of that trade only works if the reader does its part.
+
+**A reader that plans a viewport against a layer declaring `max_extent` MUST derive that
+layer's Hilbert ranges from the query box dilated by the layer's maximum `max_extent`**
+(clamping the dilated box to the grid's `[0, 2^31 - 1]` on each axis), not from the query
+box itself, and MUST use those dilated ranges for any per-row-group coverage arithmetic it
+does. Skipping the dilation silently drops every feature whose centroid falls outside the
+viewport but whose geometry crosses into it — which is most large features at the edge of
+the screen. Dilating by the full extent over-fetches slightly (the centre is the bbox
+centre, so half the extent is the exact bound); over-fetch is the intended price of the
+field, a miss is a rendering bug. Layers without the field — every point artifact — are
+planned against the undilated box: a point has no extent to stick out by.
+`packages/render/src/query.ts`'s `planView` is the reference implementation.
 
 ## Streaming
 
@@ -425,6 +450,8 @@ The int64-declared fields fall into two groups that a reader should treat differ
   - `bbox_xmin`, `bbox_ymin`, `bbox_xmax`, `bbox_ymax`, `max_extent` are quantized
     coordinates on the order-31 grid (see Appendix A), whose maximum value is 2^31 - 1 —
     over 4,000x below 2^53 with no dependence on file size or row count at all.
+    (`max_extent` is not only a value to decode: a reader MUST dilate its query box by it
+    — see "`max_extent`: readers MUST dilate the query box" above.)
 
   A reader that narrows these fields without checking is taking on real (if currently
   unrealized) risk, not a free simplification: **the reference implementation,

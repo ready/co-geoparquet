@@ -1,0 +1,105 @@
+{
+  "generated_by": "cogp 0.1.0 via conformance/generate.py",
+  "fixture": "encoding=wkb: byte_offset_geom/byte_length_geom in place of the x/y pair (_WKB_BASE_FIELDS)",
+  "header": {
+    "version": "0.1",
+    "order": 31,
+    "row_group_size": 64,
+    "alpha": 0.6,
+    "targets": [
+      120,
+      260
+    ],
+    "rows": 400,
+    "renderable_rows": 400,
+    "parquet": "points_wkb.parquet",
+    "encoding": "wkb",
+    "fields": [
+      "row_start",
+      "byte_offset_geom",
+      "byte_length_geom",
+      "row_count"
+    ]
+  },
+  "layers": [
+    {
+      "hilbert_start": [
+        914840244313384425,
+        915962710879330338,
+        918054068593574654
+      ],
+      "row_start": [
+        0,
+        64
+      ],
+      "byte_offset_geom": [
+        69,
+        1230
+      ],
+      "byte_length_geom": [
+        1100,
+        980
+      ],
+      "row_count": [
+        64,
+        56
+      ]
+    },
+    {
+      "hilbert_start": [
+        914819892708000587,
+        915886189464651036,
+        916435181756212446,
+        917984385533486696
+      ],
+      "row_start": [
+        120,
+        184,
+        248
+      ],
+      "byte_offset_geom": [
+        2277,
+        3444,
+        4606
+      ],
+      "byte_length_geom": [
+        1100,
+        1101,
+        299
+      ],
+      "row_count": [
+        64,
+        64,
+        12
+      ]
+    },
+    {
+      "hilbert_start": [
+        914818209917235073,
+        915938881154595735,
+        916433194420849940,
+        918054054629933262
+      ],
+      "row_start": [
+        260,
+        324,
+        388
+      ],
+      "byte_offset_geom": [
+        4972,
+        6136,
+        7299
+      ],
+      "byte_length_geom": [
+        1097,
+        1102,
+        299
+      ],
+      "row_count": [
+        64,
+        64,
+        12
+      ]
+    }
+  ]
+}

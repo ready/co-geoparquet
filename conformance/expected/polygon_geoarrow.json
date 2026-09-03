@@ -1,0 +1,162 @@
+{
+  "generated_by": "cogp 0.1.0 via conformance/generate.py",
+  "fixture": "VertexPipeline: kind=geometry and the dilated field set (_DILATED_FIELDS), including max_extent",
+  "header": {
+    "kind": "geometry",
+    "version": "0.1",
+    "order": 31,
+    "row_group_size": 64,
+    "target_bytes": 262144,
+    "rows": 300,
+    "features": 300,
+    "renderable_features": 300,
+    "geometry_types": [
+      "Polygon"
+    ],
+    "parquet": "polygon_geoarrow.parquet",
+    "encoding": "geoarrow",
+    "fields": [
+      "row_start",
+      "byte_offset_x",
+      "byte_length_x",
+      "byte_offset_y",
+      "byte_length_y",
+      "row_count",
+      "max_extent"
+    ]
+  },
+  "layers": [
+    {
+      "hilbert_start": [
+        916195628288573820,
+        916199107417979448
+      ],
+      "row_start": [
+        0
+      ],
+      "byte_offset_x": [
+        62
+      ],
+      "byte_length_x": [
+        167
+      ],
+      "byte_offset_y": [
+        229
+      ],
+      "byte_length_y": [
+        172
+      ],
+      "row_count": [
+        4
+      ],
+      "max_extent": [
+        71649
+      ]
+    },
+    {
+      "hilbert_start": [
+        916191121116469714,
+        916769757875727887
+      ],
+      "row_start": [
+        4
+      ],
+      "byte_offset_x": [
+        462
+      ],
+      "byte_length_x": [
+        332
+      ],
+      "byte_offset_y": [
+        794
+      ],
+      "byte_length_y": [
+        362
+      ],
+      "row_count": [
+        14
+      ],
+      "max_extent": [
+        68423
+      ]
+    },
+    {
+      "hilbert_start": [
+        916186095352317861,
+        916769528605995976
+      ],
+      "row_start": [
+        18
+      ],
+      "byte_offset_x": [
+        1219
+      ],
+      "byte_length_x": [
+        924
+      ],
+      "byte_offset_y": [
+        2143
+      ],
+      "byte_length_y": [
+        1012
+      ],
+      "row_count": [
+        57
+      ],
+      "max_extent": [
+        58392
+      ]
+    },
+    {
+      "hilbert_start": [
+        916185272622180932,
+        916193610322162836,
+        916196904098475100,
+        916198682860476760,
+        916769761658988430
+      ],
+      "row_start": [
+        75,
+        139,
+        203,
+        267
+      ],
+      "byte_offset_x": [
+        3222,
+        5378,
+        7534,
+        9697
+      ],
+      "byte_length_x": [
+        1002,
+        1007,
+        1010,
+        563
+      ],
+      "byte_offset_y": [
+        4224,
+        6385,
+        8544,
+        10260
+      ],
+      "byte_length_y": [
+        1087,
+        1082,
+        1090,
+        606
+      ],
+      "row_count": [
+        64,
+        64,
+        64,
+        33
+      ],
+      "max_extent": [
+        20102,
+        19981,
+        21814,
+        18527
+      ]
+    }
+  ]
+}

@@ -68,7 +68,9 @@ import {
   GeoArrowPointCloudLayer,
 } from "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.1?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0";
 
-import { parquetRead, parquetMetadataAsync, asyncBufferFromUrl, cachedAsyncBuffer } from "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/+esm";
+// No `cachedAsyncBuffer`: this viewer uses `coalesce.js`'s `evictingCache` instead, because
+// hyparquet's caches rejected reads as permanently as successful ones -- see its docstring.
+import { parquetRead, parquetMetadataAsync, asyncBufferFromUrl } from "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/+esm";
 import { compressors } from "https://cdn.jsdelivr.net/npm/hyparquet-compressors@1.1.1/+esm";
 
 // Two more independently-deletable, decoupled panels, ported from the reference viewer's
@@ -77,6 +79,10 @@ import { compressors } from "https://cdn.jsdelivr.net/npm/hyparquet-compressors@
 // plain layer classes `hilbertLayers` draws with -- passed in below, not read off a global.
 import { ManifestInspector, INSPECTOR_CSS, rowGroupChainHTML } from "./manifest-inspector.js";
 import { hilbertLayers } from "./hilbert-overlay.js";
+// Range-read coalescing planned from the Parquet footer, plus the byte cache it sits on --
+// see `COALESCE_RUN_BYTES` below and that module's own docstrings for why hyparquet needs
+// the help on both counts.
+import { coalescedBuffer, evictingCache } from "./coalesce.js";
 
 document.head.appendChild(Object.assign(document.createElement("style"), { textContent: INSPECTOR_CSS }));
 
@@ -344,8 +350,8 @@ function rowsToFeatureBatch(rows, depth) {
 
 // Count what actually crosses the wire (cache misses only), same instrumentation trick
 // as the reference viewer -- wraps hyparquet's AsyncBuffer.slice.
-// A read-ahead / range-coalescing layer was tried here and REMOVED. Recorded because the
-// idea is an obvious one to retry:
+//
+// A REACTIVE read-ahead / range-coalescing layer was tried here first and REMOVED:
 //
 //   attempt                     wall clock   bytes fetched
 //   baseline (no coalescing)         22.1s         31.5 MB
@@ -354,14 +360,62 @@ function rowsToFeatureBatch(rows, depth) {
 //
 // Both lost badly. hyparquet does not request bytes in ascending file order -- it walks
 // column chunks -- so a forward read-ahead is discarded before the next request needs it,
-// and widening a request to span cached blocks re-downloads what is already held. Any
-// future attempt needs to coalesce with knowledge of the FULL set of ranges up front (the
-// manifest has them) rather than reacting to one `slice` at a time.
+// and widening a request to span cached blocks re-downloads what is already held. The
+// conclusion recorded at the time was that any future attempt must coalesce with knowledge
+// of the FULL set of ranges up front rather than reacting to one `slice` at a time. That is
+// what `coalesce.js` now does -- it plans one byte span per row group from the footer
+// metadata this viewer already holds -- and it SUPERSEDES the reactive attempt above, which
+// stays on the record only to explain why the cheap version of the idea does not work.
 //
-// The dominant cost is not transfer. At a 5.8s median request duration for 66KB chunks,
-// almost all of it is queueing behind per-origin concurrency limits and, cross-origin,
-// CORS preflights -- the bucket serving these artifacts sets no `Access-Control-Max-Age`,
-// so no preflight is cacheable and every range read costs two round trips.
+// The dominant cost is not transfer, which is why request COUNT is the thing worth cutting.
+// At a 5.8s median request duration for 66KB chunks, almost all of it is queueing behind
+// per-origin concurrency limits (a browser opens ~6 connections per origin, and `limiter`
+// below caps issue at 8) and, cross-origin, CORS preflights. The bucket serving these
+// artifacts does return `Access-Control-Max-Age: 3000`, so a preflight IS cacheable and
+// only the first range read of a session pays the extra round trip -- an earlier note here
+// said otherwise, which was true of that bucket's configuration then and is not now.
+
+/** The only two columns this viewer ever reads. Shared with the coalescing planner, which
+ *  computes byte spans for exactly the columns `parquetRead` will select -- if these two
+ *  lists drifted, every read would fall outside its planned span and pass through
+ *  uncoalesced (correct, just slow), so they are one constant. */
+const PARQUET_COLUMNS = ["geometry", "lod_level"];
+
+/**
+ * How many bytes of CONSECUTIVE row-group spans `coalescedBuffer` may bridge into a single
+ * request; 0 coalesces within a row group only, which is the default and why.
+ *
+ * Measured in Node against the S3-hosted California artifacts (bench harness importing this
+ * same `coalesce.js`; requests/bytes are the L0 statewide first paint, then the same read
+ * for a downtown-LA viewport at the default 5,000-row budget):
+ *
+ *   dataset        setting        statewide L0                zoom to a city
+ *                                 reqs     bytes    wall      reqs     bytes    wall
+ *   ca-fabric      baseline         39   1.30 MB    0.4s         6   0.19 MB    0.1s
+ *                  runBytes 0       13   1.30 MB    0.2s         2   0.19 MB    0.1s
+ *                  1 MB runs         2   1.97 MB    0.2s         2   1.96 MB    0.1s
+ *                  2 MB runs         1   2.08 MB    0.2s         2   4.15 MB    0.2s
+ *   ca-buildings   baseline        294  20.24 MB    1.9s        24   1.62 MB    0.4s
+ *                  runBytes 0       98  20.24 MB    0.8s         8   1.62 MB    0.3s
+ *                  1 MB runs        24  21.89 MB    0.9s         4   3.63 MB    0.3s
+ *                  2 MB runs        12  23.70 MB    0.9s         3   6.09 MB    0.3s
+ *   ca-segments    baseline        477  31.48 MB    3.4s       108   6.87 MB    0.9s
+ *                  runBytes 0      159  31.48 MB    1.4s        36   6.87 MB    0.5s
+ *                  1 MB runs        40  38.79 MB    1.3s        10   9.72 MB    0.6s
+ *                  2 MB runs        20  39.99 MB    1.4s         7  14.04 MB    0.8s
+ *
+ * `runBytes = 0` is the whole win and none of the cost: it cuts requests by exactly 3x (the
+ * three leaf chunks `lod_level`, `geometry.x`, `geometry.y` become one) for BYTE-IDENTICAL
+ * transfers, and more than halves wall clock on every dataset. Merging further does buy
+ * another 4-8x on requests, but never once beat `runBytes = 0` on wall clock here, and the
+ * bytes it adds are worst exactly where the viewer spends most of its time: zoomed in, a
+ * plan selects a few scattered row groups, so a merged run bridges neighbours nobody asked
+ * for -- 10x the bytes for ca-fabric's city view at 1 MB, 22x at 2 MB, for no reduction in
+ * requests at all (2 either way). Left as a knob rather than deleted because the balance
+ * flips for a high-latency origin without a cacheable preflight, where a request costs more
+ * than the bytes it drags along; 1 MB is the setting to try first if so.
+ */
+const COALESCE_RUN_BYTES = 0;
 
 /**
  * A range-reading AsyncBuffer whose in-flight reads can be cancelled.
@@ -549,7 +603,7 @@ function makeFetchRowGroup() {
     await parquetRead({
       file: state.file,
       metadata: state.metadata,
-      columns: ["geometry", "lod_level"],
+      columns: PARQUET_COLUMNS,
       rowStart: start,
       rowEnd: end,
       compressors,
@@ -570,10 +624,18 @@ function makeFetchRowGroup() {
 
 // ---- deck.gl setup --------------------------------------------------------------------
 
-// Dallas-Fort Worth: dense enough that the LOD ladder is visible immediately, and
-// inside the Texas artifact. Opening statewide instead shows the budget capping at
-// a coarse level, which reads as "sparse" before you know why.
-const INITIAL_VIEW_STATE = { longitude: -96.85, latitude: 32.78, zoom: 9.2, pitch: 0, bearing: 0 };
+// The contiguous United States, framed to the window. This is what the map shows until an
+// artifact loads (and for good if none does -- no `?url=`, or the shipped Texas artifact is
+// absent from a deployment): a recognisable, whole-country view rather than an arbitrary
+// city at street zoom. Every successful load then re-frames to that artifact's own bbox via
+// `fitToArtifact`, so this never competes with the data.
+const USA_BOUNDS = [[-125.0, 24.5], [-66.9, 49.5]];
+function usaViewState() {
+  const { longitude, latitude, zoom } = new WebMercatorViewport({ width: innerWidth, height: innerHeight })
+    .fitBounds(USA_BOUNDS, { padding: 24 });
+  return { longitude, latitude, zoom, pitch: 0, bearing: 0 };
+}
+const INITIAL_VIEW_STATE = usaViewState();
 let currentViewState = INITIAL_VIEW_STATE;
 let pendingUpdate = null;
 
@@ -909,6 +971,12 @@ async function loadDataset(id) {
 
     state.manifest = manifest;
     state.depth = ds.depth;   // provisional; replaced by depthFromParquet below
+    // Cleared together, and re-set together below: the coalescing wrapper is built FROM the
+    // footer, so `state.file` and `state.metadata` describe one file or neither. Leaving the
+    // previous dataset's pair in place while this one loads would let `update()`'s guard
+    // (which requires all three) pass on a mismatched combination.
+    state.file = null;
+    state.metadata = null;
     state.family = null;
     state.layerId = null;
     state.cache = new Map();
@@ -927,11 +995,22 @@ async function loadDataset(id) {
     // `remoteByteLength` for why HEAD cannot be trusted on a compressing server.
     const byteLength = await remoteByteLength(ds.parquet);
     // Not `asyncBufferFromUrl`: its reads cannot be cancelled, and a superseded plan's
-    // hundreds of reads must be. `cachedAsyncBuffer` is still applied on top for byte-level
-    // reuse -- `state.cache` above only memoises fully decoded row runs.
-    state.file = cachedAsyncBuffer(
+    // hundreds of reads must be. A byte cache is still applied on top for byte-level reuse
+    // -- `state.cache` above only memoises fully decoded row runs -- but `evictingCache`
+    // rather than hyparquet's `cachedAsyncBuffer`: that one caches the PROMISE and never
+    // evicts, so every read aborted by a view change would be replayed as an `AbortError`
+    // for the rest of the session and those row groups would silently stop rendering.
+    const base = evictingCache(
       abortableBuffer(ds.parquet, byteLength, state.wire, () => state.abort && state.abort.signal));
-    state.metadata = await parquetMetadataAsync(state.file);
+    // The footer read goes to the UNWRAPPED buffer, necessarily: it is what produces the
+    // metadata the coalescing wrapper plans from. (It would pass through anyway -- the
+    // footer lies outside every column-chunk span -- but the ordering is the point.)
+    const metadata = await parquetMetadataAsync(base);
+    // Coalescing OUTSIDE cache-and-abort, so one span fetch is one cancellable, cached,
+    // counted request and its sub-slices are pure memory reads; see `coalescedBuffer`'s
+    // docstring for why the other orderings are worse.
+    state.metadata = metadata;
+    state.file = coalescedBuffer(base, metadata, PARQUET_COLUMNS, { runBytes: COALESCE_RUN_BYTES });
     // The file is authoritative about its own geometry nesting; `ds.depth` is only a
     // fallback for an artifact whose `geo` metadata is missing or unrecognised.
     const derived = depthFromParquet(state.metadata);
@@ -1179,6 +1258,11 @@ window.__cogpDiag = () => ({
   inflightNow: state.wire.inflight,
   peakInflight: state.wire.peakInflight,
   requests: state.wire.requests,
+  // How many byte spans the footer was planned into: with COALESCE_RUN_BYTES = 0 this is
+  // the file's row-group count, and `requests` should stay near one per row group READ --
+  // if it drifts back towards three per row group, reads are missing their spans and
+  // passing through uncoalesced.
+  coalescedSpans: state.file && state.file.spans ? state.file.spans.length : 0,
   completed: state.wire.completed,
   aborted: state.wire.aborted,
   failed: state.wire.failed,

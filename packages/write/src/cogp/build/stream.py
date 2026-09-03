@@ -51,7 +51,12 @@ def _lod_sidecar(ingested_path, side_path, targets, alpha):
     branches' `geo` file metadata (GeoParquet 1.1 requires it) - computing it
     costs nothing extra neither branch wasn't already paying for loading x/y.
     """
-    t = pq.read_table(ingested_path, columns=["__cogp_x", "__cogp_y", "__cogp_hilbert"])
+    have_exact = {"__cogp_lon", "__cogp_lat"}.issubset(
+        set(pq.ParquetFile(ingested_path).schema_arrow.names))
+    cols = ["__cogp_x", "__cogp_y", "__cogp_hilbert"]
+    if have_exact:
+        cols += ["__cogp_lon", "__cogp_lat"]
+    t = pq.read_table(ingested_path, columns=cols)
     h = t.column("__cogp_hilbert").to_numpy()
     x = t.column("__cogp_x").to_numpy()
     y = t.column("__cogp_y").to_numpy()
@@ -60,11 +65,34 @@ def _lod_sidecar(ingested_path, side_path, targets, alpha):
     level[good] = assign_lod_levels(x[good], y[good], targets=targets, alpha=alpha)
     pq.write_table(pa.table({"lod_level": pa.array(level)}), side_path, compression="zstd")
     if good.any():
-        lon, lat = xy_to_lonlat(x[good], y[good])
+        # Bbox from the SOURCE coordinates when they are present, so it bounds what is
+        # actually written rather than the grid the index was built on.
+        if have_exact:
+            lon = t.column("__cogp_lon").to_numpy()[good]
+            lat = t.column("__cogp_lat").to_numpy()[good]
+        else:
+            lon, lat = xy_to_lonlat(x[good], y[good])
         bbox = [float(lon.min()), float(lat.min()), float(lon.max()), float(lat.max())]
     else:
         bbox = [0.0, 0.0, 0.0, 0.0]
     return int(good.sum()), int((~good).sum()), int(level[good].max()) + 1, bbox
+
+
+def _chunk_lonlat(chunk):
+    """A chunk's output coordinates, and the columns to drop once they are consumed.
+
+    Prefers the source lon/lat the pipeline carries through (`__cogp_lon`/`__cogp_lat`,
+    aliased to `lon`/`lat` by the sort query) over de-quantizing the int32 grid, so the
+    streaming path writes the same bytes as the in-memory one -- which now writes source
+    coordinates. The de-quantize branch remains for a pre-quantized input that has no
+    exact columns to offer.
+    """
+    names = chunk.column_names
+    if "lon" in names and "lat" in names:
+        return chunk.column("lon").to_numpy(), chunk.column("lat").to_numpy(), \
+            ["x", "y", "lon", "lat"]
+    return (*xy_to_lonlat(chunk.column("x").to_numpy(), chunk.column("y").to_numpy()),
+            ["x", "y"])
 
 
 def _to_wkb_table(chunk, bbox):
@@ -73,15 +101,13 @@ def _to_wkb_table(chunk, bbox):
     conversion `build/feature.py` does for points, applied per row group here
     instead of once over the whole table.
     """
-    x = chunk.column("x").to_numpy()
-    y = chunk.column("y").to_numpy()
-    lon, lat = xy_to_lonlat(x, y)
+    lon, lat, drop = _chunk_lonlat(chunk)
     point_struct = pa.StructArray.from_arrays(
         [pa.array(lon, pa.float64()), pa.array(lat, pa.float64())], names=["x", "y"])
     native = ga.point().wrap_array(point_struct)
     wkb_arr = ga.as_wkb(native)
     wkb_storage = wkb_arr.storage if hasattr(wkb_arr, "storage") else wkb_arr
-    out = chunk.drop_columns(["x", "y"]).append_column("geometry", wkb_storage)
+    out = chunk.drop_columns(drop).append_column("geometry", wkb_storage)
     return out.replace_schema_metadata({"geo": json.dumps(geo_metadata(bbox, encoding="WKB"))})
 
 
@@ -94,12 +120,10 @@ def _to_geoarrow_table(chunk, bbox):
     group here instead of once over the whole table, so the two paths write
     byte-identical output.
     """
-    x = chunk.column("x").to_numpy()
-    y = chunk.column("y").to_numpy()
-    lon, lat = xy_to_lonlat(x, y)
+    lon, lat, drop = _chunk_lonlat(chunk)
     geom = pa.StructArray.from_arrays(
         [pa.array(lon, pa.float64()), pa.array(lat, pa.float64())], names=["x", "y"])
-    out = chunk.drop_columns(["x", "y"]).append_column("geometry", geom)
+    out = chunk.drop_columns(drop).append_column("geometry", geom)
     return out.replace_schema_metadata({"geo": json.dumps(geo_metadata(bbox))})
 
 
@@ -142,6 +166,17 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     #
     # NULL_LEVEL rows sort last, which puts null geometry in a tail the manifest ignores.
     #
+    # The exact source coordinates ride through the sort alongside the grid values when the
+    # ingested file carries them, so the per-chunk converter can emit them verbatim. They are
+    # EXCLUDEd from `s.*` and re-aliased, exactly as x/y are, so they never reach the output
+    # as stray attribute columns.
+    _has_exact = {"__cogp_lon", "__cogp_lat"}.issubset(
+        set(pq.ParquetFile(ingested_path).schema_arrow.names))
+    _excl = ("__cogp_x, __cogp_y, __cogp_hilbert, __cogp_lon, __cogp_lat"
+             if _has_exact else "__cogp_x, __cogp_y, __cogp_hilbert")
+    _lonlat = ("\n               s.__cogp_lon AS lon, s.__cogp_lat AS lat,"
+               if _has_exact else "")
+
     # Trailing `_pos` tie-break: plain `ORDER BY (lod_level, hilbert)` gives no
     # stability guarantee for rows that share both - at production scale (~10M
     # points) two points quantize to the exact same 31-bit grid cell often
@@ -155,8 +190,8 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     # TestPointStreamingIsByteIdenticalWithHilbertTies for the fixture that
     # exercises this (task 18).
     reader = con.execute(f"""
-        SELECT s.* EXCLUDE (__cogp_x, __cogp_y, __cogp_hilbert, _pos),
-               s.__cogp_x AS x, s.__cogp_y AS y,
+        SELECT s.* EXCLUDE ({_excl}, _pos),
+               s.__cogp_x AS x, s.__cogp_y AS y,{_lonlat}
                l.lod_level AS lod_level, s.__cogp_hilbert AS _h
         FROM (SELECT row_number() OVER () - 1 AS _pos, * FROM read_parquet('{src}')) s
         POSITIONAL JOIN read_parquet('{sd}') l
