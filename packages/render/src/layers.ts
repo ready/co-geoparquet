@@ -376,15 +376,31 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     if (owned !== null) {
       owned.dispose();
       this.state.ownedFetcher = null;
-      this.props.onFetcher?.(null);
+      this.props.onFetcher?.(null);   // `this` IS the live layer here: finalize is not async
     }
+  }
+
+  /**
+   * The live layer object for this id, for reading props from an ASYNC continuation.
+   *
+   * Same root cause as `state`'s docstring: deck.gl reconstructs the layer object on every
+   * re-render and moves `state`/`internalState` onto the new one, so `_open`'s manifest
+   * fetch and the debounced `_load` can both still be running on an instance that has
+   * already been replaced. Because `state` and `internalState` are SHARED, such an
+   * instance's `setState`/`setNeedsUpdate` still reach the live layer, and `context` is a
+   * single object owned by the LayerManager -- but `props` is per-object and frozen at the
+   * render that built it. Reading props through here is what stops a load scheduled one
+   * repaint ago from planning with a stale `budget` or calling a stale callback.
+   */
+  private get _live(): this {
+    return (this.getCurrentLayer() as this | undefined) ?? this;
   }
 
   /** Route a real failure to `onError`, or re-throw if the app did not ask for one. Never
    *  called for a superseded plan's cancelled reads, which are expected rather than
    *  failures (see `view-plan.ts`'s `isPlanAborted`). */
   private _fail(error: unknown): void {
-    const onError = this.props.onError;
+    const onError = this._live.props.onError;
     if (onError) onError(error);
     else throw error;
   }
@@ -439,7 +455,8 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
       // `layer-support.ts`'s `assertRenderableEncoding` docstring. Checked here so it
       // covers both `manifestUrl`- and inline-`manifest`-supplied sources.
       assertRenderableEncoding(manifest.header);
-      this.state.fetchRowGroup = this.props.fetchRowGroup ?? await this._openDefaultFetcher(manifest);
+      this.state.fetchRowGroup =
+        this._live.props.fetchRowGroup ?? await this._openDefaultFetcher(manifest);
       this.setState({ manifest });
       this._scheduleLoad();
     } catch (e) {
@@ -457,17 +474,18 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
    * docstring). Being dynamic is what lets them be OPTIONAL peer dependencies.
    */
   private async _openDefaultFetcher(manifest: Manifest): Promise<RowGroupFetcher> {
-    const parquetUrl = resolveParquetUrl(manifest, this.props);
+    const props = this._live.props;
+    const parquetUrl = resolveParquetUrl(manifest, props);
     const { createHyparquetFetcher } = await import("./hyparquet.js");
     const fetcher = createHyparquetFetcher({
       parquetUrl,
-      ...(this.props.concurrency === null ? {} : { concurrency: this.props.concurrency }),
-      ...(this.props.cacheBytes === null ? {} : { cacheBytes: this.props.cacheBytes }),
+      ...(props.concurrency === null ? {} : { concurrency: props.concurrency }),
+      ...(props.cacheBytes === null ? {} : { cacheBytes: props.cacheBytes }),
     });
     this.state.ownedFetcher = fetcher;
     // Reported before `ready` resolves, so an app can await `ready` itself (to frame the
     // camera on the artifact's bbox) rather than racing the layer's first plan.
-    this.props.onFetcher?.(fetcher);
+    this._live.props.onFetcher?.(fetcher);
     return fetcher.fetchRowGroup;
   }
 
@@ -478,7 +496,7 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     if (this.state.timer !== undefined) clearTimeout(this.state.timer);
     this.state.timer = setTimeout(() => {
       void this._load();
-    }, this.props.debounceMs);
+    }, this._live.props.debounceMs);
   }
 
   /**
@@ -545,9 +563,12 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     const controller = new AbortController();
     this.state.abort = controller;
 
+    // `props` is read off the LIVE layer, not `this`: a debounced load can outlive the
+    // object that scheduled it (see {@link _live}).
+    const props = this._live.props;
     const bbox = viewportBoundsToBbox(this.context.viewport.getBounds());
-    const plan = planView(manifest, bbox, this.props.budget, { maxRanges: this.props.maxRanges });
-    this.props.onPlan?.({ bbox, plan, manifest });
+    const plan = planView(manifest, bbox, props.budget, { maxRanges: props.maxRanges });
+    props.onPlan?.({ bbox, plan, manifest });
 
     const rowGroups = this.state.rowGroups;
     if (plan.level < 0) {
@@ -583,7 +604,7 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
         // Per ARRIVAL, not per flush: this is the only progress signal that moves while a
         // view loads, and coalescing it to the frame (as the repaint is) would make it a
         // worse progress bar for no saving -- it is a callback, not a re-render.
-        this.props.onRowGroup?.({
+        props.onRowGroup?.({
           level: item.level, group: item.group, rows: item.rows,
           arrived: rowGroups.size, planned: this.state.plannedGroups,
         });
@@ -602,7 +623,7 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     // reports a view as loaded while part of it is still waiting on a scheduled flush.
     this._flush();
 
-    this.props.onLodLoad?.({
+    props.onLodLoad?.({
       level: plan.level,
       // Summed over ENTRIES, which after the prune above are exactly this plan's row
       // groups -- including any it inherited from the previous view without re-fetching.
