@@ -99,7 +99,7 @@ def test_manifest_layers_match_the_renderable_rows(tmp_path):
     assert sum(int(l.row_count.sum()) for l in m.layers) == stats["renderable_features"]
 
 
-def test_manifest_carries_max_extent_not_four_bbox_arrays(tmp_path):
+def test_manifest_carries_max_extent_and_no_bbox_arrays(tmp_path):
     """RESULTS §18: one array plus query dilation, at 4x less manifest cost."""
     source, levels = _source(n=200, seed=10)
     _build(tmp_path, source, levels)

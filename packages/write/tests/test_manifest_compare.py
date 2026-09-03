@@ -116,28 +116,27 @@ def test_cli_exit_code_reflects_equivalence(geoparquet_points, tmp_path, capsys)
 class TestRoundTripPreservesTheFieldSet:
     """read_manifest -> write_manifest must not change which arrays exist.
 
-    A DILATED manifest carries `max_extent` and no bbox arrays. `write_manifest`
-    used to default to base+bbox regardless, so a round-trip declared the wrong
-    field set and zeroed the real `max_extent` values without raising.
+    A geometry manifest carries `max_extent` on top of the base field set.
+    `write_manifest` used to default to a fixed set regardless, so a round-trip
+    declared the wrong field set and zeroed the real `max_extent` values
+    without raising.
     """
 
     def _dilated(self, tmp_path):
-        from cogp.manifest.format import _BASE_FIELDS, _EXTENT_FIELDS, Layer
+        from cogp.manifest.format import _DILATED_FIELDS_02, Layer
         n = 6
-        fields = _BASE_FIELDS + _EXTENT_FIELDS
         layer = Layer(
             hilbert_start=np.arange(n + 1, dtype=np.int64) * 1000,
             row_start=np.arange(n, dtype=np.int64) * 10,
             row_count=np.full(n, 10, dtype=np.int32),
-            byte_offset_x=np.arange(n, dtype=np.int64) * 7,
-            byte_length_x=np.full(n, 7, dtype=np.int32),
-            byte_offset_y=np.arange(n, dtype=np.int64) * 9,
-            byte_length_y=np.full(n, 9, dtype=np.int32),
+            byte_offset_geom=np.arange(n, dtype=np.int64) * 16,
+            byte_length_geom=np.full(n, 16, dtype=np.int32),
+            num_values=np.full(n, 10, dtype=np.int32),
             max_extent=np.arange(1, n + 1, dtype=np.int64) * 111,
         )
         p = tmp_path / "dilated.gpqm"
-        write_manifest(Manifest(header={"version": "0.1"}, layers=[layer]), p,
-                       fields=fields)
+        write_manifest(Manifest(header={"version": "0.2"}, layers=[layer]), p,
+                       fields=_DILATED_FIELDS_02)
         return p
 
     def test_round_trip_keeps_max_extent(self, tmp_path):
@@ -156,8 +155,8 @@ class TestRoundTripPreservesTheFieldSet:
 
     def test_explicit_fields_still_win(self, tmp_path):
         """Build call sites pass `fields` and must keep controlling the output."""
-        from cogp.manifest.format import _BASE_FIELDS
+        from cogp.manifest.format import _FIELDS_02
         src = self._dilated(tmp_path)
         out = tmp_path / "base.gpqm"
-        write_manifest(read_manifest(src), out, fields=_BASE_FIELDS)
+        write_manifest(read_manifest(src), out, fields=_FIELDS_02)
         assert "max_extent" not in read_manifest(out).header["fields"]

@@ -8,11 +8,10 @@ def _layer(starts, counts):
     return Layer(
         hilbert_start=np.array(starts, dtype=np.int64),
         row_start=np.arange(n, dtype=np.int64) * 1000,
-        byte_offset_x=np.arange(n, dtype=np.int64) * 1000,
-        byte_length_x=np.full(n, 500, dtype=np.int32),
-        byte_offset_y=np.arange(n, dtype=np.int64) * 1000 + 500,
-        byte_length_y=np.full(n, 400, dtype=np.int32),
         row_count=np.array(counts, dtype=np.int32),
+        byte_offset_geom=np.arange(n, dtype=np.int64) * 1000,
+        byte_length_geom=np.full(n, 900, dtype=np.int32),
+        num_values=np.array(counts, dtype=np.int32),
     )
 
 
@@ -25,8 +24,8 @@ def test_roundtrip_preserves_every_array(tmp_path):
     assert got.header["order"] == 31
     assert len(got.layers) == 2
     for a, b in zip(m.layers, got.layers):
-        for f in ("hilbert_start", "row_start", "byte_offset_x", "byte_length_x",
-                  "byte_offset_y", "byte_length_y", "row_count"):
+        for f in ("hilbert_start", "row_start", "row_count", "byte_offset_geom",
+                  "byte_length_geom", "num_values"):
             assert np.array_equal(getattr(a, f), getattr(b, f)), f
             assert getattr(a, f).dtype == getattr(b, f).dtype, f
 
@@ -63,10 +62,9 @@ def test_manifest_of_realistic_size_stays_small(tmp_path):
         layers.append(Layer(
             hilbert_start=starts,
             row_start=np.arange(n, dtype=np.int64) * 10_000,
-            byte_offset_x=np.sort(rng.integers(0, 10**9, n)).astype(np.int64),
-            byte_length_x=rng.integers(20_000, 40_000, n).astype(np.int32),
-            byte_offset_y=np.sort(rng.integers(0, 10**9, n)).astype(np.int64),
-            byte_length_y=rng.integers(20_000, 40_000, n).astype(np.int32),
+            byte_offset_geom=np.sort(rng.integers(0, 10**9, n)).astype(np.int64),
+            byte_length_geom=rng.integers(20_000, 40_000, n).astype(np.int32),
+            num_values=np.full(n, 10_000, dtype=np.int32),
             row_count=np.full(n, 10_000, dtype=np.int32),
         ))
     p = tmp_path / "m.gpqm"
@@ -102,10 +100,9 @@ def test_new_encoding_is_materially_smaller(tmp_path):
         layers.append(Layer(
             hilbert_start=np.sort(rng.integers(0, 2**62, n + 1)).astype(np.int64),
             row_start=(np.arange(n) * 10_000).astype(np.int64),
-            byte_offset_x=np.sort(rng.integers(0, 10**9, n)).astype(np.int64),
-            byte_length_x=rng.integers(20_000, 40_000, n).astype(np.int32),
-            byte_offset_y=np.sort(rng.integers(0, 10**9, n)).astype(np.int64),
-            byte_length_y=rng.integers(20_000, 40_000, n).astype(np.int32),
+            byte_offset_geom=np.sort(rng.integers(0, 10**9, n)).astype(np.int64),
+            byte_length_geom=rng.integers(20_000, 40_000, n).astype(np.int32),
+            num_values=np.full(n, 10_000, dtype=np.int32),
             row_count=np.full(n, 10_000, dtype=np.int32),
         ))
     m = Manifest(header={"order": 31}, layers=layers)

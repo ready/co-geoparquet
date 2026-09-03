@@ -208,9 +208,44 @@ export function planSpans(
     if (end > start) spans.push({ start, end, groups: 1 });
   }
 
-  // Row groups are written in file order, but sort anyway: the lookup in
-  // `coalescedBuffer` is a binary search over `start`, and nothing in the format promises
-  // the footer lists them in ascending offset order.
+  return sortAndMergeRuns(spans, runBytes);
+}
+
+/**
+ * The manifest-driven twin of {@link planSpans}: one span per already-known byte range.
+ *
+ * A manifest layout 0.2 artifact records the geometry column group's `[start, end)` for
+ * every row group (`manifest.ts`'s `geometrySpan`), which is precisely what `planSpans`
+ * spends a footer read to reconstruct. So the footer-free path hands those ranges here
+ * instead, and everything downstream -- the sort, the run merging, {@link spanBuffer}'s
+ * binary search -- is the same code. Keeping the two entry points on one merger is what
+ * stops the footer path and the manifest path from planning differently for the same file
+ * (the equality is asserted in buffer.test.ts).
+ *
+ * @param ranges half-open `[start, end)` byte ranges; order does not matter, empty and
+ *               inverted ranges are dropped
+ * @returns ascending spans, merged into runs per `runBytes` exactly as `planSpans` does
+ */
+export function planSpansFromRanges(
+  ranges: readonly (readonly [number, number])[],
+  { runBytes = DEFAULT_RUN_BYTES }: { readonly runBytes?: number } = {},
+): Span[] {
+  const spans: { start: number; end: number; groups: number }[] = [];
+  for (const [start, end] of ranges) {
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    spans.push({ start, end, groups: 1 });
+  }
+  return sortAndMergeRuns(spans, runBytes);
+}
+
+/** Sort ascending by `start`, then merge consecutive spans into runs while a run stays
+ *  under `runBytes`. Sorting is not redundant even though both callers' inputs are
+ *  normally already in file order: {@link spanBuffer}'s lookup is a binary search over
+ *  `start`, and neither the Parquet format nor the manifest promises ascending offsets. */
+function sortAndMergeRuns(
+  spans: { start: number; end: number; groups: number }[],
+  runBytes: number,
+): Span[] {
   spans.sort((a, b) => a.start - b.start);
   if (runBytes <= 0) return spans;
 
@@ -264,11 +299,16 @@ export function planSpans(
 export const DEFAULT_RUN_BYTES = 0;
 
 /**
- * An {@link AsyncBuffer} that answers a read from a whole precomputed span, fetched once.
+ * An {@link AsyncBuffer} that answers a read from a whole precomputed span, fetched once --
+ * with the spans planned from the Parquet footer.
  *
  * Anything outside every known span -- the footer, the `PAR1` probe, column/offset
  * indexes -- passes straight through, which is why the footer read that PRODUCES
  * `metadata` can safely use the inner buffer directly.
+ *
+ * A thin wrapper over {@link spanBuffer}, which is the same thing over spans a caller
+ * already has (the footer-free path plans them from the manifest instead; see
+ * {@link planSpansFromRanges}).
  *
  * @param inner the buffer span fetches go to (cache-and-abort; see the module docstring
  *              for why this wrapper goes OUTSIDE those, not inside)
@@ -281,7 +321,22 @@ export function coalescedBuffer(
   columns: readonly string[] | undefined,
   { runBytes = DEFAULT_RUN_BYTES }: { readonly runBytes?: number } = {},
 ): CoalescedBuffer {
-  const spans = planSpans(metadata, columns, { runBytes });
+  return spanBuffer(inner, planSpans(metadata, columns, { runBytes }));
+}
+
+/**
+ * An {@link AsyncBuffer} that answers a read from a whole precomputed span, fetched once.
+ *
+ * The span-answering half of {@link coalescedBuffer}, taking the spans directly so the
+ * footer-free path can supply the ones it planned from the manifest
+ * ({@link planSpansFromRanges}) without a footer to plan from. Everything the wrapper
+ * does -- one fetch per span shared by every read inside it, sub-slicing in memory,
+ * pass-through for anything outside every span -- is here.
+ *
+ * @param inner the buffer span fetches go to (cache-and-abort; see the module docstring)
+ * @param spans ascending, non-overlapping spans
+ */
+export function spanBuffer(inner: AsyncBuffer, spans: readonly Span[]): CoalescedBuffer {
   /** Span index -> the fetch currently in flight for it, so the 3 column chunks of one row
    *  group share one request. Dropped once settled: reuse across plans is the byte cache's
    *  job ({@link evictingCache} holds the resolved buffer under the same span key), and

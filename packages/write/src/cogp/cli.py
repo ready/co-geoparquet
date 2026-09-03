@@ -251,6 +251,14 @@ def _cmd_inspect(args, out=None):
 
     print("header:", file=out)
     for k, v in m.header.items():
+        # `parquet_schema` is a list of a dozen-odd thrift schema elements - the
+        # one header value that is structural rather than scalar. Summarised to
+        # its leaf columns, which is what a reader actually looks at; the raw
+        # list would bury every other key.
+        if k == "parquet_schema" and isinstance(v, list):
+            leaves = ", ".join(f"{e.get('name')} {e.get('type')}"
+                               for e in v if e.get("type"))
+            v = f"{len(v)} elements, leaves: {leaves}"
         print(f"  {k:<18} {v}", file=out)
     print(file=out)
 
@@ -258,10 +266,16 @@ def _cmd_inspect(args, out=None):
         n = len(layer.row_count)
         rows = int(layer.row_count.sum())
         row_start_end = (int(layer.row_start[0]), int(layer.row_start[-1] + layer.row_count[-1]))
-        kind = ("wkb" if layer.has_geom_field() else "geoarrow")
+        # 0.2 writes one span for both encodings, so the layer arrays no longer
+        # tell them apart - the header's `encoding` key does. A 0.1 GeoArrow
+        # layer still carries the x/y pair instead of a span, and is labelled as
+        # such rather than silently printed as if it had one.
+        kind = m.header.get("encoding", "geoarrow")
         extras = []
-        if layer.has_bbox():
-            extras.append("bbox")
+        if layer.has_legacy_xy():
+            extras.append("0.1 x/y pair")
+        if layer.has_num_values():
+            extras.append("num_values")
         if layer.has_extent():
             extras.append("dilated-extent")
         extras_str = f", {'/'.join(extras)}" if extras else ""
@@ -274,9 +288,20 @@ def _cmd_inspect(args, out=None):
         for i in show:
             if prev is not None and i != prev + 1:
                 print(f"   ...  ({i - prev - 1} row groups omitted)", file=out)
+            # Byte range printed from whichever field set this manifest carries:
+            # 0.2's single span, or a 0.1 GeoArrow layer's x/y pair collapsed to
+            # the same span a reader derives from it.
+            if layer.has_legacy_xy():
+                off = int(layer.byte_offset_x[i])
+                length = int(layer.byte_offset_y[i] + layer.byte_length_y[i]) - off
+            else:
+                off, length = int(layer.byte_offset_geom[i]), int(layer.byte_length_geom[i])
+            nv = (f"  values {int(layer.num_values[i]):>8,}"
+                  if layer.has_num_values() else "")
             print(f"   rg {i:>5}  hilbert_start {int(layer.hilbert_start[i]):>20,}  "
                   f"row_start {int(layer.row_start[i]):>10,}  "
-                  f"rows {int(layer.row_count[i]):>8,}", file=out)
+                  f"rows {int(layer.row_count[i]):>8,}  "
+                  f"geom {off:,}+{length:,}{nv}", file=out)
             prev = i
         print(f"   end        hilbert_start {int(layer.hilbert_start[-1]):>20,}  <- sentinel",
               file=out)

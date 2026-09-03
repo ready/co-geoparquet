@@ -29,11 +29,11 @@ from cogp.pipeline import VertexConfig, VertexPipeline
 #: Real LA building footprints (READ-ONLY -- never written to).
 BUILDINGS_LA = "/path/to/checkout/data/buildings_la.parquet"
 
-#: Every field write_manifest's `_DILATED_FIELDS` writes for a geometry build,
+#: Every field write_manifest's `_DILATED_FIELDS_02` writes for a geometry build,
 #: plus `hilbert_start` (written separately, outside `fields=`) -- see
 #: manifest/format.py's Layer dataclass and write_manifest().
-_LAYER_FIELDS = ("hilbert_start", "row_start", "row_count", "byte_offset_x",
-                  "byte_length_x", "byte_offset_y", "byte_length_y", "max_extent")
+_LAYER_FIELDS = ("hilbert_start", "row_start", "row_count", "byte_offset_geom",
+                  "byte_length_geom", "num_values", "max_extent")
 
 
 @pytest.fixture(scope="module")

@@ -2,8 +2,14 @@
 
 A gzip-compressed sidecar beside a Hilbert-sorted Parquet file. For each LOD layer it
 records, per row group, which Hilbert range the rows cover and which byte range holds the
-coordinate columns — so a reader can turn a viewport into HTTP range requests without
+geometry column — so a reader can turn a viewport into HTTP range requests without
 reading the Parquet footer.
+
+**This document specifies manifest 0.2.** 0.1 is the legacy layout every reader must
+still accept; the differences are called out in place and summarised under
+"Manifest 0.1 — the legacy layout". The container (magic `GPQM3`, the header, the
+delta+varint arrays) is unchanged between them: only the field set and some header keys
+differ, which is exactly what the self-describing `header.fields` list exists for.
 
 ## File structure
 
@@ -26,17 +32,22 @@ The first array is `hilbert_start` and holds **n + 1** values; every later array
 this layer's largest Hilbert value plus one — **not** the next layer's first value, since
 layers restart at low Hilbert and that would invert the final range.
 
+The gzip container is written with `MTIME = 0` and no `FNAME`, so a manifest's bytes are a
+pure function of its content: rebuilding identical content produces an identical file,
+whatever it is called and whenever it is written. (Through 0.1 it was not — see
+"Streaming" below for what that used to cost.)
+
 ## Header
 
 JSON object. `fields` is required and names the per-row-group arrays that follow
 `hilbert_start`, in order, which is how a new field is added without changing the magic.
 A reader must use `header.fields` rather than assuming a fixed set.
 
-Keys written by `cogp` 0.1:
+Keys written by `cogp` 0.2:
 
 | Key | Meaning | Written by |
 |---|---|---|
-| `version` | Producer version, `"0.1"` | both |
+| `version` | Manifest layout version, `"0.2"` | both |
 | `order` | Hilbert curve order, always 31 | both |
 | `fields` | Ordered names of the per-row-group arrays | both |
 | `row_group_size` | Target rows per row group | both |
@@ -49,10 +60,53 @@ Keys written by `cogp` 0.1:
 | `kind` | `"geometry"` on vertex-grain artifacts; absent on feature-grain | geometry only |
 | `features` | Features written — one row per feature, so equal to `rows` today; kept because the two were once different (see "Point and vertex output") | geometry only |
 | `renderable_features` | Features with renderable geometry, i.e. `>= 2` finite vertices | geometry only |
-| `geometry_types` | GeoParquet geometry family names present, e.g. `["Polygon"]` | geometry only |
 | `target_bytes` | Geometry-byte budget that closes a row group early (the vertex path's row groups are byte-bounded as well as row-bounded) | geometry only |
 | `level_bytes` | Cumulative geometry-byte budget for LOD level 0 — level L holds features up to `level_bytes * level_ratio**L` of accumulated raw geometry (16 B/vertex). `null` means the older count-based ladder (a fraction of the feature count by area, or whole classes) was used instead | geometry only |
 | `level_ratio` | Factor between consecutive levels' `level_bytes` budgets | geometry only |
+
+Added in 0.2, so a reader can decode geometry without the Parquet footer at all:
+
+| Key | Meaning | Written by |
+|---|---|---|
+| `bbox` | `[west, south, east, north]` in lon/lat degrees, bounding the whole artifact's renderable rows. Previously only in the Parquet's `geo` file metadata, i.e. footer-only — so an initial fit-to-artifact needed a footer read for four numbers | both |
+| `geometry_types` | GeoParquet geometry family names present. Was geometry-only in 0.1; the point pipelines now write it too, always `["Point"]`, so a reader never has to special-case its absence | both |
+| `codec` | Parquet compression codec of the geometry column chunks, `"zstd"` for every artifact any `cogp` writer has produced. Recorded rather than assumed. Note the spelling: this is pyarrow's lowercase name, whereas Parquet's own thrift enum — and so `hyparquet`'s `CompressionCodec` — spells it `"ZSTD"` | both |
+| `parquet_schema` | The geometry column's Parquet schema subtree (below) | both |
+
+`parquet_schema` is a JSON array of Parquet `SchemaElement` objects in depth-first order,
+**copied verbatim out of the written file's thrift footer** rather than reconstructed, so
+declared nullability is exactly what the Parquet writer emitted. Element 0 is the file's
+root group with `num_children` rewritten to `1`, so the array is a self-contained schema
+tree that a reader can use directly as a `FileMetaData.schema`; the remaining elements are
+the `geometry` column and its descendants. Keys per element, absent keys omitted:
+`name`, `repetition_type` (`"REQUIRED"` / `"OPTIONAL"` / `"REPEATED"`), `type`
+(`"DOUBLE"`, `"BYTE_ARRAY"`, …; present on leaves only), `num_children`,
+`converted_type`, `logical_type`. Those names and spellings are `hyparquet`'s, which is
+the reference reader. Costs ~300 B gzipped.
+
+A GeoArrow point artifact's, in full:
+
+    [{"name": "schema",   "repetition_type": "REQUIRED", "num_children": 1},
+     {"name": "geometry", "repetition_type": "OPTIONAL", "num_children": 2},
+     {"name": "x",        "repetition_type": "OPTIONAL", "type": "DOUBLE"},
+     {"name": "y",        "repetition_type": "OPTIONAL", "type": "DOUBLE"}]
+
+A WKB artifact's is two elements — the root and one `BYTE_ARRAY` leaf. A nested family
+carries every intermediate group, so a polygon's is eight:
+
+    [{"name": "schema",   "repetition_type": "REQUIRED", "num_children": 1},
+     {"name": "geometry", "repetition_type": "OPTIONAL", "num_children": 1,
+      "converted_type": "LIST", "logical_type": {"type": "LIST"}},
+     {"name": "list",     "repetition_type": "REPEATED", "num_children": 1},
+     {"name": "element",  "repetition_type": "REQUIRED", "num_children": 1,
+      "converted_type": "LIST", "logical_type": {"type": "LIST"}},
+     {"name": "list",     "repetition_type": "REPEATED", "num_children": 1},
+     {"name": "element",  "repetition_type": "REQUIRED", "num_children": 2},
+     {"name": "x",        "repetition_type": "REQUIRED", "type": "DOUBLE"},
+     {"name": "y",        "repetition_type": "REQUIRED", "type": "DOUBLE"}]
+
+Note what is **not** there: `lod_level`, and any passthrough attribute column. That is
+deliberate, and it is the same rule the byte span follows — see "Output encoding" below.
 
 "points" is `build/feature.py` (in-memory) and `build/stream.py` (streaming); "geometry" is
 `build/vertex.py` and `build/vertex_stream.py`. The two streaming paths write exactly their
@@ -61,14 +115,42 @@ in-memory counterpart's keys plus `streaming: true`.
 Readers MUST ignore unknown keys. `layout` and `cell_order` were written by the earlier
 `gpq` implementation and are absent from `cogp` output; nothing reads them.
 
+## Manifest 0.1 — the legacy layout
+
+Every reader MUST still decode 0.1. It is what the shipped S3 artifacts and
+`conformance/fixtures/small_points.gpqm` carry, and `header.fields` is self-describing, so
+there is nothing to sniff: a 0.1 manifest is one whose `fields` list names the 0.1 arrays.
+
+0.1 declared **two** field sets, one per encoding, for what is one fetch either way:
+
+| Encoding | 0.1 fields (after `row_start`) |
+|---|---|
+| `"geoarrow"` | `byte_offset_x` (int64), `byte_length_x` (int32), `byte_offset_y` (int64), `byte_length_y` (int32), `row_count` |
+| `"wkb"` | `byte_offset_geom` (int64), `byte_length_geom` (int32), `row_count` |
+
+Reading a 0.1 manifest as 0.2:
+
+- **The span.** For `"geoarrow"`, `[byte_offset_x, byte_offset_y + byte_length_y)` — the
+  x and y leaf chunks are adjacent, which is why one range always sufficed. For `"wkb"`,
+  `byte_offset_geom` and `byte_length_geom` mean exactly what they mean in 0.2.
+- **`num_values` is absent**, so the page walk that splits x from y (below) has no target
+  value count. A reader on a 0.1 GeoArrow artifact must fall back to the Parquet footer
+  for the x/y chunk offsets — which is what every reader did before 0.2 anyway.
+- **`parquet_schema`, `bbox` and `codec` are absent**, so the same footer read supplies
+  the schema, and `bbox` comes from the Parquet's `geo` file metadata.
+- **`geometry_types` is absent on point artifacts** (0.1 wrote it for geometry-grain
+  only). Treat its absence on a feature-grain artifact as `["Point"]`.
+- **`bbox_xmin` / `bbox_ymin` / `bbox_xmax` / `bbox_ymax`** were declared as an optional
+  0.1 field group and **written by nothing**. 0.2 removes them. A reader may drop them
+  entirely; no artifact carries them.
+
 **Backward compatibility — a missing `encoding` key is significant.** Feature-grain
 artifacts written before the `encoding` key existed have no `encoding` key at all, not a
 different value. A reader that finds no `encoding` key in the header MUST treat the
 Parquet's coordinate columns as the older quantized layout — `x: int32, y: int32` — rather
-than the `geometry: struct<x: double, y: double>` layout described below. `byte_offset_x`
-/ `byte_length_x` / `byte_offset_y` / `byte_length_y` still address the same conceptual
-x and y coordinate columns in either case, so only the decode of the fetched bytes
-changes, not the fetch mechanism.
+than the `geometry: struct<x: double, y: double>` layout described below. The 0.1 x/y
+byte-range pair still addresses the same conceptual x and y coordinate columns in either
+case, so only the decode of the fetched bytes changes, not the fetch mechanism.
 
 **Earlier versions had a gap in that rule; a reader may still meet its output.** The
 streaming point path (`build/stream.py`, `FeatureConfig(streaming=True)`) once wrote the
@@ -108,21 +190,55 @@ what makes the output readable as GeoParquet by DuckDB, GDAL and geopandas — n
 `cogp`. There is no `crs` key in this metadata: per the GeoParquet spec an absent `crs`
 defaults to OGC:CRS84, which matches what the pipeline actually produces.
 
-**The manifest's column model differs by encoding**, because GeoArrow has two coordinate
-leaf columns and WKB has one:
+### One geometry span, both encodings
 
-- `"geoarrow"` — `byte_offset_x` / `byte_length_x` / `byte_offset_y` / `byte_length_y`
-  address the Parquet byte ranges of the `geometry` struct's `x` and `y` **leaf columns** —
-  the same two coordinate columns a reader has always fetched, now nested one level under
-  `geometry` instead of being top-level `x`/`y` columns. This is why the range-fetch
-  mechanism is unchanged from the older quantized layout: only the column path and the
-  decode (`double` vs `int32`, direct lon/lat vs quantized-then-dequantized) differ.
-- `"wkb"` — there is only one binary `geometry` leaf, so there is nothing for
-  `byte_offset_y` to address. Instead the field table carries `byte_offset_geom` (int64)
-  / `byte_length_geom` (int32), addressing that single leaf. This is a new field-pair
-  group declared exactly like `_BBOX_FIELDS`/`_EXTENT_FIELDS` above and threaded through
-  `header.fields` — a WKB manifest's `fields` list has `byte_offset_geom`/
-  `byte_length_geom` in place of the x/y pair, so GPQM3's magic did not need to change.
+**The manifest's column model is the same for both encodings.** One byte range per row
+group, `byte_offset_geom` (int64) + `byte_length_geom` (int32), plus `num_values` (int32):
+
+- `"geoarrow"` — the span covers the `geometry` struct's `x` leaf chunk followed
+  immediately by its `y` leaf chunk. pyarrow writes them adjacently within a row group, so
+  `byte_offset_geom` is x's `data_page_offset` and `byte_length_geom` is
+  `x.total_compressed_size + y.total_compressed_size`. `num_values` is the Parquet
+  `num_values` of each of those chunks — x and y agree by construction, being two children
+  of one struct filled from the same rows.
+- `"wkb"` — the span covers the single binary `geometry` leaf chunk, and `num_values`
+  equals `row_count`.
+
+0.1 modelled this as two field sets — an x/y pair for GeoArrow, a single geom pair for
+WKB — which was two layouts for one fetch: a reader asked for a single range either way,
+because the leaves are adjacent. 0.2 has one field set and no branch.
+
+**The span deliberately excludes `lod_level`,** even though that column sits in the same
+row group. It has to: the manifest's layer index *is* the LOD level (a row group never
+straddles a level), so a reader that fetched and decoded `lod_level` would be paying for a
+constant it already knows. `lod_level` stays in the Parquet — 0.03% of the bytes, zero
+requests — because it is the one thing that makes a `cogp` artifact useful as LOD'd
+GeoParquet to a plain reader: `WHERE lod_level <= 1`. Passthrough attribute columns are
+outside the span for the same reason: a reader that wants one widens its own fetch, and
+needs the footer (or its own arithmetic) to place it.
+
+### Splitting x from y inside the span
+
+The span is one range; a GeoArrow reader decodes two leaf columns out of it, so it needs
+the boundary. Parquet page headers are self-describing thrift structs — a `PageHeader`
+carries `compressed_page_size` and, in its data-page header, that page's value count — so
+the boundary is recoverable from bytes the reader has already fetched:
+
+    pos = 0; seen = 0
+    while seen < num_values:
+        parse a PageHeader at `pos`       # thrift compact; header length is where it ends
+        seen += page's num_values
+        pos  += header_length + compressed_page_size
+    # `byte_offset_geom + pos` is now the y leaf's data_page_offset
+
+One walk per row group, over bytes already in hand, no extra request. This is what
+`num_values` exists for; without it the reader cannot know when x's pages have run out,
+and must read the footer instead. `packages/write/tests/test_manifest_02.py`'s
+`test_the_page_walk_finds_the_x_y_boundary_inside_the_span` runs exactly this loop against
+real artifacts and asserts it lands on y's `data_page_offset` — including on a polygon
+artifact, where x's chunk spans several pages.
+
+A WKB reader has no split to do: one leaf, one chunk, `num_values == row_count`.
 
 A GeoArrow artifact's Parquet bytes and manifest are unaffected by the `encoding`
 parameter's existence — building with `encoding="geoarrow"` (the default) produces
@@ -222,24 +338,23 @@ polygon fixture with and without `--streaming` and comparing the output Parquet 
 companion Parquet filename they record, and a streaming-only `streaming: true` header key —
 see the array data below, which matched exactly).
 
-**"Value-identical", not "byte-identical", is deliberate for the manifest, and a raw byte
-comparison of two `.gpqm` files is always wrong.** The gzip container carries two fields
-that have nothing to do with the content. `gzip.open(path, "wb")` sets the `FNAME` flag and
-embeds the output filename in the header, and it writes the current clock into the 4-byte
-`MTIME` field at offset 4. So two manifests with identical content differ raw on every
-rebuild, and differ in *size* as well, because gzip compresses two different filename
-strings to two different lengths — a 2-4 byte delta is the normal, expected result for
-manifests whose arrays match exactly. A comparison that reports those as content
-differences is measuring the clock and the output path. (This is not hypothetical: a
-`byte_identity_report.json` produced during this work reported
-`manifest_bytes_identical: false` for every dataset on exactly that basis, while every
-manifest's decompressed content was in fact identical.)
+**"Value-identical", not "byte-identical", is deliberate for the manifest** — but no
+longer because of the gzip container. Two manifests of the same content are now the same
+bytes: `write_manifest` gzips with `MTIME = 0` and no `FNAME`. What still legitimately
+differs between a streaming and an in-memory build of the same input is two *header* keys:
+`parquet`, which records each build's own companion filename, and `streaming`, present
+only on streaming builds. So compare semantically — decompress, split the 8-byte magic,
+the `uint32` header length and the JSON header, compare the header field-by-field
+excluding those two, then the varint body. `manifest/compare.py` is that comparison; the
+Parquet files themselves have no container fields and *are* compared byte-for-byte.
 
-To compare two manifests, decompress first, then split the 8-byte magic, the `uint32`
-header length and the JSON header, and compare the header field-by-field and the varint
-body. Two fields are expected to differ and must be excluded: `parquet`, which records each
-build's own companion filename, and `streaming`, present only on streaming builds. The
-Parquet files themselves have no such container and *are* compared byte-for-byte.
+Through 0.1 a raw byte comparison was not merely imprecise but actively misleading:
+`gzip.open(path, "wb")` set the `FNAME` flag and embedded the output filename, and wrote
+the current clock into the 4-byte `MTIME` field, so identical content differed raw on
+every rebuild — and differed in *size*, since gzip compresses two different filename
+strings to two different lengths. A `byte_identity_report.json` produced during that work
+reported `manifest_bytes_identical: false` for every dataset on exactly that basis while
+every manifest's decompressed content was in fact identical. Both fields are gone.
 
 **Why it exists.** The in-memory path holds the input table and a Hilbert-sorted copy of it
 at once. Measured on real line/polygon data (the geoparquet-tiling research repo's task
@@ -368,17 +483,17 @@ for this documentation task, not transcribed from a description.
 
 ### Worked example
 
-A small GeoParquet file was built for this task (5,000 synthetic points, via DuckDB's
-`spatial` extension: `ST_Point` + `COPY ... TO ... (FORMAT parquet)`), confirmed to carry
-valid GeoParquet `geo` metadata before building. `cogp build` on it:
+A small GeoParquet file was built for this task (5,000 synthetic points, numpy with a
+fixed seed, WKB geometry plus `geo` file metadata), confirmed to carry valid GeoParquet
+`geo` metadata before building. `cogp build` on it:
 
     $ cogp build cities.parquet cities.cogp.parquet
     wrote cities.cogp.parquet
       rows            5,000
       levels          1
-      parquet bytes   51,080
-      manifest bytes  304
-      seconds         0.02
+      parquet bytes   62,049
+      manifest bytes  474
+      seconds         0.01
     manifest: cities.cogp.gpqm
 
 `cogp inspect` on the resulting manifest:
@@ -386,14 +501,14 @@ valid GeoParquet `geo` metadata before building. `cogp build` on it:
     $ cogp inspect cities.cogp.gpqm
     file          cities.cogp.gpqm
     format        GPQM3 (delta+varint)
-    on disk       304 B gzipped
+    on disk       474 B gzipped
     layers        1
     row groups    1
     total rows    5,000
     encoding      geoarrow
 
     header:
-      version            0.1
+      version            0.2
       order              31
       row_group_size     10000
       alpha              0.6
@@ -402,15 +517,26 @@ valid GeoParquet `geo` metadata before building. `cogp build` on it:
       renderable_rows    5000
       parquet            cities.cogp.parquet
       encoding           geoarrow
-      fields             ['row_start', 'byte_offset_x', 'byte_length_x', 'byte_offset_y', 'byte_length_y', 'row_count']
+      bbox               [-122.49815375278214, 32.6008047744658, -117.90010609040282, 37.99936538423509]
+      geometry_types     ['Point']
+      codec              zstd
+      parquet_schema     4 elements, leaves: x DOUBLE, y DOUBLE
+      fields             ['row_start', 'row_count', 'byte_offset_geom', 'byte_length_geom', 'num_values']
 
-    -- layer L0: 1 row groups, 5,000 rows (rows 0..5,000, geoarrow)
-       rg     0  hilbert_start 915,122,054,339,046,375  row_start          0  rows    5,000
-       end        hilbert_start 915,309,750,695,337,494  <- sentinel
+    -- layer L0: 1 row groups, 5,000 rows (rows 0..5,000, geoarrow, num_values)
+       rg     0  hilbert_start 914,815,915,391,496,636  row_start          0  rows    5,000  geom 70+60,574  values    5,000
+       end        hilbert_start 918,056,136,625,595,138  <- sentinel
+
+`inspect` prints `parquet_schema` summarised to its leaf columns; the full element list is
+in the JSON header. `geom 70+60,574` is `byte_offset_geom + byte_length_geom` — one span
+over both coordinate leaves — and `values 5,000` is `num_values`, equal to `row_count`
+because each point contributes one coordinate. On a 0.1 manifest the same line shows the
+span derived from the x/y pair and no `values` column, and the layer is tagged
+`0.1 x/y pair`.
 
 Building the same input with `--streaming` (`cogp build cities.parquet cities.stream.parquet
 --streaming --manifest cities.stream.gpqm`) produced a `cities.stream.parquet` that `cmp`
-showed byte-identical to `cities.cogp.parquet` above (51,080 bytes both), confirming the
+showed byte-identical to `cities.cogp.parquet` above (62,049 bytes both), confirming the
 byte-identical guarantee this document states above.
 
 ## Array encoding
@@ -428,13 +554,13 @@ Decoding accumulates: `acc += (v >> 1) ^ -(v & 1)`.
 Values decode as 64-bit signed integers, then narrow to the declared width. This table is
 a wire contract — a wrong width produces a manifest that fails only at read time.
 
-| Field | Width |
-|---|---|
-| `hilbert_start`, `row_start`, `byte_offset_x`, `byte_offset_y`, `max_extent` | int64 |
-| `byte_length_x`, `byte_length_y`, `row_count` | int32 |
-| `bbox_xmin`, `bbox_ymin`, `bbox_xmax`, `bbox_ymax` | int64 |
-| `byte_offset_geom` | int64 |
-| `byte_length_geom` | int32 |
+| Field | Width | Version |
+|---|---|---|
+| `hilbert_start`, `row_start`, `byte_offset_geom`, `max_extent` | int64 | 0.1, 0.2 |
+| `byte_length_geom`, `row_count` | int32 | 0.1, 0.2 |
+| `num_values` | int32 | 0.2 |
+| `byte_offset_x`, `byte_offset_y` | int64 | 0.1 only |
+| `byte_length_x`, `byte_length_y` | int32 | 0.1 only |
 
 This table describes the wire format, not what a reader must hold each value in.
 "int64" means the field is encoded and must be *decoded* as a 64-bit signed integer — it
@@ -455,11 +581,11 @@ The int64-declared fields fall into two groups that a reader should treat differ
   a reader that either knows its deployment can't approach the bound, or checks the bound
   at decode time and fails loudly if it's ever violated:
   - `row_start` is bounded by the total row count of the companion Parquet file.
-  - `byte_offset_x`, `byte_offset_y`, `byte_offset_geom` are bounded by that Parquet
-    file's size — reaching 2^53 needs a file over 9 petabytes.
-  - `bbox_xmin`, `bbox_ymin`, `bbox_xmax`, `bbox_ymax`, `max_extent` are quantized
-    coordinates on the order-31 grid (see Appendix A), whose maximum value is 2^31 - 1 —
-    over 4,000x below 2^53 with no dependence on file size or row count at all.
+  - `byte_offset_geom` (and 0.1's `byte_offset_x`/`byte_offset_y`) is bounded by that
+    Parquet file's size — reaching 2^53 needs a file over 9 petabytes.
+  - `max_extent` is a quantized coordinate span on the order-31 grid (see Appendix A),
+    whose maximum value is 2^31 - 1 — over 4,000x below 2^53 with no dependence on file
+    size or row count at all.
     (`max_extent` is not only a value to decode: a reader MUST dilate its query box by it
     — see "`max_extent`: readers MUST dilate the query box" above.)
 

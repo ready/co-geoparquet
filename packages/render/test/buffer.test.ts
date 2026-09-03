@@ -31,8 +31,10 @@ import {
   isAbort,
   limiter,
   planSpans,
+  planSpansFromRanges,
   probeObject,
   rangeBuffer,
+  spanBuffer,
 } from "../src/buffer.js";
 import type { FetchLike, FooterMetadata } from "../src/buffer.js";
 
@@ -202,6 +204,77 @@ test("coalescedBuffer: exposes its spans for diagnostics", () => {
 
 test("coalescedBuffer: byteLength passes through unchanged", () => {
   assert.equal(coalescedBuffer(recordingBuffer(4242), footer(), COLUMNS).byteLength, 4242);
+});
+
+// ---- planSpansFromRanges / spanBuffer ----------------------------------------------
+//
+// The manifest-driven twin of `planSpans`. A manifest layout 0.2 artifact carries one
+// geometry byte range per row group, so a reader that plans from the manifest already HAS
+// the ranges `planSpans` would have derived from the footer -- these two entry points are
+// what let it skip the footer read entirely (see hyparquet.ts). Same sorting, same run
+// merging, same span-answering buffer, so the two paths cannot drift.
+
+test("planSpansFromRanges: one span per range, ascending, whatever order they arrive in", () => {
+  const spans = planSpansFromRanges([[2000, 2100], [1000, 1090], [3000, 3050]]);
+  assert.deepEqual(spans, [
+    { start: 1000, end: 1090, groups: 1 },
+    { start: 2000, end: 2100, groups: 1 },
+    { start: 3000, end: 3050, groups: 1 },
+  ]);
+});
+
+test("planSpansFromRanges: an empty or inverted range contributes nothing", () => {
+  assert.deepEqual(planSpansFromRanges([[1000, 1000], [2000, 1999]]), []);
+  assert.deepEqual(planSpansFromRanges([]), []);
+});
+
+test("planSpansFromRanges: runBytes merges consecutive ranges exactly as planSpans does", () => {
+  // The same three row groups, described by a footer and by a manifest, must plan to the
+  // same runs -- that equality is the whole reason both call one merger.
+  const fromFooter = planSpans(
+    footer([1000, 0, 10, 40, 40], [1100, 0, 10, 40, 40], [5000, 0, 10, 40, 40]),
+    COLUMNS,
+    { runBytes: 1000 },
+  );
+  const fromManifest = planSpansFromRanges(
+    [[1000, 1090], [1100, 1190], [5000, 5090]],
+    { runBytes: 1000 },
+  );
+  assert.deepEqual(fromManifest, fromFooter);
+  assert.deepEqual(fromManifest, [
+    { start: 1000, end: 1190, groups: 2 },
+    { start: 5000, end: 5090, groups: 1 },
+  ]);
+});
+
+test("spanBuffer: sub-reads of one manifest span are one real read", async () => {
+  // The read pattern the footer-free path produces: hyparquet asks for the `x` leaf and
+  // then the `y` leaf, both inside the row group's single manifest geometry range.
+  const inner = recordingBuffer(1_000_000);
+  const file = spanBuffer(inner, planSpansFromRanges([[1000, 1090]]));
+  const [x, y] = await Promise.all([file.slice(1000, 1045), file.slice(1045, 1090)]);
+  assert.deepEqual(inner.calls, [[1000, 1090]], "one span fetch, not two leaf fetches");
+  assert.equal(x.byteLength, 45);
+  assert.deepEqual(bytesOf(y).slice(0, 3), [1045 % 251, 1046 % 251, 1047 % 251]);
+});
+
+test("spanBuffer: a read filling the whole span returns the span promise itself", async () => {
+  // What the page walk does: it asks for exactly the span, which must be the SAME promise
+  // the leaf reads then share -- otherwise splitting x from y would cost an extra request.
+  const inner = recordingBuffer(1_000_000);
+  const file = spanBuffer(inner, planSpansFromRanges([[1000, 1090]]));
+  const walk = file.slice(1000, 1090);
+  const leaf = file.slice(1000, 1045);
+  await Promise.all([walk, leaf]);
+  assert.deepEqual(inner.calls, [[1000, 1090]]);
+});
+
+test("spanBuffer: reads outside every span pass straight through, and byteLength is inner's", async () => {
+  const inner = recordingBuffer(1_000_000);
+  const file = spanBuffer(inner, planSpansFromRanges([[1000, 1090]]));
+  assert.equal(file.byteLength, 1_000_000);
+  await file.slice(999_996);
+  assert.deepEqual(inner.calls, [[999_996, 1_000_000]]);
 });
 
 // ---- evictingCache -----------------------------------------------------------------

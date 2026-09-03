@@ -152,6 +152,22 @@ type _COGeoParquetLayerProps = {
    *  192 MiB. Bounded by bytes, not entries, because row-group sizes vary by two orders
    *  of magnitude. */
   cacheBytes?: number | null;
+  /**
+   * Passthrough ATTRIBUTE columns to carry through to every row group's Arrow batch, so a
+   * `sublayer` accessor can style by the data -- e.g. `["class", "height"]`. Geometry is
+   * implicit; `lod_level` is always available. `null` (the default) reads geometry alone,
+   * which is also the only configuration that can read a manifest layout 0.2 artifact
+   * WITHOUT its Parquet footer (attribute chunks are only locatable from the footer).
+   *
+   * The columns arrive as extra fields on the `RecordBatch` a sublayer receives as `data`,
+   * so an accessor reads one as `data.data.getChild("height").get(index)`. Names must be
+   * top-level columns of the companion Parquet -- `onFetcher`'s `schema()` lists them --
+   * and nested ones (a struct, a list) are refused.
+   *
+   * Read once, when the layer initializes, because it decides how the fetcher reads: give
+   * the layer a new `id` to change it. Ignored when `fetchRowGroup` is supplied.
+   */
+  columns?: string[] | null;
   /** Row budget for `planView`: rows expected ON SCREEN (not rows fetched) before the
    *  plan stops climbing to a finer LOD level. */
   budget: number;
@@ -269,6 +285,7 @@ const defaultProps: DefaultProps<COGeoParquetLayerProps> = {
   parquetUrl: { type: "object", value: null, optional: true },
   concurrency: { type: "object", value: null, optional: true },
   cacheBytes: { type: "object", value: null, optional: true },
+  columns: { type: "object", value: null, optional: true, compare: true },
   budget: { type: "number", value: 60_000 },
   maxRanges: { type: "number", value: 32 },
   debounceMs: { type: "number", value: 200 },
@@ -479,8 +496,13 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     const { createHyparquetFetcher } = await import("./hyparquet.js");
     const fetcher = createHyparquetFetcher({
       parquetUrl,
+      // The manifest is handed over, not just its `parquet` field: with manifest layout
+      // 0.2 it carries every byte range the read needs, so the fetcher never fetches the
+      // Parquet footer at all (see `hyparquet.ts`'s "Footer-free geometry reads").
+      manifest,
       ...(props.concurrency === null ? {} : { concurrency: props.concurrency }),
       ...(props.cacheBytes === null ? {} : { cacheBytes: props.cacheBytes }),
+      ...(props.columns === null || props.columns.length === 0 ? {} : { columns: props.columns }),
     });
     this.state.ownedFetcher = fetcher;
     // Reported before `ready` resolves, so an app can await `ready` itself (to frame the

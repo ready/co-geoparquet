@@ -1,18 +1,20 @@
 """Semantic comparison of two GPQM3 manifests.
 
-Raw `.gpqm` bytes are never comparable, and a sha256 or a size check on them is
-always wrong. `gzip.open(path, "wb")` sets the `FNAME` flag and embeds the output
-filename in the header, and it writes the current clock into the 4-byte `MTIME`
-field at offset 4. Two manifests with identical content therefore differ raw on
-every rebuild, and differ in SIZE as well, because gzip compresses two different
-filename strings to two different lengths - a 2-4 byte delta is the expected
-result for manifests whose arrays match exactly.
+Two manifests of the same content ARE byte-identical now - `write_manifest`
+gzips with `mtime=0` and no FNAME - but a byte comparison still answers the wrong
+question, because it cannot distinguish "different content" from "the same
+content with a different `parquet` basename in the header", which is the normal
+case when comparing a streaming build against an in-memory one.
 
-That is not hypothetical: a `byte_identity_report.json` produced during this work
-reported `manifest_bytes_identical: false` for every dataset on exactly that
-basis, while every manifest's decompressed content was in fact identical. This
-module exists so the streaming-vs-in-memory guarantee is checked one canonical
-way instead of being re-derived, differently, per caller.
+It used to be worse: `gzip.open(path, "wb")` set the `FNAME` flag and embedded
+the output filename, and wrote the current clock into the 4-byte `MTIME` field,
+so identical content differed raw on every rebuild and differed in SIZE too,
+since gzip compresses two different filename strings to two different lengths. A
+`byte_identity_report.json` produced during that work reported
+`manifest_bytes_identical: false` for every dataset on exactly that basis while
+every manifest's decompressed content was in fact identical. Both container
+fields are gone; this module remains so the streaming-vs-in-memory guarantee is
+checked one canonical way instead of being re-derived, differently, per caller.
 
 Two header fields are expected to differ between two builds of the same input and
 are ignored by default:

@@ -151,7 +151,7 @@ def test_streaming_flag_selects_the_streaming_builder(tmp_path, ingested):
     result = FeaturePipeline(_config(tmp_path, streaming=True)).build(ingested)
     assert result.rows == 60_500
     m = read_manifest(str(tmp_path / "out.gpqm"))
-    assert m.header["version"] == "0.1"
+    assert m.header["version"] == "0.2"
     assert m.header.get("streaming") is True      # only build_streaming sets this
 
 

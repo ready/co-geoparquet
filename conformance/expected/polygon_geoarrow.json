@@ -1,9 +1,9 @@
 {
   "generated_by": "cogp 0.1.0 via conformance/generate.py",
-  "fixture": "VertexPipeline: kind=geometry and the dilated field set (_DILATED_FIELDS), including max_extent",
+  "fixture": "VertexPipeline: kind=geometry and the dilated field set (_DILATED_FIELDS_02), including max_extent; num_values counts vertices, not rows",
   "header": {
     "kind": "geometry",
-    "version": "0.1",
+    "version": "0.2",
     "order": 31,
     "row_group_size": 64,
     "target_bytes": 262144,
@@ -12,18 +12,74 @@
     "rows": 300,
     "features": 300,
     "renderable_features": 300,
+    "parquet": "polygon_geoarrow.parquet",
+    "encoding": "geoarrow",
+    "bbox": [
+      -118.4952173868451,
+      33.80579615173529,
+      -118.10136299712552,
+      34.207112377606165
+    ],
     "geometry_types": [
       "Polygon"
     ],
-    "parquet": "polygon_geoarrow.parquet",
-    "encoding": "geoarrow",
+    "codec": "zstd",
+    "parquet_schema": [
+      {
+        "name": "schema",
+        "repetition_type": "REQUIRED",
+        "num_children": 1
+      },
+      {
+        "name": "geometry",
+        "repetition_type": "OPTIONAL",
+        "num_children": 1,
+        "converted_type": "LIST",
+        "logical_type": {
+          "type": "LIST"
+        }
+      },
+      {
+        "name": "list",
+        "repetition_type": "REPEATED",
+        "num_children": 1
+      },
+      {
+        "name": "element",
+        "repetition_type": "REQUIRED",
+        "num_children": 1,
+        "converted_type": "LIST",
+        "logical_type": {
+          "type": "LIST"
+        }
+      },
+      {
+        "name": "list",
+        "repetition_type": "REPEATED",
+        "num_children": 1
+      },
+      {
+        "name": "element",
+        "repetition_type": "REQUIRED",
+        "num_children": 2
+      },
+      {
+        "name": "x",
+        "repetition_type": "REQUIRED",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "y",
+        "repetition_type": "REQUIRED",
+        "type": "DOUBLE"
+      }
+    ],
     "fields": [
       "row_start",
-      "byte_offset_x",
-      "byte_length_x",
-      "byte_offset_y",
-      "byte_length_y",
       "row_count",
+      "byte_offset_geom",
+      "byte_length_geom",
+      "num_values",
       "max_extent"
     ]
   },
@@ -36,20 +92,17 @@
       "row_start": [
         0
       ],
-      "byte_offset_x": [
-        62
-      ],
-      "byte_length_x": [
-        167
-      ],
-      "byte_offset_y": [
-        229
-      ],
-      "byte_length_y": [
-        172
-      ],
       "row_count": [
         4
+      ],
+      "byte_offset_geom": [
+        62
+      ],
+      "byte_length_geom": [
+        339
+      ],
+      "num_values": [
+        20
       ],
       "max_extent": [
         71649
@@ -63,20 +116,17 @@
       "row_start": [
         4
       ],
-      "byte_offset_x": [
-        462
-      ],
-      "byte_length_x": [
-        298
-      ],
-      "byte_offset_y": [
-        760
-      ],
-      "byte_length_y": [
-        323
-      ],
       "row_count": [
         12
+      ],
+      "byte_offset_geom": [
+        462
+      ],
+      "byte_length_geom": [
+        621
+      ],
+      "num_values": [
+        60
       ],
       "max_extent": [
         68423
@@ -90,20 +140,17 @@
       "row_start": [
         16
       ],
-      "byte_offset_x": [
-        1146
-      ],
-      "byte_length_x": [
-        795
-      ],
-      "byte_offset_y": [
-        1941
-      ],
-      "byte_length_y": [
-        872
-      ],
       "row_count": [
         48
+      ],
+      "byte_offset_geom": [
+        1146
+      ],
+      "byte_length_geom": [
+        1667
+      ],
+      "num_values": [
+        240
       ],
       "max_extent": [
         61285
@@ -123,35 +170,29 @@
         192,
         256
       ],
-      "byte_offset_x": [
-        2880,
-        5036,
-        7174,
-        9330
-      ],
-      "byte_length_x": [
-        1002,
-        1006,
-        1005,
-        722
-      ],
-      "byte_offset_y": [
-        3882,
-        6042,
-        8179,
-        10052
-      ],
-      "byte_length_y": [
-        1087,
-        1065,
-        1088,
-        780
-      ],
       "row_count": [
         64,
         64,
         64,
         44
+      ],
+      "byte_offset_geom": [
+        2880,
+        5036,
+        7174,
+        9330
+      ],
+      "byte_length_geom": [
+        2089,
+        2071,
+        2093,
+        1502
+      ],
+      "num_values": [
+        320,
+        320,
+        320,
+        220
       ],
       "max_extent": [
         23057,

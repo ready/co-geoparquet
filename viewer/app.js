@@ -169,13 +169,64 @@ function lodCss(level, alpha = 1) {
   return alpha === 1 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${alpha})`;
 }
 
-/** Every accessor below reads `lod_level` straight off the built RecordBatch (rather than
- *  a passthrough attribute like the source data's `category` column) because
- *  `@cogp/render`'s `geoarrow.ts#buildRecordBatch` only ever carries `lod_level` +
- *  `geometry` through its pipeline (see `view-plan.ts`/`geoarrow.ts`) -- passthrough
- *  attribute columns are not part of this package's `FeatureBatch` shape at all. Coloring
- *  by LOD level is arguably the more on-topic choice for this format anyway. */
+/** Palette for a CATEGORICAL attribute column, indexed by a hash of the value -- so the
+ *  same class gets the same colour in every row group without anyone having to enumerate
+ *  the categories first (a viewer never sees the whole column: it only ever holds the row
+ *  groups the current view selected). Okabe-Ito, which is colour-blind safe. */
+const CATEGORY_COLORS = [
+  [230, 159, 0], [86, 180, 233], [0, 158, 115], [240, 228, 66],
+  [0, 114, 178], [213, 94, 0], [204, 121, 167], [160, 160, 160],
+];
+
+/** Ramp for a NUMERIC attribute column: the same viridis stops as {@link LOD_COLORS}, read
+ *  as a continuous scale rather than as discrete levels. */
+const RAMP = [[68, 1, 84], [59, 82, 139], [33, 145, 140], [94, 201, 98], [253, 231, 37]];
+
+/** FNV-1a, so a category's colour is stable across row groups, sessions and reloads --
+ *  which a "first seen wins" counter would not be, since row groups arrive in network
+ *  order. */
+function categoryColor(value) {
+  const s = String(value);
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
+  return CATEGORY_COLORS[Math.abs(h) % CATEGORY_COLORS.length];
+}
+
+function rampColor(t) {
+  const clamped = Math.max(0, Math.min(1, t));
+  const at = clamped * (RAMP.length - 1);
+  const lo = Math.floor(at);
+  const hi = Math.min(RAMP.length - 1, lo + 1);
+  const f = at - lo;
+  return [0, 1, 2].map((c) => Math.round(RAMP[lo][c] + f * (RAMP[hi][c] - RAMP[lo][c])));
+}
+
+/** Colour for a feature whose chosen attribute is null -- distinct from every ramp and
+ *  palette colour, because "no value" is a real answer a map should show as one. */
+const NO_VALUE_COLOR = [110, 118, 132];
+
+/**
+ * Colour by whatever `state.colorColumn` names: `lod_level` (this format's own field, and
+ * the default) or a passthrough attribute column the layer was asked to carry.
+ *
+ * Attribute columns arrive as extra fields on the row group's `RecordBatch` -- that is what
+ * `@cogp/render`'s `columns` prop buys (`geoarrow.ts#buildRecordBatch` builds one Arrow
+ * field per requested column) -- so an accessor is a plain `getChild(name).get(index)`,
+ * exactly like the `lod_level` one this file has always had. Numeric columns ramp over the
+ * domain observed so far; string columns take a hashed palette entry.
+ */
+function attributeColor({ index, data }) {
+  const column = data.data.getChild(state.colorColumn);
+  if (!column) return NO_VALUE_COLOR;
+  const value = column.get(index);
+  if (value === null || value === undefined) return NO_VALUE_COLOR;
+  if (typeof value !== "number" && typeof value !== "bigint") return categoryColor(value);
+  const [lo, hi] = state.domain ?? [0, 1];
+  return rampColor(hi > lo ? (Number(value) - lo) / (hi - lo) : 0.5);
+}
+
 function lodColor({ index, data }) {
+  if (state.colorColumn) return attributeColor({ index, data });
   const lvl = data.data.getChild("lod_level").get(index);
   return LOD_COLORS[lvl % LOD_COLORS.length];
 }
@@ -337,6 +388,26 @@ const state = {
   hilbertOrder: null, // null = auto (orderForBounds)
   lastPlan: null, // { bbox, plan } from the most recent onPlan, for the overlay
   pickedRg: null,
+  /** The companion Parquet's top-level columns, from `fetcher.schema()` -- `null` until the
+   *  attribute panel asks for them, because asking reads the footer. */
+  schemaColumns: null,
+  /** Attribute column currently colouring the map, or `null` for `lod_level`. Also what the
+   *  layer is asked to CARRY (`columns: [colorColumn]`), which is why changing it gives the
+   *  layer a new id: the fetcher reads different columns. */
+  colorColumn: null,
+  /** `[min, max]` observed so far for a numeric `colorColumn`, widened as row groups
+   *  arrive. A viewer never holds the whole column -- only the row groups the current view
+   *  selected -- so there is no such thing as the true domain here; this is the honest one,
+   *  and `domainKey` below is what makes deck.gl recolour when it widens. */
+  domain: null,
+  domainKey: "",
+  /** Row-group keys already folded into `domain`, so a repaint does not rescan them. */
+  domainSeen: new Set(),
+  /** Whether the camera has been framed on the current dataset. `fitToArtifact` must fire
+   *  once per DATASET, not once per fetcher: picking an attribute column rebuilds the layer
+   *  (and therefore its fetcher), and yanking the camera back to the whole state because
+   *  the user chose a colour would be maddening. */
+  fitted: null,
 };
 
 /** `?norender=1` bisects a memory leak: fetching, decoding and Arrow batch construction
@@ -524,8 +595,51 @@ function buildSublayerFactory() {
     if (NO_RENDER) return null;
     const defs = LAYER_REGISTRY[family] ?? [];
     const chosen = defs.find((d) => d.id === state.layerId) ?? defs[0];
-    return chosen ? chosen.build(props) : null;
+    if (!chosen) return null;
+    noteDomain(props.id, props.data);
+    // `updateTriggers` on the colour accessor, keyed by the column AND the numeric domain:
+    // deck.gl caches generated attributes per sublayer, so without this a row group drawn
+    // before the domain widened would keep its old colours while its neighbours got new
+    // ones. Colouring by `lod_level` has a constant key, so it costs nothing there.
+    return chosen.build({
+      ...props,
+      updateTriggers: { ...props.updateTriggers, getFillColor: state.domainKey, getColor: state.domainKey },
+    });
   };
+}
+
+/**
+ * Fold one row group's numeric attribute values into `state.domain`.
+ *
+ * Once per row group (`domainSeen`), not once per repaint: a pan re-renders every sublayer
+ * it kept, and rescanning ~100 row groups' worth of values on every frame of a drag would
+ * be the most expensive thing this file does. The domain only ever widens, so a row group
+ * dropped from the view does not narrow it back -- which is what keeps colours stable while
+ * panning instead of re-normalising under the cursor.
+ */
+function noteDomain(id, batch) {
+  if (!state.colorColumn || state.domainSeen.has(id)) return;
+  state.domainSeen.add(id);
+  const column = batch?.getChild?.(state.colorColumn);
+  if (!column) return;
+  let [lo, hi] = state.domain ?? [Infinity, -Infinity];
+  let numeric = false;
+  for (let i = 0; i < column.length; i++) {
+    const value = column.get(i);
+    if (typeof value !== "number" && typeof value !== "bigint") continue;
+    const n = Number(value);
+    if (!Number.isFinite(n)) continue;
+    numeric = true;
+    if (n < lo) lo = n;
+    if (n > hi) hi = n;
+  }
+  if (!numeric) return;
+  state.domain = [lo, hi];
+  const key = `${state.colorColumn}:${lo}:${hi}`;
+  if (key !== state.domainKey) {
+    state.domainKey = key;
+    renderAttrLegend();
+  }
 }
 let sublayerFactory = buildSublayerFactory();
 
@@ -545,8 +659,14 @@ function cogpLayer() {
   if (!ds) return [];
   return [
     new COGeoParquetLayer({
-      id: `cogp-${state.datasetId}`,
+      // The chosen attribute column is part of the id, deliberately. `columns` decides how
+      // the layer's fetcher READS -- geometry alone (footer-free, for a 0.2 artifact) or
+      // geometry plus attribute chunks located from the footer -- and the layer settles
+      // that once, when it initializes. A new id is how deck.gl is told to start over, and
+      // it is the same thing a dataset switch does.
+      id: `cogp-${state.datasetId}-${state.colorColumn ?? "geometry"}`,
       manifestUrl: ds.manifest,
+      ...(state.colorColumn ? { columns: [state.colorColumn] } : {}),
       budget: state.budget,
       // The viewer's own 180ms feel, rather than the layer's more conservative 200ms
       // default -- this is the number the "zoom hard and watch `inflight`" reproduction in
@@ -614,7 +734,12 @@ function onLodLoad(stats) {
 function onFetcher(fetcher) {
   if (!fetcher) return;
   state.fetcher = fetcher;
-  fetcher.ready.then(({ bbox, byteLength, etag }) => {
+  // A fresh fetcher reads different columns, so nothing learned from the previous one's
+  // batches applies; the footer schema does (it describes the file, not the read).
+  state.domain = null;
+  state.domainKey = state.colorColumn ? `${state.colorColumn}:pending` : "";
+  state.domainSeen = new Set();
+  fetcher.ready.then(({ bbox, byteLength, etag, source, footerReason }) => {
     // A stale `ready` from a dataset that has since been switched away from must not move
     // the camera or relabel the HUD.
     if (state.fetcher !== fetcher) return;
@@ -625,8 +750,107 @@ function onFetcher(fetcher) {
     // host exposes no `ETag` and reads are UNPINNED.
     $("pin").textContent = etag ? etag.replace(/^"|"$/g, "").slice(0, 18) : "unpinned";
     $("pin").className = etag ? "v hi" : "v warn";
-    fitToArtifact(bbox);
+    // The headline number of manifest layout 0.2: `manifest` means the Parquet footer was
+    // never fetched, and `footerReason` names what a 0.1 artifact is missing.
+    $("src").textContent = source;
+    $("src").className = source === "manifest" ? "v hi" : "v warn";
+    $("src").title = footerReason ?? "every byte offset came from the manifest";
+    // Framed once per dataset: see `state.fitted`.
+    if (state.fitted !== state.datasetId) {
+      state.fitted = state.datasetId;
+      fitToArtifact(bbox);
+    }
   }, showError);
+}
+
+// ---- attribute columns ----------------------------------------------------------------
+
+/** List the companion Parquet's own columns. This is the one thing the manifest cannot
+ *  answer, so it costs a footer read -- which is why it is a button rather than something
+ *  the page does on load. */
+async function loadAttributeColumns() {
+  const fetcher = state.fetcher;
+  if (!fetcher) return;
+  $("attrState").textContent = "reading footer…";
+  $("attrLoad").disabled = true;
+  try {
+    const columns = await fetcher.schema();
+    if (state.fetcher !== fetcher) return;
+    state.schemaColumns = columns;
+    const wire = fetcher.stats();
+    $("attrState").textContent = `${columns.length} columns · footer ${fmtB(wire.footerBytes)}`;
+  } catch (e) {
+    showError(e);
+    $("attrState").textContent = "failed";
+  } finally {
+    $("attrLoad").disabled = false;
+    renderAttrButtons();
+  }
+}
+
+/** One button per offered column, plus `lod_level` as the "off" state. A nested column (a
+ *  GeoArrow geometry, a struct, a list) is shown but disabled: `buildRecordBatch` refuses
+ *  nested values, and a greyed button explains that better than a hidden one. */
+function renderAttrButtons() {
+  const el = $("attrCols");
+  if (!state.schemaColumns) {
+    el.innerHTML = "";
+    renderAttrLegend();
+    return;
+  }
+  const offered = state.schemaColumns.filter((c) => c.name !== "lod_level");
+  el.innerHTML =
+    '<span class="lbl">colour by</span>' +
+    `<button data-c="" class="${state.colorColumn ? "" : "sel"}">lod_level</button>` +
+    offered
+      .map((c) => {
+        const cls = [c.nested ? "dim" : "", state.colorColumn === c.name ? "sel" : ""].filter(Boolean).join(" ");
+        const title = c.nested
+          ? "nested column (geometry, struct or list) — cannot be carried as an attribute"
+          : `Parquet ${c.type ?? "?"}`;
+        return `<button data-c="${c.name}" class="${cls}" title="${title}">${c.name}</button>`;
+      })
+      .join("");
+  for (const b of el.querySelectorAll("button")) {
+    b.onclick = () => {
+      const column = b.dataset.c || null;
+      const nested = state.schemaColumns.find((c) => c.name === column)?.nested;
+      if (nested) return;
+      if (column === state.colorColumn) return;
+      state.colorColumn = column;
+      state.domain = null;
+      state.domainKey = column ? `${column}:pending` : "";
+      state.domainSeen = new Set();
+      renderAttrButtons();
+      // A new layer id (see `cogpLayer`) tears the old layer down and opens a fetcher that
+      // reads the new column set. That is a re-plan and a refetch, unlike the layer-type
+      // buttons -- which is the honest cost of asking for another column.
+      repaint();
+    };
+  }
+  renderAttrLegend();
+}
+
+/** What the colours mean: a ramp with its observed domain for a numeric column, the
+ *  palette for a categorical one, and nothing at all when colouring by `lod_level` (the
+ *  "plan" panel's level bar already says that). */
+function renderAttrLegend() {
+  const el = $("attrLegend");
+  if (!el) return;
+  if (!state.colorColumn) { el.innerHTML = ""; return; }
+  if (state.domain) {
+    const [lo, hi] = state.domain;
+    const stops = RAMP.map((c) => `rgb(${c[0]},${c[1]},${c[2]})`).join(",");
+    el.innerHTML =
+      `<span>${lo.toLocaleString()}</span>` +
+      `<span><u style="background:linear-gradient(90deg,${stops})"></u></span>` +
+      `<span>${hi.toLocaleString()} · ${state.colorColumn} (observed range)</span>`;
+    return;
+  }
+  el.innerHTML =
+    `<span>${state.colorColumn}: hashed palette</span>` +
+    CATEGORY_COLORS.map((c) => `<span><i style="background:rgb(${c[0]},${c[1]},${c[2]})"></i></span>`).join("") +
+    `<span><i style="background:rgb(${NO_VALUE_COLOR.join(",")})"></i> null</span>`;
 }
 
 function showError(e) {
@@ -727,6 +951,10 @@ function updateHud({ level, features }) {
   $("reqs").textContent = wire && state.wire0 ? wire.requests - state.wire0.requests : "–";
   $("total").textContent = wire ? fmtB(wire.bytes) : "–";
   $("cache").textContent = wire ? `${wire.cachedRowGroups} row groups` : "–";
+  // 0 B here is the whole point of manifest layout 0.2 -- and the number a 0.1 artifact
+  // pays before its first pixel (11.08 MB for the California buildings artifact).
+  $("footerb").textContent = wire ? fmtB(wire.footerBytes) : "–";
+  $("footerb").className = wire && wire.footerBytes === 0 ? "v hi" : "v warn";
   $("levels").innerHTML = (state.manifest?.layers ?? [])
     .map((_, i) => {
       const on = i <= level;
@@ -803,12 +1031,26 @@ function loadDataset(id) {
   state.fileBytes = 0;
   state.lastPlan = null;
   state.pickedRg = null;
+  // The incoming artifact's columns are its own; so is whether its manifest can be read
+  // footer-free. Colouring falls back to `lod_level`, which every cogp artifact has.
+  state.schemaColumns = null;
+  state.colorColumn = null;
+  state.domain = null;
+  state.domainKey = "";
+  state.domainSeen = new Set();
+  state.fitted = null;
   inspector.reset();
   showChain();
   renderLayerButtons();
+  renderAttrButtons();
   $("filetotal").textContent = "–";
   $("pin").textContent = "–";
   $("pin").className = "v";
+  $("src").textContent = "–";
+  $("src").className = "v";
+  $("footerb").textContent = "–";
+  $("footerb").className = "v";
+  $("attrState").textContent = "–";
 
   repaint();
 }
@@ -967,10 +1209,13 @@ markBudgetButtons();
 markBasemapButtons();
 markHilbertButtons();
 showChain();
+$("attrLoad").onclick = () => { void loadAttributeColumns(); };
+renderAttrButtons();
 $("note").textContent =
   "Parquet reads: @cogp/render/hyparquet, via HTTP Range requests pinned to the object's ETag. " +
-  "Colors are by lod_level (this format's own field) -- @cogp/render's pipeline carries only " +
-  "geometry + lod_level through, not other passthrough attributes.";
+  "With a manifest layout 0.2 artifact the Parquet footer is never read -- every byte range " +
+  "comes from the manifest (see 'offsets from' above). Colors are by lod_level (this format's " +
+  "own field) unless a passthrough attribute column is chosen; carrying one needs the footer.";
 
 // ---- diagnostics ---------------------------------------------------------------------
 // Exposed for manual reproduction of the zoom crash. The interesting number is `inflight`:
@@ -989,6 +1234,13 @@ window.__cogpDiag = () => {
     // -- if it drifts back towards three per row group, reads are missing their spans and
     // passing through uncoalesced.
     coalescedSpans: wire?.coalescedSpans ?? 0,
+    // Where the byte offsets came from, and what the footer cost. `source: "manifest"` with
+    // `footerBytes: 0` is a manifest layout 0.2 artifact read footer-free; `"footer"` means
+    // the manifest could not supply them (or attribute columns were requested), and
+    // `ready.footerReason` -- shown as the "offsets from" row's tooltip -- says which.
+    source: wire?.source ?? "unknown",
+    footerBytes: wire?.footerBytes ?? 0,
+    colorColumn: state.colorColumn,
     completed: wire?.completed ?? 0,
     aborted: wire?.aborted ?? 0,
     failed: wire?.failed ?? 0,

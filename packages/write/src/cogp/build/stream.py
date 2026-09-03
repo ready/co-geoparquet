@@ -28,9 +28,9 @@ import pyarrow.parquet as pq
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
 from ..io.writer import (GEOARROW_WRITE_OPTS, NULL_LEVEL, column_span_single, column_spans,
-                          geo_metadata, make_layer, resolve_leaf_index)
+                          footer_free_header, geo_metadata, make_layer, resolve_leaf_index)
 from ..lod.density import LAYER_TARGETS, assign_lod_levels
-from ..manifest.format import _BASE_FIELDS, _WKB_BASE_FIELDS, Manifest, write_manifest
+from ..manifest.format import _FIELDS_02, Manifest, write_manifest
 
 _VALID_ENCODINGS = ("geoarrow", "wkb")
 
@@ -280,18 +280,19 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
         # plus one - NOT the next layer's first value, since layers restart at low
         # hilbert and that would invert the final range.
         starts.append(groups[idxs[-1]][2] + 1)
-        if encoding == "geoarrow":
-            layers.append(make_layer(starts, rs, spans=spans, row_counts=rc))
-        else:
-            layers.append(make_layer(starts, rs, row_counts=rc, geom_spans=spans))
+        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc))
 
-    header = {"version": "0.1", "order": ORDER, "row_group_size": row_group_size,
+    # Every key build/feature.py writes plus `streaming: True` - including the
+    # footer-free 0.2 keys, whose values are identical because the two paths
+    # write byte-identical Parquet for the same input.
+    header = {"version": "0.2", "order": ORDER, "row_group_size": row_group_size,
               "alpha": alpha, "targets": list(targets), "rows": written,
               "renderable_rows": n_good, "streaming": True,
-              "parquet": os.path.basename(out_parquet), "encoding": encoding}
-    fields = _BASE_FIELDS if encoding == "geoarrow" else _WKB_BASE_FIELDS
+              "parquet": os.path.basename(out_parquet), "encoding": encoding,
+              **footer_free_header(out_parquet, bbox, ["Point"],
+                                   write_opts["compression"])}
     mb = write_manifest(Manifest(header=header, layers=layers),
-                        out_manifest, fields=fields)
+                        out_manifest, fields=_FIELDS_02)
 
     if encoding == "geoarrow":
         geom = sum(md.row_group(i).column(c).total_compressed_size

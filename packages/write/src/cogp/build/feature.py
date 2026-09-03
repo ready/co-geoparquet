@@ -18,10 +18,10 @@ import pyarrow.parquet as pq
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
 from ..io.writer import (GEOARROW_WRITE_OPTS, NULL_LEVEL,
-                          column_span_single, column_spans, geo_metadata,
-                          make_layer, resolve_leaf_index)
+                          column_span_single, column_spans, footer_free_header,
+                          geo_metadata, make_layer, resolve_leaf_index)
 from ..lod.density import LAYER_TARGETS, assign_lod_levels
-from ..manifest.format import _BASE_FIELDS, _WKB_BASE_FIELDS, Manifest, write_manifest
+from ..manifest.format import _FIELDS_02, Manifest, write_manifest
 
 # Same shape as GEOARROW_WRITE_OPTS but with no column_encoding entry: WKB's
 # `geometry` column is a flat binary leaf, not a nested struct with `.x`/`.y`
@@ -262,21 +262,23 @@ def build(ingested_path, out_parquet, out_manifest,
                 spans.append(column_span_single(md, rg_idx, gi))
             rc.append(hi - lo)
         starts.append(int(h_sorted[entries[-1][2] - 1]) + 1)
-        if encoding == "geoarrow":
-            layers.append(make_layer(starts, rs, spans=spans, row_counts=rc))
-        else:
-            layers.append(make_layer(starts, rs, row_counts=rc, geom_spans=spans))
+        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc))
 
     header = {
-        "version": "0.1", "order": ORDER, "row_group_size": row_group_size,
+        "version": "0.2", "order": ORDER, "row_group_size": row_group_size,
         "alpha": alpha, "targets": list(targets), "rows": int(len(h)),
         "renderable_rows": n_good,
         "parquet": os.path.basename(out_parquet),
         "encoding": encoding,
+        # The point pipeline only ever writes points, so `geometry_types` is a
+        # constant here - but it is written all the same, because a reader that
+        # gets the geometry family from the header must not have to special-case
+        # its absence on point artifacts.
+        **footer_free_header(out_parquet, bbox, ["Point"],
+                             write_opts["compression"]),
     }
-    fields = _BASE_FIELDS if encoding == "geoarrow" else _WKB_BASE_FIELDS
     manifest_bytes = write_manifest(Manifest(header=header, layers=layers),
-                                    out_manifest, fields=fields)
+                                    out_manifest, fields=_FIELDS_02)
 
     if encoding == "geoarrow":
         geom_bytes = sum(md.row_group(i).column(c).total_compressed_size

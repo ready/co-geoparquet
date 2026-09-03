@@ -14,8 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.manifest.format import (_BASE_FIELDS, _DILATED_FIELDS, _WKB_BASE_FIELDS,
-                                  _WKB_DILATED_FIELDS, read_manifest)
+from cogp.manifest.format import _DILATED_FIELDS_02, _FIELDS_02, read_manifest
 from cogp.pipeline import FeatureConfig, FeaturePipeline, VertexConfig, VertexPipeline
 
 #: Real LA building footprints (READ-ONLY - never written to).
@@ -90,11 +89,11 @@ class TestVertexInMemoryWKB:
         assert str(s.field("geometry").type) in ("binary", "large_binary")
         assert "x" not in s.names and "y" not in s.names
 
-    def test_manifest_has_wkb_dilated_fields_and_round_trips(self, tmp_path, la_buildings_geoparquet):
+    def test_manifest_has_the_dilated_02_fields_and_round_trips(self, tmp_path, la_buildings_geoparquet):
         cfg = _vcfg(tmp_path, encoding="wkb")
         result = VertexPipeline(cfg).build(la_buildings_geoparquet)
         m = read_manifest(str(result.manifest))
-        assert set(m.header["fields"]) == {n for n, _ in _WKB_DILATED_FIELDS}
+        assert m.header["fields"] == [n for n, _ in _DILATED_FIELDS_02]
         assert "byte_offset_geom" in m.header["fields"]
         assert "byte_offset_x" not in m.header["fields"]
         assert "byte_offset_y" not in m.header["fields"]
@@ -125,11 +124,11 @@ class TestVertexStreamingWKB:
         assert str(s.field("geometry").type) in ("binary", "large_binary")
         assert "x" not in s.names and "y" not in s.names
 
-    def test_manifest_has_wkb_dilated_fields(self, tmp_path, la_buildings_geoparquet):
+    def test_manifest_has_the_dilated_02_fields(self, tmp_path, la_buildings_geoparquet):
         cfg = _vcfg(tmp_path, encoding="wkb", streaming=True, batch_size=5_000)
         result = VertexPipeline(cfg).build(la_buildings_geoparquet)
         m = read_manifest(str(result.manifest))
-        assert set(m.header["fields"]) == {n for n, _ in _WKB_DILATED_FIELDS}
+        assert m.header["fields"] == [n for n, _ in _DILATED_FIELDS_02]
         assert "byte_offset_x" not in m.header["fields"]
         for layer in m.layers:
             assert layer.has_geom_field()
@@ -149,11 +148,11 @@ class TestPointStreamingWKB:
         assert str(s.field("geometry").type) in ("binary", "large_binary")
         assert "x" not in s.names and "y" not in s.names
 
-    def test_manifest_has_wkb_base_fields(self, tmp_path, geoparquet_points):
+    def test_manifest_has_the_base_02_fields(self, tmp_path, geoparquet_points):
         cfg = _fcfg(tmp_path, encoding="wkb", streaming=True)
         result = FeaturePipeline(cfg).build(geoparquet_points)
         m = read_manifest(str(result.manifest))
-        assert set(m.header["fields"]) == {n for n, _ in _WKB_BASE_FIELDS}
+        assert m.header["fields"] == [n for n, _ in _FIELDS_02]
         assert "byte_offset_x" not in m.header["fields"]
         assert "byte_offset_y" not in m.header["fields"]
         for layer in m.layers:
@@ -221,7 +220,7 @@ def test_vertex_geoarrow_default_still_uses_dilated_fields(tmp_path, la_building
     cfg = _vcfg(tmp_path)
     result = VertexPipeline(cfg).build(la_buildings_geoparquet)
     m = read_manifest(str(result.manifest))
-    assert set(m.header["fields"]) == {n for n, _ in _DILATED_FIELDS}
+    assert m.header["fields"] == [n for n, _ in _DILATED_FIELDS_02]
     assert m.header["encoding"] == "geoarrow"
 
 
@@ -231,13 +230,14 @@ def test_point_streaming_geoarrow_default_carries_encoding_header(tmp_path, geop
     in-memory path (see docs/FORMAT.md's backward-compatibility rule: an absent
     `encoding` key tells a reader to decode the Parquet's coordinate columns as
     the legacy quantized `x: int32, y: int32` layout, which is not what this
-    GeoArrow-native `struct<x: double, y: double>` payload is). The plain
-    `_BASE_FIELDS` manifest field set is unaffected by this."""
+    GeoArrow-native `struct<x: double, y: double>` payload is). The manifest
+    field set - one `_FIELDS_02` set for both encodings since 0.2 - is
+    unaffected by this."""
     cfg = _fcfg(tmp_path, streaming=True)
     result = FeaturePipeline(cfg).build(geoparquet_points)
     m = read_manifest(str(result.manifest))
     assert m.header["encoding"] == "geoarrow"
-    assert set(m.header["fields"]) == {n for n, _ in _BASE_FIELDS}
+    assert m.header["fields"] == [n for n, _ in _FIELDS_02]
 
 
 @pytest.mark.parametrize("grain,streaming,encoding", [

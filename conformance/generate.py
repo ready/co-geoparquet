@@ -20,10 +20,10 @@ kept exactly as it is; this script never touches it.
 
 Determinism: every input is numpy with a fixed seed, and point LOD assignment is keyed on
 coordinates rather than row order (`lod/density.py::_stable_uniform`), so re-running this
-reproduces the same header and the same arrays. The `.gpqm` *bytes* still change, because
-`write_manifest` gzips through `gzip.open`, which stamps the current mtime into the gzip
-header — a regenerated fixture will show as modified in git even when every decoded value
-is identical. Compare `expected/*.json`, not the compressed bytes.
+reproduces the same header and the same arrays — and, since `write_manifest` gzips with
+`mtime=0` and no FNAME, the same BYTES. Re-running with no code change leaves the working
+tree clean. (Through 0.1 it did not: `gzip.open` stamped the current clock into the gzip
+header, so every regeneration showed every fixture as modified.)
 """
 import json
 import os
@@ -128,17 +128,19 @@ def _polygon_geoarrow(work, name):
 #: name -> (builder, one-line description of what this fixture is here to pin down)
 FIXTURES = {
     "points_geoarrow": (_points_geoarrow,
-                        "FeaturePipeline, in-memory, default encoding: the x/y byte-range "
-                        "field set (_BASE_FIELDS)"),
+                        "FeaturePipeline, in-memory, default encoding: manifest 0.2's one "
+                        "geometry span over the adjacent x/y leaves (_FIELDS_02), "
+                        "num_values == row_count"),
     "points_streaming": (_points_streaming,
                          "the same input built through build/stream.py: identical arrays, "
                          "header carries streaming: true"),
     "points_wkb": (_points_wkb,
-                   "encoding=wkb: byte_offset_geom/byte_length_geom in place of the x/y "
-                   "pair (_WKB_BASE_FIELDS)"),
+                   "encoding=wkb: the SAME field set (_FIELDS_02), its span covering the "
+                   "single binary geometry leaf"),
     "polygon_geoarrow": (_polygon_geoarrow,
                          "VertexPipeline: kind=geometry and the dilated field set "
-                         "(_DILATED_FIELDS), including max_extent"),
+                         "(_DILATED_FIELDS_02), including max_extent; num_values counts "
+                         "vertices, not rows"),
 }
 
 

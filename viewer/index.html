@@ -54,10 +54,18 @@
   .prog i { display: block; height: 100%; width: 0; border-radius: 3px;
             background: linear-gradient(90deg, #6ee7a8, #47b3f0); transition: width .25s ease; }
   #dlpct { color: #7d8797; font-size: 11px; margin-top: 3px; }
-  details#rginspect { margin-top: 10px; border-top: 1px solid #232a36; padding-top: 9px; }
-  details#rginspect summary { cursor: pointer; color: #7d8797; font-size: 10px; letter-spacing: .06em;
-                text-transform: uppercase; font-weight: 600; }
-  details#rginspect .row { margin-top: 8px; }
+  details#rginspect, details#attrs { margin-top: 10px; border-top: 1px solid #232a36; padding-top: 9px; }
+  details#rginspect summary, details#attrs summary { cursor: pointer; color: #7d8797; font-size: 10px;
+                letter-spacing: .06em; text-transform: uppercase; font-weight: 600; }
+  details#rginspect .row, details#attrs .row { margin-top: 8px; }
+  #attrNote { color: #5d6675; font-size: 10.5px; margin-top: 6px; line-height: 1.45; }
+  #attrState { color: #5d6675; font-size: 10.5px; }
+  #attrCols button.dim { opacity: .45; cursor: not-allowed; }
+  #attrLegend { display: flex; flex-wrap: wrap; gap: 3px 8px; margin-top: 6px; font-size: 10px;
+                color: #8fa0b8; }
+  #attrLegend span { display: flex; align-items: center; gap: 4px; }
+  #attrLegend i { width: 9px; height: 9px; border-radius: 2px; display: inline-block; }
+  #attrLegend u { text-decoration: none; height: 8px; width: 74px; border-radius: 2px; display: inline-block; }
 
 /* ---- remote-URL loader --------------------------------------------------------- */
 #remoteUrl {
@@ -107,6 +115,22 @@
        (see app.js's updateHud) rather than recomputing it separately. -->
   <div id="levelBreakdown"></div>
 
+  <!-- Passthrough attribute columns. Deliberately opt-in and collapsed: reading one needs
+       the Parquet footer (only it says where an attribute column's chunks are), which is
+       exactly the read manifest 0.2 exists to avoid -- so a viewer that never opens this
+       panel never fetches a footer, and the "offsets from" row below says so. -->
+  <details id="attrs">
+    <summary>attribute columns</summary>
+    <div id="attrNote">
+      Colour by a passthrough Parquet column instead of by <code>lod_level</code>. Listing
+      the columns reads the file's footer, and so does carrying one, which is why this is
+      off by default.
+    </div>
+    <div class="row"><button id="attrLoad">list columns</button><span id="attrState">–</span></div>
+    <div class="row" id="attrCols"></div>
+    <div id="attrLegend"></div>
+  </details>
+
   <h2>downloaded</h2>
   <table>
     <tr><td class="k">fetched this view</td><td class="v" id="bytes">–</td></tr>
@@ -114,6 +138,11 @@
     <tr><td class="k">downloaded (session)</td><td class="v hi" id="total">–</td></tr>
     <tr><td class="k">whole parquet is</td><td class="v dim" id="filetotal">–</td></tr>
     <tr><td class="k">row-group cache</td><td class="v" id="cache">–</td></tr>
+    <!-- Where the byte offsets came from, and what the Parquet footer cost. `manifest` /
+         0 B is manifest layout 0.2 doing its job; `footer` names the manifest key a
+         rebuild would add (see hyparquet.ts's `ready.footerReason`). -->
+    <tr><td class="k">offsets from</td><td class="v" id="src">–</td></tr>
+    <tr><td class="k">footer read</td><td class="v" id="footerb">–</td></tr>
     <!-- The object version every range read is pinned to (`If-Match`, plus a check of each
          response's own ETag). "unpinned" means the host exposes no ETag, so an artifact
          replaced on the server mid-session would NOT be detected -- see buffer.ts. -->
@@ -177,12 +206,23 @@
        * `@deck.gl/core` and
          `@geoarrow/deck.gl-geoarrow` -- layers.js (COGeoParquetLayer's base class and its
                               built-in sublayer classes);
-       * `hyparquet` and
+       * `hyparquet`,
+         `hyparquet/src/thrift.js` and
          `hyparquet-compressors`      -- hyparquet.js, which layers.js loads through a
                               DYNAMIC import() only when no `fetchRowGroup` prop was
                               supplied (which is this page's case). A dynamic import is
                               still resolved by the import map, so these entries are what
                               make the layer's convenience path work in a browser at all.
+
+     The `hyparquet/src/thrift.js` entry is the footer-free read path's one extra dependency:
+     splitting a 0.2 manifest's single geometry byte range into its x and y leaves means
+     parsing Parquet page headers, and hyparquet already ships a thrift-compact reader for
+     exactly that. It is a real subpath of the package (its `exports` map has
+     `"./src/*.js"`), so Node resolves the bare specifier itself; a browser needs it named
+     here, and jsdelivr serves the raw file -- which works because that module imports
+     NOTHING (its only `@import` is a JSDoc type comment), so there is no dependency graph
+     for a raw-file URL to fail to resolve. That is also why there is no vendored copy of
+     ~80 lines of thrift decoding in this repo.
 
      The deck.gl / GeoArrow / arrow URLs are byte-identical to the ones app.js imports
      statically, `?deps=` and all -- that is deliberate and load-bearing, not tidiness. The
@@ -199,6 +239,7 @@
     "@deck.gl/core": "https://esm.sh/@deck.gl/core@9.3.2?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0",
     "@geoarrow/deck.gl-geoarrow": "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.1?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0",
     "hyparquet": "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/+esm",
+    "hyparquet/src/thrift.js": "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/src/thrift.js",
     "hyparquet-compressors": "https://cdn.jsdelivr.net/npm/hyparquet-compressors@1.1.1/+esm"
   }
 }
