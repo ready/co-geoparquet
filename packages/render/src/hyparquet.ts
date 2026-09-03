@@ -45,9 +45,11 @@
  * ## Footer-free geometry reads
  *
  * The footer used to be the source of every byte offset this module read, which meant a
- * viewer downloaded and thrift-parsed it before the first pixel: 11.08 MB for ca-buildings,
- * 3.6 MB for ca-segments -- while the manifest that exists precisely to avoid that read sat
- * in memory carrying every range the read would use.
+ * viewer downloaded and thrift-parsed it before the first pixel: 10.40 MB for ca-buildings,
+ * 3.42 MB for ca-segments -- while the manifest that exists precisely to avoid that read sat
+ * in memory carrying every range the read would use. Measured over S3 on the same bytes read
+ * both ways, that footer is the difference between first pixels at 699 ms / 10.61 MB and at
+ * 137 ms / 218 KB.
  *
  * Manifest layout 0.2 closes the gap. It records the geometry column group's single byte
  * range per row group (`manifest.ts`'s `geometrySpan`) plus the handful of Parquet-internal
@@ -902,8 +904,10 @@ function headerBbox(bbox: unknown): Bbox | null {
  *
  * Bounded by BYTES rather than entry count because row-group sizes vary by two orders of
  * magnitude: 24 entries of 10k rows and 24 of 1M rows are not the same commitment. 192 MiB
- * is comfortably more than any single view needs (a statewide buildings view decodes to
- * ~20 MB) and comfortably less than a tab's budget.
+ * (201 MB) holds the largest single view measured with room to spare -- a statewide
+ * California buildings plan at the viewer's unlimited budget is 512 row groups, 103.90 MB
+ * fetched and 140.42 MB decoded, against 1.70 MB / 2.16 MB for the same view at the default
+ * 5,000-row budget -- and is comfortably less than a tab's budget.
  */
 export const CACHE_BYTE_BUDGET = 192 * 1024 * 1024;
 
@@ -1140,6 +1144,13 @@ export interface HyparquetFetcher {
  * hand. A read that has not been issued yet is simply never issued; one already in flight
  * is aborted; and a batch that finished decoding after its plan was superseded is NOT
  * cached, because a cache hit means "decoded for the current plan".
+ *
+ * The same latch is handed to the two MEMO layers (`buffer.ts`'s `ForeignAbortOptions`), and
+ * that is not redundant: they share one in-flight read between plans, so the plan that
+ * supersedes another routinely waits on a promise tied to the dead plan's signal. Without
+ * the latch there, the replacement plan dies of an abort that was never its own -- observed
+ * against S3 on every load, and invisible locally. `stats().retriedAfterForeignAbort` counts
+ * those re-issues.
  */
 export function createHyparquetFetcher(options: HyparquetFetcherOptions): HyparquetFetcher {
   const {
@@ -1155,7 +1166,7 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
   let spans: readonly Span[] = [];
   let source: GeometrySource = "footer";
   /** Bytes the footer read asked for -- 0 on the footer-free path, which is the number the
-   *  0.2 rebuild of an artifact removes (11.08 MB for ca-buildings). */
+   *  0.2 rebuild of an artifact removes (10.40 MB for ca-buildings). */
   let footerBytes = 0;
 
   /** Aborted by {@link HyparquetFetcher.dispose}: outranks the current plan's signal, so a
@@ -1163,6 +1174,12 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
   const own = new AbortController();
   /** The most recent plan's signal (see the "Cancellation" section above). */
   let planSignal: AbortSignal | undefined;
+  /** The signal a read issued RIGHT NOW belongs to: this fetcher's own once disposed,
+   *  otherwise the latest plan's. Handed to `rangeBuffer` (which reads it per issue) and to
+   *  both memo layers (which read it per rejection, to tell a superseded plan's abort from
+   *  the current plan's -- see `buffer.ts`'s `ForeignAbortOptions`). */
+  const currentSignal = (): AbortSignal | undefined =>
+    (own.signal.aborted ? own.signal : planSignal);
 
   /** The probe and the raw cache-and-abort buffer: needed by both paths, and by
    *  {@link HyparquetFetcher.schema} even when neither path read a footer. */
@@ -1179,9 +1196,9 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
       stats,
       concurrency,
       ifMatch,
-      signal: () => (own.signal.aborted ? own.signal : planSignal),
+      signal: currentSignal,
       ...(fetchImpl === undefined ? {} : { fetchImpl }),
-    }));
+    }), { signal: currentSignal, stats });
     return { byteLength: pin.byteLength, etag: pin.etag, base };
   })();
   probed.catch(() => { /* surfaced through `ready`, `schema()` or `fetchRowGroup` */ });
@@ -1231,7 +1248,9 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
     if (planned.kind === "manifest") {
       const plan = planned.plan;
       source = "manifest";
-      const file: CoalescedBuffer = spanBuffer(base, plan.spans);
+      // `stats` is the object `probed` installed above (it is awaited at the top of this
+      // closure), which is the one `stats()` reports and `rangeBuffer` counts into.
+      const file: CoalescedBuffer = spanBuffer(base, plan.spans, { signal: currentSignal, stats });
       spans = file.spans;
       const derived = plan.depth ?? fallbackDepth;
       if (derived === undefined) {
@@ -1270,7 +1289,8 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
     const wanted = [...new Set([...DEFAULT_COLUMNS, ...attributeColumns])];
     const hasLodLevel = readableDefaultColumns(metadata).includes("lod_level");
     const readColumns = wanted.filter((name) => name !== "lod_level" || hasLodLevel);
-    const file = coalescedBuffer(base, metadata, readColumns, { runBytes });
+    const file = coalescedBuffer(base, metadata, readColumns,
+      { runBytes, signal: currentSignal, stats });
     spans = file.spans;
 
     // The file is authoritative about its own geometry nesting; the `depth` option is only

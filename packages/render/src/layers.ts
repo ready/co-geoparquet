@@ -93,7 +93,7 @@ import type { Bbox, ViewPlan } from "./query.js";
 import { planView } from "./query.js";
 import type { GeometryFamily } from "./geoarrow.js";
 import type { RowGroupBatch, RowGroupFetcher } from "./view-plan.js";
-import { streamViewPlan, isPlanAborted } from "./view-plan.js";
+import { streamViewPlan } from "./view-plan.js";
 import type { COGeoParquetFetcher, COGeoParquetLoadStats } from "./layer-support.js";
 import { assertRenderableEncoding, familyForRecordBatch, planKeys, resolveManifestSource, resolveParquetUrl, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
 
@@ -314,8 +314,10 @@ const defaultProps: DefaultProps<COGeoParquetLayerProps> = {
  *
  * `_load` consumes `view-plan.ts`'s `streamViewPlan` rather than awaiting a whole plan, so
  * the first row group is on screen while the rest are still downloading -- a statewide
- * buildings view is ~100 row groups / 20 MB, and waiting for the last one is the
- * difference between one second and twenty before anything is visible. Each row group
+ * California buildings view is 8 row groups / 1.70 MB at the viewer's default 5,000-row
+ * budget and 512 row groups / 103.90 MB at its unlimited one, where waiting for the last
+ * one is the difference between 137 ms and five and a half seconds before anything is
+ * visible. Each row group
  * becomes its own sublayer under the stable id `L{level}:{group}`, which is what makes a
  * view change cheap in the ordinary case: deck.gl matches sublayers by id, so the row
  * groups a pan still selects keep their sublayers AND their `data` prop object (see
@@ -416,8 +418,9 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
   }
 
   /** Route a real failure to `onError`, or re-throw if the app did not ask for one. Never
-   *  called for a superseded plan's cancelled reads, which are expected rather than
-   *  failures (see `view-plan.ts`'s `isPlanAborted`). */
+   *  called for THIS layer's own cancelled load (`state.abort`), which is expected rather
+   *  than a failure -- but called for an abort that came from anywhere else, since a read
+   *  cancelled by something other than the current plan is data silently missing. */
   private _fail(error: unknown): void {
     const onError = this._live.props.onError;
     if (onError) onError(error);
@@ -545,8 +548,9 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
   /**
    * Coalesce a burst of arrivals into ONE state update per animation frame.
    *
-   * A statewide plan is ~100 row groups and a zoomed-out line view ~160, most of which
-   * land within a few frames of each other once the reads ahead of them drain; calling
+   * A statewide plan is 8 row groups at the viewer's default budget and up to 512 at its
+   * unlimited one (128 for the same view of the line artifact), most of which land within a
+   * few frames of each other once the reads ahead of them drain; calling
    * `setState` + `setNeedsUpdate` per arrival would rebuild the whole sublayer list that
    * many times per frame for one visible result. A frame is the natural quantum because
    * that is the resolution at which anything can be SEEN -- coalescing beyond it would
@@ -635,10 +639,17 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
         this._scheduleFlush(generation);
       }
     } catch (e) {
-      // An abort here is this layer cancelling its own superseded load -- expected, and not
-      // something to surface to the app. Anything else is a real failure: notably
+      // ONLY this layer's own cancellation is expected -- `_load` aborts `controller` itself
+      // when a newer view supersedes this load (and `finalizeState` does when the layer goes
+      // away), so `controller.signal.aborted` is the whole test for "we did this".
+      //
+      // An `AbortError` arriving while our own signal is still live is emphatically NOT
+      // that: it is a read that was shared with a plan that has since been superseded and
+      // that the buffer layer could not re-issue (see `buffer.ts`'s `ForeignAbortOptions`).
+      // Treating it as cancellation is what left a plan half-drawn with nothing in flight
+      // and no error shown -- so it goes to `onError` like any other failure, alongside
       // `ObjectChangedError`, which an app should turn into "the dataset changed, reload".
-      if (isPlanAborted(e) || controller.signal.aborted) return;
+      if (controller.signal.aborted) return;
       this._fail(e);
       return;
     }

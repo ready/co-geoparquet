@@ -12,7 +12,7 @@
  *   2. **The byte-bounded decode cache**, whose absence crashed the tab on a continental
  *      pan: it must evict by BYTES, oldest first, and never drop its last entry.
  *   3. **The whole stack, end to end, against a real cogp artifact** -- `viewer/data`'s
- *      shipped `tx.parquet` (5M points, 501 row groups, 47.6 MB) read through a
+ *      shipped `tx.parquet` (5M points, 501 row groups, 47.5 MB) read through a
  *      file-backed `fetchImpl` that honours Range and HEAD exactly as S3 does. This is
  *      what pins down the properties nothing smaller can: one range request per row group,
  *      an `If-Match` on every one of them, a decode cache hit costing zero requests, a
@@ -421,6 +421,93 @@ test("createHyparquetFetcher: an explicit `depth` covers an artifact with no rea
   });
   try {
     assert.equal((await fetcher.ready).depth, 0);
+  } finally {
+    fetcher.dispose();
+  }
+});
+
+test("createHyparquetFetcher: a superseded plan's aborted reads are re-issued for the plan that replaced it", async () => {
+  // The observed failure, in one process: over S3 (but never over a fast local server) a
+  // plan's span reads are still in flight when the camera is re-framed, so the plan that
+  // supersedes it -- selecting the same row groups -- joins those in-flight promises inside
+  // `buffer.ts`'s memo layers and then dies of the FIRST plan's abort. See
+  // `ForeignAbortOptions`; this pins the wiring, i.e. that this module actually hands both
+  // memo layers the same plan-signal latch it hands `rangeBuffer`.
+  const server = fileServer(TX_PARQUET);
+  /** While armed, every range read is held open (and rejects if its own signal aborts),
+   *  which is what a high-latency origin does and a local file never does. The probe and
+   *  footer reads are NOT held -- `ready` has to resolve first. */
+  let holding = false;
+  const held: (() => void)[] = [];
+  const impl: FetchLike = (url, init = {}) => {
+    if (!holding) return server.impl(url, init);
+    return new Promise((resolve, reject) => {
+      const signal = init.signal;
+      const onAbort = (): void => {
+        reject(Object.assign(new Error("The operation was aborted."), { name: "AbortError" }));
+      };
+      if (signal?.aborted) { onAbort(); return; }
+      signal?.addEventListener("abort", onAbort);
+      held.push(() => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve(server.impl(url, init));
+      });
+    });
+  };
+  const release = (): void => { holding = false; while (held.length) held.shift()!(); };
+  const settle = async (): Promise<void> => { await new Promise<void>((r) => { setTimeout(r, 0); }); };
+
+  const fetcher = createHyparquetFetcher({ parquetUrl: "https://host/tx.parquet", fetchImpl: impl });
+  try {
+    const { metadata } = await fetcher.ready;
+    let at = 0;
+    const groups = metadata.row_groups.slice(0, 4).map((g) => {
+      const rows = Number(g.num_rows);
+      const range = { level: 0, start: at, end: at + rows };
+      at += rows;
+      return range;
+    });
+
+    holding = true;
+    const planA = new AbortController();
+    const planB = new AbortController();
+    const a = groups.map((g) => fetcher.fetchRowGroup({ ...g, signal: planA.signal }));
+    for (const p of a) p.catch(() => { /* plan A's reads die with plan A */ });
+    for (let i = 0; i < 20 && held.length < groups.length; i++) await settle();
+    assert.equal(held.length, groups.length, "plan A's span reads are in flight");
+
+    // The camera is re-framed: plan B selects the same row groups, so each of its reads
+    // joins one of plan A's in-flight promises rather than issuing its own -- which is the
+    // hazard, and is asserted here because a plan that issued fresh reads would survive an
+    // abort of plan A's for reasons that have nothing to do with this fix.
+    const b = groups.map((g) => fetcher.fetchRowGroup({ ...g, signal: planB.signal }));
+    // Held from the moment they exist: these reject DURING the tick below when the fix is
+    // absent, and a rejected promise nobody holds yet is an unhandled rejection.
+    const bSettled = Promise.allSettled(b);
+    for (let i = 0; i < 50; i++) await settle();
+    assert.equal(held.length, groups.length, "plan B issued its own reads instead of sharing");
+    // ...and then plan A is cancelled underneath it.
+    planA.abort();
+    await settle();
+    release();
+
+    const arrived = await bSettled;
+    for (const [i, settled] of arrived.entries()) {
+      assert.equal(settled.status, "fulfilled",
+        `plan B lost row group ${i}: ${String((settled as PromiseRejectedResult).reason)}`);
+    }
+    assert.deepEqual(
+      arrived.map((settled) => (settled as PromiseFulfilledResult<FeatureBatch>).value.lodLevel.length),
+      groups.map((g) => g.end - g.start),
+      "plan B must get every row group it planned");
+    assert.equal(fetcher.stats().retriedAfterForeignAbort, groups.length);
+    assert.equal(fetcher.stats().cachedRowGroups, groups.length);
+    // Plan A's own calls still fail as aborted -- it IS cancelled, and its results are
+    // nobody's to draw.
+    for (const settled of await Promise.allSettled(a)) {
+      assert.equal(settled.status, "rejected");
+      assert.ok(isAbort((settled as PromiseRejectedResult).reason));
+    }
   } finally {
     fetcher.dispose();
   }

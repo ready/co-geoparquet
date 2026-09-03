@@ -214,9 +214,10 @@ def footer_free_header(out_parquet, bbox, geometry_types, codec):
     `num_values`, `type`, `path_in_schema` and `codec`. The per-row-group half of
     that comes from the manifest's own span/`num_values` arrays; these four keys
     supply the rest, which is otherwise footer-only. Measured motivation: the
-    footer is 11.08 MB for the ca-buildings artifact and 3.6 MB for ca-segments,
+    footer is 10.40 MB for the ca-buildings artifact and 3.42 MB for ca-segments,
     read and thrift-parsed before the first pixel - for offsets the manifest
-    already had.
+    already had. Over S3 on the same bytes read both ways that is first pixels at
+    699 ms / 10.61 MB against 137 ms / 218 KB (docs/MEASUREMENTS.md).
 
     `bbox` is the whole artifact's lon/lat extent, previously only in the
     Parquet's `geo` metadata (so also footer-only, so also unavailable for the

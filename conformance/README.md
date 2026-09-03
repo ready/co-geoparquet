@@ -24,7 +24,7 @@ extends both suites with no test change
 | `points_streaming` | the same input through `build/stream.py`: identical arrays, `streaming: true` in the header |
 | `points_wkb` | `encoding="wkb"`: the **same** field set, its span covering the single binary `geometry` leaf |
 | `points_geoarrow_lodcol` | the opt-in `lod_level` column (`lod_column=True`): `lod_column: true` in the header, a `parquet_schema` still declaring `geometry` alone, and geometry spans shifted by the extra column chunk |
-| `polygon_geoarrow` | `VertexPipeline`: `kind: "geometry"` and the dilated field set, including `max_extent`; `num_values` counts vertices, not rows |
+| `polygon_geoarrow` | `VertexPipeline`: `kind: "geometry"` and the dilated field set, including `max_extent`; `num_values` counts vertices, not rows; and the byte-capped LOD ladder, as `level_bytes` + `level_ratio` in the header (320 B and 4 here, scaled down from the 2 MiB default so 300 small polygons still produce a multi-level ladder) |
 
 All five are manifest 0.2 (`version: "0.2"`), which is the point of three of the
 rows above: 0.1 declared two field sets — an x/y byte-range pair for

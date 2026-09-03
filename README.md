@@ -17,6 +17,27 @@ The manifest format is the contract between them. It is specified in
 `docs/FORMAT.md` and enforced by the fixtures in `conformance/`, which both suites assert
 against.
 
+## What a first paint costs
+
+Statewide LOD level 0 — everything a reader fetches before it can draw the whole extent —
+on three artifacts published to S3, read through `@cogp/render` with no Parquet footer
+read at all (manifest layout 0.2). Requests and bytes are exact; times are the median of
+four cold runs over the public internet.
+
+| artifact | rows in file | open (`ready`) | first row group drawn | whole L0 |
+|---|---|---|---|---|
+| `ca-fabric` — points | 10,064,611 | 179 ms · 0 req · 0 B | 378 ms · 1 req · 97.1 KB | 756 ms · 13 req · 1.16 MB |
+| `ca-buildings` — polygons | 16,145,036 | 88 ms · 0 req · 0 B | 181 ms · 1 req · 218.3 KB | 321 ms · 8 req · 1.70 MB |
+| `ca-segments` — lines | 5,219,738 | 104 ms · 0 req · 0 B | 173 ms · 1 req · 237.0 KB | 277 ms · 8 req · 1.87 MB |
+
+Opening costs nothing but a one-byte range probe for the object's length and `ETag`: the
+manifest carries every byte offset the decoder needs, so the 10.40 MB Parquet footer of
+the 2.14 GB buildings artifact is never fetched. First pixels land on the first row group,
+not the last — each row group is drawn as it arrives.
+
+Every number quoted in this repo, and the harness that produced it, is in
+`docs/MEASUREMENTS.md`.
+
 ## Install (write)
 
     python3.12 -m venv .venv
@@ -63,6 +84,13 @@ slightly higher than the in-memory path, so streaming is not the right default f
 small files. Spilling itself is real, not theoretical: verified on the full
 2,957,071-row LA buildings file, spilling 300-660 MB of temp files under a 600 MB-1 GB
 `memory_limit`.
+
+Those RSS figures are build-side measurements of the two pipelines, taken in the
+`geoparquet-tiling` research repo and unaffected by anything in the artifact layout; they
+are listed with their provenance under "Older measurements" in `docs/MEASUREMENTS.md`.
+Streaming is what every artifact on S3 is built with today: the six of them (682k to 125M
+rows) build in 4.4 s to 664.9 s, with the 16.1M-row California buildings file taking
+87.6 s — see `docs/MEASUREMENTS.md` §1.
 
 See `docs/FORMAT.md` for how the two pipelines (points vs. lines/polygons) implement
 streaming differently.
