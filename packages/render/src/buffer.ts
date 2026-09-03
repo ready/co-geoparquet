@@ -36,11 +36,14 @@
  *
  * ## Concurrency: why the default is 8, and when to raise it
  *
- * One plan can select 159 row groups, and a Parquet reader then issues every column chunk
- * of every one of them concurrently -- measured at 477 simultaneous fetches for one
- * statewide line view. A browser opens only ~6 connections per origin over HTTP/1.1, so
- * the other ~470 sit in the connection pool holding promises and response buffers; zoom a
- * few times before they drain and there are thousands live, which is what killed the tab.
+ * One plan can select hundreds of row groups, and a Parquet reader then issues every column
+ * chunk of every one of them concurrently. The largest plan measured on today's artifacts
+ * is 512 row groups (a statewide California buildings view at the viewer's unlimited
+ * 500,000-row budget), i.e. 1,024 simultaneous fetches for its two geometry leaves; the
+ * 0.1-era artifacts hit 477 for a statewide line view. A browser opens only ~6 connections
+ * per origin over HTTP/1.1, so the other thousand-odd sit in the connection pool holding
+ * promises and response buffers; zoom a few times before they drain and there are thousands
+ * live, which is what killed the tab.
  * The default cap of 8 sits just ABOVE that ~6 so a connection never idles waiting for the
  * queue to release the next read, and low enough that a superseded plan's unissued reads
  * are simply never issued rather than issued and then aborted (cancellation cannot undo
@@ -145,8 +148,12 @@ export interface FooterMetadata {
  * caller asked for -- and cogp writes those leaf columns adjacently at the end of every row
  * group, so each row group costs one range request per chunk (`geometry.x`, `geometry.y`,
  * and the ~2KB `lod_level` chunk where present) when one request over a contiguous span
- * would do. Statewide first paints measured in Node, on artifacts that still carried
- * `lod_level`: ca-buildings L0 = 98 row groups -> 294 requests, ca-segments L0 = 159 -> 477.
+ * would do. Statewide first paints measured in Node on the current artifacts:
+ * ca-buildings L0 = 8 row groups -> 16 requests, ca-segments L0 = 8 -> 16. The same reads
+ * before the byte-capped ladder, on artifacts that also carried `lod_level`, were
+ * 98 row groups -> 294 requests and 159 -> 477 -- the ratio is what this fixes, and it
+ * grows with the plan: 512 row groups -> 1,024 requests for a statewide buildings view at
+ * the unlimited budget.
  *
  * Dropping `columns` to get hyparquet's own coalescing is not an option: it would also
  * decode every passthrough attribute column in the file (the bulk of the bytes).
@@ -159,6 +166,11 @@ export interface FooterMetadata {
  *     baseline (no coalescing)         22.1s         31.5 MB
  *     coalesce nearby ranges           42.4s        281.6 MB
  *     2MB forward read-ahead           42.2s       1000.3 MB   (file is 790 MB)
+ *
+ * (A 0.1-era measurement, on the ca-segments artifact whose statewide L0 was then 31.5 MB
+ * across 159 row groups; the byte-capped ladder has since made that first paint 1.87 MB
+ * across 8. Kept because the ORDERING is the finding, and two of the three strategies no
+ * longer exist to re-measure.)
  *
  * hyparquet does not request bytes in ascending file order -- it walks column chunks -- so
  * a forward read-ahead is discarded before the next request needs it, and widening a
@@ -267,37 +279,102 @@ function sortAndMergeRuns(
  * How many bytes of CONSECUTIVE row-group spans {@link coalescedBuffer} may bridge into a
  * single request; 0 coalesces within a row group only, which is the default and why.
  *
- * Measured in Node against the S3-hosted California artifacts (requests/bytes are the L0
- * statewide first paint, then the same read for a downtown-LA viewport at a 5,000-row
- * budget):
+ * Measured in Node against the S3-hosted California artifacts, geometry only (requests/bytes
+ * are the L0 statewide first paint, then the same read for a downtown-LA viewport at a
+ * 5,000-row budget). Every configuration decodes byte-identically -- the harness asserts
+ * equal row, vertex and depth counts across all four before comparing anything:
  *
  *   dataset        setting        statewide L0                zoom to a city
  *                                 reqs     bytes    wall      reqs     bytes    wall
- *   ca-fabric      baseline         39   1.30 MB    0.4s         6   0.19 MB    0.1s
- *                  runBytes 0       13   1.30 MB    0.2s         2   0.19 MB    0.1s
- *                  1 MB runs         2   1.97 MB    0.2s         2   1.96 MB    0.1s
- *                  2 MB runs         1   2.08 MB    0.2s         2   4.15 MB    0.2s
- *   ca-buildings   baseline        294  20.24 MB    1.9s        24   1.62 MB    0.4s
- *                  runBytes 0       98  20.24 MB    0.8s         8   1.62 MB    0.3s
- *                  1 MB runs        24  21.89 MB    0.9s         4   3.63 MB    0.3s
- *                  2 MB runs        12  23.70 MB    0.9s         3   6.09 MB    0.3s
- *   ca-segments    baseline        477  31.48 MB    3.4s       108   6.87 MB    0.9s
- *                  runBytes 0      159  31.48 MB    1.4s        36   6.87 MB    0.5s
- *                  1 MB runs        40  38.79 MB    1.3s        10   9.72 MB    0.6s
- *                  2 MB runs        20  39.99 MB    1.4s         7  14.04 MB    0.8s
+ *   ca-fabric      baseline         26   1.16 MB    0.4s         4   0.18 MB    0.1s
+ *                  runBytes 0       13   1.16 MB    0.2s         2   0.18 MB    0.1s
+ *                  1 MB runs         2   1.96 MB    0.2s         2   1.96 MB    0.2s
+ *                  2 MB runs         1   2.05 MB    0.3s         2   4.13 MB    0.3s
+ *   ca-buildings   baseline         16   1.70 MB    0.2s        28   2.84 MB    0.7s
+ *                  runBytes 0        8   1.70 MB    0.1s        14   2.84 MB    0.5s
+ *                  1 MB runs         2   1.82 MB    0.2s         8   7.38 MB    0.7s
+ *                  2 MB runs         1   2.08 MB    0.3s         5  10.03 MB    0.8s
+ *   ca-segments    baseline         16   1.87 MB    0.2s         8   0.93 MB    0.1s
+ *                  runBytes 0        8   1.87 MB    0.1s         4   0.93 MB    0.1s
+ *                  1 MB runs         2   1.99 MB    0.2s         2   1.99 MB    0.1s
+ *                  2 MB runs         1   2.02 MB    0.2s         1   2.02 MB    0.1s
  *
- * `runBytes = 0` is the whole win and none of the cost: it cuts requests by exactly 3x (the
- * three leaf chunks become one) for BYTE-IDENTICAL transfers, and more than halves wall
- * clock on every dataset. Merging further does buy another 4-8x on requests, but never once
- * beat `runBytes = 0` on wall clock here, and the bytes it adds are worst exactly where a
- * viewer spends most of its time: zoomed in, a plan selects a few scattered row groups, so
- * a merged run bridges neighbours nobody asked for -- 10x the bytes for ca-fabric's city
- * view at 1 MB, 22x at 2 MB, for no reduction in requests at all (2 either way). Left as a
+ * `runBytes = 0` is the whole win and none of the cost: it cuts requests by exactly 2x here
+ * (the two geometry leaf chunks become one; 3x on an artifact that also carries `lod_level`)
+ * for BYTE-IDENTICAL transfers, and halves wall clock on every dataset. Merging further does
+ * buy another 4-8x on requests, but never once beat `runBytes = 0` on wall clock here, and
+ * the bytes it adds are worst exactly where a viewer spends most of its time: zoomed in, a
+ * plan selects a few scattered row groups, so a merged run bridges neighbours nobody asked
+ * for -- 11x the bytes for ca-fabric's city view at 1 MB, 23x at 2 MB, for no reduction in
+ * requests at all (2 either way). Left as a
  * knob rather than deleted because the balance flips for a high-latency origin without a
  * cacheable preflight, where a request costs more than the bytes it drags along; 1 MB is
  * the setting to try first if so.
  */
 export const DEFAULT_RUN_BYTES = 0;
+
+// ---- foreign aborts -------------------------------------------------------------------
+
+/** How a memoising layer finds the signal of the plan a read belongs to NOW: the same
+ *  accessor {@link RangeBufferOptions.signal} takes, and normally the very same function. */
+export type SignalSource = () => AbortSignal | undefined;
+
+/**
+ * What {@link spanBuffer} and {@link evictingCache} need in order to tell an abort that is
+ * THEIR CALLER'S cancellation from one that belongs to a plan that has already been
+ * replaced.
+ *
+ * Both layers memoise an in-flight read so concurrent callers share one request -- which is
+ * the point of them, and also a hazard, because the promise they share is tied to whichever
+ * plan happened to issue it. Observed in a real browser against S3: plan 1 issued 13 span
+ * reads, the camera was re-framed, plan 2 selected the SAME 13 row groups and every one of
+ * its reads joined a promise of plan 1's, and plan 1's abort then rejected all of them.
+ * Plan 2's own signal was not aborted, so nothing retried and nothing recognised it as
+ * cancellation either: 4 row groups on screen, nothing in flight, no error. On a fast origin
+ * plan 1's reads settle before plan 2 starts, which is why it never reproduced locally.
+ *
+ * So a rejection that {@link isAbort}s while the CURRENT plan is still live is not an
+ * answer, it is a read that must be re-issued -- once (see {@link retryForeignAbort}), and
+ * it picks up the live plan's signal for free because {@link rangeBuffer} reads `signal()`
+ * at issue time. A caller whose own plan is gone still gets its `AbortError`.
+ *
+ * Both fields are optional, and omitting `signal` restores the old behaviour exactly: with
+ * no way to ask "is the plan that wants these bytes still live?" there is no such thing as a
+ * foreign abort, so the entry is dropped and the waiter rejected, as before.
+ */
+export interface ForeignAbortOptions {
+  /** Read at REJECTION time, so it names the plan that is current then. */
+  readonly signal?: SignalSource | undefined;
+  /** Mutated in place; only {@link FetchStats.retriedAfterForeignAbort} is touched. Share
+   *  the object the rest of the stack counts into. */
+  readonly stats?: { retriedAfterForeignAbort: number } | undefined;
+}
+
+/**
+ * Run a memoised read, and re-issue it ONCE if the promise it returned was aborted by a
+ * plan other than the one that is current now.
+ *
+ * `attempt` must re-enter the memo (i.e. be the memo lookup itself, not the raw read): the
+ * rejection has already dropped the dead entry by the time this handler runs -- the
+ * eviction hook is registered when the entry is created, so it runs first -- which is what
+ * makes the second call issue a fresh read, and what makes concurrent waiters share ONE
+ * re-issued read rather than each starting their own.
+ *
+ * Bounded at one retry, deliberately: a waiter that retried on every abort would loop for
+ * as long as a user keeps zooming, re-issuing reads nobody is waiting for any more.
+ */
+function retryForeignAbort<T>(
+  attempt: () => Promise<T>,
+  { signal: getSignal, stats }: ForeignAbortOptions,
+): Promise<T> {
+  const first = attempt();
+  if (getSignal === undefined) return first;
+  return first.catch((e: unknown) => {
+    if (!isAbort(e) || getSignal()?.aborted === true) throw e;
+    if (stats) stats.retriedAfterForeignAbort += 1;
+    return attempt();
+  });
+}
 
 /**
  * An {@link AsyncBuffer} that answers a read from a whole precomputed span, fetched once --
@@ -320,9 +397,10 @@ export function coalescedBuffer(
   inner: AsyncBuffer,
   metadata: FooterMetadata,
   columns: readonly string[] | undefined,
-  { runBytes = DEFAULT_RUN_BYTES }: { readonly runBytes?: number } = {},
+  options: { readonly runBytes?: number } & ForeignAbortOptions = {},
 ): CoalescedBuffer {
-  return spanBuffer(inner, planSpans(metadata, columns, { runBytes }));
+  const { runBytes = DEFAULT_RUN_BYTES } = options;
+  return spanBuffer(inner, planSpans(metadata, columns, { runBytes }), options);
 }
 
 /**
@@ -336,13 +414,24 @@ export function coalescedBuffer(
  *
  * @param inner the buffer span fetches go to (cache-and-abort; see the module docstring)
  * @param spans ascending, non-overlapping spans
+ * @param options how to tell a superseded plan's abort from this caller's own -- see
+ *                {@link ForeignAbortOptions}, and omit for the old pass-through behaviour
  */
-export function spanBuffer(inner: AsyncBuffer, spans: readonly Span[]): CoalescedBuffer {
+export function spanBuffer(
+  inner: AsyncBuffer,
+  spans: readonly Span[],
+  options: ForeignAbortOptions = {},
+): CoalescedBuffer {
   /** Span index -> the fetch currently in flight for it, so the 3 column chunks of one row
    *  group share one request. Dropped once settled: reuse across plans is the byte cache's
    *  job ({@link evictingCache} holds the resolved buffer under the same span key), and
    *  pinning a settled entry here would recreate the very hazard that cache exists to
-   *  avoid -- an abort mid-plan replayed to every later reader of that span. */
+   *  avoid -- an abort mid-plan replayed to every later reader of that span.
+   *
+   *  An UNSETTLED entry is shared across plans, though, and must be: two plans selecting
+   *  the same row group is the common case, and one request is the point. What that costs
+   *  is the possibility of joining a promise whose plan then dies -- which is why `slice`
+   *  goes through {@link retryForeignAbort} rather than straight to `fetchSpan`. */
   const inflight = new Map<number, Promise<ArrayBuffer>>();
 
   /** Index of the span containing `[start, end)`, or -1. Binary search for the last span
@@ -385,7 +474,9 @@ export function spanBuffer(inner: AsyncBuffer, spans: readonly Span[]): Coalesce
       const hi = end ?? inner.byteLength;
       const i = spanFor(start, hi);
       if (i < 0) return inner.slice(start, end);
-      const promise = fetchSpan(i);
+      // Through the retry, not straight to the memo: the promise this caller is about to
+      // join may belong to a plan that is already dead (see {@link ForeignAbortOptions}).
+      const promise = retryForeignAbort(() => fetchSpan(i), options);
       if (spans[i]!.start === start && spans[i]!.end === hi) return promise;
       const offset = spans[i]!.start;
       return promise.then((buf) => buf.slice(start - offset, hi - offset));
@@ -416,13 +507,20 @@ export const DEFAULT_WHOLE_FILE_BYTES = 1 << 19;
  * point of the cache -- and an in-flight read is still shared by every concurrent caller,
  * which is what stops one span's column chunks becoming three requests.
  *
+ * Sharing an in-flight read leaves the OTHER half of the same hazard, which dropping the
+ * entry does not address: a waiter that joined the entry before it rejected still receives
+ * the abort of whichever plan issued it. `signal` is how that is told apart from the
+ * waiter's own cancellation and re-issued -- see {@link ForeignAbortOptions}.
+ *
  * @param options `minSize` mirrors hyparquet's `defaultInitialFetchSize`; a file below it
- *                is held whole (see {@link DEFAULT_WHOLE_FILE_BYTES})
+ *                is held whole (see {@link DEFAULT_WHOLE_FILE_BYTES}); `signal`/`stats` are
+ *                {@link ForeignAbortOptions}
  */
 export function evictingCache(
   inner: AsyncBuffer,
-  { minSize = DEFAULT_WHOLE_FILE_BYTES }: { readonly minSize?: number } = {},
+  options: { readonly minSize?: number } & ForeignAbortOptions = {},
 ): AsyncBuffer {
+  const { minSize = DEFAULT_WHOLE_FILE_BYTES } = options;
   const byteLength = inner.byteLength;
   const cache = new Map<string, Promise<ArrayBuffer>>();
 
@@ -446,14 +544,17 @@ export function evictingCache(
     return {
       byteLength,
       slice(start: number, end?: number): Promise<ArrayBuffer> {
-        return read("whole", 0, byteLength).then((buf) => buf.slice(start, end));
+        return retryForeignAbort(() => read("whole", 0, byteLength), options)
+          .then((buf) => buf.slice(start, end));
       },
     };
   }
   return {
     byteLength,
     slice(start: number, end?: number): Promise<ArrayBuffer> {
-      return read(cacheKey(start, end, byteLength), start, end);
+      // `cacheKey` still throws SYNCHRONOUSLY for an invalid range, exactly as before: the
+      // retry calls its `attempt` inline rather than from a promise callback.
+      return retryForeignAbort(() => read(cacheKey(start, end, byteLength), start, end), options);
     },
   };
 }
@@ -484,8 +585,9 @@ export const DEFAULT_CONCURRENCY = 8;
  *
  * Capping is not just about politeness to the origin: it makes cancellation far more
  * effective. A read that never started is simply never issued when its plan is superseded,
- * instead of being started and then aborted -- and the damage a 477-fetch plan does is done
- * at issue time, which cancellation cannot undo. See the module docstring for the numbers.
+ * instead of being started and then aborted -- and the damage a 1,024-fetch plan does is
+ * done at issue time, which cancellation cannot undo. See the module docstring for the
+ * numbers.
  */
 export function limiter(max: number): <T>(fn: () => Promise<T>) => Promise<T> {
   let active = 0;
@@ -526,6 +628,18 @@ export interface FetchStats {
   completed: number;
   aborted: number;
   failed: number;
+  /**
+   * Reads re-issued because the in-flight or cached read a waiter joined was aborted by
+   * ANOTHER plan while the waiter's own plan was still live -- see
+   * {@link ForeignAbortOptions}.
+   *
+   * Counted per WAITER, not per request: two callers sharing one aborted read both
+   * re-issue and then share the single new read, so this can exceed the number of extra
+   * requests {@link FetchStats.requests} shows. Zero on a fast origin, where a plan's
+   * reads settle before the next plan starts; non-zero is this hazard being survived
+   * rather than hidden, and it climbing while a user zooms is normal.
+   */
+  retriedAfterForeignAbort: number;
   /** The object version every read is pinned to, or `null` when the host exposed no
    *  `ETag` and reads therefore proceed UNPINNED (see the module docstring). */
   etag: string | null;
@@ -543,6 +657,7 @@ export type EtagEnforcement = "if-match" | "response-etag" | "unpinned";
 export function createFetchStats(etag: string | null): FetchStats {
   return {
     requests: 0, bytes: 0, inflight: 0, peakInflight: 0, completed: 0, aborted: 0, failed: 0,
+    retriedAfterForeignAbort: 0,
     etag,
     etagEnforcement: etag === null ? "unpinned" : "if-match",
   };
@@ -593,7 +708,9 @@ export interface ObjectPin {
  * HEAD's `content-length` is the length of what the server would SEND, which is the
  * COMPRESSED size whenever it applies `content-encoding`. GitHub Pages gzips
  * `application/octet-stream`, so a browser (which always sends `Accept-Encoding`) is told
- * a 47,558,256-byte Parquet is 46,661,322 bytes. A Parquet reader then computes the footer
+ * a 47,558,256-byte Parquet is 46,661,322 bytes (measured on the Texas artifact while it
+ * still carried the opt-in `lod_level` column; it is 47,483,050 bytes without it, and the
+ * failure mode is a property of the header, not of the size). A Parquet reader then computes the footer
  * offset from that and reads ~900KB short of the end -- "parquet file invalid (footer !=
  * PAR1)". curl hid the problem by not requesting compression.
  *
@@ -681,6 +798,12 @@ export class ObjectChangedError extends Error {
 export function isAbort(e: unknown): boolean {
   if (typeof e !== "object" || e === null) return false;
   const { name, message } = e as { name?: unknown; message?: unknown };
+  // The one known false positive of the message heuristic below, and the one it must not
+  // make: `view-plan.ts`'s `ForeignAbortError` reports a read cancelled by a plan OTHER
+  // than the caller's, which is a failure to show precisely because it is not the caller's
+  // cancellation -- and its message names `ForeignAbortOptions`. Matched by name so this
+  // module still imports nothing.
+  if (name === "ForeignAbortError") return false;
   return name === "AbortError" || /abort/i.test(String(message ?? ""));
 }
 
@@ -700,7 +823,8 @@ export interface RangeBufferOptions {
    * to a superseded plan without rebuilding the buffer.
    *
    * Zooming fires a new plan every ~180ms, and each plan can issue hundreds of range reads
-   * (159 row groups x 3 column chunks for a statewide line view). Nothing used to cancel
+   * (512 row groups x 2 geometry leaf chunks for a statewide buildings view at the
+   * unlimited budget). Nothing used to cancel
    * the previous plan's reads: the caller discarded their RESULTS via a generation check,
    * but the requests themselves ran to completion, holding connections and buffers. A few
    * seconds of zooming stacks thousands of live fetches and the tab dies.

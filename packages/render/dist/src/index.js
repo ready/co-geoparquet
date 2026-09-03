@@ -24,7 +24,7 @@ export { DEFAULT_CONCURRENCY, DEFAULT_RUN_BYTES, DEFAULT_WHOLE_FILE_BYTES, Objec
 export { coveredFraction, rowGroupsForRanges, planView } from "./query.js";
 // Cancellation surface: a consumer driving `loadViewPlan` itself needs these to tell a
 // superseded plan apart from a real failure. `COGeoParquetLayer` handles it internally.
-export { PlanAbortedError, isPlanAborted } from "./view-plan.js";
+export { ForeignAbortError, PlanAbortedError, isPlanAborted } from "./view-plan.js";
 // `geoarrow.ts` and `view-plan.ts` are deliberately NOT re-exported from this barrel.
 // They carry this package's Arrow-building and viewport-plan-to-fetch plumbing, but that
 // plumbing is an implementation detail of `layers.ts`'s `COGeoParquetLayer` -- a deck.gl

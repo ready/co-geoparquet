@@ -85,7 +85,7 @@ import { CompositeLayer } from "@deck.gl/core";
 import { GeoArrowPathLayer, GeoArrowPolygonLayer, GeoArrowScatterplotLayer } from "@geoarrow/deck.gl-geoarrow";
 import { readManifest } from "./io.js";
 import { planView } from "./query.js";
-import { streamViewPlan, isPlanAborted } from "./view-plan.js";
+import { streamViewPlan } from "./view-plan.js";
 import { assertRenderableEncoding, familyForRecordBatch, planKeys, resolveManifestSource, resolveParquetUrl, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
 const defaultProps = {
     manifestUrl: { type: "object", value: null, optional: true },
@@ -175,8 +175,9 @@ export class COGeoParquetLayer extends CompositeLayer {
         return this.getCurrentLayer() ?? this;
     }
     /** Route a real failure to `onError`, or re-throw if the app did not ask for one. Never
-     *  called for a superseded plan's cancelled reads, which are expected rather than
-     *  failures (see `view-plan.ts`'s `isPlanAborted`). */
+     *  called for THIS layer's own cancelled load (`state.abort`), which is expected rather
+     *  than a failure -- but called for an abort that came from anywhere else, since a read
+     *  cancelled by something other than the current plan is data silently missing. */
     _fail(error) {
         const onError = this._live.props.onError;
         if (onError)
@@ -390,10 +391,17 @@ export class COGeoParquetLayer extends CompositeLayer {
             }
         }
         catch (e) {
-            // An abort here is this layer cancelling its own superseded load -- expected, and not
-            // something to surface to the app. Anything else is a real failure: notably
+            // ONLY this layer's own cancellation is expected -- `_load` aborts `controller` itself
+            // when a newer view supersedes this load (and `finalizeState` does when the layer goes
+            // away), so `controller.signal.aborted` is the whole test for "we did this".
+            //
+            // An `AbortError` arriving while our own signal is still live is emphatically NOT
+            // that: it is a read that was shared with a plan that has since been superseded and
+            // that the buffer layer could not re-issue (see `buffer.ts`'s `ForeignAbortOptions`).
+            // Treating it as cancellation is what left a plan half-drawn with nothing in flight
+            // and no error shown -- so it goes to `onError` like any other failure, alongside
             // `ObjectChangedError`, which an app should turn into "the dataset changed, reload".
-            if (isPlanAborted(e) || controller.signal.aborted)
+            if (controller.signal.aborted)
                 return;
             this._fail(e);
             return;

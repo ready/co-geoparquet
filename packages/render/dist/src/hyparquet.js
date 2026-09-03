@@ -837,6 +837,13 @@ export function createDecodeCache({ cacheBytes = CACHE_BYTE_BUDGET } = {}) {
  * hand. A read that has not been issued yet is simply never issued; one already in flight
  * is aborted; and a batch that finished decoding after its plan was superseded is NOT
  * cached, because a cache hit means "decoded for the current plan".
+ *
+ * The same latch is handed to the two MEMO layers (`buffer.ts`'s `ForeignAbortOptions`), and
+ * that is not redundant: they share one in-flight read between plans, so the plan that
+ * supersedes another routinely waits on a promise tied to the dead plan's signal. Without
+ * the latch there, the replacement plan dies of an abort that was never its own -- observed
+ * against S3 on every load, and invisible locally. `stats().retriedAfterForeignAbort` counts
+ * those re-issues.
  */
 export function createHyparquetFetcher(options) {
     const { parquetUrl, manifest, concurrency = DEFAULT_CONCURRENCY, cacheBytes = CACHE_BYTE_BUDGET, columns: attributeColumns = [], runBytes = DEFAULT_RUN_BYTES, depth: fallbackDepth, ifMatch = "auto", fetchImpl, } = options;
@@ -854,6 +861,11 @@ export function createHyparquetFetcher(options) {
     const own = new AbortController();
     /** The most recent plan's signal (see the "Cancellation" section above). */
     let planSignal;
+    /** The signal a read issued RIGHT NOW belongs to: this fetcher's own once disposed,
+     *  otherwise the latest plan's. Handed to `rangeBuffer` (which reads it per issue) and to
+     *  both memo layers (which read it per rejection, to tell a superseded plan's abort from
+     *  the current plan's -- see `buffer.ts`'s `ForeignAbortOptions`). */
+    const currentSignal = () => (own.signal.aborted ? own.signal : planSignal);
     /** The probe and the raw cache-and-abort buffer: needed by both paths, and by
      *  {@link HyparquetFetcher.schema} even when neither path read a footer. */
     const probed = (async () => {
@@ -869,9 +881,9 @@ export function createHyparquetFetcher(options) {
             stats,
             concurrency,
             ifMatch,
-            signal: () => (own.signal.aborted ? own.signal : planSignal),
+            signal: currentSignal,
             ...(fetchImpl === undefined ? {} : { fetchImpl }),
-        }));
+        }), { signal: currentSignal, stats });
         return { byteLength: pin.byteLength, etag: pin.etag, base };
     })();
     probed.catch(() => { });
@@ -910,7 +922,9 @@ export function createHyparquetFetcher(options) {
         if (planned.kind === "manifest") {
             const plan = planned.plan;
             source = "manifest";
-            const file = spanBuffer(base, plan.spans);
+            // `stats` is the object `probed` installed above (it is awaited at the top of this
+            // closure), which is the one `stats()` reports and `rangeBuffer` counts into.
+            const file = spanBuffer(base, plan.spans, { signal: currentSignal, stats });
             spans = file.spans;
             const derived = plan.depth ?? fallbackDepth;
             if (derived === undefined) {
@@ -946,7 +960,7 @@ export function createHyparquetFetcher(options) {
         const wanted = [...new Set([...DEFAULT_COLUMNS, ...attributeColumns])];
         const hasLodLevel = readableDefaultColumns(metadata).includes("lod_level");
         const readColumns = wanted.filter((name) => name !== "lod_level" || hasLodLevel);
-        const file = coalescedBuffer(base, metadata, readColumns, { runBytes });
+        const file = coalescedBuffer(base, metadata, readColumns, { runBytes, signal: currentSignal, stats });
         spans = file.spans;
         // The file is authoritative about its own geometry nesting; the `depth` option is only
         // a fallback for an artifact whose `geo` metadata is missing or unrecognised.

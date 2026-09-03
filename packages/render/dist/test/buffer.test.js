@@ -496,5 +496,238 @@ test("isAbort: true for a cancelled fetch's DOMException and for our own synthet
     assert.ok(isAbort(new Error("aborted before issue")));
     assert.ok(!isAbort(new Error("range read failed: HTTP 500")));
     assert.ok(!isAbort(undefined));
+    // A read cancelled by ANOTHER plan is a failure to show, not this caller's cancellation
+    // -- and its message would otherwise trip the substring heuristic. See
+    // `view-plan.ts`'s `ForeignAbortError`.
+    assert.ok(!isAbort(Object.assign(new Error("... `ForeignAbortOptions` ..."), { name: "ForeignAbortError" })));
+});
+// ---- a superseded plan's abort must not kill the plan that replaces it --------------
+//
+// Reproduced in a real browser against the S3-hosted artifacts, and invisible locally: a
+// fast server settles a plan's reads before the next plan starts. Over S3 it happened on
+// EVERY load. `fitToArtifact` re-framed the camera, so plan 2 superseded plan 1 while 8 of
+// its 13 span reads were still in flight -- and plan 2 selected the same 13 row groups, so
+// its reads joined plan 1's in-flight promises in `spanBuffer`'s memo and `evictingCache`.
+// Those promises then rejected with plan 1's `AbortError`. Plan 2's own signal was not
+// aborted, so nothing retried and nothing classified it as cancellation-of-us: 4 row groups
+// on screen, nothing in flight, no error shown.
+//
+// The rule these pin down: an abort belonging to ANOTHER plan is not this caller's
+// cancellation, it is a read that has to be re-issued -- once, under whichever plan is
+// current now (`rangeBuffer` reads `signal()` at issue time, so the re-issued read carries
+// the live plan's signal). A caller whose own plan is gone still gets its `AbortError`.
+/** The `AbortError` a cancelled `fetch` rejects with. */
+function abortError() {
+    return Object.assign(new Error("The operation was aborted."), { name: "AbortError" });
+}
+const tick = () => new Promise((r) => { setTimeout(r, 0); });
+/** A `fetch` that HOLDS every range read open until `release()`, and rejects the moment
+ *  that read's own signal aborts -- i.e. what a high-latency origin does, and what a local
+ *  server never gives you long enough to observe. */
+function holdingFetch() {
+    const issued = [];
+    const held = [];
+    let holding = true;
+    const impl = (_url, init = {}) => {
+        const range = (init.headers ?? {})["Range"] ?? "";
+        issued.push(range);
+        const m = /bytes=(\d+)-(\d+)/.exec(range);
+        const bytes = m ? Number(m[2]) - Number(m[1]) + 1 : 0;
+        return new Promise((resolve, reject) => {
+            const signal = init.signal;
+            const onAbort = () => { reject(abortError()); };
+            if (signal?.aborted) {
+                onAbort();
+                return;
+            }
+            signal?.addEventListener("abort", onAbort);
+            const settle = () => {
+                signal?.removeEventListener("abort", onAbort);
+                resolve({
+                    status: 206,
+                    ok: true,
+                    headers: { get: () => null },
+                    arrayBuffer: () => Promise.resolve(new ArrayBuffer(bytes)),
+                });
+            };
+            if (holding)
+                held.push(settle);
+            else
+                setTimeout(settle, 0);
+        });
+    };
+    /** Let everything held -- and everything issued from now on -- complete. */
+    const release = () => { holding = false; while (held.length)
+        held.shift()(); };
+    return { impl, issued, release };
+}
+/** An inner buffer shaped like `rangeBuffer`: it reads the CURRENT plan's signal at issue
+ *  time, holds the read open, and rejects with an `AbortError` if THAT plan is cancelled
+ *  while it is in flight. Used to exercise each memo layer on its own. */
+function planAwareInner(currentSignal, byteLength = 1 << 24) {
+    const calls = [];
+    const held = [];
+    return {
+        calls,
+        byteLength,
+        release() { while (held.length)
+            held.shift()(); },
+        slice(start, end) {
+            const hi = end ?? byteLength;
+            calls.push([start, hi]);
+            const signal = currentSignal();
+            return new Promise((resolve, reject) => {
+                if (signal.aborted) {
+                    reject(abortError());
+                    return;
+                }
+                const onAbort = () => { reject(abortError()); };
+                signal.addEventListener("abort", onAbort);
+                held.push(() => {
+                    signal.removeEventListener("abort", onAbort);
+                    resolve(new ArrayBuffer(hi - start));
+                });
+            });
+        },
+    };
+}
+/**
+ * Hold a plan's reads so its rejections are never unhandled, and report a lost one as an
+ * assertion rather than as whatever the test runner makes of a stray `AbortError`.
+ *
+ * Called BEFORE the abort (that is when the handlers have to be attached: the reads reject
+ * during the tick that follows) and awaited after.
+ */
+function arrivals(reads) {
+    const settled = Promise.allSettled(reads);
+    return async () => {
+        const out = await settled;
+        const lost = out.findIndex((r) => r.status === "rejected");
+        if (lost >= 0) {
+            assert.fail(`the live plan lost read ${lost}: ` +
+                String(out[lost].reason));
+        }
+        return out.map((r) => r.value);
+    };
+}
+test("the stack: spans a superseded plan aborted are re-issued for the plan that replaces them", async () => {
+    // The observed failure, to scale: 13 spans, all in flight when the plan that asked for
+    // them is superseded by one selecting the same 13.
+    const ranges = Array.from({ length: 13 }, (_, i) => [1000 + i * 1000, 1000 + i * 1000 + 900]);
+    const { impl, issued, release } = holdingFetch();
+    const planA = new AbortController();
+    const planB = new AbortController();
+    /** The "most recent plan wins" latch `hyparquet.ts` keeps, read per read. */
+    let current = planA.signal;
+    const stats = createFetchStats(null);
+    const wire = { signal: () => current, stats };
+    const file = spanBuffer(evictingCache(rangeBuffer({
+        url: "https://host/a.parquet", byteLength: 1e6, etag: null, stats,
+        fetchImpl: impl, concurrency: 13, signal: () => current,
+    }), wire), planSpansFromRanges(ranges), wire);
+    // Plan A dispatches every span, exactly as `streamViewPlan` does...
+    const a = ranges.map(([lo, hi]) => Promise.resolve(file.slice(lo, hi)));
+    for (const p of a)
+        p.catch(() => { });
+    await tick();
+    assert.equal(issued.length, 13, "plan A's 13 span reads are in flight");
+    // ...then the camera is re-framed and plan B supersedes it, selecting the same row groups,
+    // so each of its reads joins an in-flight promise of plan A's at BOTH memo layers...
+    current = planB.signal;
+    const b = arrivals(ranges.map(([lo, hi]) => Promise.resolve(file.slice(lo, hi))));
+    // ...and only now does plan A's abort land, killing the promises plan B is waiting on.
+    planA.abort();
+    await tick();
+    release();
+    assert.deepEqual((await b()).map((buf) => buf.byteLength), ranges.map(() => 900), "plan B must receive every span it asked for");
+    assert.equal(issued.length, 26, "each aborted read re-issued exactly once, under plan B");
+    assert.equal(stats.retriedAfterForeignAbort, 13);
+    assert.equal(stats.aborted, 13);
+    assert.equal(stats.completed, 13);
+});
+test("evictingCache: a cached read another plan aborted is re-issued for a live caller", async () => {
+    const planA = new AbortController();
+    const planB = new AbortController();
+    let current = planA.signal;
+    const stats = createFetchStats(null);
+    const inner = planAwareInner(() => current);
+    const cached = evictingCache(inner, { signal: () => current, stats });
+    const a = Promise.resolve(cached.slice(100, 200));
+    a.catch(() => { });
+    await tick();
+    current = planB.signal;
+    const b = arrivals([Promise.resolve(cached.slice(100, 200))]);
+    planA.abort();
+    await tick();
+    inner.release();
+    assert.deepEqual((await b()).map((buf) => buf.byteLength), [100]);
+    assert.deepEqual(inner.calls, [[100, 200], [100, 200]], "re-issued once, under plan B");
+    // Both waiters re-issue and then SHARE the one new read: the latch says which plan is
+    // current, not which waiter belongs to it -- so the counter counts waiters, and
+    // `inner.calls` above is what proves only one extra read crossed the wire.
+    assert.equal(stats.retriedAfterForeignAbort, 2);
+});
+test("spanBuffer: an in-flight span another plan aborted is re-issued for a live caller", async () => {
+    const planA = new AbortController();
+    const planB = new AbortController();
+    let current = planA.signal;
+    const stats = createFetchStats(null);
+    const inner = planAwareInner(() => current);
+    const file = spanBuffer(inner, planSpansFromRanges([[1000, 1090]]), { signal: () => current, stats });
+    // Sub-slices, which is what hyparquet actually asks for: the two GeoArrow leaves inside
+    // the row group's one span.
+    const a = Promise.resolve(file.slice(1000, 1045));
+    a.catch(() => { });
+    await tick();
+    current = planB.signal;
+    const b = arrivals([
+        Promise.resolve(file.slice(1000, 1045)),
+        Promise.resolve(file.slice(1045, 1090)),
+    ]);
+    planA.abort();
+    await tick();
+    inner.release();
+    assert.deepEqual((await b()).map((buf) => buf.byteLength), [45, 45]);
+    assert.deepEqual(inner.calls, [[1000, 1090], [1000, 1090]], "one span fetch re-issued once, not one per leaf");
+});
+test("a caller whose OWN plan aborted gets the AbortError, with no retry", async () => {
+    // The other half of the rule, and the reason the retry is bounded to one: a plan that is
+    // itself superseded must not re-issue anything, or a viewer being zoomed continuously
+    // would re-issue reads forever.
+    const planA = new AbortController();
+    const planB = new AbortController();
+    let current = planA.signal;
+    const stats = createFetchStats(null);
+    const inner = planAwareInner(() => current);
+    const wire = { signal: () => current, stats };
+    const file = spanBuffer(evictingCache(inner, wire), planSpansFromRanges([[1000, 1090]]), wire);
+    const a = Promise.resolve(file.slice(1000, 1090));
+    a.catch(() => { });
+    await tick();
+    current = planB.signal;
+    const b = Promise.resolve(file.slice(1000, 1090));
+    // Captured now, not awaited after the tick: `b` rejects DURING the tick, and a rejected
+    // promise nobody is holding yet is an unhandled rejection.
+    const outcome = b.then(() => null, (e) => e);
+    planB.abort(); // plan B is superseded in turn before plan A's abort even lands
+    planA.abort();
+    await tick();
+    assert.ok(isAbort(await outcome), `expected an AbortError, got ${String(await outcome)}`);
+    assert.equal(inner.calls.length, 1, "nothing re-issued for a caller that is itself gone");
+    assert.equal(stats.retriedAfterForeignAbort, 0);
+});
+test("with no signal accessor an abort passes through: whose abort it was is unknowable", async () => {
+    // Deliberate: without a way to ask "is the plan that wants these bytes still live?" there
+    // is no such thing as a FOREIGN abort, so both memo layers behave exactly as they did --
+    // drop the entry, reject the waiter, and let the next request retry it (the rule
+    // `evictingCache` has always had).
+    const planA = new AbortController();
+    const inner = planAwareInner(() => planA.signal);
+    const file = spanBuffer(evictingCache(inner), planSpansFromRanges([[1000, 1090]]));
+    const read = Promise.resolve(file.slice(1000, 1090));
+    await tick();
+    planA.abort();
+    await assert.rejects(() => read, (e) => isAbort(e));
+    assert.equal(inner.calls.length, 1);
 });
 //# sourceMappingURL=buffer.test.js.map

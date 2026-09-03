@@ -147,8 +147,9 @@ def feature_metadata(src, *, selector="area", geometry_column=None, class_column
     scalar the scan computes anyway. `length` (ST_Length) is carried only for
     `selector="class"`, where it is the within-class tie-break
     (`lod.feature.rank_by_class`); the area selector would pay 8 B/feature of sidecar
-    for a column it never reads, and 8 B/feature is 24 MB on California's buildings -
-    exactly the kind of cost this module exists to refuse.
+    for a column it never reads, and 8 B/feature is 24 MB on the 2,957,071-row LA
+    buildings file and 129 MB on California's 16,145,036 - exactly the kind of cost
+    this module exists to refuse.
 
     The geometry column name is auto-detected (GeoParquet's declared
     primary_column, else 'geometry', else 'wkb') unless `geometry_column` is

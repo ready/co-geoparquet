@@ -1,4 +1,5 @@
 import { requireField } from "./manifest.js";
+import { isAbort } from "./buffer.js";
 import { buildRecordBatch, concatFeatureBatches, selectLevel } from "./geoarrow.js";
 /** Thrown by {@link loadViewPlan} when its `signal` aborts. Distinguishable from a real
  *  failure so a caller can drop it silently: a superseded plan is expected, not an error. */
@@ -8,8 +9,30 @@ export class PlanAbortedError extends Error {
         super(message);
     }
 }
+/**
+ * A read this plan was waiting on was cancelled by SOMETHING ELSE -- its own signal is
+ * still live.
+ *
+ * Not an abort, deliberately, even though it arrived as one: this plan was not cancelled,
+ * so dropping it silently (which is what a caller does with an abort, and what
+ * {@link isPlanAborted} exists to license) means the view is left partly drawn with nothing
+ * in flight and nothing said. That is exactly what was observed against S3, where the memo
+ * layers in `buffer.ts` hand a live plan an in-flight read belonging to one that has just
+ * been superseded; they re-issue such a read once, and this is what a caller sees if that
+ * did not happen or did not help. `cause` carries the original `AbortError`.
+ */
+export class ForeignAbortError extends Error {
+    name = "ForeignAbortError";
+    constructor(cause) {
+        super("a row group read was cancelled by something other than this view plan, whose own " +
+            "signal is still live, so this view cannot be completed. The range-fetch stack " +
+            "re-issues such a read once (see buffer.ts's `ForeignAbortOptions`); this one was " +
+            "not re-issued, or was cancelled again -- reload the page to try again.", { cause });
+    }
+}
 /** True for both {@link PlanAbortedError} and the `AbortError` a cancelled `fetch` rejects
- *  with, so a caller can test one thing instead of two. */
+ *  with, so a caller can test one thing instead of two. Deliberately FALSE for
+ *  {@link ForeignAbortError}, which is a failure rather than this plan's cancellation. */
 export function isPlanAborted(e) {
     if (e instanceof PlanAbortedError)
         return true;
@@ -113,8 +136,15 @@ async function* streamParts(manifest, plan, fetchRowGroup, signal) {
                         // may surface a torn-off range read as some reader-internal failure rather than
                         // an `AbortError`, and the caller must still be able to drop a superseded plan
                         // silently (see `isPlanAborted`) instead of reporting it as a real error.
-                        if (!signal?.aborted && failure === undefined)
-                            failure = { error: e };
+                        //
+                        // The converse also holds, and is the more dangerous half: a read that rejects
+                        // AS an abort while this plan's signal is live was cancelled by something other
+                        // than this plan (see {@link ForeignAbortError}), and passing it on as an abort
+                        // is what let a superseded plan's cancellation kill the plan that replaced it,
+                        // silently. It is a failure, and it is named as one.
+                        if (!signal?.aborted && failure === undefined) {
+                            failure = { error: isAbort(e) ? new ForeignAbortError(e) : e };
+                        }
                     }
                     finally {
                         outstanding -= 1;

@@ -22,7 +22,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { familyForRecordBatch } from "../src/layer-support.js";
-import { isPlanAborted, loadViewPlan, streamViewPlan } from "../src/view-plan.js";
+import { ForeignAbortError, isPlanAborted, loadViewPlan, streamViewPlan } from "../src/view-plan.js";
 function numberField(values) {
     return { representation: "number", values: Float64Array.from(values) };
 }
@@ -259,5 +259,23 @@ test("loadViewPlan: still concatenates per level in GROUP order, over the same s
     assert.deepEqual(batches.map((b) => b.level), [0, 1]);
     assert.deepEqual(xs(batches[0]), [0, 1, 2], "level 0 concatenated in group order");
     assert.deepEqual(xs(batches[1]), [0, 1, 2], "level 1 concatenated in group order");
+});
+test("streamViewPlan: a read cancelled by something OTHER than this plan is a failure, not an abort", async () => {
+    // The inverse of the test above, and the one that was wrong: the memo layers in
+    // `buffer.ts` share an in-flight read between plans, so a live plan can be handed the
+    // `AbortError` of a plan that has just been superseded. Dropping that silently -- which
+    // is what `isPlanAborted` licenses -- left the view partly drawn, nothing in flight, and
+    // nothing said. It has to reach the consumer as a failure it can SHOW.
+    const ac = new AbortController();
+    const fetchRowGroup = async () => {
+        throw Object.assign(new Error("The user aborted a request."), { name: "AbortError" });
+    };
+    const e = await keysOf(streamViewPlan(manifestOf([4]), planOf([4]), undefined, fetchRowGroup, ac.signal))
+        .then(() => null, (err) => err);
+    assert.ok(e instanceof ForeignAbortError, `expected ForeignAbortError, got ${String(e)}`);
+    assert.ok(!isPlanAborted(e), "a foreign abort must not be droppable as this plan's own");
+    assert.match(e.message, /cancelled by something other than this view plan/);
+    assert.equal(e.cause.name, "AbortError", "the original abort is kept as `cause`");
+    assert.ok(!ac.signal.aborted, "this plan's own signal was never aborted");
 });
 //# sourceMappingURL=stream.test.js.map

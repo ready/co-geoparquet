@@ -222,6 +222,41 @@ export declare function planSpansFromRanges(ranges: readonly (readonly [number, 
  * the setting to try first if so.
  */
 export declare const DEFAULT_RUN_BYTES = 0;
+/** How a memoising layer finds the signal of the plan a read belongs to NOW: the same
+ *  accessor {@link RangeBufferOptions.signal} takes, and normally the very same function. */
+export type SignalSource = () => AbortSignal | undefined;
+/**
+ * What {@link spanBuffer} and {@link evictingCache} need in order to tell an abort that is
+ * THEIR CALLER'S cancellation from one that belongs to a plan that has already been
+ * replaced.
+ *
+ * Both layers memoise an in-flight read so concurrent callers share one request -- which is
+ * the point of them, and also a hazard, because the promise they share is tied to whichever
+ * plan happened to issue it. Observed in a real browser against S3: plan 1 issued 13 span
+ * reads, the camera was re-framed, plan 2 selected the SAME 13 row groups and every one of
+ * its reads joined a promise of plan 1's, and plan 1's abort then rejected all of them.
+ * Plan 2's own signal was not aborted, so nothing retried and nothing recognised it as
+ * cancellation either: 4 row groups on screen, nothing in flight, no error. On a fast origin
+ * plan 1's reads settle before plan 2 starts, which is why it never reproduced locally.
+ *
+ * So a rejection that {@link isAbort}s while the CURRENT plan is still live is not an
+ * answer, it is a read that must be re-issued -- once (see {@link retryForeignAbort}), and
+ * it picks up the live plan's signal for free because {@link rangeBuffer} reads `signal()`
+ * at issue time. A caller whose own plan is gone still gets its `AbortError`.
+ *
+ * Both fields are optional, and omitting `signal` restores the old behaviour exactly: with
+ * no way to ask "is the plan that wants these bytes still live?" there is no such thing as a
+ * foreign abort, so the entry is dropped and the waiter rejected, as before.
+ */
+export interface ForeignAbortOptions {
+    /** Read at REJECTION time, so it names the plan that is current then. */
+    readonly signal?: SignalSource | undefined;
+    /** Mutated in place; only {@link FetchStats.retriedAfterForeignAbort} is touched. Share
+     *  the object the rest of the stack counts into. */
+    readonly stats?: {
+        retriedAfterForeignAbort: number;
+    } | undefined;
+}
 /**
  * An {@link AsyncBuffer} that answers a read from a whole precomputed span, fetched once --
  * with the spans planned from the Parquet footer.
@@ -239,9 +274,9 @@ export declare const DEFAULT_RUN_BYTES = 0;
  * @param metadata footer metadata, e.g. from hyparquet's `parquetMetadataAsync`
  * @param columns top-level column names, as passed to `parquetRead`
  */
-export declare function coalescedBuffer(inner: AsyncBuffer, metadata: FooterMetadata, columns: readonly string[] | undefined, { runBytes }?: {
+export declare function coalescedBuffer(inner: AsyncBuffer, metadata: FooterMetadata, columns: readonly string[] | undefined, options?: {
     readonly runBytes?: number;
-}): CoalescedBuffer;
+} & ForeignAbortOptions): CoalescedBuffer;
 /**
  * An {@link AsyncBuffer} that answers a read from a whole precomputed span, fetched once.
  *
@@ -253,8 +288,10 @@ export declare function coalescedBuffer(inner: AsyncBuffer, metadata: FooterMeta
  *
  * @param inner the buffer span fetches go to (cache-and-abort; see the module docstring)
  * @param spans ascending, non-overlapping spans
+ * @param options how to tell a superseded plan's abort from this caller's own -- see
+ *                {@link ForeignAbortOptions}, and omit for the old pass-through behaviour
  */
-export declare function spanBuffer(inner: AsyncBuffer, spans: readonly Span[]): CoalescedBuffer;
+export declare function spanBuffer(inner: AsyncBuffer, spans: readonly Span[], options?: ForeignAbortOptions): CoalescedBuffer;
 /** hyparquet's `defaultInitialFetchSize` (`src/utils.js`): a file smaller than this is
  *  held whole by {@link evictingCache}, so every read is a memory slice. */
 export declare const DEFAULT_WHOLE_FILE_BYTES: number;
@@ -277,12 +314,18 @@ export declare const DEFAULT_WHOLE_FILE_BYTES: number;
  * point of the cache -- and an in-flight read is still shared by every concurrent caller,
  * which is what stops one span's column chunks becoming three requests.
  *
+ * Sharing an in-flight read leaves the OTHER half of the same hazard, which dropping the
+ * entry does not address: a waiter that joined the entry before it rejected still receives
+ * the abort of whichever plan issued it. `signal` is how that is told apart from the
+ * waiter's own cancellation and re-issued -- see {@link ForeignAbortOptions}.
+ *
  * @param options `minSize` mirrors hyparquet's `defaultInitialFetchSize`; a file below it
- *                is held whole (see {@link DEFAULT_WHOLE_FILE_BYTES})
+ *                is held whole (see {@link DEFAULT_WHOLE_FILE_BYTES}); `signal`/`stats` are
+ *                {@link ForeignAbortOptions}
  */
-export declare function evictingCache(inner: AsyncBuffer, { minSize }?: {
+export declare function evictingCache(inner: AsyncBuffer, options?: {
     readonly minSize?: number;
-}): AsyncBuffer;
+} & ForeignAbortOptions): AsyncBuffer;
 /** Range reads in flight at once, by default. See the module docstring for why 8 and when
  *  to raise it. */
 export declare const DEFAULT_CONCURRENCY = 8;
@@ -315,6 +358,18 @@ export interface FetchStats {
     completed: number;
     aborted: number;
     failed: number;
+    /**
+     * Reads re-issued because the in-flight or cached read a waiter joined was aborted by
+     * ANOTHER plan while the waiter's own plan was still live -- see
+     * {@link ForeignAbortOptions}.
+     *
+     * Counted per WAITER, not per request: two callers sharing one aborted read both
+     * re-issue and then share the single new read, so this can exceed the number of extra
+     * requests {@link FetchStats.requests} shows. Zero on a fast origin, where a plan's
+     * reads settle before the next plan starts; non-zero is this hazard being survived
+     * rather than hidden, and it climbing while a user zooms is normal.
+     */
+    retriedAfterForeignAbort: number;
     /** The object version every read is pinned to, or `null` when the host exposed no
      *  `ETag` and reads therefore proceed UNPINNED (see the module docstring). */
     etag: string | null;

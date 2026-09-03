@@ -344,8 +344,9 @@ export declare class COGeoParquetLayer<ExtraPropsT extends object = object> exte
      */
     private get _live();
     /** Route a real failure to `onError`, or re-throw if the app did not ask for one. Never
-     *  called for a superseded plan's cancelled reads, which are expected rather than
-     *  failures (see `view-plan.ts`'s `isPlanAborted`). */
+     *  called for THIS layer's own cancelled load (`state.abort`), which is expected rather
+     *  than a failure -- but called for an abort that came from anywhere else, since a read
+     *  cancelled by something other than the current plan is data silently missing. */
     private _fail;
     shouldUpdateState({ changeFlags }: UpdateParameters<this>): boolean;
     /**

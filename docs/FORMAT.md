@@ -11,6 +11,10 @@ still accept; the differences are called out in place and summarised under
 delta+varint arrays) is unchanged between them: only the field set and some header keys
 differ, which is exactly what the self-describing `header.fields` list exists for.
 
+Numbers quoted below — manifest sizes, footer sizes, what a level holds — are measured on
+the six published artifacts and recorded, with the commands that produce them, in
+`docs/MEASUREMENTS.md`.
+
 ## File structure
 
     gzip(
@@ -64,6 +68,15 @@ Keys written by `cogp` 0.2:
 | `target_bytes` | Geometry-byte budget that closes a row group early (the vertex path's row groups are byte-bounded as well as row-bounded) | geometry only |
 | `level_bytes` | Cumulative geometry-byte budget for LOD level 0 — level L holds features up to `level_bytes * level_ratio**L` of accumulated raw geometry (16 B/vertex). `null` means the older count-based ladder (a fraction of the feature count by area, or whole classes) was used instead | geometry only |
 | `level_ratio` | Factor between consecutive levels' `level_bytes` budgets | geometry only |
+
+What that ladder produces, measured on the published artifacts (`docs/MEASUREMENTS.md`
+§2): **LOD level 0 is 8 row groups and 1.6–1.9 MB of geometry** on every geometry-grain
+artifact — 4,370 California buildings, 5,250 California road segments, 12,510 LA road
+segments — because the cut is by bytes, not by count. On a point artifact, where the
+ladder is `targets` and the unit is rows, L0 is the first 125,000 rows: 13 row groups,
+1.16 MB for 10.1M California addresses and 0.67 MB for 125M Overture places. L0 is what
+a reader fetches for any view of the whole extent, so it is the number that decides a
+first paint.
 
 Added in 0.2, so a reader can decode geometry without the Parquet footer at all:
 
@@ -119,9 +132,12 @@ Readers MUST ignore unknown keys. `layout` and `cell_order` were written by the 
 
 ## Manifest 0.1 — the legacy layout
 
-Every reader MUST still decode 0.1. It is what the shipped S3 artifacts and
-`conformance/fixtures/small_points.gpqm` carry, and `header.fields` is self-describing, so
-there is nothing to sniff: a 0.1 manifest is one whose `fields` list names the 0.1 arrays.
+Every reader MUST still decode 0.1, even though no current producer writes it and the
+published S3 artifacts have all been rebuilt as 0.2. It is what
+`conformance/fixtures/small_points.gpqm` carries — the fixture that exists precisely to
+keep both readers honest about it — and what any artifact built before the rebuild still
+carries. `header.fields` is self-describing, so there is nothing to sniff: a 0.1 manifest
+is one whose `fields` list names the 0.1 arrays.
 
 0.1 declared **two** field sets, one per encoding, for what is one fetch either way:
 

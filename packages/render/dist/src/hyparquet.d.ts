@@ -410,6 +410,13 @@ export interface HyparquetFetcher {
  * hand. A read that has not been issued yet is simply never issued; one already in flight
  * is aborted; and a batch that finished decoding after its plan was superseded is NOT
  * cached, because a cache hit means "decoded for the current plan".
+ *
+ * The same latch is handed to the two MEMO layers (`buffer.ts`'s `ForeignAbortOptions`), and
+ * that is not redundant: they share one in-flight read between plans, so the plan that
+ * supersedes another routinely waits on a promise tied to the dead plan's signal. Without
+ * the latch there, the replacement plan dies of an abort that was never its own -- observed
+ * against S3 on every load, and invisible locally. `stats().retriedAfterForeignAbort` counts
+ * those re-issues.
  */
 export declare function createHyparquetFetcher(options: HyparquetFetcherOptions): HyparquetFetcher;
 export type { EtagEnforcement, FetchStats, IfMatchMode };

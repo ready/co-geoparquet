@@ -125,7 +125,7 @@ const fmtB = (b) => (b > 1e6 ? (b / 1e6).toFixed(2) + " MB" : (b / 1e3).toFixed(
 // (see `loadRemote` below) rather than being hardcoded here.
 const DATASETS = {
   tx: {
-    label: "Texas — 5M points (47.6 MB)",
+    label: "Texas — 5M points (47.5 MB)",
     manifest: "./data/tx.gpqm",
   },
 };
@@ -614,8 +614,9 @@ function buildSublayerFactory() {
  * Fold one row group's numeric attribute values into `state.domain`.
  *
  * Once per row group (`domainSeen`), not once per repaint: a pan re-renders every sublayer
- * it kept, and rescanning ~100 row groups' worth of values on every frame of a drag would
- * be the most expensive thing this file does. The domain only ever widens, so a row group
+ * it kept, and rescanning a whole plan's worth of values on every frame of a drag -- up to
+ * 512 row groups and 466,050 features for a statewide buildings view at the unlimited
+ * budget -- would be the most expensive thing this file does. The domain only ever widens, so a row group
  * dropped from the view does not narrow it back -- which is what keeps colours stable while
  * panning instead of re-normalising under the cursor.
  */
@@ -956,7 +957,7 @@ function updateHud({ level, features }) {
   $("total").textContent = wire ? fmtB(wire.bytes) : "–";
   $("cache").textContent = wire ? `${wire.cachedRowGroups} row groups` : "–";
   // 0 B here is the whole point of manifest layout 0.2 -- and the number a 0.1 artifact
-  // pays before its first pixel (11.08 MB for the California buildings artifact).
+  // pays before its first pixel (10.40 MB for the California buildings artifact).
   $("footerb").textContent = wire ? fmtB(wire.footerBytes) : "–";
   $("footerb").className = wire && wire.footerBytes === 0 ? "v hi" : "v warn";
   $("levels").innerHTML = (state.manifest?.layers ?? [])
@@ -1251,6 +1252,13 @@ window.__cogpDiag = () => {
     completed: wire?.completed ?? 0,
     aborted: wire?.aborted ?? 0,
     failed: wire?.failed ?? 0,
+    // Reads a plan re-issued because the in-flight read it was sharing belonged to a plan
+    // that had just been superseded (`buffer.ts`'s `ForeignAbortOptions`). Non-zero is
+    // normal over a high-latency origin -- notably the `fitToArtifact` re-frame on first
+    // load, which supersedes the initial plan while its span reads are still in flight --
+    // and is this hazard being survived. Before the retry existed the same situation left
+    // `rowGroupsDrawn` short of `plannedGroups` with `inflightNow: 0` and no error.
+    retriedAfterForeignAbort: wire?.retriedAfterForeignAbort ?? 0,
     fetchedMB: +(((wire?.bytes ?? 0) / 1048576).toFixed(1)),
     cachedRowGroups: wire?.cachedRowGroups ?? 0,
     cacheMB: +(((wire?.cacheBytes ?? 0) / 1048576).toFixed(1)),

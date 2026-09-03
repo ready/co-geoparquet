@@ -58,11 +58,13 @@ export type {
   EtagEnforcement,
   FetchLike,
   FetchStats,
+  ForeignAbortOptions,
   FooterMetadata,
   IfMatchMode,
   ObjectPin,
   RangeBufferOptions,
   RowGroupFooter,
+  SignalSource,
   Span,
 } from "./buffer.js";
 
@@ -76,7 +78,7 @@ export { coveredFraction, rowGroupsForRanges, planView } from "./query.js";
 
 // Cancellation surface: a consumer driving `loadViewPlan` itself needs these to tell a
 // superseded plan apart from a real failure. `COGeoParquetLayer` handles it internally.
-export { PlanAbortedError, isPlanAborted } from "./view-plan.js";
+export { ForeignAbortError, PlanAbortedError, isPlanAborted } from "./view-plan.js";
 export type { RowGroupFetcher, LevelBatch, RowGroupBatch } from "./view-plan.js";
 export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
 

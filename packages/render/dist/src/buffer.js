@@ -233,6 +233,31 @@ function sortAndMergeRuns(spans, runBytes) {
  */
 export const DEFAULT_RUN_BYTES = 0;
 /**
+ * Run a memoised read, and re-issue it ONCE if the promise it returned was aborted by a
+ * plan other than the one that is current now.
+ *
+ * `attempt` must re-enter the memo (i.e. be the memo lookup itself, not the raw read): the
+ * rejection has already dropped the dead entry by the time this handler runs -- the
+ * eviction hook is registered when the entry is created, so it runs first -- which is what
+ * makes the second call issue a fresh read, and what makes concurrent waiters share ONE
+ * re-issued read rather than each starting their own.
+ *
+ * Bounded at one retry, deliberately: a waiter that retried on every abort would loop for
+ * as long as a user keeps zooming, re-issuing reads nobody is waiting for any more.
+ */
+function retryForeignAbort(attempt, { signal: getSignal, stats }) {
+    const first = attempt();
+    if (getSignal === undefined)
+        return first;
+    return first.catch((e) => {
+        if (!isAbort(e) || getSignal()?.aborted === true)
+            throw e;
+        if (stats)
+            stats.retriedAfterForeignAbort += 1;
+        return attempt();
+    });
+}
+/**
  * An {@link AsyncBuffer} that answers a read from a whole precomputed span, fetched once --
  * with the spans planned from the Parquet footer.
  *
@@ -249,8 +274,9 @@ export const DEFAULT_RUN_BYTES = 0;
  * @param metadata footer metadata, e.g. from hyparquet's `parquetMetadataAsync`
  * @param columns top-level column names, as passed to `parquetRead`
  */
-export function coalescedBuffer(inner, metadata, columns, { runBytes = DEFAULT_RUN_BYTES } = {}) {
-    return spanBuffer(inner, planSpans(metadata, columns, { runBytes }));
+export function coalescedBuffer(inner, metadata, columns, options = {}) {
+    const { runBytes = DEFAULT_RUN_BYTES } = options;
+    return spanBuffer(inner, planSpans(metadata, columns, { runBytes }), options);
 }
 /**
  * An {@link AsyncBuffer} that answers a read from a whole precomputed span, fetched once.
@@ -263,13 +289,20 @@ export function coalescedBuffer(inner, metadata, columns, { runBytes = DEFAULT_R
  *
  * @param inner the buffer span fetches go to (cache-and-abort; see the module docstring)
  * @param spans ascending, non-overlapping spans
+ * @param options how to tell a superseded plan's abort from this caller's own -- see
+ *                {@link ForeignAbortOptions}, and omit for the old pass-through behaviour
  */
-export function spanBuffer(inner, spans) {
+export function spanBuffer(inner, spans, options = {}) {
     /** Span index -> the fetch currently in flight for it, so the 3 column chunks of one row
      *  group share one request. Dropped once settled: reuse across plans is the byte cache's
      *  job ({@link evictingCache} holds the resolved buffer under the same span key), and
      *  pinning a settled entry here would recreate the very hazard that cache exists to
-     *  avoid -- an abort mid-plan replayed to every later reader of that span. */
+     *  avoid -- an abort mid-plan replayed to every later reader of that span.
+     *
+     *  An UNSETTLED entry is shared across plans, though, and must be: two plans selecting
+     *  the same row group is the common case, and one request is the point. What that costs
+     *  is the possibility of joining a promise whose plan then dies -- which is why `slice`
+     *  goes through {@link retryForeignAbort} rather than straight to `fetchSpan`. */
     const inflight = new Map();
     /** Index of the span containing `[start, end)`, or -1. Binary search for the last span
      *  starting at or before `start`; spans are non-overlapping, so that is the only
@@ -312,7 +345,9 @@ export function spanBuffer(inner, spans) {
             const i = spanFor(start, hi);
             if (i < 0)
                 return inner.slice(start, end);
-            const promise = fetchSpan(i);
+            // Through the retry, not straight to the memo: the promise this caller is about to
+            // join may belong to a plan that is already dead (see {@link ForeignAbortOptions}).
+            const promise = retryForeignAbort(() => fetchSpan(i), options);
             if (spans[i].start === start && spans[i].end === hi)
                 return promise;
             const offset = spans[i].start;
@@ -342,10 +377,17 @@ export const DEFAULT_WHOLE_FILE_BYTES = 1 << 19;
  * point of the cache -- and an in-flight read is still shared by every concurrent caller,
  * which is what stops one span's column chunks becoming three requests.
  *
+ * Sharing an in-flight read leaves the OTHER half of the same hazard, which dropping the
+ * entry does not address: a waiter that joined the entry before it rejected still receives
+ * the abort of whichever plan issued it. `signal` is how that is told apart from the
+ * waiter's own cancellation and re-issued -- see {@link ForeignAbortOptions}.
+ *
  * @param options `minSize` mirrors hyparquet's `defaultInitialFetchSize`; a file below it
- *                is held whole (see {@link DEFAULT_WHOLE_FILE_BYTES})
+ *                is held whole (see {@link DEFAULT_WHOLE_FILE_BYTES}); `signal`/`stats` are
+ *                {@link ForeignAbortOptions}
  */
-export function evictingCache(inner, { minSize = DEFAULT_WHOLE_FILE_BYTES } = {}) {
+export function evictingCache(inner, options = {}) {
+    const { minSize = DEFAULT_WHOLE_FILE_BYTES } = options;
     const byteLength = inner.byteLength;
     const cache = new Map();
     const read = (key, start, end) => {
@@ -369,14 +411,17 @@ export function evictingCache(inner, { minSize = DEFAULT_WHOLE_FILE_BYTES } = {}
         return {
             byteLength,
             slice(start, end) {
-                return read("whole", 0, byteLength).then((buf) => buf.slice(start, end));
+                return retryForeignAbort(() => read("whole", 0, byteLength), options)
+                    .then((buf) => buf.slice(start, end));
             },
         };
     }
     return {
         byteLength,
         slice(start, end) {
-            return read(cacheKey(start, end, byteLength), start, end);
+            // `cacheKey` still throws SYNCHRONOUSLY for an invalid range, exactly as before: the
+            // retry calls its `attempt` inline rather than from a promise callback.
+            return retryForeignAbort(() => read(cacheKey(start, end, byteLength), start, end), options);
         },
     };
 }
@@ -428,6 +473,7 @@ export function limiter(max) {
 export function createFetchStats(etag) {
     return {
         requests: 0, bytes: 0, inflight: 0, peakInflight: 0, completed: 0, aborted: 0, failed: 0,
+        retriedAfterForeignAbort: 0,
         etag,
         etagEnforcement: etag === null ? "unpinned" : "if-match",
     };
@@ -534,6 +580,13 @@ export function isAbort(e) {
     if (typeof e !== "object" || e === null)
         return false;
     const { name, message } = e;
+    // The one known false positive of the message heuristic below, and the one it must not
+    // make: `view-plan.ts`'s `ForeignAbortError` reports a read cancelled by a plan OTHER
+    // than the caller's, which is a failure to show precisely because it is not the caller's
+    // cancellation -- and its message names `ForeignAbortOptions`. Matched by name so this
+    // module still imports nothing.
+    if (name === "ForeignAbortError")
+        return false;
     return name === "AbortError" || /abort/i.test(String(message ?? ""));
 }
 /**

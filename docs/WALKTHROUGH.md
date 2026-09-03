@@ -170,7 +170,7 @@ TypeScript reader too, not just of this walkthrough's arithmetic. `hyparquet.ts`
 synthesizes the Parquet metadata its decoder needs from four header keys the manifest
 now carries (`parquet_schema`, `codec`, `geometry_types`, `bbox`) plus the per-row-group
 `num_values`, so opening an artifact costs one one-byte probe. On the California
-buildings artifact the footer it no longer fetches is 11.08 MB.
+buildings artifact the footer it no longer fetches is 10.40 MB.
 
 One range per row group, whatever the encoding. A GeoArrow artifact keeps x and y in
 separate Parquet leaves and a WKB artifact has one, but cogp writes the GeoArrow pair
@@ -241,6 +241,13 @@ The three zoom-14 views all land on level 4, but not because z14 maps to 4: it i
 last level available and the budget affords it. They still select different row
 groups (6 vs 5), which a zoom→LOD table could not express.
 
+These numbers survived the 0.2 rebuild unchanged, and verifiably so: the point pipeline
+cuts its ladder by cumulative ROW COUNT (`targets`), which `level_bytes` does not touch,
+and the rebuilt `ca-fabric` manifest's `hilbert_start`, `row_start` and `row_count`
+arrays compare equal to the 0.1 manifest's, layer for layer and value for value. The
+geometry pipeline is the one the byte-capped ladder reshapes — statewide L0 there went
+from 98 row groups to 8 (`docs/MEASUREMENTS.md` §2).
+
 The loop is literally:
 
 ```js
@@ -257,7 +264,8 @@ for (const { level, groups } of plan.picked) { ... }   // view-plan.ts, loadView
 
 Each selected row group is fetched on its own — one `fetchRowGroup` call per row
 group, all of a level's groups in flight at once. A statewide plan on the California
-file selects 51 row groups, so that is 51 calls. Merging *adjacent* groups into row
+points file selects 51 row groups at the 500,000-row budget §4 uses, so that is 51
+calls; 13 at the viewer's default 5,000, which stops at level 0. Merging *adjacent* groups into row
 runs to save HTTP requests used to happen here and no longer does: a run's row bounds
 shift with the viewport, which makes them useless as a decode-cache key, and the
 requests are already coalesced a layer lower down — `packages/render/src/buffer.ts`
@@ -266,18 +274,21 @@ plans one byte range per row group, either from the manifest's own geometry rang
 for a 0.1 artifact, or for any read that also wants attribute columns).
 
 Which of those two it is shows up in `fetcher.stats().source` and in the demo viewer's
-"offsets from" row. Measured on the shipped Texas artifact — same Parquet bytes, the two
-manifest layouts, served locally so only the footer read differs:
+"offsets from" row. Measured on the shipped Texas artifact (47.48 MB, 5M points, 501 row
+groups) — one file, one set of row groups, read both ways, served from a local file so
+the footer read is the only difference. The footer row is the same 0.2 manifest with its
+footer-free header keys removed, which is the read path every 0.1 artifact takes:
 
 | | open (`ready`) | first row group drawn | whole statewide L0 (13 row groups) |
 |---|---|---|---|
-| 0.1, footer path | 13 ms · 1 req · 524.3 KB | 38 ms · 2 req · 637.8 KB | 170 ms · 14 req · 1.95 MB |
-| 0.2, footer-free | 1 ms · 0 req · 0 B | 10 ms · 1 req · 113.4 KB | 95 ms · 13 req · 1.42 MB |
+| footer path | 6 ms · 1 req · 524.3 KB | 12 ms · 2 req · 637.7 KB | 81 ms · 14 req · 1.95 MB |
+| 0.2, footer-free | 1 ms · 0 req · 0 B | 7 ms · 1 req · 113.4 KB | 78 ms · 13 req · 1.42 MB |
 
 The gap grows with the file, because a Parquet footer grows with the row-group count
-while a manifest header does not. Over S3 on the 2.16 GB California buildings artifact
-(8,850 row groups, 11.08 MB footer), first pixels go from 1,180 ms / 11.30 MB to
-154 ms / 217 KB.
+while a manifest header does not. Over S3 on the 2.14 GB California buildings artifact
+(8,849 row groups, 10.40 MB footer), first pixels go from 699 ms / 10.61 MB to
+137 ms / 218.3 KB — and the whole statewide L0, all 8 row groups of it, from
+785 ms / 12.10 MB to 216 ms / 1.70 MB.
 
 
 ## Attribute columns
@@ -290,20 +301,28 @@ carries any top-level Parquet column through to each row group's Arrow batch, so
 deck.gl accessor can read it (`data.data.getChild("height").get(index)`).
 
 That is the one read that still needs the Parquet footer, because nothing else says
-where an attribute column's chunks are. It is not a second round of requests, though:
-the chunks sit inside the same row group, so each row group's coalesced span simply
-widens. On the California buildings statewide L0 (98 row groups, 63,066 features):
+where an attribute column's chunks are. The columns themselves are close to free — the
+chunks sit inside row groups the read already fetches, so each row group's span simply
+widens — but asking for any of them puts the whole read back on the footer path, and
+that footer is the real price. On the California buildings statewide L0 (8 row groups,
+4,370 features, 131,192 vertices):
 
-| columns carried | requests | chunk bytes | decode |
-|---|---|---|---|
-| geometry only | 98 | 20.24 MB | 915 ms |
-| `["class", "height"]` | 98 | 21.20 MB (+4.7%) | 948 ms (+3.6%) |
-| all 4 (`id`, `class`, `subtype`, `height`) | 98 | 22.45 MB (+10.9%) | 1,053 ms (+15%) |
+| columns carried | offsets from | open | whole L0 | payload past the footer |
+|---|---|---|---|---|
+| geometry only | manifest | 0 req · 0 B | 8 req · 1.70 MB | 1.70 MB |
+| `["class", "height"]` | footer | 2 req · 10.40 MB | 10 req · 12.17 MB | 1.77 MB (+4.1%) |
+| all 4 (`id`, `class`, `subtype`, `height`) | footer | 2 req · 10.40 MB | 10 req · 12.26 MB | 1.86 MB (+9.4%) |
+
+So two attribute columns cost 4% more geometry-path bytes and all four cost 9%, against
+a one-off 10.40 MB for the footer that locates them. A view that styles by the data pays
+that once per session; a view that only draws never pays it at all.
 
 
 ## See also
 
 - `docs/FORMAT.md` — normative GPQM3 spec.
+- `docs/MEASUREMENTS.md` — every number quoted here, on the real artifacts, and how to
+  re-run it.
 - `docs/DESIGN.md` — why the pyramid, and the layout alternatives measured.
 - `packages/render/src/query.ts` — `planView`, `coveredFraction`, `rowGroupsForRanges`.
 - `packages/render/src/hyparquet.ts` — `planManifestGeometry`, `splitGeometrySpan`.

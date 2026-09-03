@@ -10,12 +10,18 @@ The cut used to be by feature COUNT (`levels_by_area`'s cumulative `area_targets
 But the reader always fetches all of level 0 for whatever is on screen, so L0's byte
 size IS the first paint, and a count is a poor proxy for it: a California building
 averages 25 vertices (~400 B raw) against a road segment's 8 (~125 B), so "the largest
-n/256 features" measured 20.2 MB for CA buildings and 31.5 MB of whole road classes for
-CA segments - 15-25x the point pipeline's 1.3 MB L0, for the same shape of ladder.
+n/256 features" measured 20.2 MB for CA buildings (98 row groups, 63,066 features) and
+31.5 MB of whole road classes for CA segments (159 row groups) - 15-25x the point
+pipeline's L0, which is 1.16 MB of geometry for the same 10M-point artifact (1.30 MB
+when it also carried the opt-in lod_level column), for the same shape of ladder.
 Nothing in the writer saw those bytes; `target_bytes` shapes row groups, not levels.
 
-Cutting by bytes instead puts statewide first paint at ~1.6 MB on disk for both, in line
-with points. See docs/superpowers/specs/2026-09-03-byte-capped-lod-ladder-design.md.
+Cutting by bytes instead puts statewide first paint at 1.6-1.9 MB on disk for every
+geometry artifact, in line with points: measured on the rebuilt artifacts, L0 is 8 row
+groups holding 1.70 MB / 4,370 features (CA buildings), 1.87 MB / 5,250 (CA segments),
+1.62 MB / 3,254 (LA buildings) and 1.68 MB / 12,510 (LA segments). See
+docs/superpowers/specs/2026-09-03-byte-capped-lod-ladder-design.md and
+docs/MEASUREMENTS.md.
 """
 import numpy as np
 
@@ -29,10 +35,12 @@ WORLD = float(2**31 - 1)
 BYTES_PER_VERTEX = 16
 
 #: Cumulative geometry-byte budget for level 0, and the factor between consecutive
-#: levels' budgets. 2 MiB raw lands at ~1.6 MB fetched, which is where the point
-#: pipeline's fixed ladder already sits; ratio 4 is the same widening `area_targets`
-#: uses, so the byte ladder produces the same five-layer shape (four budgeted levels
-#: plus one remainder) the count ladder produces today.
+#: levels' budgets. 2 MiB raw lands at 1.6-1.9 MB fetched (measured across the four
+#: real geometry artifacts), which is where the point pipeline's fixed ladder already
+#: sits; ratio 4 is the same widening `area_targets` uses, so the byte ladder produces
+#: the same five-layer shape (four budgeted levels plus one remainder) the count ladder
+#: produces today - and, because the budget is cumulative bytes rather than a share of
+#: the input, L0 comes out at 8 row groups on every one of them regardless of size.
 DEFAULT_LEVEL_BYTES = 2 * 2**20
 DEFAULT_LEVEL_RATIO = 4
 

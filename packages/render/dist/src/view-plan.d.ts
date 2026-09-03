@@ -60,8 +60,25 @@ export declare class PlanAbortedError extends Error {
     readonly name = "PlanAbortedError";
     constructor(message?: string);
 }
+/**
+ * A read this plan was waiting on was cancelled by SOMETHING ELSE -- its own signal is
+ * still live.
+ *
+ * Not an abort, deliberately, even though it arrived as one: this plan was not cancelled,
+ * so dropping it silently (which is what a caller does with an abort, and what
+ * {@link isPlanAborted} exists to license) means the view is left partly drawn with nothing
+ * in flight and nothing said. That is exactly what was observed against S3, where the memo
+ * layers in `buffer.ts` hand a live plan an in-flight read belonging to one that has just
+ * been superseded; they re-issue such a read once, and this is what a caller sees if that
+ * did not happen or did not help. `cause` carries the original `AbortError`.
+ */
+export declare class ForeignAbortError extends Error {
+    readonly name = "ForeignAbortError";
+    constructor(cause: unknown);
+}
 /** True for both {@link PlanAbortedError} and the `AbortError` a cancelled `fetch` rejects
- *  with, so a caller can test one thing instead of two. */
+ *  with, so a caller can test one thing instead of two. Deliberately FALSE for
+ *  {@link ForeignAbortError}, which is a failure rather than this plan's cancellation. */
 export declare function isPlanAborted(e: unknown): boolean;
 /** One LOD level's contribution to a drawable view: the level index and the Arrow
  *  RecordBatch a GeoArrow-consuming deck.gl layer draws for it. */

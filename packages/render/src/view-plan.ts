@@ -33,6 +33,7 @@
  */
 import type { Manifest, ManifestLayer } from "./manifest.js";
 import { requireField } from "./manifest.js";
+import { isAbort } from "./buffer.js";
 import type { ViewPlan } from "./query.js";
 import type { FeatureBatch, GeometryDepth } from "./geoarrow.js";
 import { buildRecordBatch, concatFeatureBatches, selectLevel } from "./geoarrow.js";
@@ -64,8 +65,34 @@ export class PlanAbortedError extends Error {
   }
 }
 
+/**
+ * A read this plan was waiting on was cancelled by SOMETHING ELSE -- its own signal is
+ * still live.
+ *
+ * Not an abort, deliberately, even though it arrived as one: this plan was not cancelled,
+ * so dropping it silently (which is what a caller does with an abort, and what
+ * {@link isPlanAborted} exists to license) means the view is left partly drawn with nothing
+ * in flight and nothing said. That is exactly what was observed against S3, where the memo
+ * layers in `buffer.ts` hand a live plan an in-flight read belonging to one that has just
+ * been superseded; they re-issue such a read once, and this is what a caller sees if that
+ * did not happen or did not help. `cause` carries the original `AbortError`.
+ */
+export class ForeignAbortError extends Error {
+  override readonly name = "ForeignAbortError";
+  constructor(cause: unknown) {
+    super(
+      "a row group read was cancelled by something other than this view plan, whose own " +
+        "signal is still live, so this view cannot be completed. The range-fetch stack " +
+        "re-issues such a read once (see buffer.ts's `ForeignAbortOptions`); this one was " +
+        "not re-issued, or was cancelled again -- reload the page to try again.",
+      { cause },
+    );
+  }
+}
+
 /** True for both {@link PlanAbortedError} and the `AbortError` a cancelled `fetch` rejects
- *  with, so a caller can test one thing instead of two. */
+ *  with, so a caller can test one thing instead of two. Deliberately FALSE for
+ *  {@link ForeignAbortError}, which is a failure rather than this plan's cancellation. */
 export function isPlanAborted(e: unknown): boolean {
   if (e instanceof PlanAbortedError) return true;
   return typeof e === "object" && e !== null && "name" in e &&
@@ -148,7 +175,9 @@ function inferDepth(offsetsLength: number): GeometryDepth {
  * 1. Every fetch is dispatched before the first item is yielded, so the generator's
  *    consumption rate never gates the network. An async generator is otherwise pull-driven
  *    -- a consumer that spends a frame drawing between items would, if fetches were issued
- *    per pull, serialise a statewide plan's ~100 row groups behind its own render loop.
+ *    per pull, serialise a statewide plan behind its own render loop: 8 row groups for a
+ *    California buildings view at the viewer's default budget, up to 512 at its unlimited
+ *    one.
  *    Bounding concurrency stays the buffer layer's job (`buffer.ts`'s
  *    `limiter`/`rangeBuffer`, default 8), exactly as {@link loadViewPlan}'s docstring
  *    already argued.
@@ -217,7 +246,15 @@ async function* streamParts(
             // may surface a torn-off range read as some reader-internal failure rather than
             // an `AbortError`, and the caller must still be able to drop a superseded plan
             // silently (see `isPlanAborted`) instead of reporting it as a real error.
-            if (!signal?.aborted && failure === undefined) failure = { error: e };
+            //
+            // The converse also holds, and is the more dangerous half: a read that rejects
+            // AS an abort while this plan's signal is live was cancelled by something other
+            // than this plan (see {@link ForeignAbortError}), and passing it on as an abort
+            // is what let a superseded plan's cancellation kill the plan that replaced it,
+            // silently. It is a failure, and it is named as one.
+            if (!signal?.aborted && failure === undefined) {
+              failure = { error: isAbort(e) ? new ForeignAbortError(e) : e };
+            }
           } finally {
             outstanding -= 1;
             notify();
@@ -253,7 +290,9 @@ async function* streamParts(
 /**
  * Turn a `ViewPlan` into one drawable Arrow RecordBatch PER ROW GROUP, yielded in arrival
  * order, so a caller can draw each row group the moment it lands instead of waiting for
- * the whole plan (~100 row groups / 20 MB for a statewide buildings view).
+ * the whole plan -- 8 row groups / 1.70 MB for a statewide California buildings view at the
+ * viewer's default 5,000-row budget, and 512 row groups / 103.90 MB at its unlimited one,
+ * where waiting for the last one is several seconds of blank map.
  *
  * This is the streaming counterpart of {@link loadViewPlan}, which is now implemented on
  * top of it. An async generator rather than an `onRowGroup` callback because a caller's
@@ -296,8 +335,8 @@ export async function* streamViewPlan(
  * The concurrency is not this module's to bound: whatever the fetcher reads over is
  * already gated by the buffer layer (`buffer.ts`'s `rangeBuffer`, 8 reads in flight by
  * default), while awaiting
- * each group in turn would serialise a statewide plan's ~100 row groups behind each other
- * for no gain. Concatenation follows `plan.picked[..].groups` -- ascending file order --
+ * each group in turn would serialise a statewide plan's row groups behind each other for no
+ * gain -- 512 of them, one round trip each, for a buildings view at the unlimited budget. Concatenation follows `plan.picked[..].groups` -- ascending file order --
  * not completion order, so the result is the same whichever fetch resolves first.
  *
  * Implemented on {@link streamViewPlan}'s engine (`streamParts`), which changes one thing
