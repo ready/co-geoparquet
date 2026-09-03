@@ -81,12 +81,14 @@ type _COGeoParquetLayerProps = {
      *  `manifest` must be supplied. */
     manifest?: Manifest | null;
     /**
-     * Turn one selected, coalesced row range into decoded feature columns. Required: this
+     * Turn one selected ROW GROUP's row range into decoded feature columns. Required: this
      * package has no Parquet-reading dependency of its own (see `view-plan.ts`'s module
      * docstring) -- the caller supplies how bytes become rows, typically backed by
      * hyparquet or parquet-wasm reading the artifact's companion Parquet file. The same
      * function is reused across every view change; if re-fetching identical row ranges on
-     * every pan/zoom is undesirable, the caller's own function is the place to memoize.
+     * every pan/zoom is undesirable, the caller's own function is the place to memoize --
+     * and `{level, start, end}` is a row group's own identity, unaffected by the viewport
+     * that selected it, so it works directly as the cache key.
      */
     fetchRowGroup: RowGroupFetcher;
     /** Row budget for `planView`: rows expected ON SCREEN (not rows fetched) before the

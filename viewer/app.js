@@ -568,15 +568,21 @@ function batchBytes(b) {
 }
 
 /**
- * Row-run cache, bounded by BYTES.
+ * Decoded row-group cache, bounded by BYTES.
  *
- * This was an unbounded `Map`, which is fine while a view keeps re-selecting the same row
+ * One entry per ROW GROUP, because that is what `loadViewPlan` now asks for: a row group's
+ * `level:start:end` is a property of the file, not of the viewport, so a pan re-uses every
+ * entry for a row group it still selects. (While this was keyed by `loadViewPlan`'s
+ * coalesced RUNS, a pan that moved one run boundary invalidated every row group in that
+ * run and re-decoded all of them.)
+ *
+ * It was also an unbounded `Map`, which is fine while a view keeps re-selecting the same row
  * groups -- 36 entries in a logged session -- and fatal once panning makes every plan select
  * DIFFERENT ones. Each entry retains a fully decoded batch: float64 x/y plus offsets, far
  * larger than the compressed bytes that produced it. A continental pan crashed the tab with
  * rendering disabled and the basemap off, which is what isolated it to here.
  *
- * Bounded by bytes rather than entry count because run sizes vary by two orders of
+ * Bounded by bytes rather than entry count because row-group sizes vary by two orders of
  * magnitude: 24 entries of 10k rows and 24 of 1M rows are not the same commitment.
  * Insertion order is eviction order (Map preserves it), which for a pan is close enough to
  * LRU without tracking access times.
@@ -596,6 +602,8 @@ function cachePut(key, batch) {
 
 function makeFetchRowGroup() {
   return async ({ level, start, end, signal }) => {
+    // `loadViewPlan` calls this once per row group, so `[start, end)` are that row group's
+    // own row bounds -- the same key every view that selects it produces.
     const key = `${level}:${start}:${end}`;
     const cached = state.cache.get(key);
     if (cached) return cached;
@@ -905,7 +913,7 @@ function updateHud(plan, batches, dBytes, dReqs) {
   $("bytes").textContent = fmtB(dBytes);
   $("reqs").textContent = dReqs;
   $("total").textContent = fmtB(state.wire.bytes);
-  $("cache").textContent = `${state.cache.size} runs`;
+  $("cache").textContent = `${state.cache.size} row groups`;
   $("levels").innerHTML = state.manifest.layers
     .map((_, i) => {
       const on = i <= plan.level;
@@ -996,7 +1004,7 @@ async function loadDataset(id) {
     const byteLength = await remoteByteLength(ds.parquet);
     // Not `asyncBufferFromUrl`: its reads cannot be cancelled, and a superseded plan's
     // hundreds of reads must be. A byte cache is still applied on top for byte-level reuse
-    // -- `state.cache` above only memoises fully decoded row runs -- but `evictingCache`
+    // -- `state.cache` above only memoises fully decoded row groups -- but `evictingCache`
     // rather than hyparquet's `cachedAsyncBuffer`: that one caches the PROMISE and never
     // evicts, so every read aborted by a view change would be replayed as an `AbortError`
     // for the rest of the session and those row groups would silently stop rendering.
@@ -1267,7 +1275,7 @@ window.__cogpDiag = () => ({
   aborted: state.wire.aborted,
   failed: state.wire.failed,
   fetchedMB: +(state.wire.bytes / 1048576).toFixed(1),
-  cachedRuns: state.cache.size,
+  cachedRowGroups: state.cache.size,
   cacheMB: +(((state.cacheBytes ?? 0) / 1048576).toFixed(1)),
   cacheEvicted: state.cacheEvicted ?? 0,
   // Basemap tiles are fetched by deck.gl, not by this app, so they never appear in

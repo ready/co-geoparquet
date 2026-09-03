@@ -236,9 +236,13 @@ for (const { level, groups } of plan.picked) { ... }   // view-plan.ts, loadView
 
 ## 5. Fetching
 
-Selected row groups become row runs, and only **adjacent** ones merge
-(`runsForGroups`); the rest stay separate HTTP Range requests. A statewide plan on
-the California file selects 51 row groups.
+Each selected row group is fetched on its own — one `fetchRowGroup` call per row
+group, all of a level's groups in flight at once. A statewide plan on the California
+file selects 51 row groups, so that is 51 calls. Merging *adjacent* groups into row
+runs to save HTTP requests used to happen here and no longer does: a run's row bounds
+shift with the viewport, which makes them useless as a decode-cache key, and the
+requests are already coalesced a layer lower down (`viewer/coalesce.js` plans one
+byte range per row group from the Parquet footer).
 
 
 ## See also

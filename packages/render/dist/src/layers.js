@@ -60,7 +60,7 @@ import { assertRenderableEncoding, familyForRecordBatch, resolveManifestSource, 
 async function missingFetchRowGroup() {
     throw new Error("COGeoParquetLayer: no `fetchRowGroup` prop was supplied. This package has no " +
         "Parquet-reading dependency of its own -- pass a function that turns a picked row " +
-        "range into decoded feature columns (see `RowGroupFetcher` in view-plan.ts).");
+        "group's row range into decoded feature columns (see `RowGroupFetcher` in view-plan.ts).");
 }
 const defaultProps = {
     manifestUrl: { type: "object", value: null, optional: true },

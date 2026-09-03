@@ -9,6 +9,17 @@
  * supplies {@link RowGroupFetcher}, typically backed by a Parquet reader such as
  * hyparquet, and reports back already-decoded columns as a {@link FeatureBatch}.
  *
+ * That fetcher is called ONCE PER ROW GROUP, concurrently, never per coalesced run of
+ * adjacent row groups. It used to be per run, to cut HTTP requests -- but a run's
+ * `[start, end)` bounds move whenever the viewport does, so they make a hopeless
+ * memoisation key: a pan that shifts one boundary invalidates the decode of every row
+ * group in the run and re-runs it (nested-object assembly over ~1.6M vertices for a
+ * statewide view) even though the bytes were already cached. Per-row-group bounds are
+ * stable, so the caller's decode cache hits for every group the new view has in common
+ * with the old one. Cutting HTTP requests is now the buffer layer's job, below this one
+ * (`viewer/coalesce.js` plans one range read per row group from the Parquet footer), so
+ * coalescing here bought nothing on the wire and cost the cache its hit rate.
+ *
  * This module (like `geoarrow.ts`) is internal implementation detail, not exported from
  * `index.ts`'s public barrel -- `layers.ts`'s `COGeoParquetLayer` is the intended public
  * seam, and it deliberately does not surface geometry depth in its own props (see
@@ -18,24 +29,15 @@ import type { Manifest } from "./manifest.js";
 import type { ViewPlan } from "./query.js";
 import type { FeatureBatch, GeometryDepth } from "./geoarrow.js";
 import type { RecordBatch } from "apache-arrow";
-/** A contiguous run of file rows to fetch in one request: `[start, end)` in file row
- *  order, plus which row-group indices (within the layer) it covers. Mirrors
- *  `viewer/co-geoparquet-layer.js`'s row-group run-coalescing (`runsOf`/the inline loop
- *  in `getTileData`/`_load`): adjacent selected row groups are merged into one range so
- *  the caller issues one range read instead of one per row group. */
-export interface RowRun {
-    readonly start: number;
-    readonly end: number;
-    readonly rowGroupIndices: readonly number[];
-}
-/** Coalesce a layer's selected row-group indices into contiguous row runs, given the
- *  layer's `row_start`/`row_count` fields. Pure and depth-independent; exported so the
- *  coalescing behavior (the main source of "N row groups but should be fewer HTTP
- *  requests" bugs) can be tested on its own. */
-export declare function runsForGroups(rowStart: Float64Array, rowCount: Float64Array, groups: readonly number[]): RowRun[];
-/** Fetch and decode one contiguous row run at a given LOD level. The caller (backed by
- *  whichever Parquet reader it chooses) is responsible for turning Parquet bytes into
- *  this shape -- see {@link FeatureBatch}'s docstring for exactly what that shape is.
+/** Fetch and decode ONE row group's rows (`[start, end)` in file row order) at a given
+ *  LOD level. The caller (backed by whichever Parquet reader it chooses) is responsible
+ *  for turning Parquet bytes into this shape -- see {@link FeatureBatch}'s docstring for
+ *  exactly what that shape is.
+ *
+ *  `{level, start, end}` identifies a row group and nothing else -- it does not depend on
+ *  the viewport that asked for it -- so it is the natural memoisation key, and memoising
+ *  on it is what keeps a pan from re-decoding the row groups it still shares with the
+ *  previous view (see the module docstring).
  *
  *  `signal` is whatever was passed to {@link loadViewPlan}, forwarded unchanged. A fetcher
  *  that reads over the network should pass it to `fetch` so a superseded plan's reads are
@@ -63,10 +65,17 @@ export interface LevelBatch {
 }
 /**
  * Turn a `ViewPlan` (from `planView`) into the per-level Arrow RecordBatches a
- * GeoArrow-consuming deck.gl layer draws. For each picked level: coalesce its selected
- * row groups into runs, fetch each run via `fetchRowGroup`, filter to rows actually at
- * that `lod_level` (cogp's own semantics -- see `geoarrow.ts`'s `selectLevel`), merge the
- * runs, and build one RecordBatch.
+ * GeoArrow-consuming deck.gl layer draws. For each picked level: fetch every selected row
+ * group via `fetchRowGroup` -- one call per row group, all of them in flight at once --
+ * filter each to rows actually at that `lod_level` (cogp's own semantics -- see
+ * `geoarrow.ts`'s `selectLevel`), concatenate them in `plan.picked` order, and build one
+ * RecordBatch.
+ *
+ * The concurrency is not this module's to bound: whatever the fetcher reads over is
+ * already gated by the caller's buffer layer (the viewer's `limiter(8)`), while awaiting
+ * each group in turn would serialise a statewide plan's ~100 row groups behind each other
+ * for no gain. Concatenation follows `plan.picked[..].groups` -- ascending file order --
+ * not completion order, so the result is the same whichever fetch resolves first.
  *
  * `depth` is normally left `undefined` so it is inferred from what `fetchRowGroup`
  * actually returns (see {@link inferDepth}) -- this is what lets a caller (notably

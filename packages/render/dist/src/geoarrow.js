@@ -118,7 +118,7 @@ export function selectLevel(batch, level) {
         offsets: gathered.offsets,
     };
 }
-/** Merge multiple {@link FeatureBatch} values (e.g. one per fetched row run) into one,
+/** Merge multiple {@link FeatureBatch} values (e.g. one per fetched row group) into one,
  *  renumbering every offsets level so it indexes into the concatenated arrays. */
 export function concatFeatureBatches(parts) {
     // Non-null: callers only call this with a non-empty `parts`.
