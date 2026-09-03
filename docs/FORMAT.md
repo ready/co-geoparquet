@@ -44,13 +44,15 @@ Keys written by `cogp` 0.1:
 | `parquet` | Basename of the companion Parquet file | both |
 | `encoding` | Geometry encoding of the companion Parquet: `"geoarrow"` (default) or `"wkb"` (see "Output encoding" below) | both |
 | `streaming` | `true` on an artifact built by a streaming path (`--streaming`); absent otherwise, never `false` | both, streaming only |
-| `alpha`, `targets` | LOD assignment parameters (the point pipeline's density quota; the geometry pipeline levels by feature area or class instead) | points only |
+| `alpha`, `targets` | LOD assignment parameters (the point pipeline's density quota; the geometry pipeline ranks by feature area or class and cuts at `level_bytes` instead) | points only |
 | `renderable_rows` | Rows with valid geometry | points only |
 | `kind` | `"geometry"` on vertex-grain artifacts; absent on feature-grain | geometry only |
 | `features` | Features written — one row per feature, so equal to `rows` today; kept because the two were once different (see "Point and vertex output") | geometry only |
 | `renderable_features` | Features with renderable geometry, i.e. `>= 2` finite vertices | geometry only |
 | `geometry_types` | GeoParquet geometry family names present, e.g. `["Polygon"]` | geometry only |
 | `target_bytes` | Geometry-byte budget that closes a row group early (the vertex path's row groups are byte-bounded as well as row-bounded) | geometry only |
+| `level_bytes` | Cumulative geometry-byte budget for LOD level 0 — level L holds features up to `level_bytes * level_ratio**L` of accumulated raw geometry (16 B/vertex). `null` means the older count-based ladder (a fraction of the feature count by area, or whole classes) was used instead | geometry only |
+| `level_ratio` | Factor between consecutive levels' `level_bytes` budgets | geometry only |
 
 "points" is `build/feature.py` (in-memory) and `build/stream.py` (streaming); "geometry" is
 `build/vertex.py` and `build/vertex_stream.py`. The two streaming paths write exactly their
@@ -304,8 +306,9 @@ for this documentation task, not transcribed from a description.
                       [--streaming] [--row-group-size N] [--threads N]
                       [--memory-limit SIZE] [--target-bytes N]
                       [--selector {area,class}] [--class-order A,B,C]
-                      [--feature-levels N] [--batch-size N] [--targets N,N,...]
-                      [--alpha F] [--batch-rows N] [--spill-dir DIR]
+                      [--feature-levels N] [--level-bytes N] [--level-ratio N]
+                      [--batch-size N] [--targets N,N,...] [--alpha F]
+                      [--batch-rows N] [--spill-dir DIR]
                       input output
 
     positional arguments:
@@ -333,6 +336,13 @@ for this documentation task, not transcribed from a description.
                             unused
       --feature-levels N    [lines/polygons] number of feature LOD levels
                             (default: 4)
+      --level-bytes N       [lines/polygons] cumulative geometry-byte budget for
+                            LOD level 0, the first paint a reader always fetches;
+                            each level above gets --level-ratio times more
+                            (default: 2097152). 0 or 'none' selects the older
+                            count-based ladder instead
+      --level-ratio N       [lines/polygons] factor between consecutive LOD
+                            levels' byte budgets (default: 4)
       --batch-size N        [lines/polygons, --streaming] rows per streamed batch
                             (default: 100000)
       --targets N,N,...     [points] comma-separated cumulative row-count ladder

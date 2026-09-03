@@ -4,7 +4,8 @@ back to the source and stream it out sorted by `(lod_level, hilbert)` via
 DuckDB's spilling external sort.
 
 Stage 1 (already built, `io/sidecar.py`'s `feature_metadata`) produces one small
-row per feature - `feature_index`, `lod_input`, `cx`, `cy`, `ext` - without
+row per feature - `feature_index`, `lod_input`, `cx`, `cy`, `ext`, `renderable`,
+`npoints` (and `length` for the class selector) - without
 decoding geometry. `cx`/`cy` are ALREADY the quantized bounding-box center (see
 that module's docstring for why it must be bbox center, not a true centroid,
 and why the arithmetic order matters for bit-exact agreement with
@@ -14,10 +15,14 @@ one DuckDB bbox-corner scan, so this module runs no DuckDB pass of its own.
 
 Stage 2 (`assign_levels`) Hilbert-indexes `cx`/`cy` directly (no further
 quantization - Stage 1 already did that) and ranks `lod_input` into levels via
-`lod.feature.levels_by_area`/`levels_by_class`, then applies `oversize_span`
+`lod.feature.levels_by_area_bytes`/`levels_by_class_bytes` - the byte-capped
+ladder, cutting at cumulative `npoints * 16` against `level_bytes * ratio**L`
+(`levels_by_area`/`levels_by_class` and their count targets when
+`level_bytes=None`) - then applies `oversize_span`
 (`build/vertex.py`'s rule that forces a pathologically large feature to level 0
-regardless of its area rank) from Stage 1's `ext` column - all over those small
-arrays, never geometry.
+regardless of its byte rank) from Stage 1's `ext` column - all over those small
+arrays, never geometry. The ladder inputs are the reason Stage 1 carries
+`npoints`/`length` at all.
 
 Stage 3 (`stream_sorted`) registers Stage 2's level/hilbert lookup as a small
 Arrow table (`con.register`), joins it to the source on `feature_index` (same
@@ -49,7 +54,8 @@ from ..io.sidecar import _detect_geometry_column, feature_metadata
 from ..io.sources import connect
 from ..io.writer import (NULL_LEVEL, column_span_single, column_spans, geo_metadata,
                           make_layer, resolve_leaf_index)
-from ..lod.feature import levels_by_area, levels_by_class
+from ..lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
+                            levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
 from ..manifest.format import _DILATED_FIELDS, _WKB_DILATED_FIELDS, Manifest, write_manifest
 
 #: Same default as `build/vertex.py`'s `build_geometry`/`VertexConfig.oversize_span`.
@@ -57,6 +63,7 @@ DEFAULT_OVERSIZE_SPAN = 2**31 // 64
 
 def assign_levels(src, *, selector="area", geometry_column=None, class_column=None,
                    sidecar=None, n_levels=4, ratio=4, targets=None, class_order=None,
+                   level_bytes=DEFAULT_LEVEL_BYTES, level_ratio=DEFAULT_LEVEL_RATIO,
                    oversize_span=DEFAULT_OVERSIZE_SPAN, threads=10, memory_limit="24GB"):
     """Stage 2: one row per feature - `feature_index`, `lod_level` (uint8),
     `hilbert` (int64) - assigned entirely from Stage 1's small sidecar arrays.
@@ -64,14 +71,21 @@ def assign_levels(src, *, selector="area", geometry_column=None, class_column=No
     `sidecar` lets a caller reuse an already-computed `feature_metadata` table
     (e.g. to avoid scanning the source twice); by default this calls it itself.
 
-    `selector="area"`: `lod_level` comes from `lod.feature.levels_by_area` over
-    the sidecar's `lod_input` (ST_Area). `selector="class"`: from
-    `lod.feature.levels_by_class`, and `class_order` is required (there is no
-    default taxonomy, matching `VertexConfig.class_order`).
+    `level_bytes` (default 2 MiB) cuts the ladder at cumulative geometry-byte
+    budgets - `lod.feature.levels_by_area_bytes`/`levels_by_class_bytes` over the
+    sidecar's `npoints` (and `length`, for the class selector) - and MUST match
+    what `pipeline.VertexPipeline` passes the in-memory path: both paths cut the
+    same ladder or the byte-identity guarantee breaks.
+
+    `level_bytes=None` restores the count ladder: `selector="area"` then comes
+    from `lod.feature.levels_by_area` over the sidecar's `lod_input` (ST_Area)
+    against `targets`/`ratio`, `selector="class"` from
+    `lod.feature.levels_by_class`. `class_order` is required either way (there is
+    no default taxonomy, matching `VertexConfig.class_order`).
 
     `oversize_span` reproduces `build/vertex.py`'s rule exactly (see module
     docstring): any feature whose quantized bounding-box extent exceeds it is
-    forced to level 0, regardless of its area/class rank.
+    forced to level 0, regardless of its byte/area/class rank.
     """
     if selector not in ("area", "class"):
         raise ValueError(f"unknown selector {selector!r}; expected 'area' or 'class'")
@@ -89,9 +103,24 @@ def assign_levels(src, *, selector="area", geometry_column=None, class_column=No
     y = np.asarray(sidecar.column("cy").to_pylist(), dtype=np.int64)
     hilbert = xy_to_hilbert(x, y)
 
+    # The byte ladder needs two more of Stage 1's columns and nothing else: the
+    # vertex count it charges the budget against, and renderability (an
+    # unrenderable feature is forced to NULL_LEVEL below, so its geometry must
+    # not consume any level's budget on the way there).
+    if level_bytes:
+        npoints = np.asarray(sidecar.column("npoints").to_pylist(), dtype=np.int64)
+        renderable_for_ladder = np.asarray(
+            sidecar.column("renderable").to_pylist(), dtype=bool)
+
     if selector == "area":
         lod_input = np.asarray(sidecar.column("lod_input").to_pylist(), dtype=np.float64)
-        level = levels_by_area(lod_input, targets=targets, n_levels=n_levels, ratio=ratio)
+        if level_bytes:
+            level = levels_by_area_bytes(lod_input, npoints, level_bytes=level_bytes,
+                                          n_levels=n_levels, ratio=level_ratio,
+                                          renderable=renderable_for_ladder)
+        else:
+            level = levels_by_area(lod_input, targets=targets, n_levels=n_levels,
+                                    ratio=ratio)
     else:
         if class_order is None:
             raise ValueError(
@@ -99,7 +128,14 @@ def assign_levels(src, *, selector="area", geometry_column=None, class_column=No
                 "priority order, coarsest first. There is no default taxonomy."
             )
         classes = sidecar.column("lod_input").to_pylist()
-        level = levels_by_class(classes, list(class_order), n_levels)
+        if level_bytes:
+            lengths = np.asarray(sidecar.column("length").to_pylist(), dtype=np.float64)
+            level = levels_by_class_bytes(classes, list(class_order), npoints,
+                                           lengths=lengths, level_bytes=level_bytes,
+                                           n_levels=n_levels, ratio=level_ratio,
+                                           renderable=renderable_for_ladder)
+        else:
+            level = levels_by_class(classes, list(class_order), n_levels)
 
     # ext is also already computed by feature_metadata, from the same bbox-corner
     # scan as cx/cy - no second DuckDB pass needed here.
@@ -187,6 +223,7 @@ def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
 
 def spilling_sort(src, *, selector="area", geometry_column=None, class_column=None,
                    n_levels=4, ratio=4, targets=None, class_order=None,
+                   level_bytes=DEFAULT_LEVEL_BYTES, level_ratio=DEFAULT_LEVEL_RATIO,
                    oversize_span=DEFAULT_OVERSIZE_SPAN, threads=10,
                    sidecar_memory_limit="24GB", sort_memory_limit="8GB",
                    temp_directory=None, batch_size=100_000):
@@ -199,6 +236,7 @@ def spilling_sort(src, *, selector="area", geometry_column=None, class_column=No
     lut = assign_levels(src, selector=selector, geometry_column=geometry_column,
                         class_column=class_column, n_levels=n_levels, ratio=ratio,
                         targets=targets, class_order=class_order,
+                        level_bytes=level_bytes, level_ratio=level_ratio,
                         oversize_span=oversize_span, threads=threads,
                         memory_limit=sidecar_memory_limit)
     yield from stream_sorted(src, lut, geometry_column=geometry_column,
@@ -316,6 +354,7 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box):
 
 def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
                            row_group_size, target_bytes, promote_multi, bbox, n_layers,
+                           level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
                            encoding="geoarrow"):
     """Stage 4 proper: consume Stage 3's `(lod_level, hilbert)`-sorted
     `RecordBatch`es and write the GeoParquet geometry artifact plus its
@@ -332,6 +371,10 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     flat binary WKB via `build.vertex._wkb_storage` right before writing -
     everything upstream (row-group boundary decisions, stats) still runs over
     the nested storage, exactly as `_write_geometry_artifact` does.
+
+    `level_bytes`/`level_ratio` are recorded in the header and nothing else -
+    the ladder they describe was already cut in Stage 2. Same as
+    `_write_geometry_artifact`.
     """
     writer = None
     groups = []       # (level, hilbert_first, hilbert_last, row_start, row_count, max_extent)
@@ -436,6 +479,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     header = {
         "kind": "geometry", "version": "0.1", "order": ORDER,
         "row_group_size": row_group_size, "target_bytes": target_bytes,
+        "level_bytes": level_bytes, "level_ratio": level_ratio,
         "rows": written, "features": written, "renderable_features": n_good,
         "geometry_types": [geom_type], "parquet": os.path.basename(out_parquet),
         "encoding": encoding, "streaming": True,
@@ -461,6 +505,8 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
 def build_geometry_streaming(src, out_parquet, out_manifest, *,
                              selector="area", geometry_column=None, class_column=None,
                              n_levels=4, ratio=4, targets=None, class_order=None,
+                             level_bytes=DEFAULT_LEVEL_BYTES,
+                             level_ratio=DEFAULT_LEVEL_RATIO,
                              oversize_span=DEFAULT_OVERSIZE_SPAN,
                              row_group_size=10_000, target_bytes=DEFAULT_TARGET_BYTES,
                              threads=10, sidecar_memory_limit="24GB",
@@ -479,6 +525,7 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
     lut = assign_levels(src, selector=selector, geometry_column=geometry_column,
                         class_column=class_column, n_levels=n_levels, ratio=ratio,
                         targets=targets, class_order=class_order,
+                        level_bytes=level_bytes, level_ratio=level_ratio,
                         oversize_span=oversize_span, threads=threads,
                         memory_limit=sidecar_memory_limit)
     # NULL_LEVEL (255) rows are excluded here exactly as build/vertex.py's
@@ -501,4 +548,5 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
     return _write_geometry_stream(batches, geom_col, out_parquet, out_manifest,
                                   row_group_size=row_group_size, target_bytes=target_bytes,
                                   promote_multi=has_multi, bbox=bbox, n_layers=n_layers,
+                                  level_bytes=level_bytes, level_ratio=level_ratio,
                                   encoding=encoding)

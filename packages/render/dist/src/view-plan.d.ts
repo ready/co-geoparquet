@@ -17,8 +17,14 @@
  * statewide view) even though the bytes were already cached. Per-row-group bounds are
  * stable, so the caller's decode cache hits for every group the new view has in common
  * with the old one. Cutting HTTP requests is now the buffer layer's job, below this one
- * (`viewer/coalesce.js` plans one range read per row group from the Parquet footer), so
- * coalescing here bought nothing on the wire and cost the cache its hit rate.
+ * (`buffer.ts`'s `planSpans`/`coalescedBuffer` plan one range read per row group from the
+ * Parquet footer), so coalescing here bought nothing on the wire and cost the cache its
+ * hit rate.
+ *
+ * Two entry points sit on one fetch engine (`streamParts`): {@link streamViewPlan} yields
+ * one Arrow batch PER ROW GROUP as each arrives, which is what lets a renderer draw the
+ * first row group instead of waiting for the last, and {@link loadViewPlan} collects that
+ * stream into one batch per LEVEL for callers that want the whole view at once.
  *
  * This module (like `geoarrow.ts`) is internal implementation detail, not exported from
  * `index.ts`'s public barrel -- `layers.ts`'s `COGeoParquetLayer` is the intended public
@@ -64,6 +70,48 @@ export interface LevelBatch {
     readonly batch: RecordBatch;
 }
 /**
+ * One ROW GROUP's contribution to a drawable view -- what {@link streamViewPlan} yields as
+ * each row group lands, and the unit of progressive rendering: a caller draws one deck.gl
+ * sublayer per `RowGroupBatch`, with a stable id derived from `(level, group)`.
+ *
+ * `group` is the row-group index WITHIN its level's layer (i.e. an index into that layer's
+ * `row_start`/`row_count` fields), which is what makes `(level, group)` a stable identity
+ * for the thing on screen: unlike a row range's `[start, end)` it does not move with the
+ * viewport, so a pan that keeps a row group selected keeps the same key, and a caller that
+ * keys its Arrow batches (and therefore its GPU uploads) off it hands deck.gl the same
+ * `data` object again and is not charged for a re-upload.
+ */
+export interface RowGroupBatch {
+    readonly level: number;
+    readonly group: number;
+    /** Rows this row group contributes AFTER `lod_level` filtering, i.e. `batch.numRows`. */
+    readonly rows: number;
+    readonly batch: RecordBatch;
+}
+/**
+ * Turn a `ViewPlan` into one drawable Arrow RecordBatch PER ROW GROUP, yielded in arrival
+ * order, so a caller can draw each row group the moment it lands instead of waiting for
+ * the whole plan (~100 row groups / 20 MB for a statewide buildings view).
+ *
+ * This is the streaming counterpart of {@link loadViewPlan}, which is now implemented on
+ * top of it. An async generator rather than an `onRowGroup` callback because a caller's
+ * error handling and its "is this plan still current?" check both want to live in ONE
+ * place: `for await (const rg of streamViewPlan(...))` keeps the generation check and the
+ * throttled state update in the consumer's own loop body, and abort/failure arrive at the
+ * same `try/catch` that already wrapped `await loadViewPlan(...)` -- whereas a callback
+ * splits those across a callback body (where a throw has nowhere to go) and a returned
+ * promise. It also composes: `loadViewPlan` is a `for await` that collects.
+ *
+ * `depth` behaves exactly as in {@link loadViewPlan} -- normally left `undefined` and
+ * inferred PER ROW GROUP from what the fetcher returned (see {@link inferDepth}), which is
+ * what keeps "geometry nesting depth" out of any public API.
+ *
+ * On abort the generator stops issuing fetches and throws {@link PlanAbortedError} at the
+ * consumer's loop; a read that rejects after the abort is dropped rather than reported
+ * (same rule `loadViewPlan` has always applied).
+ */
+export declare function streamViewPlan(manifest: Manifest, plan: ViewPlan, depth: GeometryDepth | undefined, fetchRowGroup: RowGroupFetcher, signal?: AbortSignal): AsyncGenerator<RowGroupBatch, void, void>;
+/**
  * Turn a `ViewPlan` (from `planView`) into the per-level Arrow RecordBatches a
  * GeoArrow-consuming deck.gl layer draws. For each picked level: fetch every selected row
  * group via `fetchRowGroup` -- one call per row group, all of them in flight at once --
@@ -72,10 +120,19 @@ export interface LevelBatch {
  * RecordBatch.
  *
  * The concurrency is not this module's to bound: whatever the fetcher reads over is
- * already gated by the caller's buffer layer (the viewer's `limiter(8)`), while awaiting
+ * already gated by the buffer layer (`buffer.ts`'s `rangeBuffer`, 8 reads in flight by
+ * default), while awaiting
  * each group in turn would serialise a statewide plan's ~100 row groups behind each other
  * for no gain. Concatenation follows `plan.picked[..].groups` -- ascending file order --
  * not completion order, so the result is the same whichever fetch resolves first.
+ *
+ * Implemented on {@link streamViewPlan}'s engine (`streamParts`), which changes one thing
+ * about the fetching and nothing about the result: levels are now dispatched TOGETHER
+ * rather than one `Promise.all` per level in turn, so L1's reads no longer queue behind
+ * all of L0's. The reason to prefer the streaming path in a renderer is that nothing here
+ * can be drawn until the LAST row group of the whole plan has arrived -- this function
+ * returns one batch per level, which does not exist until every group of that level does.
+ * A caller that wants first pixels on the first arrival should consume the stream directly.
  *
  * `depth` is normally left `undefined` so it is inferred from what `fetchRowGroup`
  * actually returns (see {@link inferDepth}) -- this is what lets a caller (notably

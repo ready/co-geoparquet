@@ -124,14 +124,21 @@ def test_every_feature_appears_exactly_once(many_buildings):
 def test_level_distribution_matches_the_in_memory_path(buildings_geoparquet):
     """build/vertex.py's VertexPipeline.build() is the reference: its written
     lod_level column (post oversize_span override) must have the same
-    per-level counts as Stage 2's assignment for the same input."""
+    per-level counts as Stage 2's assignment for the same input.
+
+    Both sides pass the same explicit `level_bytes`: these 400 five-vertex
+    buildings are 32 KB in total, so the 2 MiB default would put every one of
+    them in level 0 and a per-level comparison would compare nothing.
+    """
     from cogp.io.geoparquet import read_geoparquet
 
-    lut = assign_levels(buildings_geoparquet, selector="area")
+    lut = assign_levels(buildings_geoparquet, selector="area", level_bytes=800)
     got = np.bincount(np.asarray(lut.column("lod_level")), minlength=5)
+    assert (got > 0).sum() > 1, "fixture/level_bytes too coarse to spread levels"
 
     cfg = VertexConfig(out_parquet=buildings_geoparquet.parent / "ref.parquet",
-                       out_manifest=buildings_geoparquet.parent / "ref.gpqm")
+                       out_manifest=buildings_geoparquet.parent / "ref.gpqm",
+                       level_bytes=800)
     source = read_geoparquet(buildings_geoparquet)
     VertexPipeline(cfg).build_from_source(source)
     written = pq.read_table(cfg.out_parquet).column("lod_level")

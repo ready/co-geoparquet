@@ -13,9 +13,12 @@ export { decodeManifest, requireField } from "./manifest.js";
 export { toSafeNumber } from "./manifest.js";
 export type { Manifest, ManifestHeader, ManifestLayer, ManifestMagic, ManifestFieldArray, FieldRepresentation, } from "./manifest.js";
 export { readManifest } from "./io.js";
+export { DEFAULT_CONCURRENCY, DEFAULT_RUN_BYTES, DEFAULT_WHOLE_FILE_BYTES, ObjectChangedError, coalescedBuffer, createFetchStats, evictingCache, isAbort, limiter, planSpans, probeObject, rangeBuffer, } from "./buffer.js";
+export type { AsyncBuffer, Awaitable, CoalescedBuffer, ColumnChunk, ColumnChunkMetaData, EtagEnforcement, FetchLike, FetchStats, FooterMetadata, IfMatchMode, ObjectPin, RangeBufferOptions, RowGroupFooter, Span, } from "./buffer.js";
 export { coveredFraction, rowGroupsForRanges, planView } from "./query.js";
 export { PlanAbortedError, isPlanAborted } from "./view-plan.js";
-export type { RowGroupFetcher, LevelBatch } from "./view-plan.js";
+export type { RowGroupFetcher, LevelBatch, RowGroupBatch } from "./view-plan.js";
 export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
-export type { COGeoParquetLoadStats } from "./layer-support.js";
+export { resolveParquetUrl } from "./layer-support.js";
+export type { COGeoParquetFetchStats, COGeoParquetFetcher, COGeoParquetLoadStats, } from "./layer-support.js";
 //# sourceMappingURL=index.d.ts.map

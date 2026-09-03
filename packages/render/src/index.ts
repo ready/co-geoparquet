@@ -26,12 +26,54 @@ export type {
 
 export { readManifest } from "./io.js";
 
+// The range-fetch stack (`buffer.ts`), which imports nothing at all -- no Parquet reader,
+// no deck.gl, no Arrow -- so it is safe in this barrel and usable on its own by anything
+// that reads a cloud object over HTTP ranges. `ObjectChangedError` in particular belongs
+// here: an app that shows "the dataset changed, reload" has to be able to name the error,
+// and doing so must not cost it a hyparquet dependency.
+export {
+  DEFAULT_CONCURRENCY,
+  DEFAULT_RUN_BYTES,
+  DEFAULT_WHOLE_FILE_BYTES,
+  ObjectChangedError,
+  coalescedBuffer,
+  createFetchStats,
+  evictingCache,
+  isAbort,
+  limiter,
+  planSpans,
+  probeObject,
+  rangeBuffer,
+} from "./buffer.js";
+export type {
+  AsyncBuffer,
+  Awaitable,
+  CoalescedBuffer,
+  ColumnChunk,
+  ColumnChunkMetaData,
+  EtagEnforcement,
+  FetchLike,
+  FetchStats,
+  FooterMetadata,
+  IfMatchMode,
+  ObjectPin,
+  RangeBufferOptions,
+  RowGroupFooter,
+  Span,
+} from "./buffer.js";
+
+// `hyparquet.ts` is deliberately NOT re-exported here: it is the ONE module in this
+// package with a Parquet-reading dependency, and the whole point of its separate
+// `@cogp/render/hyparquet` export path is that importing anything from "@cogp/render"
+// must not require `hyparquet`/`hyparquet-compressors` to be installed (they are optional
+// peer dependencies). See that module's own docstring.
+
 export { coveredFraction, rowGroupsForRanges, planView } from "./query.js";
 
 // Cancellation surface: a consumer driving `loadViewPlan` itself needs these to tell a
 // superseded plan apart from a real failure. `COGeoParquetLayer` handles it internally.
 export { PlanAbortedError, isPlanAborted } from "./view-plan.js";
-export type { RowGroupFetcher, LevelBatch } from "./view-plan.js";
+export type { RowGroupFetcher, LevelBatch, RowGroupBatch } from "./view-plan.js";
 export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
 
 // `geoarrow.ts` and `view-plan.ts` are deliberately NOT re-exported from this barrel.
@@ -52,4 +94,9 @@ export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
 // "@cogp/render" fail under plain `node --test`/ts-node, for consumers who never even
 // construct a `COGeoParquetLayer`. Import it directly from "./layers.js" instead, in a
 // bundler context (exactly how a real deck.gl app already consumes deck.gl's own layers).
-export type { COGeoParquetLoadStats } from "./layer-support.js";
+export { resolveParquetUrl } from "./layer-support.js";
+export type {
+  COGeoParquetFetchStats,
+  COGeoParquetFetcher,
+  COGeoParquetLoadStats,
+} from "./layer-support.js";

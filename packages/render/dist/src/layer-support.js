@@ -21,6 +21,53 @@ export function resolveManifestSource(props) {
     return { kind: "inline", manifest: props.manifest };
 }
 /**
+ * Where the companion Parquet file is, for a `COGeoParquetLayer` that was given no
+ * `fetchRowGroup` of its own and therefore has to build the default one (see
+ * `layers.ts`'s `_openFetcher`).
+ *
+ * Only the MANIFEST url is normally supplied: the companion is read from the manifest's
+ * own `parquet` header field and resolved relative to the manifest's URL -- which is
+ * exactly what that field is for (docs/FORMAT.md), and means a correctly-built artifact
+ * pair needs one input rather than two. The same rule `viewer/app.js#loadRemote` applied
+ * by hand before this moved into the layer.
+ *
+ * Split out as a pure function, and tested, because all three failure modes are ones a
+ * consumer will actually hit and each needs a DIFFERENT fix:
+ *
+ *   - an inline `manifest` with neither `manifestUrl` nor `parquetUrl`: there is no base
+ *     URL to resolve against, and no amount of manifest inspection can invent one;
+ *   - a manifest with no `parquet` field: the artifact was written by a producer that
+ *     omits it, so the caller must name the file themselves;
+ *   - a `parquetUrl` given explicitly: nothing to resolve, and the manifest's own field
+ *     (if any) is deliberately ignored, so a caller can point at a copy of the Parquet on
+ *     a different host without rewriting the manifest.
+ */
+export function resolveParquetUrl(manifest, props) {
+    if (props.parquetUrl !== undefined && props.parquetUrl !== null)
+        return props.parquetUrl;
+    if (props.manifestUrl === undefined || props.manifestUrl === null) {
+        throw new Error("COGeoParquetLayer: no `fetchRowGroup` was supplied, so the layer must read the " +
+            "companion Parquet itself -- but the manifest was supplied inline, with neither " +
+            "`manifestUrl` (to resolve the manifest's own `parquet` field against) nor " +
+            "`parquetUrl` (to name the file directly). Pass one of them, or pass `fetchRowGroup`.");
+    }
+    const companion = manifest.header.parquet;
+    if (typeof companion !== "string" || companion === "") {
+        throw new Error("COGeoParquetLayer: this manifest has no `parquet` field, so its companion file " +
+            "cannot be resolved (it was written by a producer that omits it). Pass `parquetUrl` " +
+            "explicitly, or pass your own `fetchRowGroup`.");
+    }
+    // `document.baseURI` as the base for a RELATIVE manifest URL -- the shipped demo
+    // datasets are served as `./data/tx.gpqm`, which is not a valid absolute URL on its own.
+    // In a non-DOM context (SSR, `node --test`) there is no `baseURI`, so a relative manifest
+    // URL resolves against a placeholder and the caller gets an absolute URL they can still
+    // reason about, rather than a `TypeError` from `new URL`.
+    const base = typeof document !== "undefined" && document.baseURI
+        ? document.baseURI
+        : "file:///";
+    return new URL(companion, new URL(props.manifestUrl, base)).href;
+}
+/**
  * Guard against artifacts `@geoarrow/deck.gl-geoarrow` cannot render at all.
  *
  * That package recognises exactly six `geoarrow.*` extension names (point, linestring,
@@ -83,6 +130,59 @@ export function assertRenderableEncoding(header) {
 export function viewportBoundsToBbox(bounds) {
     const [west, south, east, north] = bounds;
     return [west, south, east, north];
+}
+/**
+ * Identity of one ROW GROUP on screen, as `L{level}:{group}` -- the key a progressive
+ * renderer holds its per-row-group Arrow batches and deck.gl sublayers under.
+ *
+ * `(level, group)` and not a row range: a row group's `[start, end)` row bounds are what
+ * `RowGroupFetcher` receives, but its INDEX within the level is the shorter, stabler name
+ * for the same thing, and both are properties of the file rather than of the viewport --
+ * which is the property that matters here. A pan that keeps a row group selected produces
+ * the same key, so the entry (and therefore the `data` object handed to deck.gl) survives
+ * the view change and its GPU upload is not repeated.
+ */
+export function rowGroupKey(level, group) {
+    return `L${level}:${group}`;
+}
+/** Every row group a `ViewPlan` selects, as {@link rowGroupKey} keys -- i.e. exactly what
+ *  should be on screen once the plan has fully loaded. Levels with no picked groups
+ *  contribute nothing (`planView` can pick a level and select none of its row groups). */
+export function planKeys(plan) {
+    const keys = new Set();
+    for (const { level, groups } of plan.picked) {
+        for (const group of groups)
+            keys.add(rowGroupKey(level, group));
+    }
+    return keys;
+}
+/**
+ * Drop every entry whose key the new plan no longer selects, keeping the rest AS THEY ARE;
+ * returns the keys dropped.
+ *
+ * The two halves both matter, and for different reasons. Dropping is what makes stale
+ * geometry disappear from the map the moment a new plan is known, before any of its own
+ * reads have come back -- otherwise a pan leaves the previous view's row groups drawn
+ * underneath the new one. Keeping is what makes a pan cheap: the surviving entries are the
+ * SAME objects, so the deck.gl sublayers built from them get the identical `data` prop and
+ * deck.gl skips re-uploading geometry that is already on the GPU. Replacing a shared
+ * entry with an equal-but-new batch would be invisible on screen and cost a full re-upload
+ * of everything the two views have in common -- which is most of the screen, on a pan.
+ *
+ * Mutates in place (the caller's map is long-lived state, not a value being derived) and
+ * deliberately does NOT add the keys it was asked to keep: a key the new plan wants but
+ * nothing has fetched yet has no entry to hold, and inventing one would mean rendering an
+ * empty sublayer for it.
+ */
+export function retainKeys(held, keep) {
+    const dropped = [];
+    for (const key of held.keys()) {
+        if (!keep.has(key))
+            dropped.push(key);
+    }
+    for (const key of dropped)
+        held.delete(key);
+    return dropped;
 }
 const DEPTHS = [0, 1, 2, 3];
 /** `ARROW:extension:name` -> `GeometryFamily`, the reverse of `geoarrow.ts`'s

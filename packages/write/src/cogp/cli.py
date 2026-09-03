@@ -23,7 +23,8 @@ Option coverage, against the dataclass fields in `pipeline.py`:
                    --batch-rows, --spill-dir).
 
   VertexConfig     (lines/polygons) adds n_feature_levels, oversize_span,
-                   selector, class_order, streaming, target_bytes, batch_size.
+                   selector, class_order, streaming, target_bytes, batch_size,
+                   level_bytes, level_ratio.
                    All exposed EXCEPT `oversize_span`: it is a threshold in
                    the same quantized int32 units core/quantize.py uses
                    internally (default 2**31 // 64), not a unit a CLI user
@@ -55,6 +56,23 @@ def _csv_ints(s):
 
 def _csv_strs(s):
     return tuple(v.strip() for v in s.split(","))
+
+
+def _level_bytes(s):
+    """`--level-bytes` accepts a byte budget, or `0`/`none` for the count ladder.
+
+    Parsed here rather than as argparse's `type=` because the count ladder IS
+    `level_bytes=None`, which argparse cannot tell apart from "the flag was never
+    given" - and those two mean different things (`_build_kwargs` forwards only
+    what the user actually set, so the VertexConfig default owns the rest).
+    """
+    v = s.strip().lower()
+    if v in ("none", "0"):
+        return None
+    n = int(v)
+    if n < 0:
+        raise ValueError(f"--level-bytes must not be negative, got {s!r}")
+    return n
 
 
 def _add_build_args(sub):
@@ -91,6 +109,16 @@ def _add_build_args(sub):
     sub.add_argument(
         "--feature-levels", type=int, default=None, dest="n_feature_levels", metavar="N",
         help="[lines/polygons] number of feature LOD levels (default: 4)")
+    sub.add_argument(
+        "--level-bytes", default=None, dest="level_bytes", metavar="N",
+        help="[lines/polygons] cumulative geometry-byte budget for LOD level 0, the "
+             "first paint a reader always fetches; each level above gets "
+             "--level-ratio times more (default: 2097152). 0 or 'none' selects the "
+             "older count-based ladder instead")
+    sub.add_argument(
+        "--level-ratio", type=int, default=None, dest="level_ratio", metavar="N",
+        help="[lines/polygons] factor between consecutive LOD levels' byte budgets "
+             "(default: 4)")
     sub.add_argument(
         "--batch-size", type=int, default=None, dest="batch_size", metavar="N",
         help="[lines/polygons, --streaming] rows per streamed batch (default: 100000)")
@@ -154,6 +182,10 @@ def _build_kwargs(args):
         kw["class_order"] = args.class_order
     if args.n_feature_levels is not None:
         kw["n_feature_levels"] = args.n_feature_levels
+    if args.level_bytes is not None:
+        kw["level_bytes"] = _level_bytes(args.level_bytes)
+    if args.level_ratio is not None:
+        kw["level_ratio"] = args.level_ratio
     if args.batch_size is not None:
         kw["batch_size"] = args.batch_size
     if args.targets is not None:

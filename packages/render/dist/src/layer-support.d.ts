@@ -5,17 +5,68 @@
  * `@geoarrow/deck.gl-geoarrow` layer instances, and importing that package pulls in its
  * compiled `dist/layers/a5-layer.js`, which is broken under plain Node ESM (see the
  * containment comment in `index.ts` and the module docstring in `layers.ts`). Everything
- * in *this* module imports only `apache-arrow` and this package's own `manifest.ts` /
- * `geoarrow.ts`, neither of which has that problem, so it is safe to unit test directly
- * under `node --test` -- which is the whole point of splitting it out: `COGeoParquetLayer`
+ * in *this* module imports only `apache-arrow` and this package's own `buffer.ts` /
+ * `manifest.ts` / `geoarrow.ts` / `view-plan.ts`, none of which has that problem (and the
+ * last three only as types), so it is safe to unit test directly under `node --test` --
+ * which is the whole point of splitting it out: `COGeoParquetLayer`
  * itself needs a real `Deck`/WebGL context to exercise meaningfully (see `layers.ts`'s
- * docstring), but the logic it leans on for prop validation and sublayer selection does
- * not, and shouldn't go untested just because the layer class around it can't run here.
+ * docstring), but the logic it leans on for prop validation, sublayer selection and
+ * row-group key arithmetic does not, and shouldn't go untested just because the layer class
+ * around it can't run here. The key helpers (`rowGroupKey`/`planKeys`/`retainKeys`) are
+ * shared with `viewer/app.js`, which drives its own render loop over the same streaming
+ * path and needs exactly the same set arithmetic to decide what stays on screen.
  */
 import type { RecordBatch } from "apache-arrow";
+import type { FetchStats } from "./buffer.js";
 import type { Manifest, ManifestHeader } from "./manifest.js";
 import type { GeometryFamily } from "./geoarrow.js";
-import type { Bbox } from "./query.js";
+import type { Bbox, ViewPlan } from "./query.js";
+import type { RowGroupFetcher } from "./view-plan.js";
+/**
+ * What `COGeoParquetLayer` hands to its `onFetcher` prop when it built the default
+ * hyparquet-backed fetcher itself (i.e. the caller passed no `fetchRowGroup`) -- the
+ * handle an app needs for the two things the layer cannot do for it: frame the artifact
+ * (`ready.bbox`) and show what has crossed the wire (`stats()`).
+ *
+ * Structurally the `HyparquetFetcher` that `@cogp/render/hyparquet` returns, restated here
+ * WITHOUT hyparquet's own types so that `layers.d.ts` stays type-checkable for a consumer
+ * who never installed hyparquet (it is an optional peer dependency). `metadata` is
+ * therefore `unknown` here: a caller who actually wants the typed `FileMetaData` should
+ * construct the fetcher themselves via `createHyparquetFetcher` and pass its
+ * `fetchRowGroup` in, which is the more explicit arrangement anyway.
+ */
+export interface COGeoParquetFetcher {
+    readonly fetchRowGroup: RowGroupFetcher;
+    readonly ready: Promise<{
+        /** GeoArrow nesting depth (0 Point .. 3 MultiPolygon), from the Parquet's own
+         *  GeoParquet `geo` metadata. */
+        readonly depth: number;
+        /** `[west, south, east, north]` the artifact covers, or `null` if it does not say. */
+        readonly bbox: Bbox | null;
+        /** True entity size of the companion Parquet, from a Range response. */
+        readonly byteLength: number;
+        /** The object version reads are pinned to, or `null` if the host exposes no `ETag`. */
+        readonly etag: string | null;
+        readonly metadata: unknown;
+    }>;
+    stats(): COGeoParquetFetchStats;
+    dispose(): void;
+}
+/** Wire counters plus what the fetcher's two caches are doing -- a HUD's whole data
+ *  source. Named here rather than in `hyparquet.ts` so `layers.ts` can type `onFetcher`
+ *  without importing that module (see {@link COGeoParquetFetcher}); `hyparquet.ts`
+ *  re-exports it as its own `HyparquetStats`. */
+export interface COGeoParquetFetchStats extends FetchStats {
+    /** Row groups currently held decoded. */
+    readonly cachedRowGroups: number;
+    /** Bytes those decoded row groups retain. */
+    readonly cacheBytes: number;
+    readonly cacheEvicted: number;
+    /** Byte spans the Parquet footer was planned into -- with the default `runBytes = 0`
+     *  this is the file's row-group count, and `requests` should stay near one per row group
+     *  READ. Drifting back towards three per row group means reads are missing their spans. */
+    readonly coalescedSpans: number;
+}
 /** Stats reported to `COGeoParquetLayer`'s `onLodLoad` prop after a view's row groups
  *  have all loaded. Kept here (rather than in `layers.ts`) so a consumer can type an
  *  `onLodLoad` callback via `@cogp/render`'s main barrel without importing `layers.ts` --
@@ -49,6 +100,32 @@ export declare function resolveManifestSource(props: {
     readonly manifestUrl?: string | null | undefined;
     readonly manifest?: Manifest | null | undefined;
 }): ManifestSource;
+/**
+ * Where the companion Parquet file is, for a `COGeoParquetLayer` that was given no
+ * `fetchRowGroup` of its own and therefore has to build the default one (see
+ * `layers.ts`'s `_openFetcher`).
+ *
+ * Only the MANIFEST url is normally supplied: the companion is read from the manifest's
+ * own `parquet` header field and resolved relative to the manifest's URL -- which is
+ * exactly what that field is for (docs/FORMAT.md), and means a correctly-built artifact
+ * pair needs one input rather than two. The same rule `viewer/app.js#loadRemote` applied
+ * by hand before this moved into the layer.
+ *
+ * Split out as a pure function, and tested, because all three failure modes are ones a
+ * consumer will actually hit and each needs a DIFFERENT fix:
+ *
+ *   - an inline `manifest` with neither `manifestUrl` nor `parquetUrl`: there is no base
+ *     URL to resolve against, and no amount of manifest inspection can invent one;
+ *   - a manifest with no `parquet` field: the artifact was written by a producer that
+ *     omits it, so the caller must name the file themselves;
+ *   - a `parquetUrl` given explicitly: nothing to resolve, and the manifest's own field
+ *     (if any) is deliberately ignored, so a caller can point at a copy of the Parquet on
+ *     a different host without rewriting the manifest.
+ */
+export declare function resolveParquetUrl(manifest: Manifest, props: {
+    readonly parquetUrl?: string | null | undefined;
+    readonly manifestUrl?: string | null | undefined;
+}): string;
 /**
  * Guard against artifacts `@geoarrow/deck.gl-geoarrow` cannot render at all.
  *
@@ -88,6 +165,41 @@ export declare function assertRenderableEncoding(header: ManifestHeader): void;
  *  inline tuple reinterpretation at the call site -- exactly the kind of off-by-one-arg
  *  mistake that turns into a wrong fetch. */
 export declare function viewportBoundsToBbox(bounds: readonly [number, number, number, number]): Bbox;
+/**
+ * Identity of one ROW GROUP on screen, as `L{level}:{group}` -- the key a progressive
+ * renderer holds its per-row-group Arrow batches and deck.gl sublayers under.
+ *
+ * `(level, group)` and not a row range: a row group's `[start, end)` row bounds are what
+ * `RowGroupFetcher` receives, but its INDEX within the level is the shorter, stabler name
+ * for the same thing, and both are properties of the file rather than of the viewport --
+ * which is the property that matters here. A pan that keeps a row group selected produces
+ * the same key, so the entry (and therefore the `data` object handed to deck.gl) survives
+ * the view change and its GPU upload is not repeated.
+ */
+export declare function rowGroupKey(level: number, group: number): string;
+/** Every row group a `ViewPlan` selects, as {@link rowGroupKey} keys -- i.e. exactly what
+ *  should be on screen once the plan has fully loaded. Levels with no picked groups
+ *  contribute nothing (`planView` can pick a level and select none of its row groups). */
+export declare function planKeys(plan: ViewPlan): Set<string>;
+/**
+ * Drop every entry whose key the new plan no longer selects, keeping the rest AS THEY ARE;
+ * returns the keys dropped.
+ *
+ * The two halves both matter, and for different reasons. Dropping is what makes stale
+ * geometry disappear from the map the moment a new plan is known, before any of its own
+ * reads have come back -- otherwise a pan leaves the previous view's row groups drawn
+ * underneath the new one. Keeping is what makes a pan cheap: the surviving entries are the
+ * SAME objects, so the deck.gl sublayers built from them get the identical `data` prop and
+ * deck.gl skips re-uploading geometry that is already on the GPU. Replacing a shared
+ * entry with an equal-but-new batch would be invisible on screen and cost a full re-upload
+ * of everything the two views have in common -- which is most of the screen, on a pan.
+ *
+ * Mutates in place (the caller's map is long-lived state, not a value being derived) and
+ * deliberately does NOT add the keys it was asked to keep: a key the new plan wants but
+ * nothing has fetched yet has no entry to hold, and inventing one would mean rendering an
+ * empty sublayer for it.
+ */
+export declare function retainKeys<T>(held: Map<string, T>, keep: ReadonlySet<string>): string[];
 /**
  * Determine which `GeometryFamily` a `RecordBatch` built by `geoarrow.ts`'s
  * `buildRecordBatch` carries, by reading its `geometry` field's `ARROW:extension:name`

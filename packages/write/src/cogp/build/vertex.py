@@ -34,6 +34,7 @@ from ..core.hilbert import ORDER, xy_to_hilbert
 from ..core.quantize import lonlat_to_xy
 from ..io.writer import (NULL_LEVEL, column_span_single, column_spans, geo_metadata,
                           make_layer, resolve_leaf_index)
+from ..lod.feature import DEFAULT_LEVEL_RATIO
 from ..manifest.format import _DILATED_FIELDS, _WKB_DILATED_FIELDS, Manifest, write_manifest
 
 WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
@@ -163,20 +164,27 @@ def _feature_stats(geometry, min_vertices=2):
 
 def build_geometry(source, levels, out_parquet, out_manifest,
                     row_group_size=10_000, oversize_span=2**31 // 64,
-                    target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow"):
+                    target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
+                    level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO):
     """Writes GeoParquet: a `geometry` column (whatever line or polygon family
     the input actually is, GeoArrow-native by default or WKB when
     `encoding="wkb"`) plus `geo` file metadata, plus a `lod_level` column and
     any passthrough attribute columns. One row per feature.
 
     `levels` is the feature-level LOD, one entry per row of `source.table` (from
-    `lod.feature.levels_by_area`/`levels_by_class`), in file row order.
+    `lod.feature.levels_by_area_bytes`/`levels_by_class_bytes`, or their count-ladder
+    counterparts `levels_by_area`/`levels_by_class`), in file row order.
 
     `target_bytes` bounds each row group's accumulated geometry bytes, in
     addition to `row_group_size` bounding its row count - see
     `_write_geometry_artifact`/`build.rowgroup` for why: geometry rows are not
     fixed-width the way point rows are, so a row-count-only plan produces
     wildly uneven row groups, and the row group is the atomic fetch unit.
+
+    `level_bytes`/`level_ratio` describe how the caller cut `levels` (see
+    `lod.feature.levels_by_bytes`) and are recorded in the manifest header;
+    nothing here re-derives a level from them. `None` means the caller used the
+    count ladder.
     """
     if encoding not in _VALID_ENCODINGS:
         raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
@@ -192,7 +200,8 @@ def build_geometry(source, levels, out_parquet, out_manifest,
     attrs = table.drop_columns([col])
     return _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
                                      out_parquet, out_manifest, row_group_size,
-                                     oversize_span, target_bytes, encoding=encoding)
+                                     oversize_span, target_bytes, encoding=encoding,
+                                     level_bytes=level_bytes, level_ratio=level_ratio)
 
 
 # GeoArrow extension name -> extra list-nesting levels below the per-feature vertex
@@ -243,7 +252,8 @@ def _reconstruct_simple_geometry(x, y, counts, geom_type):
 
 def build_geometry_from_arrays(x, y, counts, levels, ids, geom_type, out_parquet, out_manifest,
                                 row_group_size=10_000, oversize_span=2**31 // 64,
-                                target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow"):
+                                target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
+                                level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO):
     """Array-based entry point: same output as `build_geometry`, without ever
     materialising `io.prepare.features_from_wkb`'s list of per-feature dicts.
 
@@ -278,12 +288,14 @@ def build_geometry_from_arrays(x, y, counts, levels, ids, geom_type, out_parquet
     attrs = pa.table({})
     return _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
                                      out_parquet, out_manifest, row_group_size,
-                                     oversize_span, target_bytes, encoding=encoding)
+                                     oversize_span, target_bytes, encoding=encoding,
+                                     level_bytes=level_bytes, level_ratio=level_ratio)
 
 
 def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
                               out_parquet, out_manifest, row_group_size, oversize_span,
-                              target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow"):
+                              target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
+                              level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO):
     """Shared tail of `build_geometry` and `build_geometry_from_arrays`: sort,
     row-group, write Parquet + manifest. `attrs` is any passthrough attribute
     table (zero columns is fine); `geometry` is the full-fidelity nested GeoArrow
@@ -298,6 +310,8 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
     row-count-only plan (1.85 MB against a 256 KB budget); the row group is
     the atomic fetch unit, so that leaked exactly the bandwidth this format
     exists to save.
+
+    `level_bytes`/`level_ratio` are header metadata only - see `build_geometry`.
     """
     if encoding not in _VALID_ENCODINGS:
         raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
@@ -406,6 +420,10 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
     header = {
         "kind": "geometry", "version": "0.1", "order": ORDER,
         "row_group_size": row_group_size, "target_bytes": target_bytes,
+        # How the caller cut `levels` - the geometry pipeline's counterpart of the
+        # point pipeline's `alpha`/`targets`, so `cogp inspect` and a reader can see
+        # why L0 holds what it holds. `level_bytes: null` means the count ladder.
+        "level_bytes": level_bytes, "level_ratio": level_ratio,
         "rows": n_feat, "features": n_feat,
         "renderable_features": n_good, "geometry_types": [geom_type],
         "parquet": os.path.basename(out_parquet), "encoding": encoding,

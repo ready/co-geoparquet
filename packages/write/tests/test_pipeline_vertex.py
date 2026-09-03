@@ -80,7 +80,11 @@ def test_levels_by_area_assigns_one_level_per_feature(tmp_path, buildings):
 
 
 def test_levels_by_class_uses_the_class_column(tmp_path, buildings):
-    levels = VertexPipeline(_config(tmp_path, selector="class",
+    """`level_bytes` is explicit and small because the default budget is 2 MiB and
+    these 400 five-vertex buildings are 32 KB in total - the whole fixture lands in
+    level 0 under the default ladder, which would make the several-levels assertion
+    below vacuous rather than wrong."""
+    levels = VertexPipeline(_config(tmp_path, selector="class", level_bytes=800,
                                     class_order=ROAD_CLASSES)).levels(buildings)
     assert len(levels) == 400
     assert len(np.unique(levels)) > 1
