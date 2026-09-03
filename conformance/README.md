@@ -20,10 +20,17 @@ extends both suites with no test change
 
 | Fixture | What it pins down |
 |---|---|
-| `points_geoarrow` | `FeaturePipeline`, in-memory, default encoding: the x/y byte-range field set |
+| `points_geoarrow` | `FeaturePipeline`, in-memory, default encoding: manifest 0.2's one geometry span over the adjacent `x`/`y` leaves, `num_values == row_count` |
 | `points_streaming` | the same input through `build/stream.py`: identical arrays, `streaming: true` in the header |
-| `points_wkb` | `encoding="wkb"`: `byte_offset_geom`/`byte_length_geom` in place of the x/y pair |
-| `polygon_geoarrow` | `VertexPipeline`: `kind: "geometry"` and the dilated field set, including `max_extent` |
+| `points_wkb` | `encoding="wkb"`: the **same** field set, its span covering the single binary `geometry` leaf |
+| `polygon_geoarrow` | `VertexPipeline`: `kind: "geometry"` and the dilated field set, including `max_extent`; `num_values` counts vertices, not rows |
+
+All four are manifest 0.2 (`version: "0.2"`), which is the point of three of the
+four rows above: 0.1 declared two field sets — an x/y byte-range pair for
+GeoArrow and a single geom pair for WKB — and 0.2 declares one for both, plus
+`num_values` and the footer-free header keys (`bbox`, `geometry_types`, `codec`,
+`parquet_schema`). `small_points` below is the 0.1 fixture that keeps both
+readers honest about the layout they must still accept.
 
 Regenerate them with the repo venv:
 
@@ -31,15 +38,23 @@ Regenerate them with the repo venv:
     .venv/bin/python conformance/generate.py points_wkb # one
 
 Inputs are numpy with fixed seeds and each build runs in a temp directory, so
-the companion Parquet never lands in the repo and the decoded values are
-reproducible. The compressed `.gpqm` bytes are not: `write_manifest` gzips
-through `gzip.open`, which stamps the current mtime into the gzip header, so a
-regenerated fixture always shows as modified in git even when nothing about its
-contents changed. Review `expected/*.json` diffs, not the fixture bytes.
+the companion Parquet never lands in the repo and the output is reproducible
+down to the compressed bytes: `write_manifest` gzips with `mtime=0` and no
+FNAME, so regenerating with no code change leaves the working tree clean.
+(Through 0.1 it did not — `gzip.open` stamped the current clock into the gzip
+header, so every regeneration showed every fixture as modified.) A fixture that
+does show as modified is a real content change; review the `expected/*.json`
+diff to see what it is.
 
 ## The legacy fixture
 
-`small_points.gpqm` is kept as it is and `generate.py` never touches it. It was
+`small_points.gpqm` is the suite's **manifest 0.1** fixture: it carries the
+`byte_offset_x`/`byte_length_x`/`byte_offset_y`/`byte_length_y` field set that no
+current producer writes, and both readers must still decode it (a 0.1 layer has
+no `num_values` and no `parquet_schema`, so a reader derives its span as
+`[byte_offset_x, byte_offset_y + byte_length_y)` and falls back to the Parquet
+footer for everything else — see `docs/FORMAT.md`). It is kept as it is and
+`generate.py` never touches it. It was
 generated from the frozen `gpq` reference implementation in a separate, private
 research repo (`geoparquet-tiling`), so it encodes verified behaviour rather
 than either new implementation's opinion of it. Regenerating it requires that

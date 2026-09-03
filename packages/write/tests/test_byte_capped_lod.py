@@ -158,7 +158,7 @@ def test_level_zero_geometry_bytes_stay_within_level_bytes(
     assert len(m.layers) > 1, "fixture too coarse to exercise more than one layer"
 
     l0 = m.layers[0]
-    on_disk = int(l0.byte_length_x.sum() + l0.byte_length_y.sum())
+    on_disk = int(l0.byte_length_geom.sum())
     assert on_disk <= level_bytes, (
         f"level 0 fetches {on_disk} B against a {level_bytes} B budget")
     assert int(l0.row_count.sum()) == int((lv == 0).sum())
@@ -211,7 +211,8 @@ def test_streaming_and_in_memory_parquet_bytes_agree_under_the_byte_ladder(
     assert len(m_mem.layers) == len(m_stream.layers) > 1
     for i, (la, lb) in enumerate(zip(m_mem.layers, m_stream.layers)):
         assert np.array_equal(la.row_count, lb.row_count), f"layer {i}"
-        assert np.array_equal(la.byte_length_x, lb.byte_length_x), f"layer {i}"
+        assert np.array_equal(la.byte_length_geom, lb.byte_length_geom), f"layer {i}"
+        assert np.array_equal(la.num_values, lb.num_values), f"layer {i}"
 
 
 # ---------------------------------------------------------------------------

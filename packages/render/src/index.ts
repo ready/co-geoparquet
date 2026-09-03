@@ -13,15 +13,17 @@ export type { GridXY, LonLat } from "./mercator.js";
 export { depthForBox, hilbertRanges } from "./hilbert.js";
 export type { HilbertRange, HilbertRangesOptions } from "./hilbert.js";
 
-export { decodeManifest, requireField } from "./manifest.js";
+export { decodeManifest, geometrySpan, requireField } from "./manifest.js";
 export { toSafeNumber } from "./manifest.js";
 export type {
+  GeometrySpan,
   Manifest,
   ManifestHeader,
   ManifestLayer,
   ManifestMagic,
   ManifestFieldArray,
   FieldRepresentation,
+  ParquetSchemaElement,
 } from "./manifest.js";
 
 export { readManifest } from "./io.js";
@@ -42,8 +44,10 @@ export {
   isAbort,
   limiter,
   planSpans,
+  planSpansFromRanges,
   probeObject,
   rangeBuffer,
+  spanBuffer,
 } from "./buffer.js";
 export type {
   AsyncBuffer,
@@ -96,7 +100,9 @@ export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
 // bundler context (exactly how a real deck.gl app already consumes deck.gl's own layers).
 export { resolveParquetUrl } from "./layer-support.js";
 export type {
+  COGeoParquetColumn,
   COGeoParquetFetchStats,
   COGeoParquetFetcher,
   COGeoParquetLoadStats,
+  GeometrySource,
 } from "./layer-support.js";

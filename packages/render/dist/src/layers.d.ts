@@ -144,6 +144,22 @@ type _COGeoParquetLayerProps = {
      *  192 MiB. Bounded by bytes, not entries, because row-group sizes vary by two orders
      *  of magnitude. */
     cacheBytes?: number | null;
+    /**
+     * Passthrough ATTRIBUTE columns to carry through to every row group's Arrow batch, so a
+     * `sublayer` accessor can style by the data -- e.g. `["class", "height"]`. Geometry is
+     * implicit; `lod_level` is always available. `null` (the default) reads geometry alone,
+     * which is also the only configuration that can read a manifest layout 0.2 artifact
+     * WITHOUT its Parquet footer (attribute chunks are only locatable from the footer).
+     *
+     * The columns arrive as extra fields on the `RecordBatch` a sublayer receives as `data`,
+     * so an accessor reads one as `data.data.getChild("height").get(index)`. Names must be
+     * top-level columns of the companion Parquet -- `onFetcher`'s `schema()` lists them --
+     * and nested ones (a struct, a list) are refused.
+     *
+     * Read once, when the layer initializes, because it decides how the fetcher reads: give
+     * the layer a new `id` to change it. Ignored when `fetchRowGroup` is supplied.
+     */
+    columns?: string[] | null;
     /** Row budget for `planView`: rows expected ON SCREEN (not rows fetched) before the
      *  plan stops climbing to a finer LOD level. */
     budget: number;

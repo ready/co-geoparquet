@@ -52,11 +52,13 @@ from ..build.rowgroup import DEFAULT_TARGET_BYTES, find_take as _find_take
 from ..core.hilbert import ORDER, xy_to_hilbert
 from ..io.sidecar import _detect_geometry_column, feature_metadata
 from ..io.sources import connect
-from ..io.writer import (NULL_LEVEL, column_span_single, column_spans, geo_metadata,
-                          make_layer, resolve_leaf_index)
+from ..io.footer import geometry_leaf_paths
+from ..io.writer import (NULL_LEVEL, column_span_single, column_spans,
+                          footer_free_header, geo_metadata, make_layer,
+                          resolve_leaf_index)
 from ..lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
                             levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
-from ..manifest.format import _DILATED_FIELDS, _WKB_DILATED_FIELDS, Manifest, write_manifest
+from ..manifest.format import _DILATED_FIELDS_02, Manifest, write_manifest
 
 #: Same default as `build/vertex.py`'s `build_geometry`/`VertexConfig.oversize_span`.
 DEFAULT_OVERSIZE_SPAN = 2**31 // 64
@@ -361,7 +363,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     manifest - byte-bounded row groups, never straddling an LOD level.
 
     Mirrors `build/vertex.py`'s `_write_geometry_artifact` for the manifest
-    assembly (`column_spans`/`make_layer`, `_DILATED_FIELDS` for `max_extent`)
+    assembly (`column_spans`/`make_layer`, `_DILATED_FIELDS_02` for `max_extent`)
     and pyarrow write options (`WRITE_OPTS`, no BYTE_STREAM_SPLIT - measured
     byte-identical with and without on nested geometry) - the difference is
     entirely in how row groups are decided, not in what a row group looks
@@ -442,9 +444,13 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     md = pq.ParquetFile(out_parquet).metadata
     assert md.num_row_groups == len(groups), (
         f"writer emitted {md.num_row_groups} row groups, tracked {len(groups)}")
+    # Full dotted leaf paths, not `md.schema.names.index("x")` - see
+    # `build/vertex.py`'s counterpart for why that would prefer a passthrough
+    # attribute column also named "x" over the real coordinate leaf.
     if encoding == "geoarrow":
-        xi = md.schema.names.index("x")
-        yi = md.schema.names.index("y")
+        xpath, ypath = geometry_leaf_paths(out_parquet)
+        xi = resolve_leaf_index(md, xpath)
+        yi = resolve_leaf_index(md, ypath)
     else:
         gi = resolve_leaf_index(md, "geometry")
 
@@ -465,10 +471,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
             rc.append(count)
             mx.append(ext_max)
         starts.append(groups[idxs[-1]][2] + 1)
-        if encoding == "geoarrow":
-            layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx))
-        else:
-            layers.append(make_layer(starts, rs, row_counts=rc, max_extent=mx, geom_spans=spans))
+        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx))
 
     # Matches build/vertex.py's n_good exactly: the count of rows actually
     # covered by a manifest layer, i.e. every group EXCEPT the NULL_LEVEL tail
@@ -477,16 +480,19 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
                 if lv != NULL_LEVEL)
 
     header = {
-        "kind": "geometry", "version": "0.1", "order": ORDER,
+        "kind": "geometry", "version": "0.2", "order": ORDER,
         "row_group_size": row_group_size, "target_bytes": target_bytes,
         "level_bytes": level_bytes, "level_ratio": level_ratio,
         "rows": written, "features": written, "renderable_features": n_good,
-        "geometry_types": [geom_type], "parquet": os.path.basename(out_parquet),
+        "parquet": os.path.basename(out_parquet),
         "encoding": encoding, "streaming": True,
+        # Every key build/vertex.py writes plus `streaming: True`; the two paths
+        # write byte-identical Parquet, so `parquet_schema` and `bbox` match too.
+        **footer_free_header(out_parquet, bbox, [geom_type],
+                             _VERTEX_WRITE_OPTS["compression"]),
     }
-    fields = _DILATED_FIELDS if encoding == "geoarrow" else _WKB_DILATED_FIELDS
     manifest_bytes = write_manifest(Manifest(header=header, layers=layers),
-                                    out_manifest, fields=fields)
+                                    out_manifest, fields=_DILATED_FIELDS_02)
 
     if encoding == "geoarrow":
         geom_bytes = sum(md.row_group(i).column(c).total_compressed_size

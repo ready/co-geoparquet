@@ -38,8 +38,8 @@ import type { RowGroupFetcher } from "./view-plan.js";
 export interface COGeoParquetFetcher {
     readonly fetchRowGroup: RowGroupFetcher;
     readonly ready: Promise<{
-        /** GeoArrow nesting depth (0 Point .. 3 MultiPolygon), from the Parquet's own
-         *  GeoParquet `geo` metadata. */
+        /** GeoArrow nesting depth (0 Point .. 3 MultiPolygon), from the manifest's own
+         *  `geometry_types` (layout 0.2) or the Parquet's GeoParquet `geo` metadata. */
         readonly depth: number;
         /** `[west, south, east, north]` the artifact covers, or `null` if it does not say. */
         readonly bbox: Bbox | null;
@@ -47,10 +47,34 @@ export interface COGeoParquetFetcher {
         readonly byteLength: number;
         /** The object version reads are pinned to, or `null` if the host exposes no `ETag`. */
         readonly etag: string | null;
+        /** Where the byte offsets came from; `"manifest"` means no footer was read. */
+        readonly source: GeometrySource;
+        /** Why the footer was read, or `null` when it was not -- for a 0.1 artifact this names
+         *  the missing manifest header key, i.e. what a rebuild would fix. */
+        readonly footerReason: string | null;
         readonly metadata: unknown;
     }>;
+    /** The file's top-level columns, for a column picker. Reads the Parquet footer once,
+     *  lazily -- an app that never asks never pays for it. */
+    schema(): Promise<readonly COGeoParquetColumn[]>;
     stats(): COGeoParquetFetchStats;
     dispose(): void;
+}
+/** Where a fetcher's byte offsets came from: `"manifest"` when a manifest layout 0.2
+ *  manifest supplied them and the Parquet footer was never read, `"footer"` when it was.
+ *  Surfaced rather than internal because the difference is 11 MB on a real artifact, and a
+ *  HUD claiming a footer-free read should be able to prove it. */
+export type GeometrySource = "manifest" | "footer";
+/** One top-level column of the companion Parquet, as {@link COGeoParquetFetcher.schema}
+ *  reports it -- what a column picker lists. */
+export interface COGeoParquetColumn {
+    readonly name: string;
+    /** Physical Parquet type (`"DOUBLE"`, `"BYTE_ARRAY"`, ...), absent for a group column. */
+    readonly type?: string;
+    /** True for a group column -- a GeoArrow geometry, a struct, a list. These cannot be
+     *  carried as attributes (`geoarrow.ts#buildRecordBatch` rejects nested values), so a
+     *  picker should not offer them. */
+    readonly nested: boolean;
 }
 /** Wire counters plus what the fetcher's two caches are doing -- a HUD's whole data
  *  source. Named here rather than in `hyparquet.ts` so `layers.ts` can type `onFetcher`
@@ -62,10 +86,16 @@ export interface COGeoParquetFetchStats extends FetchStats {
     /** Bytes those decoded row groups retain. */
     readonly cacheBytes: number;
     readonly cacheEvicted: number;
-    /** Byte spans the Parquet footer was planned into -- with the default `runBytes = 0`
+    /** Byte spans reads were planned into -- from the manifest's geometry ranges on the
+     *  footer-free path, from the Parquet footer otherwise. With the default `runBytes = 0`
      *  this is the file's row-group count, and `requests` should stay near one per row group
      *  READ. Drifting back towards three per row group means reads are missing their spans. */
     readonly coalescedSpans: number;
+    /** Where those offsets came from. See {@link GeometrySource}. */
+    readonly source: GeometrySource;
+    /** Bytes the Parquet footer read asked for -- 0 on the footer-free path. The one number
+     *  that shows manifest layout 0.2 doing its job. */
+    readonly footerBytes: number;
 }
 /** Stats reported to `COGeoParquetLayer`'s `onLodLoad` prop after a view's row groups
  *  have all loaded. Kept here (rather than in `layers.ts`) so a consumer can type an

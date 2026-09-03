@@ -32,7 +32,7 @@
  * actually the coverage-weighted estimate). This port shows both, labeled, so the panel
  * describes what `planView` does now rather than what the frozen reference's JS did.
  */
-import { lonlatToXY, requireField } from "../packages/render/dist/src/index.js";
+import { geometrySpan, lonlatToXY, requireField } from "../packages/render/dist/src/index.js";
 
 const fmt = (n) => n.toLocaleString();
 const short = (v) => {
@@ -195,6 +195,14 @@ export const INSPECTOR_CSS = `
  * (`hilbertStart` stays `bigint`; byte offsets/row_start/row_count are already narrowed to
  * `number` by `manifest.ts`, so no `Number(...)` call is needed for those here, unlike the
  * original which narrowed everything itself).
+ *
+ * The byte range comes from `geometrySpan`, not from named fields, because there are two
+ * layouts and only one range: manifest layout 0.2 records the geometry column group as
+ * `byte_offset_geom`/`byte_length_geom` (and adds `num_values`, the leaf chunks' Parquet
+ * value count), while 0.1 GeoArrow recorded the `x` and `y` leaves separately -- adjacently,
+ * so the request was always the union. `leaves` below reports whichever the manifest
+ * declares, so this panel keeps showing a legacy artifact's two-leaf derivation while
+ * showing a 0.2 one what it actually carries.
  */
 export function rowGroupChain(manifest, level, rg) {
   const L = manifest.layers[level];
@@ -202,11 +210,17 @@ export function rowGroupChain(manifest, level, rg) {
   if (!L || rg < 0 || rg >= rowCount.length) return null;
   let globalRg = rg;
   for (let i = 0; i < level; i++) globalRg += rowCountOf(manifest.layers[i]).length;
-  const byteOffsetX = requireField(L, "byte_offset_x", "number");
-  const byteLengthX = requireField(L, "byte_length_x", "number");
-  const byteOffsetY = requireField(L, "byte_offset_y", "number");
-  const byteLengthY = requireField(L, "byte_length_y", "number");
   const rowStart = requireField(L, "row_start", "number");
+  const [spanStart, spanEnd] = geometrySpan(L, rg);
+  const at = (wire) => L.fields.get(wire)?.values[rg];
+  // Named fields, only where declared -- the point of the field map is that the set is the
+  // producer's choice, so a reader reports what is there rather than what it expected.
+  const leaves = at("byte_offset_geom") !== undefined
+    ? [{ name: "geometry", offset: at("byte_offset_geom"), length: at("byte_length_geom") }]
+    : [
+      { name: "x", offset: at("byte_offset_x"), length: at("byte_length_x") },
+      { name: "y", offset: at("byte_offset_y"), length: at("byte_length_y") },
+    ];
   return {
     level,
     rg,
@@ -215,9 +229,10 @@ export function rowGroupChain(manifest, level, rg) {
     hilbertEnd: L.hilbertStart[rg + 1],
     rowStart: rowStart[rg],
     rowCount: rowCount[rg],
-    x: { offset: byteOffsetX[rg], length: byteLengthX[rg] },
-    y: { offset: byteOffsetY[rg], length: byteLengthY[rg] },
-    totalBytes: byteLengthX[rg] + byteLengthY[rg],
+    leaves,
+    numValues: at("num_values"),
+    span: { offset: spanStart, length: spanEnd - spanStart },
+    totalBytes: spanEnd - spanStart,
   };
 }
 
@@ -238,12 +253,15 @@ export function rowGroupChainHTML(manifest, level, rg) {
           <span class="mi-d">every row here has an index in this range</span></li>
       <li><b>rows</b><br>${n(c.rowStart)} &hellip; ${n(rowEnd)}
           <span class="mi-d">${n(c.rowCount)} rows, level ${level}</span></li>
-      <li><b>bytes</b><br>x: ${n(c.x.offset)} +${n(c.x.length)}<br>
-          y: ${n(c.y.offset)} +${n(c.y.length)}
-          <span class="mi-d">${n(c.totalBytes)} B total</span></li>
+      <li><b>bytes</b><br>${c.leaves.map((l) => `${l.name}: ${n(l.offset)} +${n(l.length)}`).join("<br>")}
+          <span class="mi-d">${n(c.totalBytes)} B total${
+            c.numValues === undefined ? "" : ` · num_values ${n(c.numValues)} per leaf`}</span></li>
       <li><b>the request</b><br>
-          <code>Range: bytes=${n(c.x.offset)}-${n(c.x.offset + c.x.length - 1)}</code>
-          <span class="mi-d">the only step that touches the network</span></li>
+          <code>Range: bytes=${n(c.span.offset)}-${n(c.span.offset + c.span.length - 1)}</code>
+          <span class="mi-d">the only step that touches the network${
+            c.numValues === undefined
+              ? ""
+              : " — and with num_values, the only metadata the reader needs: no Parquet footer"}</span></li>
     </ol>
   </div>`;
 }

@@ -114,14 +114,20 @@ def test_manifest_byte_ranges_still_point_at_the_real_geometry_leaf(tmp_path):
                         row_group_size=200)
     m = read_manifest(str(result.manifest))
     md = pq.ParquetFile(result.parquet).metadata
-    gi_x = [i for i in range(len(md.schema.names)) if md.schema.column(i).path == "geometry.x"][0]
+    paths = [md.schema.column(i).path for i in range(len(md.schema.names))]
+    gi_x, gi_y = paths.index("geometry.x"), paths.index("geometry.y")
 
+    # The 0.2 span starts at the geometry.x leaf and runs through geometry.y -
+    # so a manifest that had resolved "x" to the passthrough attribute column
+    # would fail here on the offset, exactly as it did on the 0.1 field pair.
     truth = {(md.row_group(i).column(gi_x).data_page_offset,
-              md.row_group(i).column(gi_x).total_compressed_size)
+              md.row_group(i).column(gi_x).total_compressed_size
+              + md.row_group(i).column(gi_y).total_compressed_size)
              for i in range(md.num_row_groups)}
     for layer in m.layers:
-        for o, n in zip(layer.byte_offset_x.tolist(), layer.byte_length_x.tolist()):
-            assert (o, n) in truth, "manifest byte range does not match the geometry.x leaf"
+        for o, n in zip(layer.byte_offset_geom.tolist(),
+                        layer.byte_length_geom.tolist()):
+            assert (o, n) in truth, "manifest byte range does not match the geometry leaves"
 
 
 def test_a_column_named_with_the_reserved_prefix_raises(tmp_path):

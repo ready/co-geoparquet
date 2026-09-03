@@ -84,7 +84,7 @@ class TestPointGeoArrowStreamingIsByteIdenticalToInMemory:
         assert len(m_mem.layers) >= 1
 
         fields = ("hilbert_start", "row_start", "row_count",
-                  "byte_offset_x", "byte_length_x", "byte_offset_y", "byte_length_y")
+                  "byte_offset_geom", "byte_length_geom", "num_values")
         for i, (la, lb) in enumerate(zip(m_mem.layers, m_stream.layers)):
             for field in fields:
                 va, vb = getattr(la, field), getattr(lb, field)
@@ -279,7 +279,7 @@ class TestPointStreamingIsByteIdenticalWithHilbertTies:
         assert len(m_mem.layers) == len(m_stream.layers)
 
         fields = ("hilbert_start", "row_start", "row_count",
-                  "byte_offset_x", "byte_length_x", "byte_offset_y", "byte_length_y")
+                  "byte_offset_geom", "byte_length_geom", "num_values")
         for i, (la, lb) in enumerate(zip(m_mem.layers, m_stream.layers)):
             for field in fields:
                 va, vb = getattr(la, field), getattr(lb, field)

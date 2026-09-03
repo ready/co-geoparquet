@@ -70,13 +70,17 @@ def test_manifest_byte_ranges_match_parquet_metadata(tmp_path, ingested):
     m = read_manifest(str(tmp_path / "A.gpqm"))
     md = pq.ParquetFile(str(tmp_path / "A.parquet")).metadata
     xi = md.schema.names.index("x")
+    yi = md.schema.names.index("y")
     seen = []
     for layer in m.layers:
-        seen.extend(zip(layer.byte_offset_x.tolist(), layer.byte_length_x.tolist()))
+        seen.extend(zip(layer.byte_offset_geom.tolist(),
+                        layer.byte_length_geom.tolist()))
     truth = []
     for i in range(md.num_row_groups):
-        col = md.row_group(i).column(xi)
-        truth.append((col.data_page_offset, col.total_compressed_size))
+        cx, cy = md.row_group(i).column(xi), md.row_group(i).column(yi)
+        # One span over both adjacent leaf chunks - manifest 0.2.
+        truth.append((cx.data_page_offset,
+                      cx.total_compressed_size + cy.total_compressed_size))
     for pair in seen:
         assert pair in truth, f"manifest range {pair} not in parquet metadata"
 
@@ -109,7 +113,7 @@ def test_manifest_ranges_match_the_actual_data_in_the_file(tmp_path, ingested):
 
     layer = max(m.layers, key=lambda l: len(l.row_count))
     i = len(layer.row_count) // 2
-    rg = by_offset[int(layer.byte_offset_x[i])]
+    rg = by_offset[int(layer.byte_offset_geom[i])]
     t = pf.read_row_group(rg, columns=["geometry.x", "geometry.y"])
     # GeoArrow publishes lon/lat doubles under a "geometry" struct; re-quantize to
     # the int32 grid (exact for values already on the grid) to recompute hilbert.
@@ -136,7 +140,7 @@ def test_header_declares_a_producer_version_and_no_layout(tmp_path, ingested):
     from cogp.manifest.format import read_manifest
     _build(tmp_path, ingested)
     m = read_manifest(str(tmp_path / "A.gpqm"))
-    assert m.header["version"] == "0.1"
+    assert m.header["version"] == "0.2"
     assert "layout" not in m.header
     assert "cell_order" not in m.header
 

@@ -1,8 +1,8 @@
 {
   "generated_by": "cogp 0.1.0 via conformance/generate.py",
-  "fixture": "encoding=wkb: byte_offset_geom/byte_length_geom in place of the x/y pair (_WKB_BASE_FIELDS)",
+  "fixture": "encoding=wkb: the SAME field set (_FIELDS_02), its span covering the single binary geometry leaf",
   "header": {
-    "version": "0.1",
+    "version": "0.2",
     "order": 31,
     "row_group_size": 64,
     "alpha": 0.6,
@@ -14,11 +14,34 @@
     "renderable_rows": 400,
     "parquet": "points_wkb.parquet",
     "encoding": "wkb",
+    "bbox": [
+      -122.4972022971129,
+      32.60329950527179,
+      -117.90615014980924,
+      37.992238143153074
+    ],
+    "geometry_types": [
+      "Point"
+    ],
+    "codec": "zstd",
+    "parquet_schema": [
+      {
+        "name": "schema",
+        "repetition_type": "REQUIRED",
+        "num_children": 1
+      },
+      {
+        "name": "geometry",
+        "repetition_type": "OPTIONAL",
+        "type": "BYTE_ARRAY"
+      }
+    ],
     "fields": [
       "row_start",
+      "row_count",
       "byte_offset_geom",
       "byte_length_geom",
-      "row_count"
+      "num_values"
     ]
   },
   "layers": [
@@ -32,6 +55,10 @@
         0,
         64
       ],
+      "row_count": [
+        64,
+        56
+      ],
       "byte_offset_geom": [
         69,
         1230
@@ -40,7 +67,7 @@
         1100,
         980
       ],
-      "row_count": [
+      "num_values": [
         64,
         56
       ]
@@ -57,6 +84,11 @@
         184,
         248
       ],
+      "row_count": [
+        64,
+        64,
+        12
+      ],
       "byte_offset_geom": [
         2277,
         3444,
@@ -67,7 +99,7 @@
         1101,
         299
       ],
-      "row_count": [
+      "num_values": [
         64,
         64,
         12
@@ -85,6 +117,11 @@
         324,
         388
       ],
+      "row_count": [
+        64,
+        64,
+        12
+      ],
       "byte_offset_geom": [
         4972,
         6136,
@@ -95,7 +132,7 @@
         1102,
         299
       ],
-      "row_count": [
+      "num_values": [
         64,
         64,
         12

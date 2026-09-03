@@ -32,15 +32,54 @@
  *
  * ## What it owns
  *
- *     probeObject           -- true byte length + the ETag every later read is pinned to
- *     parquetMetadataAsync  -- on the UNWRAPPED buffer: it produces what coalescing plans from
- *     coalescedBuffer(evictingCache(rangeBuffer(...)))   -- see buffer.ts for the ordering
- *     parquetRead           -- one call per row group, `rowStart`/`rowEnd` = its own bounds
- *     rowsToFeatureBatch    -- hyparquet's nested JS values -> geoarrow.ts's flat arrays
- *     createDecodeCache     -- the byte-bounded per-row-group decode cache
+ *     probeObject            -- true byte length + the ETag every later read is pinned to
+ *     planManifestGeometry   -- the Parquet metadata SYNTHESIZED from a 0.2 manifest, so the
+ *                               footer is never read (see below)
+ *     splitGeometrySpan      -- the page-header walk that finds the x/y leaf boundary
+ *     parquetMetadataAsync   -- the footer, on the UNWRAPPED buffer, only where still needed
+ *     spanBuffer / coalescedBuffer over evictingCache(rangeBuffer(...))  -- see buffer.ts
+ *     parquetRead            -- one call per row group, `rowStart`/`rowEnd` = its own bounds
+ *     rowsToFeatureBatch     -- hyparquet's nested JS values -> geoarrow.ts's flat arrays
+ *     createDecodeCache      -- the byte-bounded per-row-group decode cache
+ *
+ * ## Footer-free geometry reads
+ *
+ * The footer used to be the source of every byte offset this module read, which meant a
+ * viewer downloaded and thrift-parsed it before the first pixel: 11.08 MB for ca-buildings,
+ * 3.6 MB for ca-segments -- while the manifest that exists precisely to avoid that read sat
+ * in memory carrying every range the read would use.
+ *
+ * Manifest layout 0.2 closes the gap. It records the geometry column group's single byte
+ * range per row group (`manifest.ts`'s `geometrySpan`) plus the handful of Parquet-internal
+ * facts hyparquet's decoder actually asks for: the leaf chunks' `num_values`, the geometry
+ * column's schema subtree (`parquet_schema`), and the compression `codec`.
+ * {@link planManifestGeometry} assembles those into a `FileMetaData` hyparquet cannot tell
+ * from a parsed footer, and `ready` resolves depth and bbox from the header's
+ * `geometry_types`/`bbox` -- so opening an artifact costs ONE one-byte probe.
+ *
+ * The one fact 0.2 deliberately does not record is where GeoArrow's `x` leaf ends and `y`
+ * begins inside that single range: it is one fetch either way, and Parquet page headers are
+ * self-describing, so {@link splitGeometrySpan} walks them out of bytes the read was going
+ * to fetch regardless. That walk needs a thrift-compact reader, and hyparquet exports its
+ * own (`hyparquet/src/thrift.js`, reachable through the package's `"./src/*.js"` exports
+ * entry in Node and mappable to jsdelivr's raw file in a browser -- it imports nothing, so
+ * both work), which is why there is no vendored copy of it here.
+ *
+ * A 0.1 manifest -- every S3 artifact until it is rebuilt -- has none of those keys, so the
+ * footer path stays exactly as it was, chosen per artifact and reported as
+ * `stats().source` / `ready.footerReason` rather than silently.
  */
 import { parquetMetadataAsync, parquetRead } from "hyparquet";
-import type { AsyncBuffer as HyparquetAsyncBuffer, FileMetaData } from "hyparquet";
+import { deserializeTCompactProtocol } from "hyparquet/src/thrift.js";
+import type {
+  AsyncBuffer as HyparquetAsyncBuffer,
+  ColumnChunk,
+  CompressionCodec,
+  FileMetaData,
+  ParquetType,
+  RowGroup,
+  SchemaElement,
+} from "hyparquet";
 import { compressors } from "hyparquet-compressors";
 
 import {
@@ -49,23 +88,54 @@ import {
   coalescedBuffer,
   createFetchStats,
   evictingCache,
+  planSpansFromRanges,
   probeObject,
   rangeBuffer,
+  spanBuffer,
 } from "./buffer.js";
-import type { EtagEnforcement, FetchLike, FetchStats, IfMatchMode, Span } from "./buffer.js";
-import type { COGeoParquetFetchStats } from "./layer-support.js";
-import type { FeatureBatch, GeometryDepth } from "./geoarrow.js";
+import type {
+  AsyncBuffer,
+  CoalescedBuffer,
+  EtagEnforcement,
+  FetchLike,
+  FetchStats,
+  IfMatchMode,
+  Span,
+} from "./buffer.js";
+import type { COGeoParquetColumn, COGeoParquetFetchStats, GeometrySource } from "./layer-support.js";
+import { geometrySpan, requireField } from "./manifest.js";
+import type { Manifest, ParquetSchemaElement } from "./manifest.js";
+import type { AttributeColumn, FeatureBatch, GeometryDepth } from "./geoarrow.js";
 import type { Bbox } from "./query.js";
 import type { RowGroupFetcher } from "./view-plan.js";
 
-/** The only two columns this package's pipeline carries (docs/FORMAT.md "Output
- *  encoding": `geometry` + `lod_level`). Shared with the coalescing planner, which
- *  computes byte spans for exactly the columns `parquetRead` will select -- if the two
- *  lists drifted, every read would fall outside its planned span and pass through
- *  uncoalesced (correct, just three times as many requests), so they are one constant. */
+/** The two columns this package's pipeline carries on the FOOTER path (docs/FORMAT.md
+ *  "Output encoding": `geometry` + `lod_level`), before any attribute columns a caller asked
+ *  for. Shared with the coalescing planner, which computes byte spans for exactly the
+ *  columns `parquetRead` will select -- if the two lists drifted, every read would fall
+ *  outside its planned span and pass through uncoalesced (correct, just three times as many
+ *  requests), so they are one constant.
+ *
+ *  The footer-free path reads `geometry` ALONE: `lod_level` is not addressable from the
+ *  manifest (0.2's geometry range deliberately excludes it) and does not need to be, because
+ *  a row group never straddles LOD levels -- the level a row group belongs to is the layer
+ *  it was found in, which `RowGroupFetcher` is handed on every call. */
 export const DEFAULT_COLUMNS: readonly string[] = ["geometry", "lod_level"];
 
 // ---- hyparquet -> FeatureBatch adapter -----------------------------------------------
+
+/** How to read one `parquetRead` row array -- i.e. which of the requested `columns` is
+ *  which. See {@link rowsToFeatureBatch}. */
+export interface RowsToBatchOptions {
+  /** The `columns` array that was passed to `parquetRead`, in that order; defaults to
+   *  {@link DEFAULT_COLUMNS}. `"geometry"` is the geometry column, `"lod_level"` (if
+   *  present) the LOD column, and every other entry becomes a `FeatureBatch` attribute. */
+  readonly columns?: readonly string[];
+  /** The LOD level of the row group being decoded, used when `columns` does not include
+   *  `"lod_level"` -- which is the footer-free path, where the column is not addressable
+   *  from the manifest and every row of the row group is at this level by construction. */
+  readonly level?: number;
+}
 
 /**
  * Turn one `parquetRead` result into the {@link FeatureBatch} shape `geoarrow.ts` builds
@@ -84,37 +154,66 @@ export const DEFAULT_COLUMNS: readonly string[] = ["geometry", "lod_level"];
  * hand-special-casing depths 1-2 only, then hitting a real depth-3 dataset (LA building
  * footprints are exactly that), is the bug class this avoids.
  *
- * `rows` is hyparquet's default `rowFormat: "array"` output, ordered by the `columns`
- * array that was requested -- i.e. `[geometry, lod_level]` for {@link DEFAULT_COLUMNS}.
+ * `rows` is hyparquet's default `rowFormat: "array"` output, ordered by the `columns` array
+ * that was requested. Which column sits where is therefore a property of the READ, not of
+ * this module, and there are now three shapes of it: `[geometry, lod_level]` (the footer
+ * path, {@link DEFAULT_COLUMNS}), `[geometry]` (footer-free), and either of those plus the
+ * caller's attribute columns. Hence {@link RowsToBatchOptions} rather than a fixed
+ * destructure -- every column past the two known ones is carried through as an attribute.
  */
-export function rowsToFeatureBatch(rows: readonly unknown[][], depth: GeometryDepth): FeatureBatch {
+export function rowsToFeatureBatch(
+  rows: readonly unknown[][],
+  depth: GeometryDepth,
+  { columns = DEFAULT_COLUMNS, level = 0 }: RowsToBatchOptions = {},
+): FeatureBatch {
+  const geometryAt = columns.indexOf("geometry");
+  if (geometryAt < 0) {
+    throw new Error(
+      `hyparquet: a read whose columns are [${columns.join(", ")}] carries no "geometry" ` +
+        "column, so there is nothing to build a FeatureBatch from",
+    );
+  }
+  const lodLevelAt = columns.indexOf("lod_level");
+  const attributeAt: [string, number][] = [];
+  columns.forEach((name, at) => {
+    if (at !== geometryAt && at !== lodLevelAt) attributeAt.push([name, at]);
+  });
+
   const lodLevel = new Uint8Array(rows.length);
   const offsets: number[][] = Array.from({ length: depth }, () => [0]);
   const xs: number[] = [];
   const ys: number[] = [];
-  function recurse(node: unknown, level: number): void {
-    if (level === depth) {
+  const attributeValues = attributeAt.map(() => new Array<unknown>(rows.length));
+  function recurse(node: unknown, atLevel: number): void {
+    if (atLevel === depth) {
       const point = node as { x: number; y: number };
       xs.push(point.x);
       ys.push(point.y);
       return;
     }
-    for (const child of node as Iterable<unknown>) recurse(child, level + 1);
-    // Non-null: `offsets` has one entry per level below `depth`, and `level < depth` here.
-    const count = level + 1 === depth ? xs.length : offsets[level + 1]!.length - 1;
-    offsets[level]!.push(count);
+    for (const child of node as Iterable<unknown>) recurse(child, atLevel + 1);
+    // Non-null: `offsets` has one entry per level below `depth`, and `atLevel < depth` here.
+    const count = atLevel + 1 === depth ? xs.length : offsets[atLevel + 1]!.length - 1;
+    offsets[atLevel]!.push(count);
   }
   for (let i = 0; i < rows.length; i++) {
     // Non-null: `i` indexes `rows` directly.
-    const [geometry, lod_level] = rows[i]!;
-    lodLevel[i] = Number(lod_level);
-    recurse(geometry, 0);
+    const row = rows[i]!;
+    lodLevel[i] = lodLevelAt < 0 ? level : Number(row[lodLevelAt]);
+    recurse(row[geometryAt], 0);
+    for (let k = 0; k < attributeAt.length; k++) {
+      attributeValues[k]![i] = row[attributeAt[k]![1]];
+    }
   }
+  const attributes: Map<string, AttributeColumn> | undefined = attributeAt.length === 0
+    ? undefined
+    : new Map(attributeAt.map(([name], k) => [name, attributeValues[k]!] as const));
   return {
     lodLevel,
     x: Float64Array.from(xs),
     y: Float64Array.from(ys),
     offsets: offsets.map((a) => Int32Array.from(a)),
+    ...(attributes === undefined ? {} : { attributes }),
   };
 }
 
@@ -190,6 +289,588 @@ export function bboxFromParquet(metadata: GeoCarryingMetadata): Bbox | null {
   return [west!, south!, east!, north!];
 }
 
+/** The top-level columns a Parquet file carries, from its footer -- what a UI offering a
+ *  column picker needs, and the only reason the footer is still read for a 0.2 artifact
+ *  (lazily, and only if something asks). Group columns (a GeoArrow geometry, a struct, a
+ *  list) report `nested: true` and no physical type. */
+export function parquetColumns(metadata: FileMetaData): COGeoParquetColumn[] {
+  const schema = metadata.schema;
+  const out: COGeoParquetColumn[] = [];
+  let at = 1; // index 0 is the root element
+  const rootChildren = schema[0]?.num_children ?? 0;
+  for (let c = 0; c < rootChildren && at < schema.length; c++) {
+    const size = schemaSubtreeSize(schema, at);
+    const element = schema[at]!;
+    const nested = (element.num_children ?? 0) > 0;
+    out.push({
+      name: element.name,
+      nested,
+      // A group column's "type" is meaningless; a leaf's is its physical Parquet type.
+      ...(nested || element.type === undefined ? {} : { type: element.type }),
+    });
+    at += size;
+  }
+  return out;
+}
+
+// ---- the Parquet metadata a 0.2 manifest replaces the footer with ----------------------
+
+/**
+ * GeoArrow list-nesting depth per GeoJSON-style geometry type name, as manifest layout
+ * 0.2's `header.geometry_types` carries them. Same depths as {@link GEOARROW_DEPTH}, keyed
+ * by the other of the two naming conventions this format touches: `geo` metadata says
+ * `"multipolygon"`, a manifest header says `"MultiPolygon"`.
+ */
+const DEPTH_BY_GEOMETRY_TYPE: Readonly<Record<string, GeometryDepth>> = {
+  point: 0,
+  multipoint: 1, linestring: 1,
+  multilinestring: 2, polygon: 2,
+  multipolygon: 3,
+};
+
+/** GeoArrow nesting depth implied by a manifest header's `geometry_types`, or `undefined`
+ *  when it says nothing this reader recognises (an absent key, an empty list, or a type
+ *  these layers cannot render such as `GeometryCollection`). A list naming several types
+ *  takes the deepest, since the column has to be nested deeply enough for all of them. */
+export function depthForGeometryTypes(types: readonly string[] | undefined): GeometryDepth | undefined {
+  if (types === undefined) return undefined;
+  let deepest: GeometryDepth | undefined;
+  for (const type of types) {
+    const depth = DEPTH_BY_GEOMETRY_TYPE[type.toLowerCase()];
+    if (depth === undefined) continue;
+    if (deepest === undefined || depth > deepest) deepest = depth;
+  }
+  return deepest;
+}
+
+/** Size in elements of the depth-first subtree rooted at `i`. A Parquet schema is a
+ *  flattened depth-first tree in which a group element is followed immediately by its
+ *  `num_children` subtrees, so this is the only way to find where one column ends. */
+function schemaSubtreeSize(schema: readonly { readonly num_children?: number }[], i: number): number {
+  const children = schema[i]?.num_children ?? 0;
+  let size = 1;
+  for (let c = 0; c < children; c++) size += schemaSubtreeSize(schema, i + size);
+  return size;
+}
+
+/** One leaf of a schema subtree: its full `path_in_schema` and its physical type, plus how
+ *  many REPEATED ancestors it has -- which IS the GeoArrow nesting depth (Point 0,
+ *  LineString 1, Polygon 2, MultiPolygon 3), read off the physical layout rather than
+ *  taken on trust from a header key. */
+interface SchemaLeaf {
+  readonly path: string[];
+  readonly type: string;
+  readonly repeated: number;
+}
+
+/** Every leaf of `elements` (a depth-first schema subtree), in order. */
+function schemaLeaves(elements: readonly ParquetSchemaElement[]): SchemaLeaf[] {
+  const leaves: SchemaLeaf[] = [];
+  const walk = (at: number, prefix: readonly string[], repeated: number): number => {
+    const element = elements[at];
+    if (element === undefined) return at + 1;
+    const path = [...prefix, element.name];
+    const nextRepeated = repeated + (element.repetition_type === "REPEATED" ? 1 : 0);
+    const children = element.num_children ?? 0;
+    if (children === 0) {
+      if (element.type !== undefined) leaves.push({ path, type: element.type, repeated });
+      return at + 1;
+    }
+    let next = at + 1;
+    for (let c = 0; c < children; c++) next = walk(next, path, nextRepeated);
+    return next;
+  };
+  let at = 0;
+  while (at < elements.length) at = walk(at, [], 0);
+  return leaves;
+}
+
+/** Every top-level element of a depth-first schema subtree (i.e. the columns it declares). */
+function schemaTopLevel(elements: readonly ParquetSchemaElement[]): ParquetSchemaElement[] {
+  const out: ParquetSchemaElement[] = [];
+  for (let at = 0; at < elements.length; at += schemaSubtreeSize(elements, at)) {
+    out.push(elements[at]!);
+  }
+  return out;
+}
+
+/** The immediate children of the element at index 0 of a depth-first schema list. */
+function schemaChildren(elements: readonly ParquetSchemaElement[]): ParquetSchemaElement[] {
+  const out: ParquetSchemaElement[] = [];
+  let at = 1;
+  const children = elements[0]?.num_children ?? 0;
+  for (let c = 0; c < children && at < elements.length; c++) {
+    out.push(elements[at]!);
+    at += schemaSubtreeSize(elements, at);
+  }
+  return out;
+}
+
+/** How a manifest's `parquet_schema` was read: the columns it declares, and the full
+ *  element list to hand hyparquet (which always needs a root element at index 0). */
+interface InterpretedSchema {
+  readonly schema: readonly ParquetSchemaElement[];
+  readonly columns: readonly ParquetSchemaElement[];
+}
+
+/**
+ * Decide whether a manifest's `parquet_schema` already carries the Parquet file's ROOT
+ * element, and produce the element list hyparquet wants either way.
+ *
+ * 0.2 describes the key as "the geometry column's Parquet schema subtree", and a producer
+ * copying that subtree verbatim out of the footer reasonably keeps the root ahead of it --
+ * pyarrow's footer has one, named `schema`, and it is element 0 of the file's schema list.
+ * cogp's writer does exactly that. A producer that copies only the geometry column's own
+ * subtree is equally within the description. Both are accepted, because guessing wrong is
+ * not subtle: hyparquet's `getSchemaPath` starts at element 0 and follows `num_children`,
+ * so reading a rooted list as rootless makes the root itself look like the geometry column
+ * and `columns: ["geometry"]` then fails validation outright.
+ *
+ * The two readings are scored rather than sniffed by name alone: a list whose columns
+ * include one called `geometry` (what GeoParquet's `primary_column` defaults to, and what
+ * every cogp artifact uses) is the right reading; failing that, the reading that declares
+ * exactly ONE column carrying leaves is preferred, since `parquet_schema` describes one
+ * column; and a remaining tie goes to the rooted reading when element 0 is named `schema`,
+ * Parquet's own convention for the root.
+ */
+function interpretSchema(elements: readonly ParquetSchemaElement[]): InterpretedSchema {
+  const first = elements[0];
+  const asForest: InterpretedSchema = {
+    schema: [
+      { name: "schema", repetition_type: "REQUIRED", num_children: schemaTopLevel(elements).length },
+      ...elements,
+    ],
+    columns: schemaTopLevel(elements),
+  };
+  const rootedColumns = (first?.num_children ?? 0) > 0 ? schemaChildren(elements) : [];
+  if (rootedColumns.length === 0) return asForest;
+  const asRooted: InterpretedSchema = { schema: elements, columns: rootedColumns };
+
+  const score = (candidate: InterpretedSchema): number => {
+    if (candidate.columns.some((c) => c.name === "geometry")) return 3;
+    const withLeaves = candidate.columns.filter(
+      (c) => c.type !== undefined || (c.num_children ?? 0) > 0,
+    );
+    return withLeaves.length === 1 ? 2 : 1;
+  };
+  const rooted = score(asRooted);
+  const forest = score(asForest);
+  if (rooted !== forest) return rooted > forest ? asRooted : asForest;
+  return first?.name === "schema" ? asRooted : asForest;
+}
+
+const PARQUET_TYPES: readonly string[] = [
+  "BOOLEAN", "INT32", "INT64", "INT96", "FLOAT", "DOUBLE", "BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY",
+];
+const COMPRESSION_CODECS: readonly string[] = [
+  "UNCOMPRESSED", "SNAPPY", "GZIP", "LZO", "BROTLI", "LZ4", "ZSTD", "LZ4_RAW",
+];
+
+/** Page types in Parquet's thrift enum order (hyparquet's `constants.js#PageTypes`). Only
+ *  the two data-page kinds carry row values; a dictionary page's `num_values` counts
+ *  DICTIONARY entries, so counting it would end the walk early. */
+const PAGE_TYPES: readonly string[] = ["DATA_PAGE", "INDEX_PAGE", "DICTIONARY_PAGE", "DATA_PAGE_V2"];
+
+/**
+ * Split one row group's geometry byte range into its leaf column chunks, by walking the
+ * Parquet page headers inside it.
+ *
+ * A 0.2 manifest records the geometry column group as ONE range because that is the one
+ * fetch a reader makes: cogp writes the GeoArrow `x` and `y` leaves adjacently, so
+ * `[byte_offset_geom, +byte_length_geom)` covers both. hyparquet, though, decodes two
+ * columns and wants each one's `data_page_offset` and `total_compressed_size`.
+ *
+ * That boundary does not need to be recorded, because Parquet pages are self-describing: a
+ * page header is a thrift-compact struct carrying its own `compressed_page_size`, and the
+ * header's own length falls out of parsing it. So summing (header bytes +
+ * `compressed_page_size`) until the leaf's `num_values` -- which the manifest DOES record --
+ * have been accounted for lands exactly on the next leaf's first byte. One walk per row
+ * group, over bytes the read has already fetched (the caller hands in the span itself, and
+ * `spanBuffer` shares that one fetch with the leaf reads that follow).
+ *
+ * The last leaf takes the remainder rather than being walked: its size is the span's own
+ * length minus everything before it, so walking it would only be a chance to disagree with
+ * the manifest.
+ *
+ * Throws rather than guessing on any inconsistency. A boundary that is wrong by one byte
+ * does not produce slightly-wrong geometry -- it produces a thrift parse failure deep inside
+ * the decoder, with a message that says nothing about the manifest.
+ *
+ * @param span the row group's whole geometry byte range, as fetched
+ * @param numValues Parquet `num_values` of EACH leaf chunk (equal across leaves by
+ *                  construction -- x and y hold one value per coordinate)
+ * @param leafCount how many leaf columns share the range (2 for GeoArrow, 1 for WKB)
+ * @returns `leafCount` byte sizes, in file order, summing to `span.byteLength`
+ */
+export function splitGeometrySpan(
+  span: ArrayBuffer,
+  numValues: number,
+  leafCount: number,
+): number[] {
+  if (leafCount <= 1) return [span.byteLength];
+  const view = new DataView(span);
+  const reader = { view, offset: 0 };
+  const sizes: number[] = [];
+  for (let leaf = 0; leaf < leafCount - 1; leaf++) {
+    const from = reader.offset;
+    let values = 0;
+    while (values < numValues) {
+      if (reader.offset >= view.byteLength) {
+        throw new Error(
+          `hyparquet: the geometry span ran out after ${values} of ${numValues} values while ` +
+            `walking leaf ${leaf}'s page headers (${span.byteLength} bytes). Either the ` +
+            "manifest's `num_values` does not describe this file, or its geometry range does.",
+        );
+      }
+      const header = deserializeTCompactProtocol(reader);
+      const type = PAGE_TYPES[Number(header["field_1"])];
+      const compressedSize = Number(header["field_3"]);
+      if (!Number.isFinite(compressedSize) || compressedSize < 0) {
+        throw new Error(
+          `hyparquet: page header at byte ${from} of the geometry span declares no usable ` +
+            "compressed size -- this range is not a Parquet column chunk",
+        );
+      }
+      reader.offset += compressedSize;
+      // A DATA_PAGE's count lives in `data_page_header.num_values` (thrift field 5.1), a
+      // DATA_PAGE_V2's in `data_page_header_v2.num_values` (field 8.1); see hyparquet's
+      // `column.js#parquetHeader` for the same mapping.
+      if (type === "DATA_PAGE") values += Number(header["field_5"]?.field_1 ?? 0);
+      else if (type === "DATA_PAGE_V2") values += Number(header["field_8"]?.field_1 ?? 0);
+    }
+    if (values !== numValues) {
+      throw new Error(
+        `hyparquet: leaf ${leaf}'s pages account for ${values} values, but the manifest ` +
+          `declares num_values ${numValues} -- a page boundary does not fall where the ` +
+          "manifest says the leaf ends, so x and y cannot be split from this range",
+      );
+    }
+    sizes.push(reader.offset - from);
+  }
+  const remainder = span.byteLength - reader.offset;
+  if (remainder <= 0) {
+    throw new Error(
+      `hyparquet: walking ${leafCount - 1} of ${leafCount} geometry leaves consumed the whole ` +
+        `${span.byteLength}-byte range, leaving nothing for the last one`,
+    );
+  }
+  sizes.push(remainder);
+  return sizes;
+}
+
+/**
+ * Everything hyparquet needs to read a 0.2 artifact's geometry without its Parquet footer.
+ *
+ * `metadata` is a `FileMetaData` hyparquet cannot distinguish from a parsed footer, EXCEPT
+ * that it describes the geometry column only (that is the whole point) and that each row
+ * group's leaf offsets are placeholders until {@link resolveLeaves} has walked that row
+ * group's page headers. Nothing reads them before then: `resolveLeaves` is awaited before
+ * every `parquetRead`.
+ */
+export interface ManifestGeometryPlan {
+  /** Synthesized footer. Mutated in place by {@link resolveLeaves}, per row group. */
+  readonly metadata: FileMetaData;
+  /** One byte span per row group, ready for `spanBuffer` -- `planSpans`' answer, without
+   *  the footer read that normally produces it. */
+  readonly spans: readonly Span[];
+  /** Name of the geometry column, i.e. what to pass as `parquetRead`'s `columns`. */
+  readonly geometryColumn: string;
+  /** Leaf chunks the geometry column group holds per row group: 2 for GeoArrow (x, y),
+   *  1 for WKB. */
+  readonly leafCount: number;
+  /** GeoArrow nesting depth, cross-checked between `geometry_types` and the schema. */
+  readonly depth: GeometryDepth | undefined;
+  /** `[west, south, east, north]` from the header, or `null` if it carries none. */
+  readonly bbox: Bbox | null;
+  /**
+   * Walk the page headers of the row group starting at file row `rowStart` and patch its
+   * leaf chunks' offsets and sizes into {@link metadata}.
+   *
+   * Memoized per row group and safe to call concurrently (a statewide plan resolves ~100 of
+   * them at once): the second caller awaits the first's walk rather than repeating it.
+   */
+  resolveLeaves(rowStart: number, file: AsyncBuffer): Promise<void>;
+}
+
+/** Either the Parquet metadata synthesized from a manifest, or the reason a reader has to
+ *  fall back to the footer. A fallback is normal -- every 0.1 artifact takes it -- so it is
+ *  a value with an explanation, not an error. */
+export type ManifestGeometryResult =
+  | { readonly kind: "manifest"; readonly plan: ManifestGeometryPlan }
+  | { readonly kind: "footer"; readonly reason: string };
+
+const footerFallback = (reason: string): ManifestGeometryResult => ({ kind: "footer", reason });
+
+/**
+ * Synthesize the Parquet metadata hyparquet needs to read a manifest layout 0.2 artifact's
+ * geometry, or say why this manifest cannot support that.
+ *
+ * ## What hyparquet actually reads, and where each piece comes from
+ *
+ * Established by reading hyparquet 1.29's own source rather than its type declarations,
+ * because the type is far wider than the contract:
+ *
+ *   - `schema` -- walked into a tree by `schema.js#getSchemaPath`, which starts at element 0
+ *     and follows `num_children`. So the geometry subtree gets a ROOT element prepended,
+ *     whose `num_children` is the number of top-level columns the subtree declares.
+ *     `read.js#prepareParquetRead` also validates the requested `columns` against that
+ *     root's children by name, and `rowgroup.js#assembleAsync` uses the tree to assemble
+ *     `struct`/`list` columns -- which is why the subtree is copied from the written file's
+ *     footer rather than reconstructed: repetition types drive the assembly.
+ *   - `row_groups[i].num_rows` -- `plan.js#parquetPlanGroups` sums these to derive each row
+ *     group's first FILE row, which is how `rowStart`/`rowEnd` select one. So the manifest's
+ *     row groups must tile the file contiguously in row order, and this checks it.
+ *   - `row_groups[i].columns[k].meta_data` -- `path_in_schema` (to find the leaf's schema
+ *     path), `dictionary_page_offset || data_page_offset` and `total_compressed_size` (the
+ *     byte range to slice), `num_values`, `type` and `codec` (the page decoder's inputs).
+ *     Offsets come from 0.2's geometry range plus {@link splitGeometrySpan}'s page walk;
+ *     `type` from the schema subtree's leaves; `codec` from the header.
+ *   - `num_rows`, `version`, `metadata_length` -- present for shape only. `version` and
+ *     `metadata_length` are never read on any decode path (grepped); `num_rows` is not
+ *     either, but a `FileMetaData` without it would be a lie.
+ *
+ * Everything else a real footer carries -- statistics, encodings, key/value metadata,
+ * offset and column indexes, every non-geometry column -- is absent, and nothing on the
+ * read path asks for it.
+ *
+ * ## Why a fallback rather than a failure
+ *
+ * A 0.1 manifest is missing all four of 0.2's header keys, and the S3-hosted artifacts stay
+ * 0.1 until they are rebuilt. Every check below therefore returns a REASON, which the
+ * fetcher reports as `ready.footerReason` / `stats().source` -- the artifact still renders,
+ * through exactly the code path it used before. The one exception is a header that
+ * CONTRADICTS itself (`geometry_types` disagreeing with the schema subtree's own nesting),
+ * which throws: reading it either way round is silently wrong geometry, and there is no
+ * honest way to choose.
+ */
+export function planManifestGeometry(
+  manifest: Manifest,
+  { runBytes = DEFAULT_RUN_BYTES }: { readonly runBytes?: number } = {},
+): ManifestGeometryResult {
+  const header = manifest.header;
+
+  const rawSchema = header.parquet_schema;
+  if (!Array.isArray(rawSchema) || rawSchema.length === 0) {
+    return footerFallback(
+      "this manifest has no `parquet_schema` header key, so the Parquet schema hyparquet " +
+        "needs to assemble the geometry column can only come from the footer (manifest " +
+        `layout ${header.version ?? "0.1"}; 0.2 and later carry it)`,
+    );
+  }
+  if (rawSchema.some((e) => typeof e?.name !== "string")) {
+    return footerFallback("this manifest's `parquet_schema` has an element with no `name`");
+  }
+  const { schema: elements, columns } = interpretSchema(rawSchema);
+  const geometryElement = columns.find((e) => e.name === "geometry")
+    ?? columns.find((e) => e.type !== undefined || (e.num_children ?? 0) > 0);
+  if (geometryElement === undefined) {
+    return footerFallback("this manifest's `parquet_schema` declares no columns");
+  }
+  // Leaf paths are relative to the ROOT element, which is what `path_in_schema` is, so the
+  // walk starts below index 0 and every path is prefixed by its column's name.
+  const leaves = schemaLeaves(elements.slice(1)).filter((leaf) => leaf.path[0] === geometryElement.name);
+  if (leaves.length === 0) {
+    return footerFallback(
+      `this manifest's \`parquet_schema\` gives column "${geometryElement.name}" no leaf ` +
+        "elements (every element would need a physical `type`)",
+    );
+  }
+  const badType = leaves.find((leaf) => !PARQUET_TYPES.includes(leaf.type));
+  if (badType !== undefined) {
+    return footerFallback(
+      `this manifest's \`parquet_schema\` declares unknown physical type ` +
+        `${JSON.stringify(badType.type)} for ${badType.path.join(".")}`,
+    );
+  }
+
+  const rawCodec = header.codec;
+  if (typeof rawCodec !== "string" || rawCodec === "") {
+    return footerFallback(
+      "this manifest has no `codec` header key, so the compression of the geometry column " +
+        "chunks is unknown and only the footer can say (manifest layout 0.2 and later " +
+        "record it rather than assuming zstd)",
+    );
+  }
+  const codec = rawCodec.toUpperCase();
+  if (!COMPRESSION_CODECS.includes(codec)) {
+    return footerFallback(`this manifest declares unknown \`codec\` ${JSON.stringify(rawCodec)}`);
+  }
+
+  // Depth: the schema subtree is the physical truth (a leaf's REPEATED ancestor count IS
+  // the GeoArrow nesting depth), and `geometry_types` is what the header claims. Where both
+  // speak they must agree -- an artifact that contradicts itself cannot be rendered either
+  // way, so it is louder to say so than to pick one and draw nonsense.
+  const schemaDepthRaw = leaves[0]!.repeated;
+  const schemaDepth: GeometryDepth | undefined =
+    schemaDepthRaw === 0 || schemaDepthRaw === 1 || schemaDepthRaw === 2 || schemaDepthRaw === 3
+      ? schemaDepthRaw
+      : undefined;
+  const declaredDepth = depthForGeometryTypes(header.geometry_types);
+  if (declaredDepth !== undefined && schemaDepth !== undefined && declaredDepth !== schemaDepth) {
+    throw new Error(
+      `gpqm: this manifest's geometry_types ${JSON.stringify(header.geometry_types)} imply ` +
+        `GeoArrow nesting depth ${declaredDepth}, but its parquet_schema nests ` +
+        `${leaves[0]!.path.join(".")} ${schemaDepth} level(s) deep. The artifact contradicts ` +
+        "itself; rebuild it rather than rendering one of the two answers.",
+    );
+  }
+  const depth = declaredDepth ?? schemaDepth;
+
+  // Every (layer, row group), in FILE order, which is the order hyparquet's row_groups
+  // array has to be in. Layers are written coarsest-first and their rows do not interleave,
+  // so this is normally already sorted -- sorting anyway costs nothing and is what makes
+  // the contiguity check below meaningful rather than an assumption.
+  interface Entry { readonly rowStart: number; readonly rowCount: number; readonly numValues: number; readonly span: readonly [number, number] }
+  const entries: Entry[] = [];
+  for (let level = 0; level < manifest.layers.length; level++) {
+    const layer = manifest.layers[level]!;
+    let rowStart: Float64Array;
+    let rowCount: Float64Array;
+    try {
+      rowStart = requireField(layer, "row_start", "number");
+      rowCount = requireField(layer, "row_count", "number");
+    } catch (e) {
+      return footerFallback(
+        `layer ${level} of this manifest does not declare row_start/row_count as numbers ` +
+          `(${e instanceof Error ? e.message : String(e)})`,
+      );
+    }
+    const numValuesField = layer.fields.get("num_values");
+    if (leaves.length > 1 && numValuesField === undefined) {
+      return footerFallback(
+        `layer ${level} of this manifest does not declare \`num_values\`, which is what ` +
+          `splits the ${leaves.length} geometry leaves inside one byte range without the ` +
+          "footer (manifest layout 0.2 and later declare it)",
+      );
+    }
+    for (let group = 0; group < layer.rowGroupCount; group++) {
+      let span: readonly [number, number];
+      try {
+        span = geometrySpan(layer, group);
+      } catch (e) {
+        return footerFallback(e instanceof Error ? e.message : String(e));
+      }
+      const numValues = Number(numValuesField?.values[group] ?? rowCount[group]!);
+      entries.push({ rowStart: rowStart[group]!, rowCount: rowCount[group]!, numValues, span });
+    }
+  }
+  if (entries.length === 0) {
+    return footerFallback("this manifest declares no row groups");
+  }
+  entries.sort((a, b) => a.rowStart - b.rowStart);
+  let expected = 0;
+  for (const entry of entries) {
+    if (entry.rowStart !== expected) {
+      return footerFallback(
+        `this manifest's row groups do not tile the file: a row group starts at row ` +
+          `${entry.rowStart} where row ${expected} was expected. hyparquet derives every row ` +
+          "group's first file row by summing row counts, so a gap or an overlap would shift " +
+          "every later row group's rows with no error -- the footer is the only safe source",
+      );
+    }
+    expected += entry.rowCount;
+  }
+
+  // ---- the synthesized footer ----
+  // `interpretSchema` already put the root at index 0, with the right `num_children`; the
+  // cast is the one place a producer's JSON becomes hyparquet's typed schema, and every
+  // field it reads has been validated above (leaf `type`s against Parquet's own list,
+  // `num_children` by the tree walk that found the leaves in the first place).
+  const schema = elements as readonly SchemaElement[] as SchemaElement[];
+  const rowGroups: RowGroup[] = entries.map((entry) => {
+    // Leaf 0 provisionally owns the whole range and the rest are empty at its end, so a
+    // read that somehow reached the decoder before `resolveLeaves` would fail loudly rather
+    // than read the wrong bytes. `resolveLeaves` replaces all of them.
+    const columns: ColumnChunk[] = leaves.map((leaf, k) => ({
+      // `file_offset`, `encodings` and `total_uncompressed_size` are required by
+      // hyparquet's TYPES and read by nothing on its decode path (grepped across
+      // `src/*.js`: only `metadata.js`, which produces them, mentions them at all -- page
+      // decompression uses the PAGE header's own uncompressed size, not the chunk's). They
+      // are here for shape; the four fields below them are the contract.
+      file_offset: BigInt(k === 0 ? entry.span[0] : entry.span[1]),
+      meta_data: {
+        type: leaf.type as ParquetType,
+        encodings: [],
+        total_uncompressed_size: 0n,
+        path_in_schema: leaf.path,
+        codec: codec as CompressionCodec,
+        num_values: BigInt(entry.numValues),
+        total_compressed_size: BigInt(k === 0 ? entry.span[1] - entry.span[0] : 0),
+        data_page_offset: BigInt(k === 0 ? entry.span[0] : entry.span[1]),
+      },
+    }));
+    return {
+      columns,
+      total_byte_size: BigInt(entry.span[1] - entry.span[0]),
+      num_rows: BigInt(entry.rowCount),
+    };
+  });
+  const metadata: FileMetaData = {
+    // Parquet format version of the file, not of the manifest. Never read on any decode
+    // path; 2 because that is what every writer cogp uses emits.
+    version: 2,
+    schema,
+    num_rows: BigInt(expected),
+    row_groups: rowGroups,
+    metadata_length: 0,
+  };
+
+  const byRowStart = new Map(entries.map((entry, i) => [entry.rowStart, i] as const));
+  const walked = new Map<number, Promise<void>>();
+  const plan: ManifestGeometryPlan = {
+    metadata,
+    spans: planSpansFromRanges(entries.map((e) => e.span), { runBytes }),
+    geometryColumn: geometryElement.name,
+    leafCount: leaves.length,
+    ...(depth === undefined ? { depth: undefined } : { depth }),
+    bbox: headerBbox(header.bbox),
+    resolveLeaves(rowStart: number, file: AsyncBuffer): Promise<void> {
+      const i = byRowStart.get(rowStart);
+      if (i === undefined) {
+        return Promise.reject(new Error(
+          `hyparquet: no manifest row group starts at file row ${rowStart}; the fetcher was ` +
+            "asked for a row range that is not a row group's own bounds",
+        ));
+      }
+      if (leaves.length <= 1) return Promise.resolve();
+      const already = walked.get(i);
+      if (already) return already;
+      const entry = entries[i]!;
+      // The span is exactly one planned span, so `spanBuffer` answers this with the SAME
+      // fetch the leaf reads below it will share -- the walk costs no request of its own.
+      const promise = Promise.resolve(file.slice(entry.span[0], entry.span[1])).then((span) => {
+        const sizes = splitGeometrySpan(span, entry.numValues, leaves.length);
+        const chunks = rowGroups[i]!.columns;
+        let at = entry.span[0];
+        for (let k = 0; k < sizes.length; k++) {
+          const meta = chunks[k]!.meta_data!;
+          chunks[k]!.file_offset = BigInt(at);
+          meta.data_page_offset = BigInt(at);
+          meta.total_compressed_size = BigInt(sizes[k]!);
+          at += sizes[k]!;
+        }
+      });
+      walked.set(i, promise);
+      // A failed walk must not be memoized as failed forever: a torn-off range read (a
+      // superseded plan) is routine, and the next plan that wants this row group has to be
+      // able to try again. Same rule `evictingCache` applies to failed byte reads.
+      promise.catch(() => { if (walked.get(i) === promise) walked.delete(i); });
+      return promise;
+    },
+  };
+  return { kind: "manifest", plan };
+}
+
+/** `[west, south, east, north]` from a manifest header's `bbox`, or `null` if it carries
+ *  none or carries something unusable -- in which case a caller framing the artifact should
+ *  keep its camera rather than guess (same contract as {@link bboxFromParquet}). */
+function headerBbox(bbox: unknown): Bbox | null {
+  if (!Array.isArray(bbox) || bbox.length !== 4 || !bbox.every((v) => Number.isFinite(v))) return null;
+  const [west, south, east, north] = bbox as number[];
+  // Non-null: length was just checked to be exactly 4.
+  return [west!, south!, east!, north!];
+}
+
 // ---- the decode cache -----------------------------------------------------------------
 
 /**
@@ -208,11 +889,35 @@ export function bboxFromParquet(metadata: GeoCarryingMetadata): Bbox | null {
  */
 export const CACHE_BYTE_BUDGET = 192 * 1024 * 1024;
 
-/** Rough retained size of a decoded batch, for bounding the cache by bytes not entries. */
+/**
+ * Rough retained size of a decoded batch, for bounding the cache by bytes not entries.
+ *
+ * Exact for the geometry arrays, an ESTIMATE for attribute columns: those arrive from
+ * hyparquet as ordinary JS arrays of boxed values, whose real cost (a pointer slot plus a
+ * heap object per element, plus UTF-16 characters for a string) is not something JS can
+ * measure. 8 bytes per slot plus, for a string column, twice the first non-null value's
+ * length per row is close enough for a cache budget -- the number that matters is that an
+ * attribute-carrying batch is charged MORE than a geometry-only one, so requesting
+ * attributes shrinks the cache's row-group capacity rather than silently overrunning the
+ * budget it was given.
+ */
 function batchBytes(batch: FeatureBatch): number {
   let n = batch.x.byteLength + batch.y.byteLength + batch.lodLevel.byteLength;
   for (const o of batch.offsets) n += o.byteLength;
+  for (const column of batch.attributes?.values() ?? []) n += attributeBytes(column);
   return n;
+}
+
+function attributeBytes(column: AttributeColumn): number {
+  if (ArrayBuffer.isView(column)) return column.byteLength;
+  let perRow = 8;
+  for (let i = 0; i < column.length; i++) {
+    const value = column[i];
+    if (value === null || value === undefined) continue;
+    if (typeof value === "string") perRow += 2 * value.length;
+    break;
+  }
+  return column.length * perRow;
 }
 
 /** The byte-bounded per-row-group decode cache. See {@link CACHE_BYTE_BUDGET}. */
@@ -272,21 +977,34 @@ export function createDecodeCache(
 
 // ---- the fetcher -----------------------------------------------------------------------
 
-/** What {@link HyparquetFetcher.ready} resolves to once the object has been probed and its
- *  footer read -- everything a caller needs to frame and describe the artifact. */
+/** What {@link HyparquetFetcher.ready} resolves to once the object has been probed (and, on
+ *  the footer path, its footer read) -- everything a caller needs to frame and describe the
+ *  artifact. */
 export interface HyparquetReady {
-  /** The Parquet footer, as `parquetMetadataAsync` decoded it. */
+  /** The Parquet metadata reads are planned from: `parquetMetadataAsync`'s parse of the real
+   *  footer on the footer path, or the geometry-only `FileMetaData` synthesized from the
+   *  manifest on the footer-free one (see {@link planManifestGeometry}). `source` says
+   *  which, and it matters: the synthesized value describes the geometry column and nothing
+   *  else. A caller that wants the file's full schema should call
+   *  {@link HyparquetFetcher.schema}, which reads the footer if it has not been read. */
   readonly metadata: FileMetaData;
   /** GeoArrow nesting depth of the `geometry` column (0 Point .. 3 MultiPolygon). */
   readonly depth: GeometryDepth;
-  /** `[west, south, east, north]` from the file's `geo` metadata, or `null` if it has
-   *  none -- a caller framing the artifact should keep its camera in that case. */
+  /** `[west, south, east, north]` -- from the manifest header's `bbox` on the footer-free
+   *  path, from the file's GeoParquet `geo` metadata on the footer path, or `null` if
+   *  neither says. A caller framing the artifact should keep its camera in that case. */
   readonly bbox: Bbox | null;
   /** True entity size, from a Range response rather than HEAD (see `probeObject`). */
   readonly byteLength: number;
   /** The object version every range read is pinned to, or `null` if the host exposes no
    *  `ETag` and reads therefore proceed unpinned. */
   readonly etag: string | null;
+  /** Where the byte offsets came from. `"manifest"` means no footer was read at all. */
+  readonly source: GeometrySource;
+  /** Why the footer was read, or `null` when it was not. Worth surfacing rather than
+   *  hiding: for a 0.1 artifact it names the missing header key, i.e. exactly what a
+   *  rebuild would fix. */
+  readonly footerReason: string | null;
 }
 
 /** {@link FetchStats} plus what this module's own two caches are doing (see
@@ -300,13 +1018,33 @@ export interface HyparquetFetcherOptions {
    *  allow the `Range` header and expose `Content-Range` (and, for the version pin,
    *  `ETag`) via CORS. */
   readonly parquetUrl: string;
+  /**
+   * The artifact's decoded manifest, which is what makes footer-free reads possible.
+   *
+   * With a manifest layout 0.2 manifest and no attribute `columns`, every byte offset comes
+   * from the manifest and the Parquet footer is never fetched (see the module docstring and
+   * {@link planManifestGeometry}). With a 0.1 manifest, or with none supplied at all, the
+   * footer path runs exactly as it always has -- `ready.footerReason` says which and why.
+   */
+  readonly manifest?: Manifest;
   /** Range reads in flight at once. See `buffer.ts`'s module docstring for why the default
    *  is 8 and why 16-32 is right behind an HTTP/2 CDN. */
   readonly concurrency?: number;
   /** Decode-cache budget in bytes; defaults to {@link CACHE_BYTE_BUDGET} (192 MiB). */
   readonly cacheBytes?: number;
-  /** Top-level columns to read; defaults to {@link DEFAULT_COLUMNS}. Whatever is passed is
-   *  also what the coalescing planner plans spans for, so the two cannot drift. */
+  /**
+   * ATTRIBUTE columns to carry through to every {@link FeatureBatch}, e.g.
+   * `["class", "height"]` -- geometry is implicit and always read, so this is a list of
+   * EXTRAS, not the full column list (which is what it used to mean).
+   *
+   * Empty (the default) is the footer-free path. Non-empty needs the file's own schema to
+   * locate the attribute chunks, so it reads the footer once, and the coalesced span per row
+   * group widens to cover those chunks as well as the geometry -- see
+   * {@link HyparquetFetcher.schema} for discovering what a file offers, and
+   * `geoarrow.ts#buildRecordBatch` for how the columns reach a deck.gl accessor.
+   *
+   * Read once, when the fetcher is constructed: build a new fetcher to change it.
+   */
   readonly columns?: readonly string[];
   /** Bytes of consecutive row-group spans that may be bridged into one request; defaults
    *  to 0. See `buffer.ts`'s `DEFAULT_RUN_BYTES` for the measurements. */
@@ -330,10 +1068,19 @@ export interface HyparquetFetcherOptions {
 export interface HyparquetFetcher {
   /** Pass straight to `COGeoParquetLayer`'s `fetchRowGroup` prop, or to `streamViewPlan`. */
   readonly fetchRowGroup: RowGroupFetcher;
-  /** Resolves once the object has been probed and its footer read; rejects if it cannot
-   *  be. Safe to await many times, and awaited internally by `fetchRowGroup`, so a caller
-   *  never has to sequence the two. */
+  /** Resolves once the object has been probed (and its footer read, where the footer is
+   *  needed); rejects if it cannot be. Safe to await many times, and awaited internally by
+   *  `fetchRowGroup`, so a caller never has to sequence the two. */
   readonly ready: Promise<HyparquetReady>;
+  /**
+   * The file's own top-level columns, for a UI that offers a column picker.
+   *
+   * This is the one thing a manifest cannot answer, so it READS THE FOOTER -- once, lazily,
+   * and only if something calls it. A viewer that never opens its attribute panel therefore
+   * never pays for it, which is the whole point of calling it out as a separate method
+   * rather than folding the schema into `ready`.
+   */
+  schema(): Promise<readonly COGeoParquetColumn[]>;
   /** A SNAPSHOT of the counters -- copied, so a caller can diff two of them. */
   stats(): HyparquetStats;
   /** Cancel every in-flight read and drop the decode cache. Call this when the dataset is
@@ -350,13 +1097,20 @@ export interface HyparquetFetcher {
  *
  *   1. {@link probeObject} -- the true byte length (from a Range response, because HEAD
  *      reports the COMPRESSED size on a compressing server) and the `ETag` every later
- *      read is pinned to.
- *   2. `parquetMetadataAsync` on the UNWRAPPED cache-and-abort buffer. Necessarily
- *      unwrapped: the footer is what the coalescing wrapper plans FROM. (It would pass
- *      through anyway -- the footer lies outside every column-chunk span -- but the
- *      ordering is the point.)
- *   3. `coalescedBuffer(evictingCache(rangeBuffer(...)))`, planned for `columns`.
- *   4. `parquetRead` per row group, with that row group's own `rowStart`/`rowEnd`.
+ *      read is pinned to. On the footer-free path this is the ONLY read `ready` performs.
+ *   2. Where the byte offsets come from, which is the one thing that differs between the
+ *      two paths:
+ *        - a manifest layout 0.2 `manifest` and no attribute `columns`:
+ *          {@link planManifestGeometry} synthesizes the metadata and plans the spans, and
+ *          nothing is fetched;
+ *        - otherwise `parquetMetadataAsync` on the UNWRAPPED cache-and-abort buffer.
+ *          Necessarily unwrapped: the footer is what the coalescing wrapper plans FROM. (It
+ *          would pass through anyway -- the footer lies outside every column-chunk span --
+ *          but the ordering is the point.)
+ *   3. `spanBuffer`/`coalescedBuffer` over `evictingCache(rangeBuffer(...))`.
+ *   4. Per row group: the leaf-boundary page walk where there is one
+ *      ({@link ManifestGeometryPlan.resolveLeaves}, over bytes step 5 fetches anyway), then
+ *      `parquetRead` with that row group's own `rowStart`/`rowEnd`.
  *   5. {@link rowsToFeatureBatch}, then the byte-bounded {@link createDecodeCache}.
  *
  * ## Cancellation
@@ -371,8 +1125,8 @@ export interface HyparquetFetcher {
  */
 export function createHyparquetFetcher(options: HyparquetFetcherOptions): HyparquetFetcher {
   const {
-    parquetUrl, concurrency = DEFAULT_CONCURRENCY, cacheBytes = CACHE_BYTE_BUDGET,
-    columns = DEFAULT_COLUMNS, runBytes = DEFAULT_RUN_BYTES, depth: fallbackDepth,
+    parquetUrl, manifest, concurrency = DEFAULT_CONCURRENCY, cacheBytes = CACHE_BYTE_BUDGET,
+    columns: attributeColumns = [], runBytes = DEFAULT_RUN_BYTES, depth: fallbackDepth,
     ifMatch = "auto", fetchImpl,
   } = options;
 
@@ -381,6 +1135,10 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
    *  first read onwards. `stats()` reads through this box. */
   let stats: FetchStats = createFetchStats(null);
   let spans: readonly Span[] = [];
+  let source: GeometrySource = "footer";
+  /** Bytes the footer read asked for -- 0 on the footer-free path, which is the number the
+   *  0.2 rebuild of an artifact removes (11.08 MB for ca-buildings). */
+  let footerBytes = 0;
 
   /** Aborted by {@link HyparquetFetcher.dispose}: outranks the current plan's signal, so a
    *  disposed fetcher issues nothing even if the last plan it saw is still live. */
@@ -388,13 +1146,14 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
   /** The most recent plan's signal (see the "Cancellation" section above). */
   let planSignal: AbortSignal | undefined;
 
-  const opened = (async (): Promise<{ ready: HyparquetReady; file: HyparquetAsyncBuffer }> => {
+  /** The probe and the raw cache-and-abort buffer: needed by both paths, and by
+   *  {@link HyparquetFetcher.schema} even when neither path read a footer. */
+  const probed = (async (): Promise<{ byteLength: number; etag: string | null; base: AsyncBuffer }> => {
     const probeOptions = fetchImpl === undefined
       ? { signal: own.signal }
       : { signal: own.signal, fetchImpl };
     const pin = await probeObject(parquetUrl, probeOptions);
     stats = createFetchStats(pin.etag);
-
     const base = evictingCache(rangeBuffer({
       url: parquetUrl,
       byteLength: pin.byteLength,
@@ -405,8 +1164,86 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
       signal: () => (own.signal.aborted ? own.signal : planSignal),
       ...(fetchImpl === undefined ? {} : { fetchImpl }),
     }));
-    const metadata = await parquetMetadataAsync(base);
-    const file = coalescedBuffer(base, metadata, columns, { runBytes });
+    return { byteLength: pin.byteLength, etag: pin.etag, base };
+  })();
+  probed.catch(() => { /* surfaced through `ready`, `schema()` or `fetchRowGroup` */ });
+
+  /** The Parquet footer, fetched and parsed AT MOST ONCE and only where something needs it:
+   *  the footer read path, or a `schema()` call. Counted separately from `stats.bytes` (via
+   *  a wrapper that sees exactly the footer reader's own slices) so a caller can show what
+   *  it cost. */
+  let footerOnce: Promise<FileMetaData> | undefined;
+  const footer = (): Promise<FileMetaData> => (footerOnce ??= (async () => {
+    const { base } = await probed;
+    const counted: AsyncBuffer = {
+      byteLength: base.byteLength,
+      slice: (start, end) => {
+        footerBytes += (end ?? base.byteLength) - start;
+        return base.slice(start, end);
+      },
+    };
+    return parquetMetadataAsync(counted);
+  })());
+
+  const opened = (async (): Promise<{
+    ready: HyparquetReady;
+    file: HyparquetAsyncBuffer;
+    geometry: ManifestGeometryPlan | null;
+    readColumns: readonly string[];
+  }> => {
+    const { byteLength, etag, base } = await probed;
+
+    // Three ways to end up on the footer path, and a caller deserves to know which.
+    const planned: ManifestGeometryResult = manifest === undefined
+      ? {
+        kind: "footer",
+        reason:
+          "no `manifest` was supplied to createHyparquetFetcher, so the Parquet footer is " +
+          "the only source of byte offsets",
+      }
+      : attributeColumns.length > 0
+        ? {
+          kind: "footer",
+          reason:
+            `attribute columns [${attributeColumns.join(", ")}] were requested, and only the ` +
+            "file's own footer says where their column chunks are",
+        }
+        : planManifestGeometry(manifest, { runBytes });
+
+    if (planned.kind === "manifest") {
+      const plan = planned.plan;
+      source = "manifest";
+      const file: CoalescedBuffer = spanBuffer(base, plan.spans);
+      spans = file.spans;
+      const derived = plan.depth ?? fallbackDepth;
+      if (derived === undefined) {
+        throw new Error(
+          `cannot determine the geometry nesting depth of ${parquetUrl}: its manifest declares ` +
+            "no usable `geometry_types`, its `parquet_schema` nests deeper than MultiPolygon, " +
+            "and no `depth` was configured. Pass `depth` if you know the artifact's shape.",
+        );
+      }
+      return {
+        ready: {
+          metadata: plan.metadata, depth: derived, bbox: plan.bbox,
+          byteLength, etag, source: "manifest", footerReason: null,
+        },
+        file,
+        geometry: plan,
+        readColumns: [plan.geometryColumn],
+      };
+    }
+
+    source = "footer";
+    const metadata = await footer();
+    // Whatever is read is also what spans are planned for, so the two cannot drift (see
+    // {@link DEFAULT_COLUMNS}); attribute chunks widen each row group's span to cover them.
+    // Deduplicated because a caller naming `geometry` or `lod_level` among its attribute
+    // columns is asking for something already read -- `parquetRead` would then produce two
+    // row entries for one column, and `rowsToFeatureBatch` an attribute duplicating
+    // `lodLevel`.
+    const readColumns = [...new Set([...DEFAULT_COLUMNS, ...attributeColumns])];
+    const file = coalescedBuffer(base, metadata, readColumns, { runBytes });
     spans = file.spans;
 
     // The file is authoritative about its own geometry nesting; the `depth` option is only
@@ -423,9 +1260,11 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
     return {
       ready: {
         metadata, depth: derived, bbox: bboxFromParquet(metadata),
-        byteLength: pin.byteLength, etag: pin.etag,
+        byteLength, etag, source: "footer", footerReason: planned.reason,
       },
       file,
+      geometry: null,
+      readColumns,
     };
   })();
   // A `ready` nobody awaits (e.g. a layer torn down before its first plan) must not become
@@ -434,7 +1273,7 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
   opened.catch(() => { /* reported to whoever awaits `ready` or calls `fetchRowGroup` */ });
 
   const fetchRowGroup: RowGroupFetcher = async ({ level, start, end, signal }) => {
-    const { ready, file } = await opened;
+    const { ready, file, geometry, readColumns } = await opened;
     // Latched before any read is issued, so the reads this call triggers are cancellable by
     // the plan that asked for them.
     if (signal !== undefined) planSignal = signal;
@@ -445,11 +1284,16 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
     const cached = cache.get(key);
     if (cached) return cached;
 
+    // On the footer-free path the two GeoArrow leaves' boundary inside the manifest's one
+    // geometry range is found by walking page headers -- over the span this read is about
+    // to fetch anyway, so it costs no request of its own.
+    if (geometry !== null) await geometry.resolveLeaves(start, file);
+
     let rows: unknown[][] | undefined;
     await parquetRead({
       file,
       metadata: ready.metadata,
-      columns: [...columns],
+      columns: [...readColumns],
       rowStart: start,
       rowEnd: end,
       compressors,
@@ -465,7 +1309,7 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
       // nothing for this row group, which is worse than failing.
       throw new Error(`hyparquet returned no rows for level ${level} rows [${start}, ${end})`);
     }
-    const batch = rowsToFeatureBatch(rows, ready.depth);
+    const batch = rowsToFeatureBatch(rows, ready.depth, { columns: readColumns, level });
     cache.put(key, batch);
     return batch;
   };
@@ -473,12 +1317,15 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
   return {
     fetchRowGroup,
     ready: opened.then((o) => o.ready),
+    schema: async () => parquetColumns(await footer()),
     stats: () => ({
       ...stats,
       cachedRowGroups: cache.size,
       cacheBytes: cache.bytes,
       cacheEvicted: cache.evicted,
       coalescedSpans: spans.length,
+      source,
+      footerBytes,
     }),
     dispose() {
       own.abort();

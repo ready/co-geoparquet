@@ -113,7 +113,8 @@ remain in the tree as tested modules for possible future per-level simplificatio
 not used by either pipeline today.
 
 The manifest's `kind: "geometry"` header key still distinguishes a line/polygon-grain
-artifact from a point-grain one — the column layout addressed by the manifest differs (see
+artifact from a point-grain one — its row groups are byte-bounded, and its manifest layers
+carry a `max_extent` array that a reader MUST dilate its query box by (see
 `docs/FORMAT.md`) — but that distinction is no longer "GeoParquet vs. not GeoParquet".
 
 See `docs/FORMAT.md` for the full schema of both outputs.

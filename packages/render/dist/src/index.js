@@ -7,7 +7,7 @@
 export const VERSION = "0.1.0";
 export { SCALE, MAX_LAT, ORDER, lonlatToXY, xyToLonLat } from "./mercator.js";
 export { depthForBox, hilbertRanges } from "./hilbert.js";
-export { decodeManifest, requireField } from "./manifest.js";
+export { decodeManifest, geometrySpan, requireField } from "./manifest.js";
 export { toSafeNumber } from "./manifest.js";
 export { readManifest } from "./io.js";
 // The range-fetch stack (`buffer.ts`), which imports nothing at all -- no Parquet reader,
@@ -15,7 +15,7 @@ export { readManifest } from "./io.js";
 // that reads a cloud object over HTTP ranges. `ObjectChangedError` in particular belongs
 // here: an app that shows "the dataset changed, reload" has to be able to name the error,
 // and doing so must not cost it a hyparquet dependency.
-export { DEFAULT_CONCURRENCY, DEFAULT_RUN_BYTES, DEFAULT_WHOLE_FILE_BYTES, ObjectChangedError, coalescedBuffer, createFetchStats, evictingCache, isAbort, limiter, planSpans, probeObject, rangeBuffer, } from "./buffer.js";
+export { DEFAULT_CONCURRENCY, DEFAULT_RUN_BYTES, DEFAULT_WHOLE_FILE_BYTES, ObjectChangedError, coalescedBuffer, createFetchStats, evictingCache, isAbort, limiter, planSpans, planSpansFromRanges, probeObject, rangeBuffer, spanBuffer, } from "./buffer.js";
 // `hyparquet.ts` is deliberately NOT re-exported here: it is the ONE module in this
 // package with a Parquet-reading dependency, and the whole point of its separate
 // `@cogp/render/hyparquet` export path is that importing anything from "@cogp/render"

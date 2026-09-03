@@ -97,7 +97,7 @@ def test_build_produces_an_artifact_and_a_versioned_manifest(tmp_path, buildings
     assert result.parquet.exists()
     assert result.manifest.exists()
     m = read_manifest(str(result.manifest))
-    assert m.header["version"] == "0.1"
+    assert m.header["version"] == "0.2"
     assert m.header["kind"] == "geometry"
     assert "layout" not in m.header
 

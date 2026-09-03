@@ -11,9 +11,10 @@ render at a given zoom — only the *vertex*-level decimation is gone.
 Sorted by (lod_level, hilbert(centroid)) and row-grouped uniformly per level, exactly
 as build/feature.py does for points: same manifest, same `column_spans`/`make_layer`
 machinery (Parquet flattens the nested geometry to leaf columns still named `x` and
-`y`, so `md.schema.names.index("x")` resolves exactly as it does for points), same
-null/unrenderable-row handling — a feature is never dropped, only pushed to a
-NULL_LEVEL tail with no manifest layer, one row per input feature either way.
+`y`, reached by their full dotted path — `geometry.list.element.x` and deeper — via
+`io/footer.py`'s `geometry_leaf_paths`), same null/unrenderable-row handling — a
+feature is never dropped, only pushed to a NULL_LEVEL tail with no manifest layer,
+one row per input feature either way.
 
 `core/simplify.py` and `lod/vertex.py` (vertex-level chunking) are no longer used
 here; they remain as tested, documented modules for possible future per-level
@@ -32,10 +33,12 @@ import pyarrow.parquet as pq
 from ..build.rowgroup import DEFAULT_TARGET_BYTES, plan_byte_bounded_row_groups
 from ..core.hilbert import ORDER, xy_to_hilbert
 from ..core.quantize import lonlat_to_xy
-from ..io.writer import (NULL_LEVEL, column_span_single, column_spans, geo_metadata,
-                          make_layer, resolve_leaf_index)
+from ..io.footer import geometry_leaf_paths
+from ..io.writer import (NULL_LEVEL, column_span_single, column_spans,
+                          footer_free_header, geo_metadata, make_layer,
+                          resolve_leaf_index)
 from ..lod.feature import DEFAULT_LEVEL_RATIO
-from ..manifest.format import _DILATED_FIELDS, _WKB_DILATED_FIELDS, Manifest, write_manifest
+from ..manifest.format import _DILATED_FIELDS_02, Manifest, write_manifest
 
 WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
 
@@ -386,9 +389,18 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
     md = pq.ParquetFile(out_parquet).metadata
     assert md.num_row_groups == len(plan) + len(tail), (
         f"writer emitted {md.num_row_groups} row groups, plan had {len(plan) + len(tail)}")
+    # Resolved by full dotted leaf path, not `md.schema.names.index("x")`: that
+    # list drops every parent name, so a nested geometry's `x` leaf appears in it
+    # simply as "x" - indistinguishable from a passthrough attribute column also
+    # called "x", which is written FIRST and would therefore silently win. This
+    # path carries passthrough attributes, so that collision is reachable here;
+    # see io/writer.py's `resolve_leaf_index`. `geometry_leaf_paths` supplies the
+    # real paths, which for a nested family are as deep as the nesting
+    # (e.g. "geometry.list.element.list.element.x" for a polygon).
     if encoding == "geoarrow":
-        xi = md.schema.names.index("x")
-        yi = md.schema.names.index("y")
+        xpath, ypath = geometry_leaf_paths(out_parquet)
+        xi = resolve_leaf_index(md, xpath)
+        yi = resolve_leaf_index(md, ypath)
     else:
         gi = resolve_leaf_index(md, "geometry")
 
@@ -412,25 +424,25 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
             rc.append(hi - lo)
             mx.append(int(ext_sorted[lo:hi].max()))
         starts.append(int(h_sorted[entries[-1][2] - 1]) + 1)
-        if encoding == "geoarrow":
-            layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx))
-        else:
-            layers.append(make_layer(starts, rs, row_counts=rc, max_extent=mx, geom_spans=spans))
+        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx))
 
     header = {
-        "kind": "geometry", "version": "0.1", "order": ORDER,
+        "kind": "geometry", "version": "0.2", "order": ORDER,
         "row_group_size": row_group_size, "target_bytes": target_bytes,
         # How the caller cut `levels` - the geometry pipeline's counterpart of the
         # point pipeline's `alpha`/`targets`, so `cogp inspect` and a reader can see
         # why L0 holds what it holds. `level_bytes: null` means the count ladder.
         "level_bytes": level_bytes, "level_ratio": level_ratio,
         "rows": n_feat, "features": n_feat,
-        "renderable_features": n_good, "geometry_types": [geom_type],
+        "renderable_features": n_good,
         "parquet": os.path.basename(out_parquet), "encoding": encoding,
+        # `geometry_types` was already written here; it now arrives with `bbox`,
+        # `codec` and `parquet_schema` from the one helper both pipelines use.
+        **footer_free_header(out_parquet, bbox, [geom_type],
+                             WRITE_OPTS["compression"]),
     }
-    fields = _DILATED_FIELDS if encoding == "geoarrow" else _WKB_DILATED_FIELDS
     manifest_bytes = write_manifest(Manifest(header=header, layers=layers),
-                                    out_manifest, fields=fields)
+                                    out_manifest, fields=_DILATED_FIELDS_02)
 
     if encoding == "geoarrow":
         geom_bytes = sum(md.row_group(i).column(c).total_compressed_size

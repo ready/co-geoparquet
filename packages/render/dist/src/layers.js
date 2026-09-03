@@ -98,6 +98,7 @@ const defaultProps = {
     parquetUrl: { type: "object", value: null, optional: true },
     concurrency: { type: "object", value: null, optional: true },
     cacheBytes: { type: "object", value: null, optional: true },
+    columns: { type: "object", value: null, optional: true, compare: true },
     budget: { type: "number", value: 60_000 },
     maxRanges: { type: "number", value: 32 },
     debounceMs: { type: "number", value: 200 },
@@ -253,8 +254,13 @@ export class COGeoParquetLayer extends CompositeLayer {
         const { createHyparquetFetcher } = await import("./hyparquet.js");
         const fetcher = createHyparquetFetcher({
             parquetUrl,
+            // The manifest is handed over, not just its `parquet` field: with manifest layout
+            // 0.2 it carries every byte range the read needs, so the fetcher never fetches the
+            // Parquet footer at all (see `hyparquet.ts`'s "Footer-free geometry reads").
+            manifest,
             ...(props.concurrency === null ? {} : { concurrency: props.concurrency }),
             ...(props.cacheBytes === null ? {} : { cacheBytes: props.cacheBytes }),
+            ...(props.columns === null || props.columns.length === 0 ? {} : { columns: props.columns }),
         });
         this.state.ownedFetcher = fetcher;
         // Reported before `ready` resolves, so an app can await `ready` itself (to frame the

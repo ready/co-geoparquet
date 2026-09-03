@@ -90,11 +90,15 @@ def test_manifest_byte_ranges_point_at_real_column_chunks(tmp_path, ingested):
     m = read_manifest(str(tmp_path / "b.gpqm"))
     md = pq.ParquetFile(str(tmp_path / "b.parquet")).metadata
     xi = md.schema.names.index("x")
+    yi = md.schema.names.index("y")
+    # 0.2's single span: x's first data page, through the end of y's chunk.
     truth = {(md.row_group(i).column(xi).data_page_offset,
-              md.row_group(i).column(xi).total_compressed_size)
+              md.row_group(i).column(xi).total_compressed_size
+              + md.row_group(i).column(yi).total_compressed_size)
              for i in range(md.num_row_groups)}
     for layer in m.layers:
-        for o, n in zip(layer.byte_offset_x.tolist(), layer.byte_length_x.tolist()):
+        for o, n in zip(layer.byte_offset_geom.tolist(),
+                        layer.byte_length_geom.tolist()):
             assert (o, n) in truth
 
 
@@ -129,7 +133,7 @@ def test_batch_size_does_not_change_the_output(tmp_path, ingested):
     assert len(m1.layers) == len(m2.layers)
     for a, b in zip(m1.layers, m2.layers):
         for f in ("hilbert_start", "row_start", "row_count",
-                  "byte_offset_x", "byte_length_x", "byte_offset_y", "byte_length_y"):
+                  "byte_offset_geom", "byte_length_geom", "num_values"):
             assert np.array_equal(getattr(a, f), getattr(b, f)), f
     t1 = pq.read_table(tmp_path / "s1.parquet", columns=["geometry.x", "geometry.y"])
     t2 = pq.read_table(tmp_path / "s2.parquet", columns=["geometry.x", "geometry.y"])
