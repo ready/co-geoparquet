@@ -98,6 +98,22 @@ like any other GeoParquet file:
   `list<list<struct<x, y>>>` for a polygon), or its WKB conversion, by the same
   `encoding=`.
 
+Plus your own columns, carried through unchanged. **cogp adds no column of its own.** The
+LOD level a row was assigned lives in the manifest — its layer index *is* the level, since
+a row group never straddles one — so the artifact needs no `lod_level` column and no cogp
+reader reads one. Pass `lod_column=True` (`--lod-column`) if you want it written anyway,
+for LOD filtering in a plain GeoParquet reader:
+
+```python
+cogp.build("cities.parquet", "cities.cogp.parquet", lod_column=True)
+# then, in any GeoParquet reader:  SELECT * FROM 'cities.cogp.parquet' WHERE lod_level <= 1
+```
+
+The column costs ~0.16% of a point artifact's bytes (measured on the 5M-point
+`viewer/data/tx.parquet`: 47,483,050 B without it, 47,558,256 B with) and changes nothing
+else — same rows, same order, same row groups, same manifest but for the byte offsets the
+extra column chunk shifts, plus a `lod_column: true` header key recording that it is there.
+
 All four grain x encoding combinations produce valid GeoParquet, and streaming produces
 byte-identical output to the equivalent in-memory build (see "Streaming builds" above).
 This was verified for this documentation task by building both point and polygon fixtures
@@ -107,8 +123,8 @@ Confirmed by reading the code, not by this document alone: `packages/write/src/c
 module docstring records this as a deliberate change — lines and polygons "cannot be
 chunked across rows the way vertex.py used to and stay valid GeoParquet"; per-vertex-level
 decimation (an earlier design) is gone in favor of writing each feature's full geometry
-whole. `lod_level` still selects which features render at a given zoom; only vertex-level
-decimation is gone. `core/simplify.py` and `lod/vertex.py` (the vertex-chunking machinery)
+whole. Feature-level LOD still selects which features render at a given zoom; only
+vertex-level decimation is gone. `core/simplify.py` and `lod/vertex.py` (the vertex-chunking machinery)
 remain in the tree as tested modules for possible future per-level simplification, but are
 not used by either pipeline today.
 

@@ -17,9 +17,10 @@ import pyarrow.parquet as pq
 
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
-from ..io.writer import (GEOARROW_WRITE_OPTS, NULL_LEVEL,
-                          column_span_single, column_spans, footer_free_header,
-                          geo_metadata, make_layer, resolve_leaf_index)
+from ..io.writer import (GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
+                          check_lod_column_free, column_span_single, column_spans,
+                          footer_free_header, geo_metadata, make_layer,
+                          resolve_leaf_index)
 from ..lod.density import LAYER_TARGETS, assign_lod_levels
 from ..manifest.format import _FIELDS_02, Manifest, write_manifest
 
@@ -88,13 +89,21 @@ def _row_group_plan_a(level_sorted, n_good, row_group_size):
 
 
 def build(ingested_path, out_parquet, out_manifest,
-          row_group_size=10_000, targets=None, alpha=0.6, encoding="geoarrow"):
+          row_group_size=10_000, targets=None, alpha=0.6, encoding="geoarrow",
+          lod_column=False):
     """Writes GeoParquet.
 
     `encoding="geoarrow"` (default) writes a GeoArrow-native `geometry`
     struct<x: double, y: double> column. `encoding="wkb"` writes a single
     binary `geometry` column instead - both are valid GeoParquet 1.1, chosen
     for whichever downstream reader needs it (see `cogp.build`'s docstring).
+
+    `lod_column=False` (the default) leaves the per-row `lod_level` column OUT
+    of the output: the manifest's layer index is the level and its geometry span
+    excludes the column, so no reader of this format reads it (see
+    `pipeline.BuildConfig`). The level still decides the sort order and the row
+    group boundaries below - it is computed here either way, only the emitted
+    column is conditional.
 
     `ingested_path` carries `__cogp_x`/`__cogp_y`/`__cogp_hilbert`, the reserved
     names `pipeline.py`'s `FeaturePipeline._quantize_and_index` writes so they
@@ -109,6 +118,7 @@ def build(ingested_path, out_parquet, out_manifest,
 
     targets = LAYER_TARGETS if targets is None else targets
     table = pq.read_table(ingested_path)
+    check_lod_column_free(table.column_names, lod_column)
     xcol, ycol, hcol = _resolve_coord_columns(table)
     h = table.column(hcol).to_numpy()
     x = table.column(xcol).to_numpy()
@@ -123,7 +133,8 @@ def build(ingested_path, out_parquet, out_manifest,
                             order[level[order] == NULL_LEVEL]])
 
     table = table.drop_columns([hcol])
-    table = table.append_column("lod_level", pa.array(level))
+    if lod_column:
+        table = table.append_column(LOD_COLUMN, pa.array(level))
 
     h_sorted = h[order]
     level_sorted = level[order]
@@ -270,6 +281,9 @@ def build(ingested_path, out_parquet, out_manifest,
         "renderable_rows": n_good,
         "parquet": os.path.basename(out_parquet),
         "encoding": encoding,
+        # Only when the column is actually there: absent means absent, never `false`,
+        # the same convention `streaming` follows.
+        **({"lod_column": True} if lod_column else {}),
         # The point pipeline only ever writes points, so `geometry_types` is a
         # constant here - but it is written all the same, because a reader that
         # gets the geometry family from the header must not have to special-case

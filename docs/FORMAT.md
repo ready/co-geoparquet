@@ -55,6 +55,7 @@ Keys written by `cogp` 0.2:
 | `parquet` | Basename of the companion Parquet file | both |
 | `encoding` | Geometry encoding of the companion Parquet: `"geoarrow"` (default) or `"wkb"` (see "Output encoding" below) | both |
 | `streaming` | `true` on an artifact built by a streaming path (`--streaming`); absent otherwise, never `false` | both, streaming only |
+| `lod_column` | `true` on an artifact whose companion Parquet carries the optional `lod_level` column (`lod_column=True` / `--lod-column`); absent otherwise, never `false` — same convention as `streaming`. Nothing in the read path needs it: the layer index is the level either way. It exists so a consumer can tell, without the footer, whether `WHERE lod_level <= 1` is available in a plain GeoParquet reader | both, `--lod-column` only |
 | `alpha`, `targets` | LOD assignment parameters (the point pipeline's density quota; the geometry pipeline ranks by feature area or class and cuts at `level_bytes` instead) | points only |
 | `renderable_rows` | Rows with valid geometry | points only |
 | `kind` | `"geometry"` on vertex-grain artifacts; absent on feature-grain | geometry only |
@@ -105,8 +106,9 @@ carries every intermediate group, so a polygon's is eight:
      {"name": "x",        "repetition_type": "REQUIRED", "type": "DOUBLE"},
      {"name": "y",        "repetition_type": "REQUIRED", "type": "DOUBLE"}]
 
-Note what is **not** there: `lod_level`, and any passthrough attribute column. That is
-deliberate, and it is the same rule the byte span follows — see "Output encoding" below.
+Note what is **not** there: any passthrough attribute column, and `lod_level` on the
+artifacts that carry one at all. That is deliberate, and it is the same rule the byte span
+follows — see "Output encoding" below.
 
 "points" is `build/feature.py` (in-memory) and `build/stream.py` (streaming); "geometry" is
 `build/vertex.py` and `build/vertex_stream.py`. The two streaming paths write exactly their
@@ -181,8 +183,25 @@ real GeoParquet, in one of two encodings (`cogp.build(..., encoding=...)`,
 
 Either way, the schema also carries:
 
-- `lod_level: uint8` — the level of detail this row was assigned to.
 - any other columns from the input GeoParquet, carried through unchanged.
+- `lod_level: uint8` — the level of detail this row was assigned to — **only** when the
+  artifact was built with `lod_column=True` (`cogp build --lod-column`). It is off by
+  default, and the manifest header records `lod_column: true` when it is on.
+
+**Why the column is opt-in.** Nothing in this format reads it. The manifest's layer index
+*is* the level (a row group never straddles one — see "One geometry span, both encodings"),
+so a reader already knows the level of every row it fetched, and the geometry span
+deliberately excludes the column. What is left is a column added to someone's data for a
+consumer that may not exist — so it is written on request rather than by default. Ask for
+it when a plain GeoParquet reader should be able to filter by level (`WHERE lod_level <=
+1`); that is the one thing the manifest cannot give a tool that does not read manifests.
+
+Turning it on changes nothing else: same rows in the same order, the same row-group
+boundaries (the level decides both, from the sort itself, in either mode), and the same
+manifest apart from the byte offsets the extra column chunk shifts. Measured on the 5M-point
+`viewer/data/tx.parquet`: 47,483,050 B without the column, 47,558,256 B with — 0.16%.
+`conformance/fixtures/points_geoarrow` and `points_geoarrow_lodcol` are the same input
+built both ways, and pin exactly that difference.
 
 The file also carries GeoParquet 1.1 `geo` file metadata (`version: "1.1.0"`,
 `primary_column: "geometry"`, `columns.geometry.encoding: "point"` or `"WKB"`), which is
@@ -208,14 +227,20 @@ group, `byte_offset_geom` (int64) + `byte_length_geom` (int32), plus `num_values
 WKB — which was two layouts for one fetch: a reader asked for a single range either way,
 because the leaves are adjacent. 0.2 has one field set and no branch.
 
-**The span deliberately excludes `lod_level`,** even though that column sits in the same
-row group. It has to: the manifest's layer index *is* the LOD level (a row group never
-straddles a level), so a reader that fetched and decoded `lod_level` would be paying for a
-constant it already knows. `lod_level` stays in the Parquet — 0.03% of the bytes, zero
-requests — because it is the one thing that makes a `cogp` artifact useful as LOD'd
-GeoParquet to a plain reader: `WHERE lod_level <= 1`. Passthrough attribute columns are
-outside the span for the same reason: a reader that wants one widens its own fetch, and
-needs the footer (or its own arithmetic) to place it.
+**The span deliberately excludes `lod_level`,** on the artifacts that have that column at
+all. It has to: the manifest's layer index *is* the LOD level (a row group never straddles
+a level), so a reader that fetched and decoded `lod_level` would be paying for a constant
+it already knows. That is also why the column is opt-in in the writer (see "Output
+encoding"): a column no reader of this format reads is not worth adding to someone's data
+by default, and the level survives its absence untouched — the layer says it. Passthrough
+attribute columns are outside the span for a related reason: a reader that wants one widens
+its own fetch, and needs the footer (or its own arithmetic) to place it.
+
+A reader must therefore treat `lod_level` as **absent unless proven present**: on the
+footer-free path it is unreadable by construction, and on the footer path the file may
+simply not declare it. `packages/render` narrows its own read list per file
+(`hyparquet.ts`'s `readableDefaultColumns`) and fills each batch's level from the layer the
+row group was found in — the same value the column would have carried.
 
 ### Splitting x from y inside the span
 
@@ -274,7 +299,8 @@ running `cogp build` on point and polygon fixtures and inspecting the output.
   `geometry` column carries the feature's *full* geometry, GeoArrow-native and nested to
   whatever depth the family needs (e.g. `list<struct<x, y>>` for a line, one more list
   level for a polygon's rings), or its WKB conversion when `encoding="wkb"`. Alongside it:
-  `lod_level: uint8` and any passthrough attribute columns from the input. The `geo` file
+  any passthrough attribute columns from the input, plus `lod_level: uint8` if the build
+  asked for it (`--lod-column`; off by default, exactly as for points). The `geo` file
   metadata's `columns.geometry.encoding` is the lowercase GeoParquet family name (e.g.
   `"polygon"`) for the geoarrow case, or `"WKB"` for the wkb case — verified directly:
   building a small polygon fixture through `cogp build` produced
@@ -289,7 +315,8 @@ docstring records the change explicitly: lines and polygons "cannot be chunked a
 the way vertex.py used to and stay valid GeoParquet — the format has no way to say 'these
 rows are one polygon at increasing detail'." Per-vertex decimation is gone; only
 feature-level LOD (`lod_level`) remains, selecting which *whole* features render at a given
-zoom. `core/simplify.py` and `lod/vertex.py` (the vertex-chunking machinery) still exist in
+zoom, whether or not that level is also written out as a column. `core/simplify.py` and
+`lod/vertex.py` (the vertex-chunking machinery) still exist in
 the tree, kept as tested modules for a possible future per-level simplification feature,
 but neither pipeline calls them today — grep the pipelines for `simplify` or `vertex_levels`
 to confirm nothing does before relying on this claim staying true.
@@ -418,8 +445,8 @@ for this documentation task, not transcribed from a description.
 `cogp build --help`:
 
     usage: cogp build [-h] [--manifest MANIFEST] [--encoding {geoarrow,wkb}]
-                      [--streaming] [--row-group-size N] [--threads N]
-                      [--memory-limit SIZE] [--target-bytes N]
+                      [--streaming] [--lod-column] [--row-group-size N]
+                      [--threads N] [--memory-limit SIZE] [--target-bytes N]
                       [--selector {area,class}] [--class-order A,B,C]
                       [--feature-levels N] [--level-bytes N] [--level-ratio N]
                       [--batch-size N] [--targets N,N,...] [--alpha F]
@@ -438,6 +465,10 @@ for this documentation task, not transcribed from a description.
                             geometry encoding to write (default: geoarrow)
       --streaming           stream the build through disk/DuckDB instead of
                             holding it in memory
+      --lod-column          also write the per-row lod_level column into the
+                            output Parquet (default: off — the manifest's layer
+                            index is the level, so no cogp reader reads it; turn
+                            it on for LOD filtering in a plain GeoParquet reader)
       --row-group-size N    rows per Parquet row group within one LOD level
                             (default: 10000)
       --threads N           DuckDB worker threads (default: 10)

@@ -320,11 +320,18 @@ def test_parquet_schema_is_a_self_contained_hyparquet_schema(point_artifact):
     assert {e["repetition_type"] for e in els[1:]} <= {"REQUIRED", "OPTIONAL", "REPEATED"}
 
 
-def test_parquet_schema_omits_the_files_other_columns(point_artifact):
+def test_parquet_schema_omits_the_files_other_columns(tmp_path):
     """`lod_level` is deliberately outside the span and outside the schema: the
-    layer index IS the level, so a reader must never read that column."""
-    parquet, manifest = point_artifact
-    els = read_manifest(str(manifest)).header["parquet_schema"]
+    layer index IS the level, so a reader must never read that column.
+
+    Built with `lod_column=True` on purpose - that is the only build where the
+    column is in the Parquet at all now, so it is the only one where "the
+    manifest omits it" says anything. (A default build has nothing to omit; see
+    tests/test_lod_column_optin.py.)"""
+    src = _points_src(tmp_path / "points_src.parquet")
+    parquet = tmp_path / "points_lodcol.parquet"
+    cogp.build(src, parquet, targets=(120, 260), row_group_size=64, lod_column=True)
+    els = read_manifest(str(parquet.with_suffix(".gpqm"))).header["parquet_schema"]
     assert "lod_level" not in [e["name"] for e in els]
     assert "lod_level" in [e["name"] for e in schema_elements(parquet)]
 

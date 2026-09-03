@@ -33,12 +33,23 @@ _VALID_ENCODINGS = ("geoarrow", "wkb")
 
 @dataclass(frozen=True)
 class BuildConfig:
+    """`lod_column` writes the per-row `lod_level: uint8` column into the output
+    Parquet. OFF by default: manifest 0.2's layer index IS the level (a row group
+    never straddles one) and the geometry span deliberately excludes the column,
+    so this format's own reader never fetches it - writing it would add a column
+    to someone's data for nobody. Turn it on for a consumer that wants LOD
+    filtering in a plain GeoParquet reader (`WHERE lod_level <= 1`); the manifest
+    header then records `lod_column: true` so a reader can tell without the
+    footer. Either way the level still decides row order and row-group
+    boundaries internally - only the output column is optional.
+    """
     out_parquet: Path
     out_manifest: Path
     row_group_size: int = 10_000
     threads: int = 10
     memory_limit: str = "24GB"
     encoding: str = "geoarrow"
+    lod_column: bool = False
 
     def __post_init__(self):
         if self.encoding not in _VALID_ENCODINGS:
@@ -193,7 +204,8 @@ class FeaturePipeline:
         pq.write_table(table, ingested, compression="zstd")
 
         common = dict(row_group_size=cfg.row_group_size,
-                      targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha)
+                      targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha,
+                      lod_column=cfg.lod_column)
 
         if cfg.streaming:
             stats = _build_stream.build_streaming(
@@ -360,7 +372,8 @@ class VertexPipeline:
             source, lv, str(cfg.out_parquet), str(cfg.out_manifest),
             row_group_size=cfg.row_group_size, oversize_span=cfg.oversize_span,
             target_bytes=cfg.target_bytes, encoding=cfg.encoding,
-            level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio)
+            level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio,
+            lod_column=cfg.lod_column)
 
         seconds = time.perf_counter() - t0
         return BuildResult(
@@ -406,7 +419,8 @@ class VertexPipeline:
             oversize_span=cfg.oversize_span, row_group_size=cfg.row_group_size,
             target_bytes=cfg.target_bytes, threads=cfg.threads,
             sidecar_memory_limit=cfg.memory_limit, sort_memory_limit=cfg.memory_limit,
-            batch_size=cfg.batch_size, encoding=cfg.encoding)
+            batch_size=cfg.batch_size, encoding=cfg.encoding,
+            lod_column=cfg.lod_column)
         seconds = time.perf_counter() - t0
 
         return BuildResult(

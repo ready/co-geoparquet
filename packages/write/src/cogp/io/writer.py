@@ -19,6 +19,13 @@ from ..manifest.format import Layer
 from .footer import geometry_schema_elements
 
 NULL_LEVEL = 255
+
+#: Name of the optional per-row LOD column (`BuildConfig.lod_column`, off by
+#: default). Named once here because all four builders write it, all four have to
+#: refuse to shadow an input column of the same name, and `check_lod_column_free`
+#: below is the shared half of that rule.
+LOD_COLUMN = "lod_level"
+
 GEOM_ENCODING = {"x": "DELTA_BINARY_PACKED", "y": "DELTA_BINARY_PACKED"}
 WRITE_OPTS = dict(compression="zstd", use_dictionary=False,
                   data_page_version="2.0", column_encoding=GEOM_ENCODING)
@@ -27,6 +34,27 @@ GEOARROW_WRITE_OPTS = dict(
     compression="zstd", use_dictionary=False, data_page_version="2.0",
     column_encoding={"geometry.x": "BYTE_STREAM_SPLIT",
                      "geometry.y": "BYTE_STREAM_SPLIT"})
+
+
+def check_lod_column_free(names, lod_column):
+    """Refuse to write `lod_level` over an input column of the same name.
+
+    Only when the column is actually being written (`lod_column=True`): appending
+    ours next to theirs leaves two `lod_level` fields in the schema - which is
+    what the writers used to do, silently - and overwriting theirs would lose
+    their data. Both are worse than stopping.
+
+    With `lod_column=False` (the default) there is nothing to collide with, so a
+    user column happening to be called `lod_level` is just another passthrough
+    attribute and travels through untouched.
+    """
+    if lod_column and LOD_COLUMN in names:
+        raise ValueError(
+            f"the input already has a column named {LOD_COLUMN!r}, and "
+            "lod_column=True would write cogp's own level over it. Rename the "
+            "input column, or build without lod_column (the default), which "
+            "passes it through untouched."
+        )
 
 
 def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):

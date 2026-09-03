@@ -27,12 +27,20 @@ import pyarrow.parquet as pq
 
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
-from ..io.writer import (GEOARROW_WRITE_OPTS, NULL_LEVEL, column_span_single, column_spans,
+from ..io.writer import (GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
+                          check_lod_column_free, column_span_single, column_spans,
                           footer_free_header, geo_metadata, make_layer, resolve_leaf_index)
 from ..lod.density import LAYER_TARGETS, assign_lod_levels
 from ..manifest.format import _FIELDS_02, Manifest, write_manifest
 
 _VALID_ENCODINGS = ("geoarrow", "wkb")
+
+#: The sort's own level column, hidden from the output the way `_h` (hilbert) is.
+#: It is NOT called `lod_level` in the query, because a source column of that name
+#: is a legal passthrough attribute when `lod_column=False` - aliasing the join's
+#: level to the same name would give the projection two `lod_level` columns and
+#: make every `chunk.column("lod_level")` below ambiguous.
+_LEVEL = "_lv"
 
 # Same shape as build/feature.py's WKB_WRITE_OPTS: a flat binary `geometry`
 # leaf has no `.x`/`.y` children for DELTA_BINARY_PACKED/BYTE_STREAM_SPLIT to
@@ -130,7 +138,7 @@ def _to_geoarrow_table(chunk, bbox):
 def build_streaming(ingested_path, out_parquet, out_manifest,
                     targets=None, alpha=0.6, row_group_size=10_000,
                     memory_limit="8GB", threads=10, batch_rows=200_000,
-                    spill_dir=None, encoding="geoarrow"):
+                    spill_dir=None, encoding="geoarrow", lod_column=False):
     """Writes GeoParquet, streaming: a `geometry` column - GeoArrow-native
     `struct<x: double, y: double>` by default, or a flat binary WKB leaf when
     `encoding="wkb"` - plus `geo` file metadata, matching `build/feature.py`'s
@@ -140,9 +148,17 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     `encoding="geoarrow"` - that quantized-grid output was never valid
     GeoParquet (no `geo` metadata, integer coordinates) and is not produced
     any more.
+
+    `lod_column=False` (the default) keeps the per-row `lod_level` column out of
+    the output, exactly as `build/feature.py` does - the ORDER BY still sorts on
+    the level (it rides through the sort as `_lv`, a hidden column like `_h`), and
+    row groups still never straddle one, so both paths stay byte-identical in
+    either mode.
     """
     if encoding not in _VALID_ENCODINGS:
         raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+
+    check_lod_column_free(pq.ParquetFile(ingested_path).schema_arrow.names, lod_column)
 
     targets = LAYER_TARGETS if targets is None else targets
     side = str(out_parquet) + ".lod.tmp"
@@ -192,7 +208,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     reader = con.execute(f"""
         SELECT s.* EXCLUDE ({_excl}, _pos),
                s.__cogp_x AS x, s.__cogp_y AS y,{_lonlat}
-               l.lod_level AS lod_level, s.__cogp_hilbert AS _h
+               l.lod_level AS _lv, s.__cogp_hilbert AS _h
         FROM (SELECT row_number() OVER () - 1 AS _pos, * FROM read_parquet('{src}')) s
         POSITIONAL JOIN read_parquet('{sd}') l
         ORDER BY l.lod_level, s.__cogp_hilbert, s._pos
@@ -206,11 +222,21 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     groups = []          # (level, first_hilbert, last_hilbert, row_start, row_count)
     buf, buf_rows, written = [], 0, 0
 
+    def _output_base(chunk):
+        """One chunk with the hidden sort columns removed - and `_lv` restored as
+        `lod_level` at the position `build/feature.py` appends it (after the
+        coordinate columns `_to_output_table` then drops, so it lands immediately
+        before `geometry`), when the caller asked for it."""
+        out = chunk.drop_columns(["_h", _LEVEL])
+        if lod_column:
+            out = out.append_column(LOD_COLUMN, chunk.column(_LEVEL))
+        return out
+
     def flush(chunk):
         nonlocal written
-        lv = chunk.column("lod_level").to_numpy(zero_copy_only=False)
+        lv = chunk.column(_LEVEL).to_numpy(zero_copy_only=False)
         hh = chunk.column("_h").to_numpy(zero_copy_only=False)
-        out = chunk.drop_columns(["_h"])
+        out = _output_base(chunk)
         out = _to_output_table(out, bbox)
         writer.write_table(out, row_group_size=len(out))
         groups.append((int(lv[0]), int(hh[0]), int(hh[-1]), written, len(out)))
@@ -219,15 +245,14 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     for batch in reader:
         tb = pa.Table.from_batches([batch])
         if writer is None:
-            base = tb.drop_columns(["_h"])
-            schema = _to_output_table(base, bbox).schema
+            schema = _to_output_table(_output_base(tb), bbox).schema
             writer = pq.ParquetWriter(out_parquet, schema, **write_opts)
         buf.append(tb)
         buf_rows += tb.num_rows
         while buf_rows >= row_group_size:
             merged = pa.concat_tables(buf)
             # never let a row group straddle a level boundary
-            lv = merged.column("lod_level").to_numpy(zero_copy_only=False)
+            lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
             take = min(row_group_size, len(lv))
             edge = np.flatnonzero(lv[:take] != lv[0])
             if len(edge):
@@ -238,7 +263,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     if buf_rows:
         merged = pa.concat_tables(buf)
         while merged.num_rows:
-            lv = merged.column("lod_level").to_numpy(zero_copy_only=False)
+            lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
             take = min(row_group_size, len(lv))
             edge = np.flatnonzero(lv[:take] != lv[0])
             if len(edge):
@@ -289,6 +314,8 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
               "alpha": alpha, "targets": list(targets), "rows": written,
               "renderable_rows": n_good, "streaming": True,
               "parquet": os.path.basename(out_parquet), "encoding": encoding,
+              # Present only when the column is; see build/feature.py.
+              **({"lod_column": True} if lod_column else {}),
               **footer_free_header(out_parquet, bbox, ["Point"],
                                    write_opts["compression"])}
     mb = write_manifest(Manifest(header=header, layers=layers),

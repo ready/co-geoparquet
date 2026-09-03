@@ -196,10 +196,14 @@ def test_streaming_and_in_memory_cut_the_byte_ladder_identically(
     assert len(np.unique(in_memory)) > 1, "fixture too coarse to split any level"
 
 
+@pytest.mark.parametrize("lod_column", [False, True])
 def test_streaming_and_in_memory_parquet_bytes_agree_under_the_byte_ladder(
-        tmp_path, polygons_with_known_vertex_counts):
+        tmp_path, polygons_with_known_vertex_counts, lod_column):
+    """Run in both `lod_column` modes: the column is opt-in, and the two paths
+    reach it differently (a numpy append vs a projected sort column), so the
+    byte-identity guarantee has to hold either way."""
     src, _npoints = polygons_with_known_vertex_counts
-    common = dict(level_bytes=4_096, row_group_size=16)
+    common = dict(level_bytes=4_096, row_group_size=16, lod_column=lod_column)
     cfg_mem = _cfg(tmp_path, "mem", streaming=False, **common)
     cfg_stream = _cfg(tmp_path, "stream", streaming=True, **common)
     VertexPipeline(cfg_mem).build(src)

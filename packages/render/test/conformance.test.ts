@@ -5,8 +5,9 @@
  *
  * The fixture set is enumerated, not listed: `conformance/generate.py` adds a fixture per
  * artifact kind cogp can write (default-encoding points, streaming points, WKB points,
- * `kind: "geometry"` polygons with `max_extent`) alongside the legacy `small_points`
- * artifact, and each declares its own `header.fields`. Nothing here may assume a field set
+ * points carrying the opt-in `lod_level` column, `kind: "geometry"` polygons with
+ * `max_extent`) alongside the legacy `small_points` artifact, and each declares its own
+ * `header.fields`. Nothing here may assume a field set
  * — the arrays compared per layer come from that fixture's own `header.fields`, exactly as
  * docs/FORMAT.md requires of any reader.
  *

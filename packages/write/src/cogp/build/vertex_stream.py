@@ -53,7 +53,8 @@ from ..core.hilbert import ORDER, xy_to_hilbert
 from ..io.sidecar import _detect_geometry_column, feature_metadata
 from ..io.sources import connect
 from ..io.footer import geometry_leaf_paths
-from ..io.writer import (NULL_LEVEL, column_span_single, column_spans,
+from ..io.writer import (LOD_COLUMN, NULL_LEVEL, check_lod_column_free,
+                          column_span_single, column_spans,
                           footer_free_header, geo_metadata, make_layer,
                           resolve_leaf_index)
 from ..lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
@@ -62,6 +63,13 @@ from ..manifest.format import _DILATED_FIELDS_02, Manifest, write_manifest
 
 #: Same default as `build/vertex.py`'s `build_geometry`/`VertexConfig.oversize_span`.
 DEFAULT_OVERSIZE_SPAN = 2**31 // 64
+
+#: The sort's level column, hidden from the output alongside `_h`/`_ext`/`_bytes`
+#: (see `_prepare_batch`). Deliberately NOT called `lod_level`: with
+#: `lod_column=False` a source column of that name is a legal passthrough
+#: attribute, and aliasing the LUT's level to the same name would leave the join's
+#: projection with two `lod_level` columns.
+_LEVEL = "_lv"
 
 def assign_levels(src, *, selector="area", geometry_column=None, class_column=None,
                    sidecar=None, n_levels=4, ratio=4, targets=None, class_order=None,
@@ -179,7 +187,9 @@ def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
     `lut` is Stage 2's output (`assign_levels`'s return value) - `feature_index`,
     `lod_level`, `hilbert`. Registered as an Arrow table and joined back to `src`
     on `feature_index`, derived on the source side the same way Stage 1 does
-    (`row_number() OVER () - 1`), so both sides agree on identity.
+    (`row_number() OVER () - 1`), so both sides agree on identity. The joined
+    level arrives as `_lv`, not `lod_level`: see this module's `_LEVEL` - a source
+    column named `lod_level` is a passthrough attribute and must not be shadowed.
 
     Rows are streamed `ORDER BY (lod_level, hilbert, feature_index)` via
     `to_arrow_reader` - NOT `fetch_record_batch`, which is deprecated in duckdb
@@ -212,7 +222,7 @@ def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
     con.register("lut", lut)
     src_str = str(src).replace("'", "''")
     query = f"""
-        SELECT s.*, lut.lod_level AS lod_level, lut.hilbert AS hilbert
+        SELECT s.*, lut.lod_level AS _lv, lut.hilbert AS hilbert
         FROM (SELECT row_number() OVER () - 1 AS feature_index, *
               FROM read_parquet('{src_str}')) AS s
         JOIN lut ON s.feature_index = lut.feature_index
@@ -328,9 +338,11 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box):
     (hilbert, carried through only to seed each row group's manifest entry).
 
     Returns a table with the same column SET `build/vertex.py` writes (every
-    source attribute except the raw geometry column, plus `lod_level` and the
-    decoded `geometry`) plus those three hidden columns, dropped again in
-    `_write_geometry_stream.flush` right before `write_table`.
+    source attribute except the raw geometry column, plus the decoded
+    `geometry`) plus those three hidden columns and the sort's own `_lv` level,
+    all four dropped again in `_write_geometry_stream.flush` right before
+    `write_table` - where `_lv` is instead renamed to `lod_level`, in place, when
+    the caller asked for the column.
     """
     wkb = np.asarray(tb.column(geom_col).to_pylist(), dtype=object)
     geometry, geom_type = _decode_geometry_batch(wkb, promote_multi)
@@ -357,7 +369,7 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box):
 def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
                            row_group_size, target_bytes, promote_multi, bbox, n_layers,
                            level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
-                           encoding="geoarrow"):
+                           encoding="geoarrow", lod_column=False):
     """Stage 4 proper: consume Stage 3's `(lod_level, hilbert)`-sorted
     `RecordBatch`es and write the GeoParquet geometry artifact plus its
     manifest - byte-bounded row groups, never straddling an LOD level.
@@ -386,10 +398,19 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
 
     def flush(chunk):
         nonlocal written, writer
-        lv = chunk.column("lod_level").to_numpy(zero_copy_only=False)
+        lv = chunk.column(_LEVEL).to_numpy(zero_copy_only=False)
         hh = chunk.column("_h").to_numpy(zero_copy_only=False)
         ee = chunk.column("_ext").to_numpy(zero_copy_only=False)
-        out = chunk.drop_columns(["_bytes", "_ext", "_h"])
+        if lod_column:
+            # Renamed in place rather than dropped and re-appended: `_lv` already
+            # sits where `build/vertex.py` appends `lod_level` (after the
+            # passthrough attributes, before `geometry`), and the two paths must
+            # agree on column order to write the same bytes.
+            out = chunk.rename_columns([LOD_COLUMN if n == _LEVEL else n
+                                        for n in chunk.column_names])
+            out = out.drop_columns(["_bytes", "_ext", "_h"])
+        else:
+            out = chunk.drop_columns(["_bytes", "_ext", "_h", _LEVEL])
         gt = geom_type_box["t"]
         if encoding == "wkb":
             geom_arr = out.column("geometry")
@@ -414,7 +435,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         buf.append(prepared)
         merged = pa.concat_tables(buf) if len(buf) > 1 else buf[0]
         while True:
-            lv = merged.column("lod_level").to_numpy(zero_copy_only=False)
+            lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
             byt = merged.column("_bytes").to_numpy(zero_copy_only=False)
             take = _find_take(lv, byt, row_group_size, target_bytes, final=False)
             if take is None:
@@ -430,7 +451,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     if buf:
         merged = pa.concat_tables(buf) if len(buf) > 1 else buf[0]
         while merged.num_rows:
-            lv = merged.column("lod_level").to_numpy(zero_copy_only=False)
+            lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
             byt = merged.column("_bytes").to_numpy(zero_copy_only=False)
             take = _find_take(lv, byt, row_group_size, target_bytes, final=True)
             flush(merged.slice(0, take))
@@ -486,6 +507,8 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         "rows": written, "features": written, "renderable_features": n_good,
         "parquet": os.path.basename(out_parquet),
         "encoding": encoding, "streaming": True,
+        # Present only when the column is; see build/feature.py.
+        **({"lod_column": True} if lod_column else {}),
         # Every key build/vertex.py writes plus `streaming: True`; the two paths
         # write byte-identical Parquet, so `parquet_schema` and `bbox` match too.
         **footer_free_header(out_parquet, bbox, [geom_type],
@@ -517,7 +540,7 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
                              row_group_size=10_000, target_bytes=DEFAULT_TARGET_BYTES,
                              threads=10, sidecar_memory_limit="24GB",
                              sort_memory_limit="8GB", temp_directory=None,
-                             batch_size=100_000, encoding="geoarrow"):
+                             batch_size=100_000, encoding="geoarrow", lod_column=False):
     """Stages 1-4 wired together: the cheap sidecar, level/hilbert assignment,
     the spilling sort, and finally the byte-bounded-row-group write - the
     streaming counterpart to `build/vertex.py`'s `build_geometry`.
@@ -527,6 +550,7 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
     """
     if encoding not in _VALID_ENCODINGS:
         raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+    check_lod_column_free(pq.ParquetFile(str(src)).schema_arrow.names, lod_column)
 
     lut = assign_levels(src, selector=selector, geometry_column=geometry_column,
                         class_column=class_column, n_levels=n_levels, ratio=ratio,
@@ -555,4 +579,4 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
                                   row_group_size=row_group_size, target_bytes=target_bytes,
                                   promote_multi=has_multi, bbox=bbox, n_layers=n_layers,
                                   level_bytes=level_bytes, level_ratio=level_ratio,
-                                  encoding=encoding)
+                                  encoding=encoding, lod_column=lod_column)

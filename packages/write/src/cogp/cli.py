@@ -14,9 +14,10 @@ computes nothing new.
 Option coverage, against the dataclass fields in `pipeline.py`:
 
   BuildConfig      out_manifest, row_group_size, threads, memory_limit,
-                   encoding — all exposed (--manifest, --row-group-size,
-                   --threads, --memory-limit, --encoding). `out_parquet` is
-                   the positional OUTPUT argument, not a flag.
+                   encoding, lod_column — all exposed (--manifest,
+                   --row-group-size, --threads, --memory-limit, --encoding,
+                   --lod-column). `out_parquet` is the positional OUTPUT
+                   argument, not a flag.
 
   FeatureConfig    (points) adds targets, alpha, streaming, batch_rows,
                    spill_dir — all exposed (--targets, --alpha, --streaming,
@@ -87,6 +88,12 @@ def _add_build_args(sub):
     sub.add_argument(
         "--streaming", action="store_true", default=None,
         help="stream the build through disk/DuckDB instead of holding it in memory")
+    sub.add_argument(
+        "--lod-column", action="store_true", default=None, dest="lod_column",
+        help="also write the per-row lod_level column into the output Parquet "
+             "(default: off — the manifest's layer index is the level, so no cogp "
+             "reader reads it; turn it on for LOD filtering in a plain GeoParquet "
+             "reader)")
     sub.add_argument(
         "--row-group-size", type=int, default=None, dest="row_group_size", metavar="N",
         help="rows per Parquet row group within one LOD level (default: 10000)")
@@ -168,6 +175,8 @@ def _build_kwargs(args):
     kw = {}
     if args.streaming:
         kw["streaming"] = True
+    if args.lod_column:
+        kw["lod_column"] = True
     if args.row_group_size is not None:
         kw["row_group_size"] = args.row_group_size
     if args.threads is not None:

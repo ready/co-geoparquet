@@ -56,6 +56,11 @@ np.lexsort((h, level))                -- build/feature.py, level primary
 That is what makes each level a contiguous block, which is what makes a level's row
 groups addressable as byte ranges.
 
+The level is the sort key whether or not it is also written out as a column. The demo
+above passes `lod_column=True` so it can print each row's level; a normal build leaves the
+column out, because the manifest's layer index already is the level (docs/FORMAT.md,
+"Output encoding").
+
 ### Levels are cumulative and disjoint
 
 Each point is assigned **exactly one** level (`lod/density.py` removes a point from
@@ -277,8 +282,10 @@ while a manifest header does not. Over S3 on the 2.16 GB California buildings ar
 
 ## Attribute columns
 
-`geometry` and `lod_level` are what a view needs to *draw*; a view that wants to
-**style** by the data needs more. `createHyparquetFetcher({ columns: ["class", "height"] })`
+Geometry and the LOD level are what a view needs to *draw* — and it has both from the
+manifest alone, the level being the layer the row group came from (no `lod_level` column
+is read, or even required to exist). A view that wants to **style** by the data needs
+more. `createHyparquetFetcher({ columns: ["class", "height"] })`
 carries any top-level Parquet column through to each row group's Arrow batch, so a
 deck.gl accessor can read it (`data.data.getChild("height").get(index)`).
 
