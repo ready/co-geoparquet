@@ -601,11 +601,19 @@ function onLodLoad(stats) {
   for (const resolve of waiting) resolve();
 }
 
-/** The layer built the default hyparquet fetcher for itself (no `fetchRowGroup` prop), and
- *  hands it over here. `null` means the layer was finalized and the fetcher disposed. */
+/**
+ * The layer built the default hyparquet fetcher for itself (no `fetchRowGroup` prop), and
+ * hands it over here.
+ *
+ * The `null` the layer sends on finalize is deliberately IGNORED: a dataset switch gives
+ * the layer a new id, and deck.gl initializes the incoming layer before it finalizes the
+ * outgoing one, so acting on that `null` would risk clearing the fetcher the new layer had
+ * just published. `loadDataset` clears `state.fetcher` itself, at the one moment it is
+ * actually stale.
+ */
 function onFetcher(fetcher) {
-  state.fetcher = fetcher;
   if (!fetcher) return;
+  state.fetcher = fetcher;
   fetcher.ready.then(({ bbox, byteLength, etag }) => {
     // A stale `ready` from a dataset that has since been switched away from must not move
     // the camera or relabel the HUD.

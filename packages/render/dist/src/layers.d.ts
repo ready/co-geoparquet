@@ -312,6 +312,19 @@ export declare class COGeoParquetLayer<ExtraPropsT extends object = object> exte
     };
     initializeState(): void;
     finalizeState(): void;
+    /**
+     * The live layer object for this id, for reading props from an ASYNC continuation.
+     *
+     * Same root cause as `state`'s docstring: deck.gl reconstructs the layer object on every
+     * re-render and moves `state`/`internalState` onto the new one, so `_open`'s manifest
+     * fetch and the debounced `_load` can both still be running on an instance that has
+     * already been replaced. Because `state` and `internalState` are SHARED, such an
+     * instance's `setState`/`setNeedsUpdate` still reach the live layer, and `context` is a
+     * single object owned by the LayerManager -- but `props` is per-object and frozen at the
+     * render that built it. Reading props through here is what stops a load scheduled one
+     * repaint ago from planning with a stale `budget` or calling a stale callback.
+     */
+    private get _live();
     /** Route a real failure to `onError`, or re-throw if the app did not ask for one. Never
      *  called for a superseded plan's cancelled reads, which are expected rather than
      *  failures (see `view-plan.ts`'s `isPlanAborted`). */

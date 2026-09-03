@@ -241,8 +241,9 @@ group, all of a level's groups in flight at once. A statewide plan on the Califo
 file selects 51 row groups, so that is 51 calls. Merging *adjacent* groups into row
 runs to save HTTP requests used to happen here and no longer does: a run's row bounds
 shift with the viewport, which makes them useless as a decode-cache key, and the
-requests are already coalesced a layer lower down (`viewer/coalesce.js` plans one
-byte range per row group from the Parquet footer).
+requests are already coalesced a layer lower down (`packages/render/src/buffer.ts`'s
+`planSpans`/`coalescedBuffer` plan one byte range per row group from the Parquet
+footer).
 
 
 ## See also
