@@ -74,18 +74,32 @@ import { deserializeTCompactProtocol } from "hyparquet/src/thrift.js";
 import { compressors } from "hyparquet-compressors";
 import { DEFAULT_CONCURRENCY, DEFAULT_RUN_BYTES, coalescedBuffer, createFetchStats, evictingCache, planSpansFromRanges, probeObject, rangeBuffer, spanBuffer, } from "./buffer.js";
 import { geometrySpan, requireField } from "./manifest.js";
-/** The two columns this package's pipeline carries on the FOOTER path (docs/FORMAT.md
- *  "Output encoding": `geometry` + `lod_level`), before any attribute columns a caller asked
- *  for. Shared with the coalescing planner, which computes byte spans for exactly the
- *  columns `parquetRead` will select -- if the two lists drifted, every read would fall
- *  outside its planned span and pass through uncoalesced (correct, just three times as many
- *  requests), so they are one constant.
+/** The columns this package's pipeline can carry on the FOOTER path: `geometry`, which
+ *  every artifact has, and `lod_level`, which is OPTIONAL -- cogp writes it only when built
+ *  with `lod_column=True` / `--lod-column` (docs/FORMAT.md "Output encoding"). Attribute
+ *  columns a caller asked for come after these.
  *
- *  The footer-free path reads `geometry` ALONE: `lod_level` is not addressable from the
- *  manifest (0.2's geometry range deliberately excludes it) and does not need to be, because
- *  a row group never straddles LOD levels -- the level a row group belongs to is the layer
- *  it was found in, which `RowGroupFetcher` is handed on every call. */
+ *  Narrowed per file by {@link readableDefaultColumns}: naming a column the file does not
+ *  declare makes `parquetRead` throw, and nothing here needs `lod_level` anyway -- see
+ *  below. Shared with the coalescing planner, which computes byte spans for exactly the
+ *  columns `parquetRead` will select; if the two lists drifted, every read would fall
+ *  outside its planned span and pass through uncoalesced (correct, just one request per
+ *  column chunk instead of one per row group), so they are one list.
+ *
+ *  The footer-free path reads `geometry` ALONE, whether or not the file has the column:
+ *  `lod_level` is not addressable from the manifest (0.2's geometry range deliberately
+ *  excludes it) and does not need to be, because a row group never straddles LOD levels --
+ *  the level a row group belongs to is the layer it was found in, which `RowGroupFetcher`
+ *  is handed on every call. That is also why an absent `lod_level` costs a reader nothing:
+ *  the level it would have carried is the one thing the manifest already says. */
 export const DEFAULT_COLUMNS = ["geometry", "lod_level"];
+/** {@link DEFAULT_COLUMNS}, minus any this file does not declare -- in practice
+ *  `lod_level` on an artifact built without it, which is every artifact built by default
+ *  since the column became opt-in. */
+export function readableDefaultColumns(metadata) {
+    const present = new Set(parquetColumns(metadata).map((c) => c.name));
+    return DEFAULT_COLUMNS.filter((name) => present.has(name));
+}
 /**
  * Turn one `parquetRead` result into the {@link FeatureBatch} shape `geoarrow.ts` builds
  * Arrow from.
@@ -922,7 +936,16 @@ export function createHyparquetFetcher(options) {
         // columns is asking for something already read -- `parquetRead` would then produce two
         // row entries for one column, and `rowsToFeatureBatch` an attribute duplicating
         // `lodLevel`.
-        const readColumns = [...new Set([...DEFAULT_COLUMNS, ...attributeColumns])];
+        //
+        // `lod_level` is dropped from the request when the file does not declare it (the
+        // default since it became opt-in): `parquetRead` validates every requested name
+        // against the schema and throws otherwise, and a caller asking for the LOD column of
+        // an artifact that has none still gets the right answer -- `rowsToFeatureBatch` fills
+        // `lodLevel` from the row group's own layer. Any OTHER missing name is left in and
+        // still throws: that is a caller asking for a column that does not exist.
+        const wanted = [...new Set([...DEFAULT_COLUMNS, ...attributeColumns])];
+        const hasLodLevel = readableDefaultColumns(metadata).includes("lod_level");
+        const readColumns = wanted.filter((name) => name !== "lod_level" || hasLodLevel);
         const file = coalescedBuffer(base, metadata, readColumns, { runBytes });
         spans = file.spans;
         // The file is authoritative about its own geometry nesting; the `depth` option is only

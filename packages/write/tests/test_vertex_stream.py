@@ -1,6 +1,8 @@
 """Stages 2-3 of the streaming vertex build path: level assignment over the
 Stage 1 sidecar, then the spilling external sort that joins it back to the
-source and streams out Arrow batches ordered (lod_level, hilbert).
+source and streams out Arrow batches ordered (lod_level, hilbert) - where the
+level rides through the sort as the hidden `_lv` column (`vertex_stream._LEVEL`),
+so a source column actually named `lod_level` stays a passthrough attribute.
 
 `build/vertex.py`'s in-memory path (via `VertexPipeline`) is the reference for
 what the level assignment and geometry bytes must agree with - see test 3 and
@@ -14,7 +16,8 @@ import pyarrow.parquet as pq
 import pytest
 
 from cogp.build.vertex import _feature_stats, _geoarrow_geometry
-from cogp.build.vertex_stream import assign_levels, spilling_sort, stream_sorted
+from cogp.build.vertex_stream import (_LEVEL, assign_levels, spilling_sort,
+                                       stream_sorted)
 from cogp.io.sidecar import feature_metadata
 from cogp.pipeline import VertexConfig, VertexPipeline
 
@@ -100,7 +103,7 @@ def test_streamed_output_is_ordered_across_batch_boundaries(many_buildings):
 
     levels, hilberts = [], []
     for b in batches:
-        levels.append(np.asarray(b.column("lod_level")))
+        levels.append(np.asarray(b.column(_LEVEL)))
         hilberts.append(np.asarray(b.column("hilbert")))
     levels = np.concatenate(levels)
     hilberts = np.concatenate(hilberts)
@@ -138,7 +141,7 @@ def test_level_distribution_matches_the_in_memory_path(buildings_geoparquet):
 
     cfg = VertexConfig(out_parquet=buildings_geoparquet.parent / "ref.parquet",
                        out_manifest=buildings_geoparquet.parent / "ref.gpqm",
-                       level_bytes=800)
+                       level_bytes=800, lod_column=True)
     source = read_geoparquet(buildings_geoparquet)
     VertexPipeline(cfg).build_from_source(source)
     written = pq.read_table(cfg.out_parquet).column("lod_level")
@@ -238,7 +241,7 @@ def test_spilling_sort_combines_all_three_stages(many_buildings):
     ids, levels, hilberts = [], [], []
     for b in batches:
         ids.extend(np.asarray(b.column("feature_index")).tolist())
-        levels.extend(np.asarray(b.column("lod_level")).tolist())
+        levels.extend(np.asarray(b.column(_LEVEL)).tolist())
         hilberts.extend(np.asarray(b.column("hilbert")).tolist())
 
     assert sorted(ids) == list(range(n))

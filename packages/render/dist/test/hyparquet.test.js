@@ -172,8 +172,11 @@ test("createDecodeCache: clear() resets entries and bytes but keeps the eviction
     assert.equal(cache.bytes, 0);
     assert.equal(cache.evicted, 1, "an eviction that happened is still a fact about the session");
 });
-test("CACHE_BYTE_BUDGET is 192 MiB, and DEFAULT_COLUMNS is the two columns cogp carries", () => {
+test("CACHE_BYTE_BUDGET is 192 MiB, and DEFAULT_COLUMNS is the two columns cogp can carry", () => {
     assert.equal(CACHE_BYTE_BUDGET, 192 * 1024 * 1024);
+    // `lod_level` is the optional one -- narrowed away per file by
+    // `readableDefaultColumns` when the artifact was built without it, which is the default
+    // (see test/lod-column-optional.test.ts).
     assert.deepEqual(DEFAULT_COLUMNS, ["geometry", "lod_level"]);
 });
 // ---- end to end, over a real artifact -------------------------------------------------
@@ -259,8 +262,8 @@ test("createHyparquetFetcher: one row group costs ONE range request, and every r
         const batch = await fetcher.fetchRowGroup({ level: 0, start, end: start + rows });
         assert.equal(batch.lodLevel.length, rows);
         assert.equal(batch.x.length, rows, "depth 0: one coordinate per feature");
-        // The whole point of `coalescedBuffer`: `lod_level`, `geometry.x` and `geometry.y` are
-        // three column chunks and one request.
+        // The whole point of `coalescedBuffer`: `geometry.x` and `geometry.y` are two column
+        // chunks and one request (three, on an artifact that also carries `lod_level`).
         assert.equal(fetcher.stats().requests - before, 1);
         assert.equal(fetcher.stats().cachedRowGroups, 1);
         // Every read EXCEPT the probe, which is the read that discovers the ETag and so has

@@ -1,7 +1,7 @@
 /**
  * Attribute columns: carrying a Parquet passthrough column (`class`, `height`, a name) all
  * the way from `parquetRead` to a deck.gl accessor, so a view can be styled by its data
- * rather than only by `lod_level`.
+ * rather than only by LOD level.
  *
  * Before this, `FeatureBatch` held geometry + `lod_level` and nothing else, which made
  * data-driven styling impossible: the demo viewer's own comment said so, and coloured by LOD
@@ -235,21 +235,26 @@ function readManifestFile(name) {
     return decodeManifest(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
 }
 test("createHyparquetFetcher: `columns` carries lod_level through as itself, not as an attribute", async () => {
-    // The shipped Texas artifact's only non-geometry column IS `lod_level`, so it is what
-    // "an extra column a caller asked for" looks like here. Asking for it must not produce a
-    // duplicate: `rowsToFeatureBatch` recognises it by name and fills `lodLevel` from it.
-    const manifest = readManifestFile("tx");
-    const server = fileServer(path.join(DATA, "tx.parquet"));
+    // `lines.parquet` is an older build that still carries `lod_level` (the column is opt-in
+    // now -- `tx.parquet` no longer has one), so it is what "an extra column a caller asked
+    // for" looks like here. Asking for it must not produce a duplicate: `rowsToFeatureBatch`
+    // recognises it by name and fills `lodLevel` from it rather than making it an attribute.
+    // The reverse case -- naming it on an artifact that has no such column -- is
+    // `test/lod-column-optional.test.ts`.
+    const manifest = readManifestFile("lines");
+    const server = fileServer(path.join(DATA, "lines.parquet"));
     const fetcher = createHyparquetFetcher({
-        parquetUrl: "https://host/tx.parquet", manifest, columns: ["lod_level"], fetchImpl: server.impl,
+        parquetUrl: "https://host/lines.parquet", manifest, columns: ["lod_level"],
+        fetchImpl: server.impl,
     });
     try {
         const ready = await fetcher.ready;
         // Attribute columns need the file's own schema, so this is the footer path by design.
         assert.equal(ready.source, "footer");
         assert.match(ready.footerReason ?? "", /attribute columns/);
-        const batch = await fetcher.fetchRowGroup({ level: 0, start: 0, end: 10_000 });
-        assert.equal(batch.lodLevel.length, 10_000);
+        const rows = Number(ready.metadata.row_groups[0].num_rows);
+        const batch = await fetcher.fetchRowGroup({ level: 0, start: 0, end: rows });
+        assert.equal(batch.lodLevel.length, rows);
         assert.deepEqual([...new Set(batch.lodLevel)], [0]);
         assert.equal(batch.attributes, undefined, "lod_level is a known column, not an attribute");
     }
@@ -267,12 +272,12 @@ test("createHyparquetFetcher: schema() lists the file's own columns, reading the
         // The footer-free path opened without reading the footer at all...
         await fetcher.ready;
         assert.equal(fetcher.stats().footerBytes, 0);
-        // ...and only a column picker makes it worth reading.
+        // ...and only a column picker makes it worth reading. A default-built artifact has one
+        // column, the geometry group -- `lod_level` is opt-in and this one was built without it.
         const columns = await fetcher.schema();
-        assert.deepEqual(columns.map((c) => c.name), ["lod_level", "geometry"]);
-        assert.deepEqual(columns.map((c) => c.nested), [false, true]);
-        assert.equal(columns[0].type, "INT32");
-        assert.equal(columns[1].type, undefined, "a group column has no physical type");
+        assert.deepEqual(columns.map((c) => c.name), ["geometry"]);
+        assert.deepEqual(columns.map((c) => c.nested), [true]);
+        assert.equal(columns[0].type, undefined, "a group column has no physical type");
         const cost = fetcher.stats().footerBytes;
         assert.ok(cost > 0, "the footer read was not counted");
         // Once, not per call.
@@ -280,6 +285,23 @@ test("createHyparquetFetcher: schema() lists the file's own columns, reading the
         assert.equal(fetcher.stats().footerBytes, cost);
         // And the footer-free read path is unaffected by having looked.
         assert.equal(fetcher.stats().source, "manifest");
+    }
+    finally {
+        fetcher.dispose();
+    }
+});
+test("createHyparquetFetcher: schema() reports a leaf column's physical Parquet type", async () => {
+    // The other half of the test above: `tx.parquet` is geometry alone, so a LEAF column's
+    // reported type needs an artifact that has one. `lines.parquet` still carries `lod_level`.
+    const server = fileServer(path.join(DATA, "lines.parquet"));
+    const fetcher = createHyparquetFetcher({
+        parquetUrl: "https://host/lines.parquet", fetchImpl: server.impl,
+    });
+    try {
+        const columns = await fetcher.schema();
+        assert.deepEqual(columns.map((c) => c.name), ["lod_level", "geometry"]);
+        assert.deepEqual(columns.map((c) => c.nested), [false, true]);
+        assert.equal(columns[0].type, "INT32");
     }
     finally {
         fetcher.dispose();

@@ -147,7 +147,9 @@ type _COGeoParquetLayerProps = {
     /**
      * Passthrough ATTRIBUTE columns to carry through to every row group's Arrow batch, so a
      * `sublayer` accessor can style by the data -- e.g. `["class", "height"]`. Geometry is
-     * implicit; `lod_level` is always available. `null` (the default) reads geometry alone,
+     * implicit, and so is the LOD level (every batch carries it, from the manifest layer the
+     * row group was found in -- the `lod_level` COLUMN is opt-in in the artifact and never
+     * needed here). `null` (the default) reads geometry alone,
      * which is also the only configuration that can read a manifest layout 0.2 artifact
      * WITHOUT its Parquet footer (attribute chunks are only locatable from the footer).
      *

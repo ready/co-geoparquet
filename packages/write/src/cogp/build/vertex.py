@@ -34,9 +34,9 @@ from ..build.rowgroup import DEFAULT_TARGET_BYTES, plan_byte_bounded_row_groups
 from ..core.hilbert import ORDER, xy_to_hilbert
 from ..core.quantize import lonlat_to_xy
 from ..io.footer import geometry_leaf_paths
-from ..io.writer import (NULL_LEVEL, column_span_single, column_spans,
-                          footer_free_header, geo_metadata, make_layer,
-                          resolve_leaf_index)
+from ..io.writer import (LOD_COLUMN, NULL_LEVEL, check_lod_column_free,
+                          column_span_single, column_spans, footer_free_header,
+                          geo_metadata, make_layer, resolve_leaf_index)
 from ..lod.feature import DEFAULT_LEVEL_RATIO
 from ..manifest.format import _DILATED_FIELDS_02, Manifest, write_manifest
 
@@ -168,11 +168,14 @@ def _feature_stats(geometry, min_vertices=2):
 def build_geometry(source, levels, out_parquet, out_manifest,
                     row_group_size=10_000, oversize_span=2**31 // 64,
                     target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
-                    level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO):
+                    level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
+                    lod_column=False):
     """Writes GeoParquet: a `geometry` column (whatever line or polygon family
     the input actually is, GeoArrow-native by default or WKB when
-    `encoding="wkb"`) plus `geo` file metadata, plus a `lod_level` column and
-    any passthrough attribute columns. One row per feature.
+    `encoding="wkb"`) plus `geo` file metadata, plus any passthrough attribute
+    columns - and a `lod_level` column only with `lod_column=True`, which is off
+    by default because the manifest's layer index already IS the level (see
+    `pipeline.BuildConfig`). One row per feature.
 
     `levels` is the feature-level LOD, one entry per row of `source.table` (from
     `lod.feature.levels_by_area_bytes`/`levels_by_class_bytes`, or their count-ladder
@@ -204,7 +207,8 @@ def build_geometry(source, levels, out_parquet, out_manifest,
     return _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
                                      out_parquet, out_manifest, row_group_size,
                                      oversize_span, target_bytes, encoding=encoding,
-                                     level_bytes=level_bytes, level_ratio=level_ratio)
+                                     level_bytes=level_bytes, level_ratio=level_ratio,
+                                     lod_column=lod_column)
 
 
 # GeoArrow extension name -> extra list-nesting levels below the per-feature vertex
@@ -256,7 +260,8 @@ def _reconstruct_simple_geometry(x, y, counts, geom_type):
 def build_geometry_from_arrays(x, y, counts, levels, ids, geom_type, out_parquet, out_manifest,
                                 row_group_size=10_000, oversize_span=2**31 // 64,
                                 target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
-                                level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO):
+                                level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
+                                lod_column=False):
     """Array-based entry point: same output as `build_geometry`, without ever
     materialising `io.prepare.features_from_wkb`'s list of per-feature dicts.
 
@@ -292,13 +297,15 @@ def build_geometry_from_arrays(x, y, counts, levels, ids, geom_type, out_parquet
     return _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
                                      out_parquet, out_manifest, row_group_size,
                                      oversize_span, target_bytes, encoding=encoding,
-                                     level_bytes=level_bytes, level_ratio=level_ratio)
+                                     level_bytes=level_bytes, level_ratio=level_ratio,
+                                     lod_column=lod_column)
 
 
 def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
                               out_parquet, out_manifest, row_group_size, oversize_span,
                               target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
-                              level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO):
+                              level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
+                              lod_column=False):
     """Shared tail of `build_geometry` and `build_geometry_from_arrays`: sort,
     row-group, write Parquet + manifest. `attrs` is any passthrough attribute
     table (zero columns is fine); `geometry` is the full-fidelity nested GeoArrow
@@ -318,6 +325,7 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
     """
     if encoding not in _VALID_ENCODINGS:
         raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+    check_lod_column_free(attrs.column_names, lod_column)
 
     h, ext, keep, lon, lat, finite = _feature_stats(geometry)
 
@@ -361,15 +369,21 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
                                              row_group_size, target_bytes)
     plan = [entry for entry in full_plan if entry[0] != NULL_LEVEL]
     tail = [entry for entry in full_plan if entry[0] == NULL_LEVEL]
+    # `lod_level`, when asked for, sits between the passthrough attributes and
+    # `geometry` - where the streaming path's projection puts it too. The two must
+    # agree on column ORDER, not just content, to stay byte-identical.
     if attrs.num_columns:
         # A zero-column pyarrow Table has no row count of its own to `.take()` from
         # (drop_columns([col]) on a geometry-only table leaves nothing to carry N
         # rows), so only reorder attrs when there is at least one to reorder.
-        write_table = (attrs.take(order_arr)
-                       .append_column("lod_level", pa.array(level_sorted))
-                       .append_column("geometry", geom_out))
+        write_table = attrs.take(order_arr)
+        if lod_column:
+            write_table = write_table.append_column(LOD_COLUMN, pa.array(level_sorted))
+        write_table = write_table.append_column("geometry", geom_out)
+    elif lod_column:
+        write_table = pa.table({LOD_COLUMN: pa.array(level_sorted), "geometry": geom_out})
     else:
-        write_table = pa.table({"lod_level": pa.array(level_sorted), "geometry": geom_out})
+        write_table = pa.table({"geometry": geom_out})
 
     good_lonlat = finite
     if good_lonlat.any():
@@ -436,6 +450,8 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         "rows": n_feat, "features": n_feat,
         "renderable_features": n_good,
         "parquet": os.path.basename(out_parquet), "encoding": encoding,
+        # Present only when the column is; see build/feature.py.
+        **({"lod_column": True} if lod_column else {}),
         # `geometry_types` was already written here; it now arrives with `bbox`,
         # `codec` and `parquet_schema` from the one helper both pipelines use.
         **footer_free_header(out_parquet, bbox, [geom_type],

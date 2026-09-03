@@ -1,0 +1,94 @@
+- generic [active] [ref=f6e1]:
+  - generic [ref=f6e4]:
+    - heading "@cogp/render demo" [level=1] [ref=f6e5]
+    - generic [ref=f6e6]: GeoArrow deck.gl layers over a Hilbert-ordered cloud-optimized GeoParquet artifact
+    - generic [ref=f6e7]:
+      - generic [ref=f6e8]: dataset
+      - button "Texas — 5M points (47.6 MB)" [ref=f6e9] [cursor=pointer]
+    - generic [ref=f6e10]: load by URL
+    - generic [ref=f6e12]:
+      - textbox "https://host/path/artifact.gpqm" [ref=f6e13]
+      - button "load" [ref=f6e14] [cursor=pointer]
+    - generic [ref=f6e15]:
+      - text: Paste any
+      - code [ref=f6e16]: .gpqm
+      - text: manifest URL. The companion Parquet is resolved from the manifest's own
+      - code [ref=f6e17]: parquet
+      - text: field, relative to the manifest. The host must serve HTTP Range requests and allow the
+      - code [ref=f6e18]: Range
+      - text: header via CORS.
+    - heading "plan" [level=2] [ref=f6e19]
+    - table [ref=f6e20]:
+      - rowgroup [ref=f6e21]:
+        - row [ref=f6e22]:
+          - cell "geometry family" [ref=f6e23]
+          - cell "–" [ref=f6e24]
+        - row [ref=f6e25]:
+          - cell "LOD level" [ref=f6e26]
+          - cell "–" [ref=f6e27]
+        - row [ref=f6e28]:
+          - cell "features drawn" [ref=f6e29]
+          - cell "–" [ref=f6e30]
+        - row [ref=f6e31]:
+          - cell "row groups fetched" [ref=f6e32]
+          - cell "–" [ref=f6e33]
+        - row [ref=f6e34]:
+          - cell "hilbert ranges" [ref=f6e35]
+          - cell "–" [ref=f6e36]
+    - group [ref=f6e37]:
+      - generic "attribute columns" [ref=f6e38] [cursor=pointer]
+    - heading "downloaded" [level=2] [ref=f6e39]
+    - table [ref=f6e40]:
+      - rowgroup [ref=f6e41]:
+        - row [ref=f6e42]:
+          - cell "fetched this view" [ref=f6e43]
+          - cell "–" [ref=f6e44]
+        - row [ref=f6e45]:
+          - cell "requests this view" [ref=f6e46]
+          - cell "–" [ref=f6e47]
+        - row [ref=f6e48]:
+          - cell "downloaded (session)" [ref=f6e49]
+          - cell "–" [ref=f6e50]
+        - row [ref=f6e51]:
+          - cell "whole parquet is" [ref=f6e52]
+          - cell "–" [ref=f6e53]
+        - row [ref=f6e54]:
+          - cell "row-group cache" [ref=f6e55]
+          - cell "–" [ref=f6e56]
+        - row [ref=f6e57]:
+          - cell "offsets from" [ref=f6e58]
+          - cell "–" [ref=f6e59]
+        - row [ref=f6e60]:
+          - cell "footer read" [ref=f6e61]
+          - cell "–" [ref=f6e62]
+        - row [ref=f6e63]:
+          - cell "pinned to etag" [ref=f6e64]
+          - cell "–" [ref=f6e65]
+    - generic [ref=f6e67]: –
+    - heading "budget" [level=2] [ref=f6e68]
+    - generic [ref=f6e69]:
+      - button "1.5k" [ref=f6e70] [cursor=pointer]
+      - button "5k" [ref=f6e71] [cursor=pointer]
+      - button "unlimited" [ref=f6e72] [cursor=pointer]
+    - heading "basemap" [level=2] [ref=f6e73]
+    - generic [ref=f6e74]:
+      - button "vector" [ref=f6e75] [cursor=pointer]
+      - button "raster" [ref=f6e76] [cursor=pointer]
+      - button "none" [ref=f6e77] [cursor=pointer]
+    - heading "hilbert curve" [level=2] [ref=f6e78]
+    - generic [ref=f6e79]:
+      - generic [ref=f6e80]: show
+      - button "off" [ref=f6e81] [cursor=pointer]
+      - button "curve" [ref=f6e82] [cursor=pointer]
+      - button "curve+ranges" [ref=f6e83] [cursor=pointer]
+      - button "row groups" [ref=f6e84] [cursor=pointer]
+    - generic [ref=f6e85]:
+      - generic [ref=f6e86]: labels
+      - button "off" [ref=f6e87] [cursor=pointer]
+      - generic [ref=f6e88]: –
+    - generic [ref=f6e89]: "Parquet reads: @cogp/render/hyparquet, via HTTP Range requests pinned to the object's ETag. With a manifest layout 0.2 artifact the Parquet footer is never read -- every byte range comes from the manifest (see 'offsets from' above). Colors are by lod_level (this format's own field) unless a passthrough attribute column is chosen; carrying one needs the footer."
+  - generic [ref=f6e90]:
+    - heading "manifest queries" [level=1] [ref=f6e91]
+    - generic [ref=f6e92]: 0 plans · 0 ranges · 0 row-group hits
+    - group [ref=f6e94]:
+      - generic "row-group inspector" [ref=f6e95] [cursor=pointer]

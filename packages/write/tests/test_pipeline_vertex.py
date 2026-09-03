@@ -178,7 +178,9 @@ def test_levels_and_build_agree_on_a_geometry_named_geoparquet(tmp_path):
     not row-for-row alignment.
     """
     p = _no_geometry_types_geoparquet(tmp_path, "geometry", "agree.parquet")
-    pipeline = VertexPipeline(_config(tmp_path))
+    # `lod_column=True`: the comparison is against the levels the artifact
+    # records, and the column is opt-in (tests/test_lod_column_optin.py).
+    pipeline = VertexPipeline(_config(tmp_path, lod_column=True))
     levels_direct = pipeline.levels(p)
     result = pipeline.build(p)
     assert result.features == 20

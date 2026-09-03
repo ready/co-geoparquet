@@ -47,7 +47,9 @@ def test_streaming_matches_the_in_memory_build_row_for_row(tmp_path, ingested):
     match `build`'s output byte-for-byte. So the two are directly comparable
     with no re-quantization step needed.
     """
-    _run_both(tmp_path, ingested)
+    # `lod_column=True` on both sides: the level is what this test compares
+    # row-for-row, and it only reaches the output when explicitly asked for.
+    _run_both(tmp_path, ingested, lod_column=True)
     # pq.read_table's `columns` accepts dotted paths into a struct column and
     # flattens the result to top-level "x"/"y" fields (unlike ParquetFile.read_row_group,
     # which nests the result back under "geometry" — see docstring above).
@@ -78,7 +80,9 @@ def test_the_two_manifests_agree(tmp_path, ingested):
 
 
 def test_row_groups_never_straddle_a_level_boundary(tmp_path, ingested):
-    _, _ = _run_both(tmp_path, ingested)
+    # The boundary rule holds either way (it is decided from the sort's own level
+    # array); reading it back per row group needs the opt-in column.
+    _, _ = _run_both(tmp_path, ingested, lod_column=True)
     pf = pq.ParquetFile(str(tmp_path / "b.parquet"))
     for i in range(pf.metadata.num_row_groups):
         lv = pf.read_row_group(i, columns=["lod_level"]).column("lod_level").to_numpy()
@@ -102,14 +106,21 @@ def test_manifest_byte_ranges_point_at_real_column_chunks(tmp_path, ingested):
             assert (o, n) in truth
 
 
-def test_hilbert_is_dropped_and_lod_level_kept(tmp_path, ingested):
+def test_internal_sort_columns_are_dropped_and_lod_level_is_opt_in(tmp_path, ingested):
+    """`_h`/`_lv` are the sort's own hidden columns and never reach the artifact;
+    `lod_level` reaches it only with `lod_column=True` (tests/test_lod_column_optin.py
+    covers the flag itself)."""
     _run_both(tmp_path, ingested)
     names = pq.ParquetFile(str(tmp_path / "b.parquet")).schema_arrow.names
     assert "hilbert" not in names and "_h" not in names and "_lv" not in names
     assert "__cogp_hilbert" not in names and "__cogp_x" not in names and "__cogp_y" not in names
     # x/y live nested under "geometry" (a struct<x, y>), not as top-level columns.
     assert "x" not in names and "y" not in names
-    assert {"geometry", "lod_level", "note"} <= set(names)
+    assert set(names) == {"geometry", "note"}
+
+    _run_both(tmp_path, ingested, lod_column=True)
+    opted_in = pq.ParquetFile(str(tmp_path / "b.parquet")).schema_arrow.names
+    assert set(opted_in) == {"geometry", "note", "lod_level"}
 
 
 def test_null_geometry_lands_in_no_layer(tmp_path, ingested):

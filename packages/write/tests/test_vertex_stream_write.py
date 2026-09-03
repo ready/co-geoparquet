@@ -117,8 +117,12 @@ class TestNoLevelStraddling:
 
     def test_every_row_group_is_a_single_lod_level(self, tmp_path):
         src = _uneven_dataset(tmp_path, n=1500, seed=1)
+        # `lod_column=True`: the boundary rule is enforced from the sort's own
+        # level either way, but reading it back per row group needs the opt-in
+        # column (tests/test_lod_column_optin.py).
         out_p, out_m, stats = _build(
-            tmp_path / "b2", src, row_group_size=64, target_bytes=1 << 30, batch_size=97)
+            tmp_path / "b2", src, row_group_size=64, target_bytes=1 << 30, batch_size=97,
+            lod_column=True)
 
         table = pq.read_table(out_p)
         levels = np.asarray(table.column("lod_level"))

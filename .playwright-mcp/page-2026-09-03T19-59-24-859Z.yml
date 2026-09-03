@@ -1,0 +1,144 @@
+- generic [ref=f6e1]:
+  - generic [ref=f6e4]:
+    - heading "@cogp/render demo" [level=1] [ref=f6e5]
+    - generic [ref=f6e6]: GeoArrow deck.gl layers over a Hilbert-ordered cloud-optimized GeoParquet artifact
+    - generic [ref=f6e7]:
+      - generic [ref=f6e8]: dataset
+      - button "Texas — 5M points (47.6 MB)" [ref=f6e9] [cursor=pointer]
+    - generic [ref=f6e10]: load by URL
+    - generic [ref=f6e12]:
+      - textbox "https://host/path/artifact.gpqm" [ref=f6e13]
+      - button "load" [ref=f6e14] [cursor=pointer]
+    - generic [ref=f6e15]:
+      - text: Paste any
+      - code [ref=f6e16]: .gpqm
+      - text: manifest URL. The companion Parquet is resolved from the manifest's own
+      - code [ref=f6e17]: parquet
+      - text: field, relative to the manifest. The host must serve HTTP Range requests and allow the
+      - code [ref=f6e18]: Range
+      - text: header via CORS.
+    - generic [ref=f6e96]: layers offered for Point geometry (derived from the loaded artifact, not hardcoded)
+    - generic [ref=f6e97]:
+      - generic [ref=f6e98]: layer
+      - button "Scatterplot" [ref=f6e99] [cursor=pointer]
+      - button "Heatmap" [ref=f6e100] [cursor=pointer]
+      - button "Column (extruded)" [ref=f6e101] [cursor=pointer]
+      - button "Point cloud" [ref=f6e102] [cursor=pointer]
+    - heading "plan" [level=2] [ref=f6e19]
+    - generic [ref=f6e103]:
+      - generic "L0" [ref=f6e104]
+      - generic "L1 (not in this plan)" [ref=f6e105]
+      - generic "L2 (not in this plan)" [ref=f6e106]
+      - generic "L3 (not in this plan)" [ref=f6e107]
+    - table [ref=f6e20]:
+      - rowgroup [ref=f6e21]:
+        - row [ref=f6e108]:
+          - cell "geometry family" [ref=f6e23]
+          - cell "Point" [ref=f6e109]
+        - row [ref=f6e110]:
+          - cell "LOD level" [ref=f6e26]
+          - cell "L0 of 3" [ref=f6e111]
+        - row [ref=f6e112]:
+          - cell "features drawn" [ref=f6e29]
+          - cell "125,000" [ref=f6e113]
+        - row [ref=f6e114]:
+          - cell "row groups fetched" [ref=f6e32]
+          - cell "13 / 13" [ref=f6e115]
+        - row [ref=f6e116]:
+          - cell "hilbert ranges" [ref=f6e35]
+          - cell "11" [ref=f6e117]
+    - generic [ref=f6e119]:
+      - generic [ref=f6e120]: L0
+      - emphasis [ref=f6e123]: 13 rg → 125,000 rows
+    - group [ref=f6e37]:
+      - generic "attribute columns" [active] [ref=f6e38] [cursor=pointer]
+      - generic [ref=f6e176]:
+        - text: Colour by a passthrough Parquet column instead of by
+        - code [ref=f6e177]: lod_level
+        - text: . Listing the columns reads the file's footer, and so does carrying one, which is why this is off by default.
+      - generic [ref=f6e178]:
+        - button "list columns" [ref=f6e179] [cursor=pointer]
+        - generic [ref=f6e180]: –
+    - heading "downloaded" [level=2] [ref=f6e39]
+    - table [ref=f6e40]:
+      - rowgroup [ref=f6e41]:
+        - row [ref=f6e124]:
+          - cell "fetched this view" [ref=f6e43]
+          - cell "0.0 KB" [ref=f6e125]
+        - row [ref=f6e126]:
+          - cell "requests this view" [ref=f6e46]
+          - cell "0" [ref=f6e127]
+        - row [ref=f6e128]:
+          - cell "downloaded (session)" [ref=f6e49]
+          - cell "1.42 MB" [ref=f6e129]
+        - row [ref=f6e130]:
+          - cell "whole parquet is" [ref=f6e52]
+          - cell "47.48 MB" [ref=f6e131]
+        - row [ref=f6e132]:
+          - cell "row-group cache" [ref=f6e55]
+          - cell "13 row groups" [ref=f6e133]
+        - row [ref=f6e134]:
+          - cell "offsets from" [ref=f6e58]
+          - cell "manifest" [ref=f6e135]
+        - row [ref=f6e136]:
+          - cell "footer read" [ref=f6e61]
+          - cell "0.0 KB" [ref=f6e137]
+        - row [ref=f6e138]:
+          - cell "pinned to etag" [ref=f6e64]
+          - cell "mtlxo5le.c1-s9q5m" [ref=f6e139]
+    - generic [ref=f6e67]: 2.995% of the 47.48 MB file fetched so far (1.42 MB)
+    - heading "budget" [level=2] [ref=f6e68]
+    - generic [ref=f6e69]:
+      - button "1.5k" [ref=f6e70] [cursor=pointer]
+      - button "5k" [ref=f6e71] [cursor=pointer]
+      - button "unlimited" [ref=f6e72] [cursor=pointer]
+    - heading "basemap" [level=2] [ref=f6e73]
+    - generic [ref=f6e74]:
+      - button "vector" [ref=f6e75] [cursor=pointer]
+      - button "raster" [ref=f6e76] [cursor=pointer]
+      - button "none" [ref=f6e77] [cursor=pointer]
+    - heading "hilbert curve" [level=2] [ref=f6e78]
+    - generic [ref=f6e79]:
+      - generic [ref=f6e80]: show
+      - button "off" [ref=f6e81] [cursor=pointer]
+      - button "curve" [ref=f6e82] [cursor=pointer]
+      - button "curve+ranges" [ref=f6e83] [cursor=pointer]
+      - button "row groups" [ref=f6e84] [cursor=pointer]
+    - generic [ref=f6e85]:
+      - generic [ref=f6e86]: labels
+      - button "off" [ref=f6e87] [cursor=pointer]
+      - generic [ref=f6e88]: –
+    - generic [ref=f6e89]: "Parquet reads: @cogp/render/hyparquet, via HTTP Range requests pinned to the object's ETag. With a manifest layout 0.2 artifact the Parquet footer is never read -- every byte range comes from the manifest (see 'offsets from' above). Colors are by lod_level (this format's own field) unless a passthrough attribute column is chosen; carrying one needs the footer."
+  - generic [ref=f6e90]:
+    - heading "manifest queries" [level=1] [ref=f6e91]
+    - generic [ref=f6e92]:
+      - generic [ref=f6e141]: 4 layers · 501 row groups · order 31
+      - generic [ref=f6e142]:
+        - generic [ref=f6e143]:
+          - generic [ref=f6e144]: L0
+          - emphasis [ref=f6e147]: 13/13
+        - generic [ref=f6e148]:
+          - generic [ref=f6e149]: L1
+          - emphasis [ref=f6e152]: 0/38
+        - generic [ref=f6e153]:
+          - generic [ref=f6e154]: L2
+          - emphasis [ref=f6e157]: 0/150
+        - generic [ref=f6e158]:
+          - generic [ref=f6e159]: L3
+          - emphasis [ref=f6e162]: 0/300
+      - generic [ref=f6e163]:
+        - generic [ref=f6e164]: 1 · bbox → grid
+        - code [ref=f6e165]: x 282,329,729‥671,152,942y 753,466,895‥1,002,209,017
+      - generic [ref=f6e166]:
+        - generic [ref=f6e167]: 2 · grid → hilbert ranges (11)
+        - code [ref=f6e168]: "[598978…5968, 607985…6960)[616993…7952, 617274…8608)[617837…9920, 618681…1888)+8 more"
+      - generic [ref=f6e169]:
+        - generic [ref=f6e170]: 3 · budget → level L0
+        - code [ref=f6e171]:
+          - text: "fetched (row_count sum): 125,000 rows budget charged against (row_count × covered fraction): 125,000 rows"
+          - generic [ref=f6e172]: — planView gates the LOD climb on THIS number, not the fetched total, since a row group's Hilbert span can reach well past the query's ranges
+          - text: "L0: 13 rg → 125,000 rows fetched"
+      - generic [ref=f6e173]: ▭ L0 · 11 ranges · 13 rg
+      - generic [ref=f6e175]: 2 plans · 22 ranges · 26 row-group hits
+    - group [ref=f6e94]:
+      - generic "row-group inspector" [ref=f6e95] [cursor=pointer]

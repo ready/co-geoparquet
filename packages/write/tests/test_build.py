@@ -47,7 +47,10 @@ def test_hilbert_column_is_not_published(tmp_path, ingested):
     assert "__cogp_x" not in names and "__cogp_y" not in names
     # x/y are no longer top-level columns: GeoParquet publishes a GeoArrow
     # `geometry` struct<x: double, y: double> instead (see build/feature.py).
-    assert {"geometry", "lod_level", "note"} <= set(names)
+    assert {"geometry", "note"} <= set(names)
+    # And `lod_level` is opt-in (`lod_column=True`), so the default build does not
+    # publish it either -- see tests/test_lod_column_optin.py.
+    assert "lod_level" not in names
 
 
 def test_geometry_columns_use_byte_stream_split(tmp_path, ingested):

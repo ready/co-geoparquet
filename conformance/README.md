@@ -23,14 +23,23 @@ extends both suites with no test change
 | `points_geoarrow` | `FeaturePipeline`, in-memory, default encoding: manifest 0.2's one geometry span over the adjacent `x`/`y` leaves, `num_values == row_count` |
 | `points_streaming` | the same input through `build/stream.py`: identical arrays, `streaming: true` in the header |
 | `points_wkb` | `encoding="wkb"`: the **same** field set, its span covering the single binary `geometry` leaf |
+| `points_geoarrow_lodcol` | the opt-in `lod_level` column (`lod_column=True`): `lod_column: true` in the header, a `parquet_schema` still declaring `geometry` alone, and geometry spans shifted by the extra column chunk |
 | `polygon_geoarrow` | `VertexPipeline`: `kind: "geometry"` and the dilated field set, including `max_extent`; `num_values` counts vertices, not rows |
 
-All four are manifest 0.2 (`version: "0.2"`), which is the point of three of the
-four rows above: 0.1 declared two field sets — an x/y byte-range pair for
+All five are manifest 0.2 (`version: "0.2"`), which is the point of three of the
+rows above: 0.1 declared two field sets — an x/y byte-range pair for
 GeoArrow and a single geom pair for WKB — and 0.2 declares one for both, plus
 `num_values` and the footer-free header keys (`bbox`, `geometry_types`, `codec`,
 `parquet_schema`). `small_points` below is the 0.1 fixture that keeps both
 readers honest about the layout they must still accept.
+
+`points_geoarrow` and `points_geoarrow_lodcol` are the SAME 400 points built with
+the `lod_level` column off (the default) and on. Reading them as a pair is the
+point: the header differs by one key, the `parquet_schema` and the field set do
+not differ at all (the column is outside both), and every `byte_offset_geom`
+shifts by the size of the `lod_level` chunk now written ahead of each geometry
+chunk. A reader that requires the column, or that derives offsets from the
+schema, passes on exactly one of the two.
 
 Regenerate them with the repo venv:
 

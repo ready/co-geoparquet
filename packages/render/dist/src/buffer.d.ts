@@ -125,12 +125,13 @@ export interface FooterMetadata {
  * hyparquet coalesces adjacent column chunks into one range read only when `columns` is
  * UNSET (`src/plan.js#parquetPlanGroup`: the `run` accumulator that merges chunks up to its
  * own 2MB `runLimit` sits in the `else` branch of `else if (columns)`, which pushes every
- * selected chunk's range as its own fetch). This package always selects
- * `["geometry", "lod_level"]`, and cogp writes exactly the three leaf columns `lod_level`,
- * `geometry.x`, `geometry.y` adjacently at the end of every row group -- so each row group
- * costs three range requests, one of them a ~2KB `lod_level` chunk, where one request over
- * a contiguous span would do. Statewide first paints measured in Node: ca-buildings L0 = 98
- * row groups -> 294 requests, ca-segments L0 = 159 -> 477.
+ * selected chunk's range as its own fetch). This package selects `["geometry"]`, plus
+ * `lod_level` on the artifacts that have it (it is opt-in) and any attribute columns the
+ * caller asked for -- and cogp writes those leaf columns adjacently at the end of every row
+ * group, so each row group costs one range request per chunk (`geometry.x`, `geometry.y`,
+ * and the ~2KB `lod_level` chunk where present) when one request over a contiguous span
+ * would do. Statewide first paints measured in Node, on artifacts that still carried
+ * `lod_level`: ca-buildings L0 = 98 row groups -> 294 requests, ca-segments L0 = 159 -> 477.
  *
  * Dropping `columns` to get hyparquet's own coalescing is not an option: it would also
  * decode every passthrough attribute column in the file (the bulk of the bytes).

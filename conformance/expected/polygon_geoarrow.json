@@ -96,7 +96,7 @@
         4
       ],
       "byte_offset_geom": [
-        62
+        4
       ],
       "byte_length_geom": [
         339
@@ -120,7 +120,7 @@
         12
       ],
       "byte_offset_geom": [
-        462
+        343
       ],
       "byte_length_geom": [
         621
@@ -144,7 +144,7 @@
         48
       ],
       "byte_offset_geom": [
-        1146
+        964
       ],
       "byte_length_geom": [
         1667
@@ -177,10 +177,10 @@
         44
       ],
       "byte_offset_geom": [
-        2880,
-        5036,
-        7174,
-        9330
+        2631,
+        4720,
+        6791,
+        8884
       ],
       "byte_length_geom": [
         2089,

@@ -207,7 +207,9 @@ const NO_VALUE_COLOR = [110, 118, 132];
 
 /**
  * Colour by whatever `state.colorColumn` names: `lod_level` (this format's own field, and
- * the default) or a passthrough attribute column the layer was asked to carry.
+ * the default -- always present on the RecordBatch, built from the manifest's layer index,
+ * even on an artifact written without a `lod_level` column) or a passthrough attribute
+ * column the layer was asked to carry.
  *
  * Attribute columns arrive as extra fields on the row group's `RecordBatch` -- that is what
  * `@cogp/render`'s `columns` prop buys (`geoarrow.ts#buildRecordBatch` builds one Arrow
@@ -788,7 +790,9 @@ async function loadAttributeColumns() {
   }
 }
 
-/** One button per offered column, plus `lod_level` as the "off" state. A nested column (a
+/** One button per offered column, plus `lod_level` as the "off" state -- offered whether or
+ *  not the file has such a column, since the level comes from the manifest either way. A
+ *  nested column (a
  *  GeoArrow geometry, a struct, a list) is shown but disabled: `buildRecordBatch` refuses
  *  nested values, and a greyed button explains that better than a hidden one. */
 function renderAttrButtons() {
@@ -1032,7 +1036,10 @@ function loadDataset(id) {
   state.lastPlan = null;
   state.pickedRg = null;
   // The incoming artifact's columns are its own; so is whether its manifest can be read
-  // footer-free. Colouring falls back to `lod_level`, which every cogp artifact has.
+  // footer-free. Colouring falls back to the LOD level, which every batch carries whether
+  // or not the artifact has a `lod_level` COLUMN (it is opt-in in the writer now):
+  // `@cogp/render` fills it from the manifest layer the row group came from, and
+  // `buildRecordBatch` puts it on the RecordBatch either way.
   state.schemaColumns = null;
   state.colorColumn = null;
   state.domain = null;

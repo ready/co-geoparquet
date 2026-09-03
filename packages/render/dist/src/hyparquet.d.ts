@@ -5,28 +5,42 @@ import type { Manifest } from "./manifest.js";
 import type { FeatureBatch, GeometryDepth } from "./geoarrow.js";
 import type { Bbox } from "./query.js";
 import type { RowGroupFetcher } from "./view-plan.js";
-/** The two columns this package's pipeline carries on the FOOTER path (docs/FORMAT.md
- *  "Output encoding": `geometry` + `lod_level`), before any attribute columns a caller asked
- *  for. Shared with the coalescing planner, which computes byte spans for exactly the
- *  columns `parquetRead` will select -- if the two lists drifted, every read would fall
- *  outside its planned span and pass through uncoalesced (correct, just three times as many
- *  requests), so they are one constant.
+/** The columns this package's pipeline can carry on the FOOTER path: `geometry`, which
+ *  every artifact has, and `lod_level`, which is OPTIONAL -- cogp writes it only when built
+ *  with `lod_column=True` / `--lod-column` (docs/FORMAT.md "Output encoding"). Attribute
+ *  columns a caller asked for come after these.
  *
- *  The footer-free path reads `geometry` ALONE: `lod_level` is not addressable from the
- *  manifest (0.2's geometry range deliberately excludes it) and does not need to be, because
- *  a row group never straddles LOD levels -- the level a row group belongs to is the layer
- *  it was found in, which `RowGroupFetcher` is handed on every call. */
+ *  Narrowed per file by {@link readableDefaultColumns}: naming a column the file does not
+ *  declare makes `parquetRead` throw, and nothing here needs `lod_level` anyway -- see
+ *  below. Shared with the coalescing planner, which computes byte spans for exactly the
+ *  columns `parquetRead` will select; if the two lists drifted, every read would fall
+ *  outside its planned span and pass through uncoalesced (correct, just one request per
+ *  column chunk instead of one per row group), so they are one list.
+ *
+ *  The footer-free path reads `geometry` ALONE, whether or not the file has the column:
+ *  `lod_level` is not addressable from the manifest (0.2's geometry range deliberately
+ *  excludes it) and does not need to be, because a row group never straddles LOD levels --
+ *  the level a row group belongs to is the layer it was found in, which `RowGroupFetcher`
+ *  is handed on every call. That is also why an absent `lod_level` costs a reader nothing:
+ *  the level it would have carried is the one thing the manifest already says. */
 export declare const DEFAULT_COLUMNS: readonly string[];
+/** {@link DEFAULT_COLUMNS}, minus any this file does not declare -- in practice
+ *  `lod_level` on an artifact built without it, which is every artifact built by default
+ *  since the column became opt-in. */
+export declare function readableDefaultColumns(metadata: FileMetaData): readonly string[];
 /** How to read one `parquetRead` row array -- i.e. which of the requested `columns` is
  *  which. See {@link rowsToFeatureBatch}. */
 export interface RowsToBatchOptions {
     /** The `columns` array that was passed to `parquetRead`, in that order; defaults to
      *  {@link DEFAULT_COLUMNS}. `"geometry"` is the geometry column, `"lod_level"` (if
-     *  present) the LOD column, and every other entry becomes a `FeatureBatch` attribute. */
+     *  present -- it is an opt-in column) the LOD column, and every other entry becomes a
+     *  `FeatureBatch` attribute. */
     readonly columns?: readonly string[];
     /** The LOD level of the row group being decoded, used when `columns` does not include
-     *  `"lod_level"` -- which is the footer-free path, where the column is not addressable
-     *  from the manifest and every row of the row group is at this level by construction. */
+     *  `"lod_level"` -- the footer-free path, where the column is not addressable from the
+     *  manifest, and any read of an artifact written without the column at all. Either way
+     *  every row of the row group is at this level by construction, so filling it from here
+     *  is not a fallback but the same answer the column would have given. */
     readonly level?: number;
 }
 /**

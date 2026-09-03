@@ -118,6 +118,21 @@ def _points_wkb(work, name):
                       row_group_size=POINT_ROW_GROUP, encoding="wkb")
 
 
+def _points_lod_column(work, name):
+    """The same points as `_points_geoarrow`, built with the opt-in `lod_level` column.
+
+    Its ONLY difference from `points_geoarrow` is that the file carries one more column,
+    which is exactly what makes it worth pinning: the manifest's `parquet_schema` and its
+    geometry span must be unchanged in shape (the column is outside both), while every
+    `byte_offset_geom` shifts by the `lod_level` chunk now sitting ahead of each geometry
+    chunk. A reader that read the offsets off the schema, or that assumed the column's
+    presence either way, breaks on exactly one of the two fixtures.
+    """
+    src = _points_source(work / "points_src.parquet")
+    return cogp.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
+                      row_group_size=POINT_ROW_GROUP, lod_column=True)
+
+
 def _polygon_geoarrow(work, name):
     src = _polygons_source(work / "polygons_src.parquet")
     return cogp.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
@@ -137,6 +152,11 @@ FIXTURES = {
     "points_wkb": (_points_wkb,
                    "encoding=wkb: the SAME field set (_FIELDS_02), its span covering the "
                    "single binary geometry leaf"),
+    "points_geoarrow_lodcol": (_points_lod_column,
+                               "the opt-in lod_level column (lod_column=True): header "
+                               "carries lod_column: true, parquet_schema still declares "
+                               "geometry alone, and the geometry spans shift by the extra "
+                               "column chunk"),
     "polygon_geoarrow": (_polygon_geoarrow,
                          "VertexPipeline: kind=geometry and the dilated field set "
                          "(_DILATED_FIELDS_02), including max_extent; num_values counts "

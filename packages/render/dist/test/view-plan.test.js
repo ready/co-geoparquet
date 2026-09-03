@@ -39,8 +39,10 @@ test("loadViewPlan: a ViewPlan feeds through to one correctly-filtered RecordBat
     const fetched = [];
     const fetchRowGroup = async (run) => {
         fetched.push({ level: run.level, start: run.start, end: run.end });
-        // Simulate the fetched rows carrying a stray row at a DIFFERENT lod_level (as real
-        // rows do carry a per-row lod_level column) that loadViewPlan must filter out.
+        // Simulate the fetched rows carrying a stray row at a DIFFERENT level -- what a read of
+        // an artifact that does carry the `lod_level` column can produce -- which loadViewPlan
+        // must filter out. (A read that took the level from the layer instead cannot: every
+        // row of the batch is at that level by construction, and `selectLevel` is an identity.)
         return {
             lodLevel: Uint8Array.from([0, 0, 1]),
             x: Float64Array.from([1, 2, 99]),

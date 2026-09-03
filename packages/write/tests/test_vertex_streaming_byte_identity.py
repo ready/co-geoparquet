@@ -64,6 +64,14 @@ def la_slice_geoparquet(tmp_path_factory):
     return p
 
 
+#: Both `lod_column` modes. The streaming path carries the level through its sort
+#: as a hidden `_lv` column and projects it into the output only when asked
+#: (build/vertex_stream.py), while the in-memory path appends it from a numpy
+#: array -- two different routes to the same column, so byte-identity has to hold
+#: with it and without it. Off is the default and the shipped shape.
+_BOTH_MODES = pytest.mark.parametrize("lod_column", [False, True])
+
+
 def _build_both(tmp_path, src, **overrides):
     common = dict(row_group_size=10_000, target_bytes=262_144, oversize_span=2**31 // 64,
                   n_feature_levels=4, selector="area")
@@ -78,12 +86,16 @@ def _build_both(tmp_path, src, **overrides):
     return cfg_mem, r_mem, cfg_stream, r_stream
 
 
+@_BOTH_MODES
 class TestStreamingIsByteIdenticalToInMemory:
     """streaming=False and streaming=True over the same real input must
     produce byte-identical Parquet and value-identical manifest layers."""
 
-    def test_parquet_bytes_and_manifest_layers_are_identical(self, tmp_path, la_slice_geoparquet):
-        cfg_mem, r_mem, cfg_stream, r_stream = _build_both(tmp_path, la_slice_geoparquet)
+    def test_parquet_bytes_and_manifest_layers_are_identical(self, tmp_path,
+                                                             la_slice_geoparquet,
+                                                             lod_column):
+        cfg_mem, r_mem, cfg_stream, r_stream = _build_both(tmp_path, la_slice_geoparquet,
+                                                           lod_column=lod_column)
 
         pb_mem = cfg_mem.out_parquet.read_bytes()
         pb_stream = cfg_stream.out_parquet.read_bytes()
@@ -166,15 +178,16 @@ def real_geometry_with_degenerate_rows(tmp_path_factory):
     return p
 
 
+@_BOTH_MODES
 class TestStreamingIsByteIdenticalWithDegenerateGeometry:
     """The same byte-identity contract, but on a file containing degenerate
     geometry -- the case clean-data byte-identity alone cannot catch."""
 
     def test_parquet_bytes_and_manifest_layers_are_identical(
-            self, tmp_path, real_geometry_with_degenerate_rows):
+            self, tmp_path, real_geometry_with_degenerate_rows, lod_column):
         cfg_mem, r_mem, cfg_stream, r_stream = _build_both(
             tmp_path, real_geometry_with_degenerate_rows,
-            row_group_size=100, target_bytes=1 << 30)
+            row_group_size=100, target_bytes=1 << 30, lod_column=lod_column)
 
         assert r_mem.rows == 63
         assert r_stream.rows == 63
@@ -309,6 +322,7 @@ def test_vertex_fixture_actually_creates_hilbert_ties():
         f"expected exactly {len(_VERTEX_HILBERT_TIE_PAIRS)} surplus rows, got {surplus}")
 
 
+@_BOTH_MODES
 class TestVertexStreamingIsByteIdenticalWithHilbertTies:
     """The same byte-identity contract as
     TestStreamingIsByteIdenticalToInMemory, but on a fixture with genuine
@@ -317,10 +331,10 @@ class TestVertexStreamingIsByteIdenticalWithHilbertTies:
     rather than merely being asserted in a docstring."""
 
     def test_parquet_bytes_and_manifest_layers_are_identical(
-            self, tmp_path, la_slice_with_hilbert_ties):
+            self, tmp_path, la_slice_with_hilbert_ties, lod_column):
         cfg_mem, r_mem, cfg_stream, r_stream = _build_both(
             tmp_path, la_slice_with_hilbert_ties,
-            row_group_size=50, target_bytes=1 << 30)
+            row_group_size=50, target_bytes=1 << 30, lod_column=lod_column)
 
         pb_mem = cfg_mem.out_parquet.read_bytes()
         pb_stream = cfg_stream.out_parquet.read_bytes()
