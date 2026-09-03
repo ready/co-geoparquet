@@ -19,10 +19,40 @@
  * `ARROW:extension:name`, via `layer-support.ts`'s `familyForRecordBatch`) -- not from
  * any prop the caller had to know or set.
  *
- * Kept Parquet-reader-agnostic on purpose (`fetchRowGroup` is an injected prop, exactly
- * as `view-plan.ts` already required): this package has no Parquet dependency, so a
- * caller wires up hyparquet, parquet-wasm, or anything else that can turn a row range
- * into decoded columns.
+ * ## Where the bytes come from, and the two ways to say so
+ *
+ * `fetchRowGroup` stays an injected prop (exactly as `view-plan.ts` requires): a caller
+ * with parquet-wasm, DuckDB-WASM or a server-side decoder passes their own, and this
+ * package's core has no Parquet dependency.
+ *
+ * But that is a bad DEFAULT, because it made the layer unusable out of the box: the byte
+ * probe, range coalescing, the byte cache, the concurrency gate, abortable reads, the
+ * hyparquet decode and the per-row-group decode cache all had to be rebuilt by every
+ * consumer (~500 lines, all of which the demo viewer had written and none of which is
+ * viewer-specific). So when `fetchRowGroup` is NOT supplied, this layer resolves the
+ * companion Parquet URL from the manifest's own `parquet` header field
+ * (`layer-support.ts`'s `resolveParquetUrl`) and builds the default hyparquet-backed
+ * fetcher itself -- reported back through `onFetcher` so an app can still frame the
+ * artifact and show wire stats.
+ *
+ * That default path reaches `hyparquet.ts` through a **dynamic** `import()`, not a static
+ * one. A static import would put `hyparquet` + `hyparquet-compressors` in this module's
+ * dependency graph unconditionally, so every consumer -- including the ones who brought
+ * their own reader precisely to avoid it -- would have to install them. Dynamic, the
+ * import is evaluated only on the code path that needs it, which is what lets them stay
+ * OPTIONAL peer dependencies (see package.json's `peerDependenciesMeta`). In a browser it
+ * resolves as a relative URL (`./hyparquet.js` next to this module's compiled output), so
+ * the page's import map must be able to resolve THAT module's own bare `hyparquet` /
+ * `hyparquet-compressors` specifiers -- see `viewer/index.html` for a worked example.
+ *
+ * ## Choosing the sublayer
+ *
+ * `renderLayers` picks from a built-in family -> class table (Scatterplot / Path /
+ * Polygon), which covers the common case and nothing more. The `sublayer` prop replaces
+ * that table entirely: `(family, props) => Layer | null`, so a consumer can draw
+ * `GeoArrowSolidPolygonLayer`, a heatmap, an extruded column layer, or nothing at all,
+ * per geometry family, without giving up progressive per-row-group rendering. That was the
+ * one reason the demo viewer ran its own copy of this layer's whole update loop.
  *
  * ## Why this file is not testable under `node --test`, and not in the public barrel
  *
@@ -55,15 +85,17 @@ import { CompositeLayer } from "@deck.gl/core";
 import type { CompositeLayerProps, DefaultProps, Layer, LayersList, UpdateParameters } from "@deck.gl/core";
 import { GeoArrowPathLayer, GeoArrowPolygonLayer, GeoArrowScatterplotLayer } from "@geoarrow/deck.gl-geoarrow";
 import type { GeoArrowPathLayerProps, GeoArrowPolygonLayerProps, GeoArrowScatterplotLayerProps } from "@geoarrow/deck.gl-geoarrow";
+import type { RecordBatch } from "apache-arrow";
 
 import type { Manifest } from "./manifest.js";
 import { readManifest } from "./io.js";
 import type { Bbox, ViewPlan } from "./query.js";
 import { planView } from "./query.js";
-import type { RowGroupFetcher } from "./view-plan.js";
-import { loadViewPlan, isPlanAborted } from "./view-plan.js";
-import type { COGeoParquetLoadStats } from "./layer-support.js";
-import { assertRenderableEncoding, familyForRecordBatch, resolveManifestSource, viewportBoundsToBbox } from "./layer-support.js";
+import type { GeometryFamily } from "./geoarrow.js";
+import type { RowGroupBatch, RowGroupFetcher } from "./view-plan.js";
+import { streamViewPlan, isPlanAborted } from "./view-plan.js";
+import type { COGeoParquetFetcher, COGeoParquetLoadStats } from "./layer-support.js";
+import { assertRenderableEncoding, familyForRecordBatch, planKeys, resolveManifestSource, resolveParquetUrl, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
 
 /** Info handed to `onPlan`, right after `planView` runs for the current viewport and
  *  before any fetch -- mirrors `viewer/co-geoparquet-layer.js`'s `onPlan`. */
@@ -89,16 +121,37 @@ type _COGeoParquetLayerProps = {
    *  `manifest` must be supplied. */
   manifest?: Manifest | null;
   /**
-   * Turn one selected ROW GROUP's row range into decoded feature columns. Required: this
-   * package has no Parquet-reading dependency of its own (see `view-plan.ts`'s module
-   * docstring) -- the caller supplies how bytes become rows, typically backed by
-   * hyparquet or parquet-wasm reading the artifact's companion Parquet file. The same
-   * function is reused across every view change; if re-fetching identical row ranges on
-   * every pan/zoom is undesirable, the caller's own function is the place to memoize --
-   * and `{level, start, end}` is a row group's own identity, unaffected by the viewport
-   * that selected it, so it works directly as the cache key.
+   * Turn one selected ROW GROUP's row range into decoded feature columns.
+   *
+   * OPTIONAL: left unset, the layer builds the default hyparquet-backed fetcher over the
+   * companion Parquet named by the manifest (see the module docstring, and `parquetUrl` /
+   * `concurrency` / `cacheBytes` / `onFetcher` below). Supply it to use a different
+   * Parquet reader, to share one fetcher across several layers, or to read from somewhere
+   * that is not an HTTP range-served object at all.
+   *
+   * The same function is reused across every view change; if re-fetching identical row
+   * ranges on every pan/zoom is undesirable, the caller's own function is the place to
+   * memoize -- and `{level, start, end}` is a row group's own identity, unaffected by the
+   * viewport that selected it, so it works directly as the cache key. (The default
+   * fetcher does exactly that, bounded by bytes.)
+   *
+   * Read once, when the layer initializes: give the layer a new `id` to change it.
    */
-  fetchRowGroup: RowGroupFetcher;
+  fetchRowGroup?: RowGroupFetcher | null;
+  /** Companion Parquet URL, for the default fetcher only. Normally unnecessary -- it is
+   *  resolved from the manifest's own `parquet` header field relative to `manifestUrl` --
+   *  but required when the manifest is supplied inline with no `manifestUrl`, or when the
+   *  Parquet lives somewhere the manifest does not name (a mirror, a signed URL).
+   *  Ignored when `fetchRowGroup` is supplied. */
+  parquetUrl?: string | null;
+  /** Range reads in flight at once, for the default fetcher; `null` uses `buffer.ts`'s
+   *  default of 8, which is tuned for HTTP/1.1's ~6 connections per origin. Behind an
+   *  HTTP/2 CDN this gate becomes the only limiter and 16-32 is the range to try. */
+  concurrency?: number | null;
+  /** Decode-cache budget in bytes for the default fetcher; `null` uses its default of
+   *  192 MiB. Bounded by bytes, not entries, because row-group sizes vary by two orders
+   *  of magnitude. */
+  cacheBytes?: number | null;
   /** Row budget for `planView`: rows expected ON SCREEN (not rows fetched) before the
    *  plan stops climbing to a finer LOD level. */
   budget: number;
@@ -116,37 +169,118 @@ type _COGeoParquetLayerProps = {
   /** Props forwarded to the internal `GeoArrowPolygonLayer`, used when the artifact's
    *  geometry family turns out to be Polygon or MultiPolygon. Ignored otherwise. */
   polygonProps: Partial<Omit<GeoArrowPolygonLayerProps, "id" | "data">>;
+  /**
+   * Build the deck.gl layer for ONE row group's Arrow batch, instead of using the built-in
+   * family -> class table.
+   *
+   * `props` is already everything the built-in path would have passed -- a stable
+   * sublayer `id`, the `data` batch, and this layer's own `pointProps`/`lineProps`/
+   * `polygonProps` for the matching family -- run through `getSubLayerProps`, so
+   * `new WhateverLayer(props)` is a complete implementation. Returning `null` draws
+   * nothing for that row group, which is also how a caller disables rendering entirely
+   * while keeping the fetch/decode path running (useful for isolating a memory leak).
+   *
+   * `family` comes from the DATA (`layer-support.ts`'s `familyForRecordBatch` reads the
+   * batch's `ARROW:extension:name`), never from a prop, so a factory can offer different
+   * layer types per family for an artifact whose shape it does not know in advance.
+   */
+  sublayer?: COGeoParquetSublayerFactory | null;
   /** Called with the current view's plan, right after `planView` runs and before any
    *  fetch. */
   onPlan?: ((info: COGeoParquetPlanInfo) => void) | null;
+  /** Called as each row group ARRIVES, which is the only progress signal that moves while
+   *  a view loads (`onLodLoad` fires once, at the end). `arrived`/`planned` are counted
+   *  over the current plan, so `arrived / planned` is a progress fraction. */
+  onRowGroup?: ((info: COGeoParquetRowGroupInfo) => void) | null;
   /** Called after a view's row groups have all loaded, with basic feature/row-group
-   *  stats. */
+   *  stats. Row groups are drawn as they arrive (see the class docstring), so this fires
+   *  when the LAST one has landed -- long after the first pixels. */
   onLodLoad?: ((stats: COGeoParquetLoadStats) => void) | null;
+  /**
+   * Called with any real failure the layer cannot handle itself: a manifest that will not
+   * fetch or decode, an artifact these layers cannot render (`assertRenderableEncoding`),
+   * an unresolvable companion Parquet, or a read failure mid-plan.
+   *
+   * The case worth handling specially is `ObjectChangedError` (from
+   * `@cogp/render/hyparquet`'s buffer layer): the artifact was overwritten on the server
+   * while this session was reading it, so ranges already read are from the previous
+   * version and no amount of retrying helps -- an app should tell the user to reload.
+   * A superseded plan's cancelled reads are NOT reported here; they are expected.
+   *
+   * Left unset, a failure during the manifest/fetcher open is re-thrown as an unhandled
+   * rejection and one during a load propagates out of the async load, which is loud but
+   * hard for an app to present.
+   */
+  onError?: ((error: unknown) => void) | null;
+  /**
+   * Called once with the fetcher the layer built for itself, when `fetchRowGroup` was not
+   * supplied -- and with `null` when the layer is finalized and has disposed it.
+   *
+   * This is how an app gets at the two things only the fetcher knows: `ready` (the
+   * artifact's bbox, for framing the camera; its byte length; the ETag reads are pinned
+   * to) and `stats()` (bytes and requests actually on the wire, cache occupancy). Not
+   * called at all when the caller supplied their own `fetchRowGroup`, since then they
+   * already hold whatever handle it came from.
+   */
+  onFetcher?: ((fetcher: COGeoParquetFetcher | null) => void) | null;
 };
+
+/** The props `COGeoParquetLayer` would have handed the built-in sublayer class for one row
+ *  group -- a stable `id`, the row group's Arrow `RecordBatch` as `data`, and the matching
+ *  `pointProps`/`lineProps`/`polygonProps` -- after `getSubLayerProps`. Passed to
+ *  {@link COGeoParquetSublayerFactory} so `new SomeGeoArrowLayer(props)` is enough. */
+export type COGeoParquetSublayerProps = {
+  readonly id: string;
+  readonly data: RecordBatch;
+} & Record<string, unknown>;
+
+/** See `COGeoParquetLayer`'s `sublayer` prop. */
+export type COGeoParquetSublayerFactory = (
+  family: GeometryFamily,
+  props: COGeoParquetSublayerProps,
+) => Layer | null;
+
+/** One row group's arrival, for `onRowGroup`. */
+export interface COGeoParquetRowGroupInfo {
+  readonly level: number;
+  /** Row-group index within its level's layer -- with `level`, the stable identity of the
+   *  thing on screen (see `layer-support.ts`'s `rowGroupKey`). */
+  readonly group: number;
+  /** Rows this row group contributes after `lod_level` filtering. */
+  readonly rows: number;
+  /** Row groups of the current plan now held (including any inherited from the previous
+   *  view without being re-fetched). */
+  readonly arrived: number;
+  /** Row groups the current plan selected in total. */
+  readonly planned: number;
+}
 
 /** All props supported by `COGeoParquetLayer`. */
 export type COGeoParquetLayerProps = CompositeLayerProps & _COGeoParquetLayerProps;
 
-async function missingFetchRowGroup(): Promise<never> {
-  throw new Error(
-    "COGeoParquetLayer: no `fetchRowGroup` prop was supplied. This package has no " +
-      "Parquet-reading dependency of its own -- pass a function that turns a picked row " +
-      "group's row range into decoded feature columns (see `RowGroupFetcher` in view-plan.ts).",
-  );
-}
-
 const defaultProps: DefaultProps<COGeoParquetLayerProps> = {
   manifestUrl: { type: "object", value: null, optional: true },
   manifest: { type: "object", value: null, optional: true },
-  fetchRowGroup: { type: "function", value: missingFetchRowGroup },
+  fetchRowGroup: { type: "function", value: null, optional: true },
+  // `type: "object"` for these three nullable numbers/strings, matching `manifestUrl`
+  // above: deck.gl's `"number"` prop type wants an actual number for its default, and the
+  // default here has to be "unset" so the underlying module's own default applies rather
+  // than being duplicated in this file.
+  parquetUrl: { type: "object", value: null, optional: true },
+  concurrency: { type: "object", value: null, optional: true },
+  cacheBytes: { type: "object", value: null, optional: true },
   budget: { type: "number", value: 60_000 },
   maxRanges: { type: "number", value: 32 },
   debounceMs: { type: "number", value: 200 },
   pointProps: { type: "object", value: {}, compare: true },
   lineProps: { type: "object", value: {}, compare: true },
   polygonProps: { type: "object", value: {}, compare: true },
+  sublayer: { type: "function", value: null, optional: true },
   onPlan: { type: "function", value: null, optional: true },
+  onRowGroup: { type: "function", value: null, optional: true },
   onLodLoad: { type: "function", value: null, optional: true },
+  onError: { type: "function", value: null, optional: true },
+  onFetcher: { type: "function", value: null, optional: true },
 };
 
 /**
@@ -156,6 +290,18 @@ const defaultProps: DefaultProps<COGeoParquetLayerProps> = {
  * batches filtered to each LOD level, and renders whichever GeoArrow sublayer matches
  * what the data actually contains. See this module's docstring for the full rationale
  * and the two reasons it isn't imported from `index.ts` or exercised by `node --test`.
+ *
+ * ## Progressive: one sublayer per ROW GROUP, drawn as it arrives
+ *
+ * `_load` consumes `view-plan.ts`'s `streamViewPlan` rather than awaiting a whole plan, so
+ * the first row group is on screen while the rest are still downloading -- a statewide
+ * buildings view is ~100 row groups / 20 MB, and waiting for the last one is the
+ * difference between one second and twenty before anything is visible. Each row group
+ * becomes its own sublayer under the stable id `L{level}:{group}`, which is what makes a
+ * view change cheap in the ordinary case: deck.gl matches sublayers by id, so the row
+ * groups a pan still selects keep their sublayers AND their `data` prop object (see
+ * `state.rowGroups` and `layer-support.ts`'s `retainKeys`) and are not re-uploaded to the
+ * GPU, while the ones it dropped are finalized and the ones it gained are added.
  */
 export class COGeoParquetLayer<ExtraPropsT extends object = object> extends CompositeLayer<
   ExtraPropsT & Required<_COGeoParquetLayerProps>
@@ -163,122 +309,356 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
   static override defaultProps: DefaultProps<COGeoParquetLayerProps> = defaultProps;
   static override layerName = "COGeoParquetLayer";
 
+  /**
+   * ALL of this layer's lifetime state lives here, and none of it in private instance
+   * fields -- which is not a style choice but the deck.gl contract, and getting it wrong
+   * broke this layer in a way no unit test could catch.
+   *
+   * deck.gl layers are immutable prop descriptors: an app re-renders by constructing a
+   * NEW layer object with the same `id` on every `setProps({layers})`, and deck.gl matches
+   * it to the live one and moves the old instance's `state`/`internalState` across
+   * (`Layer._transferState`). It does NOT re-run `initializeState` on the new object, and
+   * it does not copy private fields. So anything held in a `private _foo` is silently
+   * reset to its initializer on the FIRST re-render -- which for `fetchRowGroup` meant the
+   * layer loaded once and then never re-planned again, because `_scheduleLoad`'s guard saw
+   * no fetcher. (Nothing caught it earlier because this layer had never actually been
+   * driven by a repainting app; the demo viewer ran its own loop instead.)
+   */
   declare state: {
     manifest: Manifest | null;
-    batches: readonly { level: number; batch: import("apache-arrow").RecordBatch }[] | null;
+    /**
+     * What is currently drawable, one entry PER ROW GROUP, keyed by `layer-support.ts`'s
+     * `rowGroupKey` (`L{level}:{group}`). Mutated in place across plans rather than
+     * replaced: a row group the new view still selects must keep its existing entry, and
+     * therefore its `RecordBatch` object identity, so the sublayer built from it gets the
+     * same `data` prop and deck.gl skips re-uploading geometry already on the GPU (see
+     * `retainKeys`).
+     */
+    rowGroups: Map<string, RowGroupBatch>;
+    /** Whatever turns row ranges into rows: the `fetchRowGroup` prop, or the default
+     *  fetcher's, resolved once by {@link _open}. `null` until then, which is also what
+     *  gates {@link _scheduleLoad}. */
+    fetchRowGroup: RowGroupFetcher | null;
+    /** Set only when THIS layer built the fetcher and therefore owns disposing it. A
+     *  caller-supplied `fetchRowGroup` may be shared with other layers, so it is never
+     *  disposed here. */
+    ownedFetcher: COGeoParquetFetcher | null;
+    /** Row groups the current plan selected, for `onRowGroup`'s `planned`. */
+    plannedGroups: number;
+    /** Bumped per plan; a load whose generation is stale discards its results. */
+    generation: number;
+    /** Cancels the in-flight plan's row-group reads when a newer plan supersedes it. */
+    abort: AbortController | null;
+    /** The debounce between a viewport/prop change and the next plan. */
+    timer: ReturnType<typeof setTimeout> | undefined;
+    /** Cancels a scheduled render-state flush; see {@link _scheduleFlush}. */
+    cancelFlush: (() => void) | undefined;
   };
 
-  private _timer: ReturnType<typeof setTimeout> | undefined;
-  private _generation = 0;
-  /** Cancels the in-flight plan's row-group reads when a newer plan supersedes it. */
-  private _abort: AbortController | undefined;
-
   override initializeState(): void {
-    this.state = { manifest: null, batches: null };
-    void this._openManifest();
+    // Runs ONCE per live layer, not once per constructed object -- see `state`'s docstring.
+    this.state = {
+      manifest: null, rowGroups: new Map(), fetchRowGroup: null, ownedFetcher: null,
+      plannedGroups: 0, generation: 0, abort: null, timer: undefined, cancelFlush: undefined,
+    };
+    void this._open();
   }
 
   override finalizeState(): void {
-    if (this._timer !== undefined) clearTimeout(this._timer);
+    if (this.state.timer !== undefined) clearTimeout(this.state.timer);
+    this.state.cancelFlush?.();
     // Removing the layer must not leave its reads running: a plan can be hundreds of range
     // requests, and a layer that is gone will never consume any of them.
-    this._abort?.abort();
+    this.state.abort?.abort();
+    // ...and, if this layer built the fetcher, must not leave its decode cache alive
+    // either: 192 MiB of decoded row groups retained by a layer nobody can see.
+    const owned = this.state.ownedFetcher;
+    if (owned !== null) {
+      owned.dispose();
+      this.state.ownedFetcher = null;
+      this.props.onFetcher?.(null);
+    }
+  }
+
+  /** Route a real failure to `onError`, or re-throw if the app did not ask for one. Never
+   *  called for a superseded plan's cancelled reads, which are expected rather than
+   *  failures (see `view-plan.ts`'s `isPlanAborted`). */
+  private _fail(error: unknown): void {
+    const onError = this.props.onError;
+    if (onError) onError(error);
+    else throw error;
   }
 
   override shouldUpdateState({ changeFlags }: UpdateParameters<this>): boolean {
     return changeFlags.propsOrDataChanged || changeFlags.viewportChanged;
   }
 
-  override updateState({ changeFlags }: UpdateParameters<this>): void {
-    if (changeFlags.viewportChanged || changeFlags.propsChanged) {
+  /**
+   * Re-plan on a viewport change, or on a prop change that actually affects the PLAN --
+   * and deliberately not on one that only affects how the row groups already held are
+   * drawn.
+   *
+   * `shouldUpdateState` above still returns true for any prop change, so `renderLayers`
+   * re-runs and a new `sublayer` factory (or a new per-family prop bag) takes effect
+   * immediately. What that must NOT do is re-plan: the row groups on screen are still the
+   * right ones, and re-streaming them would rebuild ~100 Arrow batches -- decode-cache
+   * hits, so no network, but real work -- only for `_load` to discard every one of them,
+   * since an entry already under a key is never replaced. Switching sublayer type is
+   * exactly this case, and it is the reason the demo viewer used to run its own copy of
+   * this whole loop.
+   */
+  override updateState({ props, oldProps, changeFlags }: UpdateParameters<this>): void {
+    if (
+      changeFlags.viewportChanged ||
+      props.budget !== oldProps.budget ||
+      props.maxRanges !== oldProps.maxRanges
+    ) {
       this._scheduleLoad();
     }
   }
 
-  /** Fetch (or accept) the manifest once, at layer initialization -- mirrors
-   *  `viewer/co-geoparquet-layer.js`'s `_open()`, called once from `initializeState`.
-   *  A caller whose manifest URL genuinely changes should give the layer a new `id`
-   *  (standard deck.gl practice for props that require re-initialization) rather than
-   *  expect this layer to notice a changed `manifestUrl` prop on an existing instance. */
-  private async _openManifest(): Promise<void> {
-    const source = resolveManifestSource(this.props);
-    const manifest = source.kind === "inline" ? source.manifest : await readManifest(source.url);
-    // Fail loudly on an artifact these layers cannot render at all (WKB, or the legacy
-    // pre-`encoding` quantized layout) rather than silently rendering nothing -- see
-    // `layer-support.ts`'s `assertRenderableEncoding` docstring. Checked here so it covers
-    // both `manifestUrl`- and inline-`manifest`-supplied sources.
-    assertRenderableEncoding(manifest.header);
-    this.setState({ manifest });
-    this._scheduleLoad();
+  /**
+   * Fetch (or accept) the manifest once, and settle on how row groups will be read --
+   * mirrors `viewer/co-geoparquet-layer.js`'s `_open()`, called once from
+   * `initializeState`. A caller whose manifest URL genuinely changes should give the layer
+   * a new `id` (standard deck.gl practice for props that require re-initialization)
+   * rather than expect this layer to notice a changed `manifestUrl` prop on an existing
+   * instance; the same goes for `fetchRowGroup`/`parquetUrl`.
+   *
+   * Both halves must happen before the first plan can fetch anything, and both can fail
+   * in ways an app wants to show rather than crash on (an unreachable manifest, an
+   * artifact these layers cannot render, a manifest with no companion Parquet named), so
+   * the whole thing is wrapped once and routed through `onError`.
+   */
+  private async _open(): Promise<void> {
+    try {
+      const source = resolveManifestSource(this.props);
+      const manifest = source.kind === "inline" ? source.manifest : await readManifest(source.url);
+      // Fail loudly on an artifact these layers cannot render at all (WKB, or the legacy
+      // pre-`encoding` quantized layout) rather than silently rendering nothing -- see
+      // `layer-support.ts`'s `assertRenderableEncoding` docstring. Checked here so it
+      // covers both `manifestUrl`- and inline-`manifest`-supplied sources.
+      assertRenderableEncoding(manifest.header);
+      this.state.fetchRowGroup = this.props.fetchRowGroup ?? await this._openDefaultFetcher(manifest);
+      this.setState({ manifest });
+      this._scheduleLoad();
+    } catch (e) {
+      this._fail(e);
+    }
+  }
+
+  /**
+   * Build the default hyparquet-backed fetcher over the manifest's companion Parquet.
+   *
+   * The `import("./hyparquet.js")` is DYNAMIC on purpose, and this is the only place it
+   * happens: a static import would drag `hyparquet` + `hyparquet-compressors` into this
+   * module's dependency graph for every consumer, including the ones who supplied their
+   * own `fetchRowGroup` specifically so they would not need them (see the module
+   * docstring). Being dynamic is what lets them be OPTIONAL peer dependencies.
+   */
+  private async _openDefaultFetcher(manifest: Manifest): Promise<RowGroupFetcher> {
+    const parquetUrl = resolveParquetUrl(manifest, this.props);
+    const { createHyparquetFetcher } = await import("./hyparquet.js");
+    const fetcher = createHyparquetFetcher({
+      parquetUrl,
+      ...(this.props.concurrency === null ? {} : { concurrency: this.props.concurrency }),
+      ...(this.props.cacheBytes === null ? {} : { cacheBytes: this.props.cacheBytes }),
+    });
+    this.state.ownedFetcher = fetcher;
+    // Reported before `ready` resolves, so an app can await `ready` itself (to frame the
+    // camera on the artifact's bbox) rather than racing the layer's first plan.
+    this.props.onFetcher?.(fetcher);
+    return fetcher.fetchRowGroup;
   }
 
   private _scheduleLoad(): void {
-    if (!this.state.manifest) return; // manifest fetch still pending; _openManifest re-schedules once it resolves
-    if (this._timer !== undefined) clearTimeout(this._timer);
-    this._timer = setTimeout(() => {
+    // `_open` sets both together and re-schedules once it has; until then there is nothing
+    // to plan against and nothing to read with.
+    if (!this.state.manifest || this.state.fetchRowGroup === null) return;
+    if (this.state.timer !== undefined) clearTimeout(this.state.timer);
+    this.state.timer = setTimeout(() => {
       void this._load();
     }, this.props.debounceMs);
   }
 
+  /**
+   * Republish `state.rowGroups` to deck.gl, so `renderLayers` re-runs over the entries it
+   * now holds.
+   *
+   * `setState` alone is not enough for THIS layer: it raises `stateChanged`, which
+   * `setChangeFlags` deliberately does not fold into `propsOrDataChanged`, and
+   * `shouldUpdateState` above gates on `propsOrDataChanged || viewportChanged` -- so a
+   * state-only change marks the layer for redraw without ever re-running a composite
+   * layer's `renderLayers`. `setNeedsUpdate` is what actually forces the sublayer list to
+   * be rebuilt. (The map is mutated in place, so the value passed here is the same object;
+   * the call is for the change flags, not the assignment.)
+   */
+  private _flush(): void {
+    this.state.cancelFlush?.();
+    this.state.cancelFlush = undefined;
+    this.setState({ rowGroups: this.state.rowGroups });
+    this.setNeedsUpdate();
+  }
+
+  /**
+   * Coalesce a burst of arrivals into ONE state update per animation frame.
+   *
+   * A statewide plan is ~100 row groups and a zoomed-out line view ~160, most of which
+   * land within a few frames of each other once the reads ahead of them drain; calling
+   * `setState` + `setNeedsUpdate` per arrival would rebuild the whole sublayer list that
+   * many times per frame for one visible result. A frame is the natural quantum because
+   * that is the resolution at which anything can be SEEN -- coalescing beyond it would
+   * delay first pixels, and below it buys nothing. Where there is no frame loop at all
+   * (SSR, a headless test) a ~16ms timer stands in.
+   *
+   * `generation` is captured so a frame scheduled by a plan that has since been superseded
+   * repaints nothing: the newer plan has already flushed its own pruned state.
+   */
+  private _scheduleFlush(generation: number): void {
+    if (this.state.cancelFlush !== undefined) return;
+    if (typeof requestAnimationFrame === "function") {
+      const handle = requestAnimationFrame(() => {
+        this.state.cancelFlush = undefined;
+        if (generation === this.state.generation) this._flush();
+      });
+      this.state.cancelFlush = () => { cancelAnimationFrame(handle); };
+      return;
+    }
+    const timer = setTimeout(() => {
+      this.state.cancelFlush = undefined;
+      if (generation === this.state.generation) this._flush();
+    }, 16);
+    this.state.cancelFlush = () => { clearTimeout(timer); };
+  }
+
   private async _load(): Promise<void> {
     const manifest = this.state.manifest;
-    if (!manifest) return;
-    const generation = (this._generation += 1);
+    const fetchRowGroup = this.state.fetchRowGroup;
+    if (!manifest || fetchRowGroup === null) return;
+    const generation = (this.state.generation += 1);
 
     // Cancel the superseded plan's reads. The `generation` check below already discards
     // their RESULTS, but without this the requests themselves run to completion: a plan can
     // be hundreds of range reads, and panning or zooming for a few seconds stacks thousands
     // of live fetches. Discarding a result is not the same as not doing the work.
-    this._abort?.abort();
+    this.state.abort?.abort();
     const controller = new AbortController();
-    this._abort = controller;
+    this.state.abort = controller;
 
     const bbox = viewportBoundsToBbox(this.context.viewport.getBounds());
     const plan = planView(manifest, bbox, this.props.budget, { maxRanges: this.props.maxRanges });
     this.props.onPlan?.({ bbox, plan, manifest });
+
+    const rowGroups = this.state.rowGroups;
     if (plan.level < 0) {
-      if (generation === this._generation) this.setState({ batches: [] });
+      rowGroups.clear();
+      this.state.plannedGroups = 0;
+      this._flush();
       return;
     }
 
-    // `depth` is left undefined: it is inferred per level from what `fetchRowGroup`
-    // actually returns (see `view-plan.ts`'s `loadViewPlan` docstring) -- this layer
+    // Prune BEFORE fetching, not after the new plan's first read returns: the row groups
+    // this view no longer selects are known the moment the plan is, and leaving them drawn
+    // in the meantime means the previous view's geometry hangs around underneath the new
+    // one for as long as a read takes. What the two views share keeps its entry untouched.
+    const keys = planKeys(plan);
+    this.state.plannedGroups = keys.size;
+    retainKeys(rowGroups, keys);
+    this._flush();
+
+    // `depth` is left undefined: it is inferred per row group from what `fetchRowGroup`
+    // actually returns (see `view-plan.ts`'s `streamViewPlan` docstring) -- this layer
     // never needs to know it, let alone expose it as a prop.
-    let batches;
     try {
-      batches = await loadViewPlan(
-        manifest, plan, undefined, this.props.fetchRowGroup, controller.signal);
+      for await (const item of streamViewPlan(
+        manifest, plan, undefined, fetchRowGroup, controller.signal)) {
+        if (generation !== this.state.generation) return; // superseded by a newer view change
+        const key = rowGroupKey(item.level, item.group);
+        // Insert, never REPLACE. A row group's contents are immutable -- `(level, group)`
+        // names bytes in the file -- so an entry already under this key holds the same
+        // geometry, and keeping it keeps the `RecordBatch` object deck.gl has already
+        // uploaded. Overwriting it with the freshly built (equal) batch would be invisible
+        // and cost a re-upload of everything the two views have in common.
+        if (!rowGroups.has(key)) rowGroups.set(key, item);
+        // Per ARRIVAL, not per flush: this is the only progress signal that moves while a
+        // view loads, and coalescing it to the frame (as the repaint is) would make it a
+        // worse progress bar for no saving -- it is a callback, not a re-render.
+        this.props.onRowGroup?.({
+          level: item.level, group: item.group, rows: item.rows,
+          arrived: rowGroups.size, planned: this.state.plannedGroups,
+        });
+        this._scheduleFlush(generation);
+      }
     } catch (e) {
       // An abort here is this layer cancelling its own superseded load -- expected, and not
-      // something to surface to the app. Anything else is a real failure and propagates.
+      // something to surface to the app. Anything else is a real failure: notably
+      // `ObjectChangedError`, which an app should turn into "the dataset changed, reload".
       if (isPlanAborted(e) || controller.signal.aborted) return;
-      throw e;
+      this._fail(e);
+      return;
     }
-    if (generation !== this._generation) return; // superseded by a newer view change
-    this.setState({ batches });
+    if (generation !== this.state.generation) return; // superseded by a newer view change
+    // Draw the final frame's arrivals now rather than one frame later, so `onLodLoad` never
+    // reports a view as loaded while part of it is still waiting on a scheduled flush.
+    this._flush();
 
     this.props.onLodLoad?.({
       level: plan.level,
-      features: batches.reduce((a, b) => a + b.batch.numRows, 0),
+      // Summed over ENTRIES, which after the prune above are exactly this plan's row
+      // groups -- including any it inherited from the previous view without re-fetching.
+      features: [...rowGroups.values()].reduce((a, e) => a + e.rows, 0),
       rowGroups: plan.picked.reduce((a, p) => a + p.groups.length, 0),
     });
   }
 
+  /** This layer's per-family prop bag, the one the built-in table would have used and the
+   *  one a `sublayer` factory is handed for the same family. */
+  private _familyProps(family: GeometryFamily): Record<string, unknown> {
+    switch (family) {
+      case "Point": return this.props.pointProps as Record<string, unknown>;
+      case "LineString": return this.props.lineProps as Record<string, unknown>;
+      case "Polygon":
+      case "MultiPolygon": return this.props.polygonProps as Record<string, unknown>;
+    }
+  }
+
   renderLayers(): Layer | null | LayersList {
-    const batches = this.state.batches;
-    if (!batches) return null;
-    return batches.map(({ level, batch }) => {
+    const rowGroups = this.state.rowGroups;
+    if (rowGroups.size === 0) return null;
+    const sublayer = this.props.sublayer;
+    // One sublayer per ROW GROUP, id'd by its stable `L{level}:{group}` key: that is what
+    // lets deck.gl diff the list across plans (unchanged ids keep their sublayer and its
+    // GPU buffers, ids that went away are finalized, new ones are added) instead of
+    // rebuilding one big per-level layer every time a read lands.
+    const layers: Layer[] = [];
+    for (const [id, { batch }] of rowGroups.entries()) {
+      // From the DATA, not from a prop: `familyForRecordBatch` reads the batch's
+      // `ARROW:extension:name`, which `geoarrow.ts` wrote from the depth inferred from
+      // what the fetcher returned -- so neither this layer nor its caller is ever told a
+      // geometry depth.
       const family = familyForRecordBatch(batch);
-      const id = `L${level}`;
+      const props = this.getSubLayerProps({ id, ...this._familyProps(family), data: batch }) as COGeoParquetSublayerProps;
+      if (sublayer) {
+        // A factory that returns null draws nothing for this row group -- the fetch and
+        // decode still happened, which is exactly what a "is the leak in rendering?" bisect
+        // needs.
+        const built = sublayer(family, props);
+        if (built) layers.push(built);
+        continue;
+      }
       switch (family) {
         case "Point":
-          return new GeoArrowScatterplotLayer(this.getSubLayerProps({ id, ...this.props.pointProps, data: batch }));
+          layers.push(new GeoArrowScatterplotLayer(props as GeoArrowScatterplotLayerProps));
+          break;
         case "LineString":
-          return new GeoArrowPathLayer(this.getSubLayerProps({ id, ...this.props.lineProps, data: batch }));
+          layers.push(new GeoArrowPathLayer(props as GeoArrowPathLayerProps));
+          break;
         case "Polygon":
         case "MultiPolygon":
-          return new GeoArrowPolygonLayer(this.getSubLayerProps({ id, ...this.props.polygonProps, data: batch }));
+          layers.push(new GeoArrowPolygonLayer(props as GeoArrowPolygonLayerProps));
+          break;
       }
-    });
+    }
+    return layers;
   }
 }

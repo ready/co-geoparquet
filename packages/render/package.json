@@ -9,6 +9,10 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "import": "./dist/src/index.js"
+    },
+    "./hyparquet": {
+      "types": "./dist/src/hyparquet.d.ts",
+      "import": "./dist/src/hyparquet.js"
     }
   },
   "files": [
@@ -27,7 +31,17 @@
     "@deck.gl/layers": "^9.3.0",
     "@geoarrow/deck.gl-geoarrow": "^0.4.1",
     "@geoarrow/geoarrow-js": "^0.3.3",
-    "apache-arrow": ">=15"
+    "apache-arrow": ">=15",
+    "hyparquet": "^1.29.2",
+    "hyparquet-compressors": "^1.1.1"
+  },
+  "peerDependenciesMeta": {
+    "hyparquet": {
+      "optional": true
+    },
+    "hyparquet-compressors": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@deck.gl/core": "^9.3.0",
@@ -38,6 +52,8 @@
     "@geoarrow/geoarrow-js": "^0.3.3",
     "@math.gl/polygon": "^4.1.0",
     "apache-arrow": "^17.0.0",
+    "hyparquet": "1.29.2",
+    "hyparquet-compressors": "1.1.1",
     "typescript": "^5.6.0",
     "@types/node": "^22.0.0"
   },

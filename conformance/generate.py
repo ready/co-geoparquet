@@ -57,9 +57,18 @@ POINT_ROW_GROUP = 64
 # Polygon fixture: 300 axis-aligned quads, sized over two orders of magnitude so the
 # area selector has something to spread across levels and so `max_extent` varies from
 # row group to row group (a constant one would not exercise a reader's dilation).
+#
+# `POLYGON_LEVEL_BYTES` is explicit and tiny for the same reason `POINT_TARGETS` is:
+# the default ladder budgets 2 MiB of geometry for level 0 and these 300 quads are
+# 24,000 B in total (5 stored vertices x 16 B each), so the whole fixture would land
+# in one layer. At 320 B - four quads - the cumulative budgets are 320/1,280/5,120 B
+# and the build produces four layers (4/12/48/236 features), the same shape the count
+# ladder used to give here. Small on purpose: a conformance fixture is meant to be
+# read by hand.
 N_POLYGONS = 300
 POLYGON_ROW_GROUP = 64
 POLYGON_LEVELS = 3
+POLYGON_LEVEL_BYTES = 320
 
 
 def _write_geoparquet(path, geometry_wkb, extra=None):
@@ -112,7 +121,8 @@ def _points_wkb(work, name):
 def _polygon_geoarrow(work, name):
     src = _polygons_source(work / "polygons_src.parquet")
     return cogp.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
-                      n_feature_levels=POLYGON_LEVELS)
+                      n_feature_levels=POLYGON_LEVELS,
+                      level_bytes=POLYGON_LEVEL_BYTES)
 
 
 #: name -> (builder, one-line description of what this fixture is here to pin down)
