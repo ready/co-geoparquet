@@ -9,6 +9,17 @@
  * supplies {@link RowGroupFetcher}, typically backed by a Parquet reader such as
  * hyparquet, and reports back already-decoded columns as a {@link FeatureBatch}.
  *
+ * That fetcher is called ONCE PER ROW GROUP, concurrently, never per coalesced run of
+ * adjacent row groups. It used to be per run, to cut HTTP requests -- but a run's
+ * `[start, end)` bounds move whenever the viewport does, so they make a hopeless
+ * memoisation key: a pan that shifts one boundary invalidates the decode of every row
+ * group in the run and re-runs it (nested-object assembly over ~1.6M vertices for a
+ * statewide view) even though the bytes were already cached. Per-row-group bounds are
+ * stable, so the caller's decode cache hits for every group the new view has in common
+ * with the old one. Cutting HTTP requests is now the buffer layer's job, below this one
+ * (`viewer/coalesce.js` plans one range read per row group from the Parquet footer), so
+ * coalescing here bought nothing on the wire and cost the cache its hit rate.
+ *
  * This module (like `geoarrow.ts`) is internal implementation detail, not exported from
  * `index.ts`'s public barrel -- `layers.ts`'s `COGeoParquetLayer` is the intended public
  * seam, and it deliberately does not surface geometry depth in its own props (see
@@ -21,46 +32,15 @@ import type { FeatureBatch, GeometryDepth } from "./geoarrow.js";
 import { buildRecordBatch, concatFeatureBatches, selectLevel } from "./geoarrow.js";
 import type { RecordBatch } from "apache-arrow";
 
-/** A contiguous run of file rows to fetch in one request: `[start, end)` in file row
- *  order, plus which row-group indices (within the layer) it covers. Mirrors
- *  `viewer/co-geoparquet-layer.js`'s row-group run-coalescing (`runsOf`/the inline loop
- *  in `getTileData`/`_load`): adjacent selected row groups are merged into one range so
- *  the caller issues one range read instead of one per row group. */
-export interface RowRun {
-  readonly start: number;
-  readonly end: number;
-  readonly rowGroupIndices: readonly number[];
-}
-
-/** Coalesce a layer's selected row-group indices into contiguous row runs, given the
- *  layer's `row_start`/`row_count` fields. Pure and depth-independent; exported so the
- *  coalescing behavior (the main source of "N row groups but should be fewer HTTP
- *  requests" bugs) can be tested on its own. */
-export function runsForGroups(
-  rowStart: Float64Array,
-  rowCount: Float64Array,
-  groups: readonly number[],
-): RowRun[] {
-  const runs: RowRun[] = [];
-  for (const i of groups) {
-    // Non-null: callers pass row-group indices that are valid for this layer, i.e.
-    // within [0, rowStart.length) === [0, rowCount.length).
-    const start = rowStart[i]!;
-    const count = rowCount[i]!;
-    const end = start + count;
-    const last = runs[runs.length - 1];
-    if (last !== undefined && last.end === start) {
-      runs[runs.length - 1] = { start: last.start, end, rowGroupIndices: [...last.rowGroupIndices, i] };
-    } else {
-      runs.push({ start, end, rowGroupIndices: [i] });
-    }
-  }
-  return runs;
-}
-
-/** Fetch and decode one contiguous row run at a given LOD level. The caller (backed by
- *  whichever Parquet reader it chooses) is responsible for turning Parquet bytes into
- *  this shape -- see {@link FeatureBatch}'s docstring for exactly what that shape is.
+/** Fetch and decode ONE row group's rows (`[start, end)` in file row order) at a given
+ *  LOD level. The caller (backed by whichever Parquet reader it chooses) is responsible
+ *  for turning Parquet bytes into this shape -- see {@link FeatureBatch}'s docstring for
+ *  exactly what that shape is.
+ *
+ *  `{level, start, end}` identifies a row group and nothing else -- it does not depend on
+ *  the viewport that asked for it -- so it is the natural memoisation key, and memoising
+ *  on it is what keeps a pan from re-decoding the row groups it still shares with the
+ *  previous view (see the module docstring).
  *
  *  `signal` is whatever was passed to {@link loadViewPlan}, forwarded unchanged. A fetcher
  *  that reads over the network should pass it to `fetch` so a superseded plan's reads are
@@ -124,10 +104,17 @@ function inferDepth(offsetsLength: number): GeometryDepth {
 
 /**
  * Turn a `ViewPlan` (from `planView`) into the per-level Arrow RecordBatches a
- * GeoArrow-consuming deck.gl layer draws. For each picked level: coalesce its selected
- * row groups into runs, fetch each run via `fetchRowGroup`, filter to rows actually at
- * that `lod_level` (cogp's own semantics -- see `geoarrow.ts`'s `selectLevel`), merge the
- * runs, and build one RecordBatch.
+ * GeoArrow-consuming deck.gl layer draws. For each picked level: fetch every selected row
+ * group via `fetchRowGroup` -- one call per row group, all of them in flight at once --
+ * filter each to rows actually at that `lod_level` (cogp's own semantics -- see
+ * `geoarrow.ts`'s `selectLevel`), concatenate them in `plan.picked` order, and build one
+ * RecordBatch.
+ *
+ * The concurrency is not this module's to bound: whatever the fetcher reads over is
+ * already gated by the caller's buffer layer (the viewer's `limiter(8)`), while awaiting
+ * each group in turn would serialise a statewide plan's ~100 row groups behind each other
+ * for no gain. Concatenation follows `plan.picked[..].groups` -- ascending file order --
+ * not completion order, so the result is the same whichever fetch resolves first.
  *
  * `depth` is normally left `undefined` so it is inferred from what `fetchRowGroup`
  * actually returns (see {@link inferDepth}) -- this is what lets a caller (notably
@@ -146,8 +133,9 @@ export async function loadViewPlan(
   // A plan can be hundreds of row-group reads (a statewide line view is ~160 groups x 3
   // column chunks). Panning or zooming supersedes it immediately, and without cancellation
   // every one of those reads still runs to completion, holding connections and buffers --
-  // a few seconds of zooming can exhaust the tab. Checking between runs stops the loop, and
-  // forwarding `signal` to the fetcher lets already-issued reads be cancelled too.
+  // a few seconds of zooming can exhaust the tab. Checking before each fetch is dispatched
+  // stops the remaining groups being asked for at all, and forwarding `signal` to the
+  // fetcher lets already-issued reads be cancelled too.
   const abortIfCancelled = (): void => {
     if (signal?.aborted) throw new PlanAbortedError();
   };
@@ -160,18 +148,31 @@ export async function loadViewPlan(
     // manifest.layers[level] directly, so it is always a valid index.
     const layer = manifest.layers[level]!;
     const { rowStart, rowCount } = rowFields(layer);
-    const runs = runsForGroups(rowStart, rowCount, groups);
 
-    const parts: FeatureBatch[] = [];
-    for (const run of runs) {
+    // `Promise.all` preserves argument order, so `parts` is in `groups` order however the
+    // fetches interleave -- that is what makes the concatenation deterministic.
+    let parts: FeatureBatch[];
+    try {
+      parts = await Promise.all(groups.map(async (i) => {
+        // Non-null: callers pass row-group indices that are valid for this layer, i.e.
+        // within [0, rowStart.length) === [0, rowCount.length).
+        const start = rowStart[i]!;
+        const end = start + rowCount[i]!;
+        abortIfCancelled();
+        const rows = await fetchRowGroup(
+          signal ? { level, start, end, signal } : { level, start, end });
+        return selectLevel(rows, level);
+      }));
+    } catch (e) {
+      // An abort trumps whatever a cancelled read happened to reject with: a fetcher may
+      // surface a torn-off range read as some reader-internal failure rather than an
+      // `AbortError`, and the caller must still be able to drop a superseded plan silently
+      // (see `isPlanAborted`) instead of reporting it as a real error.
       abortIfCancelled();
-      const rows = await fetchRowGroup(
-        signal ? { level, start: run.start, end: run.end, signal }
-               : { level, start: run.start, end: run.end });
-      parts.push(selectLevel(rows, level));
+      throw e;
     }
     abortIfCancelled();
-    if (parts.length === 0) continue;
+    // `parts` is non-empty: `groups` was checked above, and there is now one part per group.
     const merged = concatFeatureBatches(parts);
     const mergedDepth = depth ?? inferDepth(merged.offsets.length);
     out.push({ level, batch: buildRecordBatch(mergedDepth, merged) });
