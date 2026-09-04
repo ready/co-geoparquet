@@ -34,6 +34,10 @@ BUILDINGS_LA = "/path/to/checkout/data/buildings_la.parquet"
 #: manifest/format.py's Layer dataclass and write_manifest().
 _LAYER_FIELDS = ("hilbert_start", "row_start", "row_count", "byte_offset_geom",
                   "byte_length_geom", "num_values", "max_extent")
+#: With `vertex_err=True` the manifest declares one more array, and it has to be
+#: identical too: it is a compressed chunk SIZE, so it only matches if both paths
+#: computed the same per-vertex bytes AND handed pyarrow the same column.
+_VERR_LAYER_FIELDS = _LAYER_FIELDS + ("byte_length_verr",)
 
 
 @pytest.fixture(scope="module")
@@ -69,7 +73,19 @@ def la_slice_geoparquet(tmp_path_factory):
 #: (build/vertex_stream.py), while the in-memory path appends it from a numpy
 #: array -- two different routes to the same column, so byte-identity has to hold
 #: with it and without it. Off is the default and the shipped shape.
+#:
+#: Crossed with both `vertex_err` modes, for a sharper version of the same
+#: argument: the in-memory path computes the per-vertex errors ONCE over the whole
+#: sorted file, the streaming path computes them per flushed batch from that
+#: batch's own decoded geometry. Those are genuinely different traversals of
+#: different arrays, and the column they produce is compared here by the only
+#: measure that cannot be fudged -- the compressed bytes of the file.
 _BOTH_MODES = pytest.mark.parametrize("lod_column", [False, True])
+_VERR_MODES = pytest.mark.parametrize("vertex_err", [False, True])
+
+
+def _fields_for(vertex_err):
+    return _VERR_LAYER_FIELDS if vertex_err else _LAYER_FIELDS
 
 
 def _build_both(tmp_path, src, **overrides):
@@ -86,6 +102,7 @@ def _build_both(tmp_path, src, **overrides):
     return cfg_mem, r_mem, cfg_stream, r_stream
 
 
+@_VERR_MODES
 @_BOTH_MODES
 class TestStreamingIsByteIdenticalToInMemory:
     """streaming=False and streaming=True over the same real input must
@@ -93,9 +110,10 @@ class TestStreamingIsByteIdenticalToInMemory:
 
     def test_parquet_bytes_and_manifest_layers_are_identical(self, tmp_path,
                                                              la_slice_geoparquet,
-                                                             lod_column):
+                                                             lod_column, vertex_err):
         cfg_mem, r_mem, cfg_stream, r_stream = _build_both(tmp_path, la_slice_geoparquet,
-                                                           lod_column=lod_column)
+                                                           lod_column=lod_column,
+                                                           vertex_err=vertex_err)
 
         pb_mem = cfg_mem.out_parquet.read_bytes()
         pb_stream = cfg_stream.out_parquet.read_bytes()
@@ -117,7 +135,7 @@ class TestStreamingIsByteIdenticalToInMemory:
         assert len(m_mem.layers) > 1, "fixture too coarse to exercise multiple LOD layers"
 
         for i, (la, lb) in enumerate(zip(m_mem.layers, m_stream.layers)):
-            for field in _LAYER_FIELDS:
+            for field in _fields_for(vertex_err):
                 va, vb = getattr(la, field), getattr(lb, field)
                 assert np.array_equal(va, vb), (
                     f"layer {i} field {field!r} differs between in-memory and "
@@ -178,16 +196,21 @@ def real_geometry_with_degenerate_rows(tmp_path_factory):
     return p
 
 
+@_VERR_MODES
 @_BOTH_MODES
 class TestStreamingIsByteIdenticalWithDegenerateGeometry:
     """The same byte-identity contract, but on a file containing degenerate
-    geometry -- the case clean-data byte-identity alone cannot catch."""
+    geometry -- the case clean-data byte-identity alone cannot catch. With
+    `vertex_err=True` it also pins the per-vertex column's own degenerate rules:
+    a 1-vertex ring, an empty polygon, and a ring carrying a NaN coordinate."""
 
     def test_parquet_bytes_and_manifest_layers_are_identical(
-            self, tmp_path, real_geometry_with_degenerate_rows, lod_column):
+            self, tmp_path, real_geometry_with_degenerate_rows, lod_column,
+            vertex_err):
         cfg_mem, r_mem, cfg_stream, r_stream = _build_both(
             tmp_path, real_geometry_with_degenerate_rows,
-            row_group_size=100, target_bytes=1 << 30, lod_column=lod_column)
+            row_group_size=100, target_bytes=1 << 30, lod_column=lod_column,
+            vertex_err=vertex_err)
 
         assert r_mem.rows == 63
         assert r_stream.rows == 63
@@ -210,7 +233,7 @@ class TestStreamingIsByteIdenticalWithDegenerateGeometry:
 
         assert len(m_mem.layers) == len(m_stream.layers)
         for i, (la, lb) in enumerate(zip(m_mem.layers, m_stream.layers)):
-            for field in _LAYER_FIELDS:
+            for field in _fields_for(vertex_err):
                 va, vb = getattr(la, field), getattr(lb, field)
                 assert np.array_equal(va, vb), (
                     f"layer {i} field {field!r} differs between in-memory and "
@@ -322,6 +345,7 @@ def test_vertex_fixture_actually_creates_hilbert_ties():
         f"expected exactly {len(_VERTEX_HILBERT_TIE_PAIRS)} surplus rows, got {surplus}")
 
 
+@_VERR_MODES
 @_BOTH_MODES
 class TestVertexStreamingIsByteIdenticalWithHilbertTies:
     """The same byte-identity contract as
@@ -331,10 +355,11 @@ class TestVertexStreamingIsByteIdenticalWithHilbertTies:
     rather than merely being asserted in a docstring."""
 
     def test_parquet_bytes_and_manifest_layers_are_identical(
-            self, tmp_path, la_slice_with_hilbert_ties, lod_column):
+            self, tmp_path, la_slice_with_hilbert_ties, lod_column, vertex_err):
         cfg_mem, r_mem, cfg_stream, r_stream = _build_both(
             tmp_path, la_slice_with_hilbert_ties,
-            row_group_size=50, target_bytes=1 << 30, lod_column=lod_column)
+            row_group_size=50, target_bytes=1 << 30, lod_column=lod_column,
+            vertex_err=vertex_err)
 
         pb_mem = cfg_mem.out_parquet.read_bytes()
         pb_stream = cfg_stream.out_parquet.read_bytes()
@@ -348,7 +373,7 @@ class TestVertexStreamingIsByteIdenticalWithHilbertTies:
         m_stream = read_manifest(str(cfg_stream.out_manifest))
         assert len(m_mem.layers) == len(m_stream.layers)
         for i, (la, lb) in enumerate(zip(m_mem.layers, m_stream.layers)):
-            for field in _LAYER_FIELDS:
+            for field in _fields_for(vertex_err):
                 va, vb = getattr(la, field), getattr(lb, field)
                 assert np.array_equal(va, vb), (
                     f"layer {i} field {field!r} differs between in-memory and "

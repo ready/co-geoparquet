@@ -140,6 +140,25 @@ def _polygon_geoarrow(work, name):
                       level_bytes=POLYGON_LEVEL_BYTES)
 
 
+def _polygon_vertex_err(work, name):
+    """The same polygons as `_polygon_geoarrow`, built with the opt-in `vertex_err`
+    column.
+
+    Read as a pair with `polygon_geoarrow`, the way `points_geoarrow_lodcol` is read
+    against `points_geoarrow`: the header gains one key, `header.fields` gains one
+    ARRAY - the first optional field group added since `max_extent`, so this is the
+    fixture that proves a reader really does drive its per-layer decode off
+    `header.fields` rather than a hardcoded 0.2 field set - and every
+    `byte_offset_geom` shifts by the `vertex_err` chunk now written ahead of each
+    geometry chunk. `byte_length_verr` is exactly that shift, which is checkable by
+    hand against the two fixtures side by side.
+    """
+    src = _polygons_source(work / "polygons_src.parquet")
+    return cogp.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
+                      n_feature_levels=POLYGON_LEVELS,
+                      level_bytes=POLYGON_LEVEL_BYTES, vertex_err=True)
+
+
 #: name -> (builder, one-line description of what this fixture is here to pin down)
 FIXTURES = {
     "points_geoarrow": (_points_geoarrow,
@@ -161,6 +180,12 @@ FIXTURES = {
                          "VertexPipeline: kind=geometry and the dilated field set "
                          "(_DILATED_FIELDS_02), including max_extent; num_values counts "
                          "vertices, not rows"),
+    "polygon_geoarrow_verr": (_polygon_vertex_err,
+                              "the opt-in vertex_err column (vertex_err=True): one MORE "
+                              "per-row-group array, byte_length_verr, appended to the "
+                              "dilated field set, plus the vertex_err header key naming "
+                              "the log2x8/grid quantisation; byte_offset_geom minus "
+                              "byte_length_verr addresses the vertex_err chunk"),
 }
 
 

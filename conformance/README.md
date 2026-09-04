@@ -25,8 +25,9 @@ extends both suites with no test change
 | `points_wkb` | `encoding="wkb"`: the **same** field set, its span covering the single binary `geometry` leaf |
 | `points_geoarrow_lodcol` | the opt-in `lod_level` column (`lod_column=True`): `lod_column: true` in the header, a `parquet_schema` still declaring `geometry` alone, and geometry spans shifted by the extra column chunk |
 | `polygon_geoarrow` | `VertexPipeline`: `kind: "geometry"` and the dilated field set, including `max_extent`; `num_values` counts vertices, not rows; and the byte-capped LOD ladder, as `level_bytes` + `level_ratio` in the header (320 B and 4 here, scaled down from the 2 MiB default so 300 small polygons still produce a multi-level ladder) |
+| `polygon_geoarrow_verr` | the opt-in `vertex_err` column (`vertex_err=True`): ONE MORE per-row-group array, `byte_length_verr`, appended after `max_extent`, plus a `vertex_err` header key naming the `log2x8`/`grid` quantisation. `byte_offset_geom - byte_length_verr` addresses the `vertex_err` chunk |
 
-All five are manifest 0.2 (`version: "0.2"`), which is the point of three of the
+All six are manifest 0.2 (`version: "0.2"`), which is the point of three of the
 rows above: 0.1 declared two field sets — an x/y byte-range pair for
 GeoArrow and a single geom pair for WKB — and 0.2 declares one for both, plus
 `num_values` and the footer-free header keys (`bbox`, `geometry_types`, `codec`,
@@ -40,6 +41,19 @@ not differ at all (the column is outside both), and every `byte_offset_geom`
 shifts by the size of the `lod_level` chunk now written ahead of each geometry
 chunk. A reader that requires the column, or that derives offsets from the
 schema, passes on exactly one of the two.
+
+`polygon_geoarrow` and `polygon_geoarrow_verr` are the same pair-reading exercise
+for the `vertex_err` column, and one step harder: this one changes
+`header.fields` as well as the header, adding `byte_length_verr` after
+`max_extent`. It is the first optional field group added since `max_extent`, so
+it is the fixture that shows whether a reader really drives its per-layer decode
+off `header.fields` — as `docs/FORMAT.md` requires — or off a hardcoded 0.2 field
+set that happens to have been right until now. `row_start`, `row_count`,
+`num_values`, `byte_length_geom` and `max_extent` are identical across the pair;
+only the geometry offsets move, and `byte_length_verr` is exactly what they move
+by (cumulatively, one chunk per row group). `packages/render` decodes
+`byte_length_verr` through its unknown-field fallback (int64/bigint, always
+lossless) with no change to `manifest.ts`.
 
 Regenerate them with the repo venv:
 
