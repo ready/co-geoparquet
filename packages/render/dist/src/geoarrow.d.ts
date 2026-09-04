@@ -27,7 +27,26 @@ export interface FeatureBatch {
     readonly x: Float64Array;
     readonly y: Float64Array;
     readonly offsets: readonly Int32Array[];
+    /**
+     * Passthrough ATTRIBUTE columns a caller asked to carry (`hyparquet.ts`'s
+     * `createHyparquetFetcher({ columns })`), one entry per column, each aligned with
+     * `lodLevel` -- i.e. one value per FEATURE, not per vertex. Absent (the default) is
+     * geometry-only, which is what every read did before attributes existed.
+     *
+     * Not Arrow vectors, deliberately, even though {@link buildRecordBatch} turns them into
+     * some: they have to survive {@link selectLevel}'s row filter and
+     * {@link concatFeatureBatches}' merge first, and doing either to an Arrow vector means
+     * rebuilding it. So this stays whatever the Parquet reader handed back -- a plain array of
+     * decoded values, or a typed array -- and Arrow construction happens exactly once, at the
+     * end, where the schema is being built anyway.
+     */
+    readonly attributes?: ReadonlyMap<string, AttributeColumn> | undefined;
 }
+/** One decoded attribute column: per-feature values in whatever container the Parquet
+ *  reader produced. hyparquet yields ordinary JS arrays (of `number`, `string`, `boolean`,
+ *  `bigint`, `Date`, or `null`); a different reader might yield a typed array, which
+ *  {@link buildRecordBatch} handles too. */
+export type AttributeColumn = ArrayLike<unknown>;
 /**
  * Select only the features whose `lod_level` equals `level`, generically across nesting
  * depth 0-3. This is cogp's own semantics -- no GeoArrow-consuming layer knows what
@@ -36,10 +55,20 @@ export interface FeatureBatch {
  * Depth-generic on purpose: an earlier attempt at this project's geometry handling
  * special-cased nesting depths 1-2 and would have failed on every depth-3 MultiPolygon
  * (real LA building footprints). This walks `offsets` however deep it goes.
+ *
+ * A batch every row of which is ALREADY at `level` is returned unchanged, which is not a
+ * micro-optimization but the common case: a cogp row group never straddles LOD levels, so
+ * for a well-formed artifact this filter has always been an identity that copied every
+ * coordinate to prove it. On the footer-free read path it is identity by construction --
+ * `lod_level` is not read at all there, and each row's level IS the layer the row group was
+ * found in -- so returning the same object is also what keeps that path from copying a
+ * 10,000-row batch's `x`/`y` for nothing. (It also preserves object identity, which a
+ * caller keying GPU uploads off the built batch benefits from.)
  */
 export declare function selectLevel(batch: FeatureBatch, level: number): FeatureBatch;
-/** Merge multiple {@link FeatureBatch} values (e.g. one per fetched row run) into one,
- *  renumbering every offsets level so it indexes into the concatenated arrays. */
+/** Merge multiple {@link FeatureBatch} values (e.g. one per fetched row group) into one,
+ *  renumbering every offsets level so it indexes into the concatenated arrays, and
+ *  concatenating any attribute columns alongside. */
 export declare function concatFeatureBatches(parts: readonly FeatureBatch[]): FeatureBatch;
 type VertexStruct = Struct<{
     x: Float64;
@@ -62,11 +91,17 @@ export declare function buildPolygonGeometry(x: Float64Array, y: Float64Array, o
  *  that matters most: real LA building footprints are MultiPolygon. */
 export declare function buildMultiPolygonGeometry(x: Float64Array, y: Float64Array, offsets: readonly [Int32Array, Int32Array, Int32Array]): Data<List<List<List<VertexStruct>>>>;
 /**
- * Build a two-column `apache-arrow` `RecordBatch` (`lod_level`, `geometry`) from a
- * {@link FeatureBatch}, ready to hand to a `@geoarrow/deck.gl-geoarrow` layer's `data`
- * prop. The `geometry` field carries `ARROW:extension:name` metadata so a layer that
- * does not receive an explicit `getPosition`/`getPath`/`getPolygon` accessor can find it
- * by auto-inference (see module docstring).
+ * Build an `apache-arrow` `RecordBatch` (`lod_level`, `geometry`, then any attribute
+ * columns the batch carries) from a {@link FeatureBatch}, ready to hand to a
+ * `@geoarrow/deck.gl-geoarrow` layer's `data` prop. The `geometry` field carries
+ * `ARROW:extension:name` metadata so a layer that does not receive an explicit
+ * `getPosition`/`getPath`/`getPolygon` accessor can find it by auto-inference (see module
+ * docstring).
+ *
+ * Attribute fields are `nullable: true` regardless of what the Parquet said: a column
+ * carried through this pipeline has been row-filtered and concatenated, and the honest
+ * claim about the result is that a value may be missing. They come AFTER geometry so the
+ * first two field indices are unchanged for any caller that reads them positionally.
  */
 export declare function buildRecordBatch(depth: GeometryDepth, batch: FeatureBatch): RecordBatch;
 export {};

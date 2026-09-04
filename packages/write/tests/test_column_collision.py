@@ -21,6 +21,14 @@ Both are fixed by (1) renaming the internal columns to the reserved
 `__cogp_x`/`__cogp_y`/`__cogp_hilbert`, dropped before the artifact is written,
 and (2) resolving the manifest's coordinate leaves by full dotted Parquet path
 (`resolve_leaf_index`), not by bare name.
+
+`lod_level` is the one remaining name cogp can want for itself, and only when
+asked to (`lod_column=True`, off by default - see `pipeline.BuildConfig`). So it
+is not reserved the way `__cogp_*` is: with the column off a user's own
+`lod_level` is an ordinary passthrough attribute, and with it on the build
+refuses rather than writing two columns of that name (which is what it used to
+do, silently). Both directions are pinned at the end of this file; the flag
+itself is `tests/test_lod_column_optin.py`.
 """
 import json
 
@@ -72,7 +80,8 @@ def test_output_columns_are_exactly_expected_with_no_internal_leakage(tmp_path):
     _geoparquet_with_xyzabc(src, n=500)
     result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm")
     names = set(pq.ParquetFile(result.parquet).schema_arrow.names)
-    assert names == {"x", "y", "z", "a", "b", "c", "lod_level", "geometry"}
+    # No `lod_level`: it is opt-in, and this build did not ask for it.
+    assert names == {"x", "y", "z", "a", "b", "c", "geometry"}
     assert not any(n.startswith("__cogp_") for n in names)
 
 
@@ -114,14 +123,20 @@ def test_manifest_byte_ranges_still_point_at_the_real_geometry_leaf(tmp_path):
                         row_group_size=200)
     m = read_manifest(str(result.manifest))
     md = pq.ParquetFile(result.parquet).metadata
-    gi_x = [i for i in range(len(md.schema.names)) if md.schema.column(i).path == "geometry.x"][0]
+    paths = [md.schema.column(i).path for i in range(len(md.schema.names))]
+    gi_x, gi_y = paths.index("geometry.x"), paths.index("geometry.y")
 
+    # The 0.2 span starts at the geometry.x leaf and runs through geometry.y -
+    # so a manifest that had resolved "x" to the passthrough attribute column
+    # would fail here on the offset, exactly as it did on the 0.1 field pair.
     truth = {(md.row_group(i).column(gi_x).data_page_offset,
-              md.row_group(i).column(gi_x).total_compressed_size)
+              md.row_group(i).column(gi_x).total_compressed_size
+              + md.row_group(i).column(gi_y).total_compressed_size)
              for i in range(md.num_row_groups)}
     for layer in m.layers:
-        for o, n in zip(layer.byte_offset_x.tolist(), layer.byte_length_x.tolist()):
-            assert (o, n) in truth, "manifest byte range does not match the geometry.x leaf"
+        for o, n in zip(layer.byte_offset_geom.tolist(),
+                        layer.byte_length_geom.tolist()):
+            assert (o, n) in truth, "manifest byte range does not match the geometry leaves"
 
 
 def test_a_column_named_with_the_reserved_prefix_raises(tmp_path):
@@ -143,3 +158,45 @@ def test_a_column_named_with_the_reserved_prefix_raises(tmp_path):
     cfg = FeatureConfig(out_parquet=tmp_path / "o.parquet", out_manifest=tmp_path / "o.gpqm")
     with pytest.raises(ValueError, match="__cogp_"):
         FeaturePipeline(cfg).build_from_source(read_geoparquet(src))
+
+
+def _geoparquet_with_lod_level(path, n=300, seed=4):
+    """A GeoParquet point file whose attribute columns include one literally
+    named `lod_level` - the name cogp writes its own level under when asked."""
+    rng = np.random.default_rng(seed)
+    lon = rng.uniform(-122.5, -117.9, n)
+    lat = rng.uniform(32.6, 38.0, n)
+    meta = {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+    values = [f"L{i % 5}" for i in range(n)]
+    t = pa.table({
+        "lod_level": pa.array(values),
+        "geometry": pa.array([to_wkb(Point(lo, la)) for lo, la in zip(lon, lat)], pa.binary()),
+    })
+    pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), path)
+    return values
+
+
+def test_a_passthrough_column_named_lod_level_survives_the_default_build(tmp_path):
+    """`lod_level` is not reserved: with the column off (the default) cogp writes
+    nothing of its own under that name, so a user column keeps its type and its
+    values - here strings, which cogp's own uint8 level could never be."""
+    src = tmp_path / "lod.parquet"
+    values = _geoparquet_with_lod_level(src, n=300)
+    result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm")
+
+    t = pq.read_table(result.parquet)
+    assert t.schema.names == ["lod_level", "geometry"]
+    assert t.schema.field("lod_level").type == pa.string()
+    # Rows are reordered by (level, hilbert), so compare as a multiset.
+    assert sorted(t.column("lod_level").to_pylist()) == sorted(values)
+
+
+def test_the_lod_column_opt_in_refuses_to_shadow_that_column(tmp_path):
+    """Asked to write its own `lod_level` over the user's, the build stops. It
+    used to append a second column of the same name instead, leaving a schema
+    with two `lod_level` fields."""
+    src = tmp_path / "lod.parquet"
+    _geoparquet_with_lod_level(src, n=300)
+    with pytest.raises(ValueError, match="lod_level"):
+        cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm", lod_column=True)

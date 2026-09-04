@@ -14,10 +14,9 @@ def _manifest(n_layers=3, n_rg=1000, seed=0):
         layers.append(Layer(
             hilbert_start=starts,
             row_start=(np.arange(n_rg) * 10_000).astype(np.int64),
-            byte_offset_x=np.sort(rng.integers(0, 10**9, n_rg)).astype(np.int64),
-            byte_length_x=rng.integers(20_000, 40_000, n_rg).astype(np.int32),
-            byte_offset_y=np.sort(rng.integers(0, 10**9, n_rg)).astype(np.int64),
-            byte_length_y=rng.integers(20_000, 40_000, n_rg).astype(np.int32),
+            byte_offset_geom=np.sort(rng.integers(0, 10**9, n_rg)).astype(np.int64),
+            byte_length_geom=rng.integers(20_000, 40_000, n_rg).astype(np.int32),
+            num_values=np.full(n_rg, 10_000, dtype=np.int32),
             row_count=np.full(n_rg, 10_000, dtype=np.int32),
         ))
     return Manifest(header={"order": 31, "rows": 12345}, layers=layers)
@@ -46,7 +45,7 @@ def test_a_page_roundtrips_to_the_same_arrays(tmp_path):
         hi = lo + ref.n
         assert np.array_equal(page.hilbert_start, src.hilbert_start[lo:hi + 1])
         assert np.array_equal(page.row_count, src.row_count[lo:hi])
-        assert np.array_equal(page.byte_offset_x, src.byte_offset_x[lo:hi])
+        assert np.array_equal(page.byte_offset_geom, src.byte_offset_geom[lo:hi])
         assert np.array_equal(page.row_start, src.row_start[lo:hi])
 
 

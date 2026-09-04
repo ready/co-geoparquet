@@ -3,10 +3,11 @@
 `@geoarrow/deck.gl-layers`) reads it natively and it is smaller; WKB exists for
 tooling that only understands plain WKB geometry. Both are valid GeoParquet.
 
-WKB changes the manifest's column model: GeoArrow has two coordinate leaves
-(`geometry.x`, `geometry.y`), WKB has one binary leaf (`geometry`), so there is
-nothing for `byte_offset_y` to address. See `manifest.format._GEOM_FIELDS` /
-`_WKB_BASE_FIELDS` and `docs/FORMAT.md`.
+Manifest 0.2 gives both encodings the SAME column model: one geometry span,
+`byte_offset_geom`/`byte_length_geom`, covering GeoArrow's adjacent
+`geometry.x`/`geometry.y` leaf chunks or WKB's single binary leaf. (0.1 declared
+two field sets for that one fetch.) See `manifest.format._FIELDS_02` and
+`docs/FORMAT.md`.
 
 DuckDB round-trips of both encodings (WKB via core `spatial`'s
 `ST_GeometryType`, GeoArrow via the `duck_geoarrow` community extension's
@@ -19,7 +20,7 @@ import json
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.manifest.format import _BASE_FIELDS, _WKB_BASE_FIELDS, read_manifest
+from cogp.manifest.format import _FIELDS_02, read_manifest
 from cogp.pipeline import BuildConfig, FeatureConfig, VertexConfig
 
 
@@ -92,25 +93,37 @@ def test_both_entry_points_default_to_the_same_encoding(tmp_path, geoparquet_poi
 
 # --- Part 2's hard part: the manifest's column model differs by encoding ---
 
-def test_geoarrow_manifest_has_the_xy_field_pair_and_not_the_geom_pair(tmp_path, geoparquet_points):
+def test_both_encodings_declare_the_one_02_field_set(tmp_path, geoparquet_points):
+    """The point of 0.2: one span field set, whatever the encoding."""
     import cogp
-    r = cogp.build(geoparquet_points, tmp_path / "g.parquet", encoding="geoarrow")
-    m = read_manifest(str(r.manifest))
-    assert set(m.header["fields"]) == {n for n, _ in _BASE_FIELDS}
-    assert "byte_offset_geom" not in m.header["fields"]
-    assert "byte_offset_y" in m.header["fields"]
+    for enc in ("geoarrow", "wkb"):
+        r = cogp.build(geoparquet_points, tmp_path / f"{enc}.parquet", encoding=enc)
+        m = read_manifest(str(r.manifest))
+        assert m.header["fields"] == [n for n, _ in _FIELDS_02], enc
+        assert "byte_offset_x" not in m.header["fields"], enc
+        assert "byte_offset_y" not in m.header["fields"], enc
+        for layer in m.layers:
+            assert layer.has_geom_field()
+            assert layer.has_num_values()
 
 
-def test_wkb_manifest_has_the_geom_field_pair_and_not_the_xy_pair(tmp_path, geoparquet_points):
+def test_a_geoarrow_span_covers_both_coordinate_leaves(tmp_path, geoparquet_points):
+    """GeoArrow's two leaves are written adjacently, which is why one span
+    addresses both - and why 0.1's second pair was redundant."""
     import cogp
-    r = cogp.build(geoparquet_points, tmp_path / "w.parquet", encoding="wkb")
+    r = cogp.build(geoparquet_points, tmp_path / "g.parquet", encoding="geoarrow",
+                   row_group_size=500)
     m = read_manifest(str(r.manifest))
-    assert set(m.header["fields"]) == {n for n, _ in _WKB_BASE_FIELDS}
-    assert "byte_offset_geom" in m.header["fields"]
-    assert "byte_offset_x" not in m.header["fields"]
-    assert "byte_offset_y" not in m.header["fields"]
+    md = pq.ParquetFile(r.parquet).metadata
+    paths = [md.schema.column(i).path for i in range(len(md.schema.names))]
+    xi, yi = paths.index("geometry.x"), paths.index("geometry.y")
+    truth = {(md.row_group(i).column(xi).data_page_offset,
+              md.row_group(i).column(xi).total_compressed_size
+              + md.row_group(i).column(yi).total_compressed_size)
+             for i in range(md.num_row_groups)}
     for layer in m.layers:
-        assert layer.has_geom_field()
+        for o, n in zip(layer.byte_offset_geom.tolist(), layer.byte_length_geom.tolist()):
+            assert (o, n) in truth
 
 
 def test_wkb_manifests_byte_ranges_point_at_the_real_geometry_column(tmp_path, geoparquet_points):
@@ -157,6 +170,6 @@ def test_geoarrow_output_and_manifest_are_unchanged_by_the_encoding_parameter(tm
            {k: v for k, v in me.header.items() if k != "parquet"}
     assert len(md.layers) == len(me.layers)
     for la, lb in zip(md.layers, me.layers):
-        for f in ("hilbert_start", "row_start", "byte_offset_x", "byte_length_x",
-                  "byte_offset_y", "byte_length_y", "row_count"):
+        for f in ("hilbert_start", "row_start", "byte_offset_geom",
+                  "byte_length_geom", "num_values", "row_count"):
             assert (getattr(la, f) == getattr(lb, f)).all(), f

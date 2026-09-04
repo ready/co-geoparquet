@@ -1,0 +1,580 @@
+/**
+ * The range-fetch stack: everything between "a URL that serves HTTP Range requests" and
+ * "an AsyncBuffer a Parquet reader can read column chunks out of".
+ *
+ * This lived in the demo viewer (`viewer/coalesce.js` plus `viewer/app.js`'s
+ * `remoteByteLength` / `abortableBuffer` / `limiter`) until it became clear that ANY real
+ * consumer of `COGeoParquetLayer` would have to rebuild it: the layer pushed all of it
+ * onto the `fetchRowGroup` prop in order to stay Parquet-reader-agnostic, which is the
+ * right seam for the DECODE and the wrong one for the wire. Coalescing, byte caching,
+ * concurrency and cancellation are properties of reading a cloud object over ranges, not
+ * of any particular Parquet reader -- so they belong here, and `hyparquet.ts` (the one
+ * module that does know about a Parquet reader) is a thin lid on top.
+ *
+ * **Deliberately dependency-free.** Not even hyparquet's types: the AsyncBuffer shape
+ * below is hyparquet's `{ byteLength, slice(start, end) }` contract restated locally, so
+ * `@cogp/render`'s main entry point stays free of a Parquet dependency (see `index.ts`)
+ * and this module can be unit tested with a fake `fetch` and no network at all. The
+ * footer-metadata types are likewise the minimal structural subset `planSpans` reads,
+ * which hyparquet's own `FileMetaData` satisfies.
+ *
+ * ## The layering, and why it is this order
+ *
+ *     coalescedBuffer(evictingCache(rangeBuffer(url, ...)), metadata, columns)
+ *
+ * `coalescedBuffer` is the OUTERMOST wrapper. The span fetch is the thing that actually
+ * crosses the wire, so it is the thing that has to be cancellable, byte-cached and
+ * counted: putting coalescing outside `evictingCache` means spans are cached under their
+ * own stable keys (they are a pure function of the footer, so the same span key recurs
+ * across plans), and outside `rangeBuffer` means one span fetch takes one slot in the
+ * concurrency gate, dies with its plan's abort signal, and the stats counters keep
+ * counting real requests and real bytes because sub-slices never reach that layer at all.
+ * The reverse order (`evictingCache` outermost) would cache per-CHUNK sub-slices and leave
+ * the span itself uncached, so a chunk request arriving after its span's in-flight promise
+ * settled would refetch the whole span; and coalescing INSIDE `rangeBuffer` would let the
+ * gate admit sub-slices, so 3 of every 4 "requests" it counted would be memory reads.
+ *
+ * ## Concurrency: why the default is 8, and when to raise it
+ *
+ * One plan can select hundreds of row groups, and a Parquet reader then issues every column
+ * chunk of every one of them concurrently. The largest plan measured on today's artifacts
+ * is 512 row groups (a statewide California buildings view at the viewer's unlimited
+ * 500,000-row budget), i.e. 1,024 simultaneous fetches for its two geometry leaves; the
+ * 0.1-era artifacts hit 477 for a statewide line view. A browser opens only ~6 connections
+ * per origin over HTTP/1.1, so the other thousand-odd sit in the connection pool holding
+ * promises and response buffers; zoom a few times before they drain and there are thousands
+ * live, which is what killed the tab.
+ * The default cap of 8 sits just ABOVE that ~6 so a connection never idles waiting for the
+ * queue to release the next read, and low enough that a superseded plan's unissued reads
+ * are simply never issued rather than issued and then aborted (cancellation cannot undo
+ * work already dispatched).
+ *
+ * The reason request COUNT is what the coalescer and this gate are both aimed at, rather
+ * than transferred bytes: at a measured 5.8s median request duration for 66KB chunks -- a
+ * browser session against S3 over HTTP/1.1, back when a statewide line plan was 477
+ * requests -- almost all of it is queueing behind that per-origin limit, not transfer. Cross-origin
+ * there is also a CORS preflight, but the bucket serving these artifacts returns
+ * `Access-Control-Max-Age: 3000`, so a preflight IS cacheable and only the first range
+ * read of a session pays the extra round trip.
+ *
+ * Behind an HTTP/2 front (CloudFront, or any modern CDN) the ~6-connection limit does not
+ * exist -- one connection multiplexes -- and this gate becomes the ONLY limiter, at which
+ * point 8 is leaving throughput on the floor: 16-32 is the range to try. Hence
+ * {@link RangeBufferOptions.concurrency}, rather than the constant it used to be.
+ *
+ * ## Pinning reads to the object's version
+ *
+ * The bucket serving these artifacts sends `Cache-Control: public, max-age=31536000,
+ * immutable` alongside an `ETag`, and both the browser's HTTP cache (which caches 206
+ * responses per URL+range) and {@link evictingCache} are keyed by URL and range ONLY. So
+ * if the object is overwritten mid-session -- a rebuilt artifact published to the same
+ * key -- a view can be assembled from a mix of old cached ranges and newly fetched ones,
+ * with no error anywhere: the footer says one thing, the column chunks are from another
+ * file, and the result is wrong geometry or a decode failure with a nonsensical message.
+ * {@link probeObject} therefore captures the `ETag` with the byte length, and
+ * {@link rangeBuffer} pins every subsequent read to it; a mismatch surfaces as
+ * {@link ObjectChangedError}, which says what happened and that the page must be reloaded.
+ * See {@link RangeBufferOptions.ifMatch} for the two mechanisms and why there are two.
+ */
+/** A value a caller may have to await, or may already have. Mirrors hyparquet's own
+ *  `Awaitable`, restated so this module imports nothing. */
+export type Awaitable<T> = T | Promise<T>;
+/** The file-like object a Parquet reader reads through: hyparquet's `AsyncBuffer`
+ *  contract, defined locally so this module has no hyparquet dependency (a consumer's
+ *  hyparquet `AsyncBuffer` is structurally identical, so no adapter is needed). */
+export interface AsyncBuffer {
+    readonly byteLength: number;
+    slice(start: number, end?: number): Awaitable<ArrayBuffer>;
+}
+/** One contiguous byte range to fetch as a single request, covering `groups` row groups'
+ *  worth of selected column chunks. */
+export interface Span {
+    readonly start: number;
+    /** Exclusive. */
+    readonly end: number;
+    readonly groups: number;
+}
+/** An {@link AsyncBuffer} that also reports how the footer was planned, for a HUD or a
+ *  diagnostics dump: with `runBytes = 0` this length is the file's row-group count, and
+ *  the request count should stay near one per row group READ. */
+export interface CoalescedBuffer extends AsyncBuffer {
+    readonly spans: readonly Span[];
+}
+/** One column chunk's metadata, as far as span planning is concerned. */
+export interface ColumnChunkMetaData {
+    readonly path_in_schema: readonly string[];
+    readonly data_page_offset: number | bigint;
+    readonly dictionary_page_offset?: number | bigint | undefined;
+    readonly total_compressed_size: number | bigint;
+}
+/** One column chunk of one row group. `file_path`, when set, means the chunk lives in
+ *  ANOTHER file entirely -- which hyparquet rejects outright, so leaving such a chunk out
+ *  of the span keeps the pass-through path honest. */
+export interface ColumnChunk {
+    readonly file_path?: string | undefined;
+    readonly meta_data?: ColumnChunkMetaData | undefined;
+}
+export interface RowGroupFooter {
+    readonly columns: readonly ColumnChunk[];
+}
+/** The Parquet footer, structurally -- satisfied by hyparquet's `FileMetaData`. */
+export interface FooterMetadata {
+    readonly row_groups?: readonly RowGroupFooter[] | undefined;
+}
+/**
+ * One byte span per row group, covering exactly the selected top-level columns.
+ *
+ * ## Why this exists at all
+ *
+ * hyparquet coalesces adjacent column chunks into one range read only when `columns` is
+ * UNSET (`src/plan.js#parquetPlanGroup`: the `run` accumulator that merges chunks up to its
+ * own 2MB `runLimit` sits in the `else` branch of `else if (columns)`, which pushes every
+ * selected chunk's range as its own fetch). This package selects `["geometry"]`, plus
+ * `lod_level` on the artifacts that have it (it is opt-in) and any attribute columns the
+ * caller asked for -- and cogp writes those leaf columns adjacently at the end of every row
+ * group, so each row group costs one range request per chunk (`geometry.x`, `geometry.y`,
+ * and the ~2KB `lod_level` chunk where present) when one request over a contiguous span
+ * would do. Statewide first paints measured in Node on the current artifacts:
+ * ca-buildings L0 = 8 row groups -> 16 requests, ca-segments L0 = 8 -> 16. The same reads
+ * before the byte-capped ladder, on artifacts that also carried `lod_level`, were
+ * 98 row groups -> 294 requests and 159 -> 477 -- the ratio is what this fixes, and it
+ * grows with the plan: 512 row groups -> 1,024 requests for a statewide buildings view at
+ * the unlimited budget.
+ *
+ * Dropping `columns` to get hyparquet's own coalescing is not an option: it would also
+ * decode every passthrough attribute column in the file (the bulk of the bytes).
+ *
+ * ## Why FROM METADATA, not reactively
+ *
+ * A read-ahead layer that reacted to one `slice` at a time was tried first and lost badly:
+ *
+ *     attempt                     wall clock   bytes fetched
+ *     baseline (no coalescing)         22.1s         31.5 MB
+ *     coalesce nearby ranges           42.4s        281.6 MB
+ *     2MB forward read-ahead           42.2s       1000.3 MB   (file is 790 MB)
+ *
+ * (A 0.1-era measurement, on the ca-segments artifact whose statewide L0 was then 31.5 MB
+ * across 159 row groups; the byte-capped ladder has since made that first paint 1.87 MB
+ * across 8. Kept because the ORDERING is the finding, and two of the three strategies no
+ * longer exist to re-measure.)
+ *
+ * hyparquet does not request bytes in ascending file order -- it walks column chunks -- so
+ * a forward read-ahead is discarded before the next request needs it, and widening a
+ * request to span cached blocks re-downloads what is already held. But the full set of
+ * ranges a read will ask for is knowable UP FRONT: it is a pure function of the footer
+ * metadata and the selected columns, computed by exactly the arithmetic `parquetPlanGroup`
+ * itself uses (`dictionary_page_offset || data_page_offset`, `total_compressed_size`,
+ * `path_in_schema[0]`). So this plans spans first and {@link coalescedBuffer} answers
+ * `slice` from them, fetching each span at most once. Nothing is ever fetched that the
+ * reader did not ask for, except the bytes deliberately bridged by `runBytes`.
+ *
+ * A span is the union of the chunk ranges of the columns this read will touch, so with
+ * `runBytes = 0` the coalesced fetch transfers the same bytes as the individual chunk
+ * fetches it replaces, plus only whatever sits BETWEEN those chunks inside the row group
+ * (nothing, for cogp's layout). `runBytes > 0` additionally merges consecutive row-group
+ * spans into one run while the run stays under that many bytes; see
+ * {@link DEFAULT_RUN_BYTES} for the measurements behind the default.
+ *
+ * @param metadata footer metadata, e.g. from hyparquet's `parquetMetadataAsync`
+ * @param columns top-level column names, as passed to `parquetRead`; `undefined` selects all
+ * @returns ascending, non-overlapping spans
+ */
+export declare function planSpans(metadata: FooterMetadata, columns: readonly string[] | undefined, { runBytes }?: {
+    readonly runBytes?: number;
+}): Span[];
+/**
+ * The manifest-driven twin of {@link planSpans}: one span per already-known byte range.
+ *
+ * A manifest layout 0.2 artifact records the geometry column group's `[start, end)` for
+ * every row group (`manifest.ts`'s `geometrySpan`), which is precisely what `planSpans`
+ * spends a footer read to reconstruct. So the footer-free path hands those ranges here
+ * instead, and everything downstream -- the sort, the run merging, {@link spanBuffer}'s
+ * binary search -- is the same code. Keeping the two entry points on one merger is what
+ * stops the footer path and the manifest path from planning differently for the same file
+ * (the equality is asserted in buffer.test.ts).
+ *
+ * @param ranges half-open `[start, end)` byte ranges; order does not matter, empty and
+ *               inverted ranges are dropped
+ * @returns ascending spans, merged into runs per `runBytes` exactly as `planSpans` does
+ */
+export declare function planSpansFromRanges(ranges: readonly (readonly [number, number])[], { runBytes }?: {
+    readonly runBytes?: number;
+}): Span[];
+/**
+ * How many bytes of CONSECUTIVE row-group spans {@link coalescedBuffer} may bridge into a
+ * single request; 0 coalesces within a row group only, which is the default and why.
+ *
+ * Measured in Node against the S3-hosted California artifacts, geometry only (requests/bytes
+ * are the L0 statewide first paint, then the same read for a downtown-LA viewport at a
+ * 5,000-row budget). Every configuration decodes byte-identically -- the harness asserts
+ * equal row, vertex and depth counts across all four before comparing anything:
+ *
+ *   dataset        setting        statewide L0                zoom to a city
+ *                                 reqs     bytes    wall      reqs     bytes    wall
+ *   ca-fabric      baseline         26   1.16 MB    0.4s         4   0.18 MB    0.1s
+ *                  runBytes 0       13   1.16 MB    0.2s         2   0.18 MB    0.1s
+ *                  1 MB runs         2   1.96 MB    0.2s         2   1.96 MB    0.2s
+ *                  2 MB runs         1   2.05 MB    0.3s         2   4.13 MB    0.3s
+ *   ca-buildings   baseline         16   1.70 MB    0.2s        28   2.84 MB    0.7s
+ *                  runBytes 0        8   1.70 MB    0.1s        14   2.84 MB    0.5s
+ *                  1 MB runs         2   1.82 MB    0.2s         8   7.38 MB    0.7s
+ *                  2 MB runs         1   2.08 MB    0.3s         5  10.03 MB    0.8s
+ *   ca-segments    baseline         16   1.87 MB    0.2s         8   0.93 MB    0.1s
+ *                  runBytes 0        8   1.87 MB    0.1s         4   0.93 MB    0.1s
+ *                  1 MB runs         2   1.99 MB    0.2s         2   1.99 MB    0.1s
+ *                  2 MB runs         1   2.02 MB    0.2s         1   2.02 MB    0.1s
+ *
+ * `runBytes = 0` is the whole win and none of the cost: it cuts requests by exactly 2x here
+ * (the two geometry leaf chunks become one; 3x on an artifact that also carries `lod_level`)
+ * for BYTE-IDENTICAL transfers, and halves wall clock on every dataset. Merging further does
+ * buy another 4-8x on requests, but never once beat `runBytes = 0` on wall clock here, and
+ * the bytes it adds are worst exactly where a viewer spends most of its time: zoomed in, a
+ * plan selects a few scattered row groups, so a merged run bridges neighbours nobody asked
+ * for -- 11x the bytes for ca-fabric's city view at 1 MB, 23x at 2 MB, for no reduction in
+ * requests at all (2 either way). Left as a
+ * knob rather than deleted because the balance flips for a high-latency origin without a
+ * cacheable preflight, where a request costs more than the bytes it drags along; 1 MB is
+ * the setting to try first if so.
+ */
+export declare const DEFAULT_RUN_BYTES = 0;
+/** How a memoising layer finds the signal of the plan a read belongs to NOW: the same
+ *  accessor {@link RangeBufferOptions.signal} takes, and normally the very same function. */
+export type SignalSource = () => AbortSignal | undefined;
+/**
+ * What {@link spanBuffer} and {@link evictingCache} need in order to tell an abort that is
+ * THEIR CALLER'S cancellation from one that belongs to a plan that has already been
+ * replaced.
+ *
+ * Both layers memoise an in-flight read so concurrent callers share one request -- which is
+ * the point of them, and also a hazard, because the promise they share is tied to whichever
+ * plan happened to issue it. Observed in a real browser against S3: plan 1 issued 13 span
+ * reads, the camera was re-framed, plan 2 selected the SAME 13 row groups and every one of
+ * its reads joined a promise of plan 1's, and plan 1's abort then rejected all of them.
+ * Plan 2's own signal was not aborted, so nothing retried and nothing recognised it as
+ * cancellation either: 4 row groups on screen, nothing in flight, no error. On a fast origin
+ * plan 1's reads settle before plan 2 starts, which is why it never reproduced locally.
+ *
+ * So a rejection that {@link isAbort}s while the CURRENT plan is still live is not an
+ * answer, it is a read that must be re-issued -- once (see {@link retryForeignAbort}), and
+ * it picks up the live plan's signal for free because {@link rangeBuffer} reads `signal()`
+ * at issue time. A caller whose own plan is gone still gets its `AbortError`.
+ *
+ * Both fields are optional, and omitting `signal` restores the old behaviour exactly: with
+ * no way to ask "is the plan that wants these bytes still live?" there is no such thing as a
+ * foreign abort, so the entry is dropped and the waiter rejected, as before.
+ */
+export interface ForeignAbortOptions {
+    /** Read at REJECTION time, so it names the plan that is current then. */
+    readonly signal?: SignalSource | undefined;
+    /** Mutated in place; only {@link FetchStats.retriedAfterForeignAbort} is touched. Share
+     *  the object the rest of the stack counts into. */
+    readonly stats?: {
+        retriedAfterForeignAbort: number;
+    } | undefined;
+}
+/**
+ * An {@link AsyncBuffer} that answers a read from a whole precomputed span, fetched once --
+ * with the spans planned from the Parquet footer.
+ *
+ * Anything outside every known span -- the footer, the `PAR1` probe, column/offset
+ * indexes -- passes straight through, which is why the footer read that PRODUCES
+ * `metadata` can safely use the inner buffer directly.
+ *
+ * A thin wrapper over {@link spanBuffer}, which is the same thing over spans a caller
+ * already has (the footer-free path plans them from the manifest instead; see
+ * {@link planSpansFromRanges}).
+ *
+ * @param inner the buffer span fetches go to (cache-and-abort; see the module docstring
+ *              for why this wrapper goes OUTSIDE those, not inside)
+ * @param metadata footer metadata, e.g. from hyparquet's `parquetMetadataAsync`
+ * @param columns top-level column names, as passed to `parquetRead`
+ */
+export declare function coalescedBuffer(inner: AsyncBuffer, metadata: FooterMetadata, columns: readonly string[] | undefined, options?: {
+    readonly runBytes?: number;
+} & ForeignAbortOptions): CoalescedBuffer;
+/**
+ * An {@link AsyncBuffer} that answers a read from a whole precomputed span, fetched once.
+ *
+ * The span-answering half of {@link coalescedBuffer}, taking the spans directly so the
+ * footer-free path can supply the ones it planned from the manifest
+ * ({@link planSpansFromRanges}) without a footer to plan from. Everything the wrapper
+ * does -- one fetch per span shared by every read inside it, sub-slicing in memory,
+ * pass-through for anything outside every span -- is here.
+ *
+ * @param inner the buffer span fetches go to (cache-and-abort; see the module docstring)
+ * @param spans ascending, non-overlapping spans
+ * @param options how to tell a superseded plan's abort from this caller's own -- see
+ *                {@link ForeignAbortOptions}, and omit for the old pass-through behaviour
+ */
+export declare function spanBuffer(inner: AsyncBuffer, spans: readonly Span[], options?: ForeignAbortOptions): CoalescedBuffer;
+/** hyparquet's `defaultInitialFetchSize` (`src/utils.js`): a file smaller than this is
+ *  held whole by {@link evictingCache}, so every read is a memory slice. */
+export declare const DEFAULT_WHOLE_FILE_BYTES: number;
+/**
+ * A byte cache over an {@link AsyncBuffer} that FORGETS FAILED READS -- otherwise
+ * identical to hyparquet's own `cachedAsyncBuffer` (`src/utils.js`), which this replaces.
+ *
+ * hyparquet's version does `cache.set(key, promise)` and never removes an entry, so a
+ * REJECTED read is memoised as permanently as a successful one. That is fatal in a viewer,
+ * where rejection is routine rather than exceptional: every view change aborts the previous
+ * plan's in-flight range reads (see {@link rangeBuffer}), and each of those leaves an
+ * `AbortError` promise parked under its range's key. The next plan that wants the same
+ * bytes -- a zoom back out, a pan returning to where it was -- gets that stale rejection
+ * instead of a fetch, the caller classifies it as "this plan cancelled itself" and returns
+ * quietly, and those row groups then never render again until the page is reloaded. Silent
+ * missing data, for the rest of the session.
+ *
+ * Dropping the entry when the promise rejects is the whole fix: the read is simply retried
+ * on the next request for it. Successful entries are kept forever, exactly as before -- the
+ * point of the cache -- and an in-flight read is still shared by every concurrent caller,
+ * which is what stops one span's column chunks becoming three requests.
+ *
+ * Sharing an in-flight read leaves the OTHER half of the same hazard, which dropping the
+ * entry does not address: a waiter that joined the entry before it rejected still receives
+ * the abort of whichever plan issued it. `signal` is how that is told apart from the
+ * waiter's own cancellation and re-issued -- see {@link ForeignAbortOptions}.
+ *
+ * @param options `minSize` mirrors hyparquet's `defaultInitialFetchSize`; a file below it
+ *                is held whole (see {@link DEFAULT_WHOLE_FILE_BYTES}); `signal`/`stats` are
+ *                {@link ForeignAbortOptions}
+ */
+export declare function evictingCache(inner: AsyncBuffer, options?: {
+    readonly minSize?: number;
+} & ForeignAbortOptions): AsyncBuffer;
+/** Range reads in flight at once, by default. See the module docstring for why 8 and when
+ *  to raise it. */
+export declare const DEFAULT_CONCURRENCY = 8;
+/**
+ * Cap how many jobs run at once.
+ *
+ * Capping is not just about politeness to the origin: it makes cancellation far more
+ * effective. A read that never started is simply never issued when its plan is superseded,
+ * instead of being started and then aborted -- and the damage a 1,024-fetch plan does is
+ * done at issue time, which cancellation cannot undo. See the module docstring for the
+ * numbers.
+ */
+export declare function limiter(max: number): <T>(fn: () => Promise<T>) => Promise<T>;
+/**
+ * Counters over what actually crossed the wire -- cache misses only, since sub-slices and
+ * cache hits never reach {@link rangeBuffer} at all. A HUD or a diagnostics dump reads
+ * these; they are mutated in place so a caller can hold the same object across plans.
+ *
+ * `inflight` is the interesting one when something is wrong: if it climbs without bound
+ * while a user zooms, superseded plans are still fetching and the abort path is broken.
+ * `aborted` climbing instead is cancellation doing its job.
+ */
+export interface FetchStats {
+    /** Range requests ISSUED (including the one-off `If-Match` probe retry, if any). */
+    requests: number;
+    /** Bytes requested, summed over ranges -- what the format's "we fetched x% of the
+     *  file" claim is measured against. */
+    bytes: number;
+    inflight: number;
+    peakInflight: number;
+    completed: number;
+    aborted: number;
+    failed: number;
+    /**
+     * Reads re-issued because the in-flight or cached read a waiter joined was aborted by
+     * ANOTHER plan while the waiter's own plan was still live -- see
+     * {@link ForeignAbortOptions}.
+     *
+     * Counted per WAITER, not per request: two callers sharing one aborted read both
+     * re-issue and then share the single new read, so this can exceed the number of extra
+     * requests {@link FetchStats.requests} shows. Zero on a fast origin, where a plan's
+     * reads settle before the next plan starts; non-zero is this hazard being survived
+     * rather than hidden, and it climbing while a user zooms is normal.
+     */
+    retriedAfterForeignAbort: number;
+    /** The object version every read is pinned to, or `null` when the host exposed no
+     *  `ETag` and reads therefore proceed UNPINNED (see the module docstring). */
+    etag: string | null;
+    /** Which of the two pin mechanisms is actually in force. See
+     *  {@link RangeBufferOptions.ifMatch}. */
+    etagEnforcement: EtagEnforcement;
+}
+/** How the ETag pin is being enforced: by asking the server to check it (`if-match`), by
+ *  comparing the ETag each response carries (`response-etag` -- the fallback when a host's
+ *  CORS policy refuses the request header), or not at all (`unpinned`, no ETag exposed). */
+export type EtagEnforcement = "if-match" | "response-etag" | "unpinned";
+/** A zeroed {@link FetchStats} pinned to `etag` (pass `null` for an unpinned read). */
+export declare function createFetchStats(etag: string | null): FetchStats;
+/** The subset of `fetch` this module uses, so tests (and a caller that needs to add auth
+ *  headers or route through a proxy) can supply their own. The global `fetch` satisfies
+ *  it structurally. */
+export type FetchLike = (url: string, init?: {
+    method?: string | undefined;
+    headers?: Record<string, string> | undefined;
+    signal?: AbortSignal | undefined;
+}) => Promise<{
+    readonly status: number;
+    readonly ok: boolean;
+    readonly headers: {
+        get(name: string): string | null;
+    };
+    arrayBuffer(): Promise<ArrayBuffer>;
+}>;
+/** What {@link probeObject} learned about the object: its true entity size, and the
+ *  version every later read should be pinned to (`null` if the host exposes no `ETag`). */
+export interface ObjectPin {
+    readonly byteLength: number;
+    readonly etag: string | null;
+}
+/**
+ * True byte length of a remote object, taken from a Range response rather than HEAD --
+ * plus its `ETag`, which is the whole reason this is one function and not two.
+ *
+ * HEAD's `content-length` is the length of what the server would SEND, which is the
+ * COMPRESSED size whenever it applies `content-encoding`. GitHub Pages gzips
+ * `application/octet-stream`, so a browser (which always sends `Accept-Encoding`) is told
+ * a 47,558,256-byte Parquet is 46,661,322 bytes (measured on the Texas artifact while it
+ * still carried the opt-in `lod_level` column; it is 47,483,050 bytes without it, and the
+ * failure mode is a property of the header, not of the size). A Parquet reader then computes the footer
+ * offset from that and reads ~900KB short of the end -- "parquet file invalid (footer !=
+ * PAR1)". curl hid the problem by not requesting compression.
+ *
+ * A range request does not have this ambiguity: it is served uncompressed and its
+ * `Content-Range` total is the real entity size (`bytes 0-0/47558256`).
+ *
+ * Cross-origin, `Content-Range` is only readable if the server lists it in
+ * `Access-Control-Expose-Headers`, so HEAD remains the fallback -- with the caveat that a
+ * cross-origin compressing server cannot be detected and will still mis-size. Such a host
+ * cannot serve this format correctly anyway, since its ranges would address compressed
+ * bytes.
+ *
+ * The `ETag` is read from whichever of the two responses answered, and is likewise only
+ * readable cross-origin when exposed (verified against the bucket serving these artifacts:
+ * `Access-Control-Expose-Headers: ETag, Content-Range, Content-Length, Accept-Ranges`). A
+ * host that exposes none returns `etag: null` and reads proceed unpinned -- degraded, not
+ * broken, and visible in {@link FetchStats.etag} rather than silent.
+ */
+export declare function probeObject(url: string, { fetchImpl, signal }?: {
+    readonly fetchImpl?: FetchLike;
+    readonly signal?: AbortSignal | undefined;
+}): Promise<ObjectPin>;
+/** What {@link probeExists} learned: whether the object is there, and the HTTP status that
+ *  said so (`null` when the request never got an answer at all -- a DNS failure, a CORS
+ *  rejection, a dropped connection). */
+export interface ObjectPresence {
+    readonly present: boolean;
+    readonly status: number | null;
+}
+/**
+ * Does this object exist? -- the same one-byte Range GET {@link probeObject} opens with,
+ * reduced to a yes/no and, crucially, NOT throwing when the answer is no.
+ *
+ * Separate from `probeObject` because the two questions have opposite failure semantics.
+ * `probeObject` is asked about a file the caller is committed to reading, so anything short
+ * of a usable size is an error. This is asked about a file that may legitimately not be
+ * there -- the companion `.gpqm` beside a plain GeoParquet (see `layer-support.ts`'s
+ * `planParquetSource`) -- where "absent" is a normal answer that selects a different code
+ * path, and turning it into an exception would mean distinguishing "no manifest" from "the
+ * network is down" by parsing error messages.
+ *
+ * `Range: bytes=0-0` rather than HEAD for the same reason `probeObject` prefers it: a
+ * one-byte GET is the request this format's hosts are known to serve correctly, and a HEAD
+ * is not always allowed by a bucket's CORS policy even where GET is. A 200 counts as
+ * present too (a server free to ignore `Range`), and 403/404/410 as absent -- an
+ * S3 bucket without public `ListBucket` answers 403, not 404, for an object that does not
+ * exist, so treating only 404 as absent would misreport every missing manifest on such a
+ * host as a hard failure. Anything else (405, 5xx, a thrown request) is not an answer about
+ * existence, so HEAD is asked as well before giving up.
+ *
+ * An abort propagates, exactly as in `probeObject`: the caller cancelled, which is neither
+ * "present" nor "absent".
+ */
+export declare function probeExists(url: string, { fetchImpl, signal }?: {
+    readonly fetchImpl?: FetchLike;
+    readonly signal?: AbortSignal | undefined;
+}): Promise<ObjectPresence>;
+/**
+ * The artifact changed on the server while this session was reading it.
+ *
+ * Its own error type, and never folded into a generic range failure, because the response
+ * is completely different: a range read that fails can be retried, whereas a session whose
+ * cached ranges are from a previous version of the object cannot recover at all -- the
+ * footer it planned from no longer describes the bytes it is now being served. The only fix
+ * is to start over, which for a page means reloading it, so the message says exactly that.
+ *
+ * Distinguishable from {@link isAbort}: a superseded plan is expected and dropped silently,
+ * this is not.
+ */
+export declare class ObjectChangedError extends Error {
+    readonly name = "ObjectChangedError";
+    /** The object whose version changed. */
+    readonly url: string;
+    /** The `ETag` this session pinned itself to at load time. */
+    readonly expected: string;
+    /** What the server answered with -- `null` when it said only "precondition failed". */
+    readonly received: string | null;
+    constructor(url: string, expected: string, received: string | null);
+}
+/** True for the `AbortError` a cancelled `fetch` rejects with, and for the synthetic one
+ *  {@link rangeBuffer} throws for a read whose plan was superseded before it was issued. */
+export declare function isAbort(e: unknown): boolean;
+/** When to send the `If-Match` request header. */
+export type IfMatchMode = "auto" | "always" | "never";
+export interface RangeBufferOptions {
+    readonly url: string;
+    /** From {@link probeObject} -- not from HEAD, and not from the manifest. */
+    readonly byteLength: number;
+    /** From {@link probeObject}. `null` reads unpinned. */
+    readonly etag: string | null;
+    /** Mutated in place as reads happen; share one object across plans. */
+    readonly stats: FetchStats;
+    /**
+     * Read per call rather than captured, so ONE controller can cancel every read belonging
+     * to a superseded plan without rebuilding the buffer.
+     *
+     * Zooming fires a new plan every ~180ms, and each plan can issue hundreds of range reads
+     * (512 row groups x 2 geometry leaf chunks for a statewide buildings view at the
+     * unlimited budget). Nothing used to cancel
+     * the previous plan's reads: the caller discarded their RESULTS via a generation check,
+     * but the requests themselves ran to completion, holding connections and buffers. A few
+     * seconds of zooming stacks thousands of live fetches and the tab dies.
+     */
+    readonly signal?: (() => AbortSignal | undefined) | undefined;
+    /** Range reads in flight at once; see the module docstring for why the default is 8 and
+     *  when to raise it. */
+    readonly concurrency?: number;
+    /**
+     * Whether to ask the server to enforce the ETag pin with `If-Match`, in ADDITION to
+     * comparing the `ETag` every response carries.
+     *
+     * Two mechanisms, because neither alone is sufficient. `If-Match` is the strong one: the
+     * server refuses the read outright with `412` rather than handing back bytes from a
+     * different version, so a mid-flight overwrite cannot produce a torn read at all. But it
+     * is not always available. `If-Match` is not a CORS-safelisted request header, so a
+     * cross-origin range read carrying it needs a successful preflight, and a bucket may
+     * simply not allow it: where `Access-Control-Allow-Headers` omits it, `OPTIONS` with
+     * `Access-Control-Request-Headers: if-match` is refused and the browser then fails the
+     * fetch with a bare `TypeError` that says nothing about why. (The bucket serving these
+     * demo artifacts DOES allow it -- its CORS config now answers that preflight with
+     * `Access-Control-Allow-Headers: range, if-match, if-none-match`, verified by curl, so
+     * cross-origin reads of those artifacts run pinned rather than downgraded. It allowed
+     * `range` alone when this option was written, which is what the downgrade path exists
+     * for and what any other host may still do.) Comparing response ETags needs no preflight
+     * (`ETag` is a response header, exposed here via `Access-Control-Expose-Headers`) and
+     * catches the same overwrite one read later.
+     *
+     * So `"auto"` (the default) sends `If-Match`, and if the FIRST read carrying it fails in
+     * the way a refused preflight looks (a `TypeError`, or a `403`), retries that read once
+     * without the header and drops it for the rest of the session -- recording the downgrade
+     * in {@link FetchStats.etagEnforcement} rather than hiding it. `"always"` keeps sending
+     * it and lets such a failure surface (the right choice for a same-origin read, or a host
+     * known to allow the header). `"never"` relies on response ETags alone.
+     */
+    readonly ifMatch?: IfMatchMode;
+    /** Defaults to the global `fetch`. */
+    readonly fetchImpl?: FetchLike;
+}
+/**
+ * A range-reading {@link AsyncBuffer}: concurrency-gated, cancellable, counted, and pinned
+ * to the object version {@link probeObject} saw.
+ *
+ * This is the only layer that touches the network, which is why it is also the only one
+ * that counts requests and bytes -- see the module docstring for why the cache and the
+ * coalescer go around it rather than inside it.
+ */
+export declare function rangeBuffer(options: RangeBufferOptions): AsyncBuffer;
+//# sourceMappingURL=buffer.d.ts.map

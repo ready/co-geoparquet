@@ -5,7 +5,7 @@
  * `coveredFraction` / `rowGroupsForRanges` / `planView`.
  */
 import { hilbertRanges } from "./hilbert.js";
-import { lonlatToXY } from "./mercator.js";
+import { lonlatToXY, SCALE } from "./mercator.js";
 import { requireField } from "./manifest.js";
 /** First index i in [0, arr.length) such that arr[i] > v (arr assumed sorted ascending). */
 function upperBound(arr, v) {
@@ -85,6 +85,44 @@ export function rowGroupsForRanges(layer, ranges) {
     return out;
 }
 /**
+ * Grid units to dilate the query box by before deriving `layer`'s Hilbert ranges, or 0 for
+ * a layer carrying no `max_extent` — every point artifact, where a feature has no extent
+ * to stick out by.
+ *
+ * `max_extent` is a row group's largest feature extent in order-31 grid units, and a
+ * feature is indexed by the CENTRE of its bbox (`build/vertex.py`'s `_feature_stats`:
+ * `cx, cy = (x0 + x1) // 2, ...` and `ext = max(x1 - x0, y1 - y0)`), so it is a full
+ * extent, not a half-extent: a feature reaches at most `ext / 2` past its own index point.
+ * This dilates by the full extent anyway, deliberately — an exact bound would be
+ * `ceil(ext / 2)` plus a unit for the floored centre, and since `ext` is a max over both
+ * axes there is nothing to gain from that arithmetic being tight: a miss is a visible bug
+ * (a polygon crossing the screen edge never arrives), an over-fetch is a few extra row
+ * groups, which is the trade the field exists to make ("expand the query box instead of
+ * storing the index box... at the price of slight over-fetch",
+ * `cogp/manifest/format.py`). The writer also caps how bad that gets: any feature wider
+ * than `oversize_span` (2^31 / 64) is forced down to level 0.
+ */
+function dilationFor(layer) {
+    const field = layer.fields.get("max_extent");
+    if (!field)
+        return 0;
+    let max = 0;
+    if (field.representation === "bigint") {
+        for (const v of field.values) {
+            const n = Number(v);
+            if (n > max)
+                max = n;
+        }
+    }
+    else {
+        for (const v of field.values) {
+            if (v > max)
+                max = v;
+        }
+    }
+    return Math.min(Math.max(0, max), SCALE);
+}
+/**
  * Turn a viewport bbox into the row groups to fetch, exact budget arithmetic on the
  * manifest alone — no network, no heuristic. Requires every layer to carry a `row_count`
  * field (all known cogp producers include it; see docs/FORMAT.md's BASE_FIELDS).
@@ -93,7 +131,22 @@ export function planView(manifest, bbox, budget = 500_000, opts = {}) {
     const [w, s, e, n] = bbox;
     const [x0, y1] = lonlatToXY(w, s);
     const [x1, y0] = lonlatToXY(e, n);
-    const ranges = hilbertRanges(Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1), opts);
+    const bx0 = Math.min(x0, x1);
+    const by0 = Math.min(y0, y1);
+    const bx1 = Math.max(x0, x1);
+    const by1 = Math.max(y0, y1);
+    const ranges = hilbertRanges(bx0, by0, bx1, by1, opts);
+    // Layers of the same artifact usually share one dilation (a level's `max_extent` maxima
+    // are often equal, and points dilate by 0), so decompose each distinct one once.
+    const byDilation = new Map([[0, ranges]]);
+    const rangesDilatedBy = (d) => {
+        let cached = byDilation.get(d);
+        if (cached === undefined) {
+            cached = hilbertRanges(Math.max(0, bx0 - d), Math.max(0, by0 - d), Math.min(SCALE, bx1 + d), Math.min(SCALE, by1 + d), opts);
+            byDilation.set(d, cached);
+        }
+        return cached;
+    };
     let level = -1;
     let cumEst = 0;
     let cumRows = 0;
@@ -101,7 +154,11 @@ export function planView(manifest, bbox, budget = 500_000, opts = {}) {
     for (let L = 0; L < manifest.layers.length; L++) {
         // Non-null: L is bounded by manifest.layers.length in the loop condition.
         const layer = manifest.layers[L];
-        const idx = rowGroupsForRanges(layer, ranges);
+        // A geometry layer is selected — and budgeted — against the DILATED ranges: a row
+        // group reached only by the dilation still has to be fetched, and charging it the
+        // covered fraction of the undilated box would score it as free.
+        const layerRanges = rangesDilatedBy(dilationFor(layer));
+        const idx = rowGroupsForRanges(layer, layerRanges);
         const rowCount = requireField(layer, "row_count", "number");
         let est = 0;
         let rows = 0;
@@ -109,7 +166,7 @@ export function planView(manifest, bbox, budget = 500_000, opts = {}) {
             // Non-null: idx entries come from rowGroupsForRanges, always in [0, rowGroupCount).
             const count = rowCount[i];
             rows += count;
-            est += count * coveredFraction(layer, i, ranges);
+            est += count * coveredFraction(layer, i, layerRanges);
         }
         // Budget against rows expected ON SCREEN, not rows fetched.
         if (cumEst + est > budget && L > 0)

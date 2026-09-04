@@ -1,24 +1,325 @@
+import { probeExists } from "./buffer.js";
 import { EXTENSION_NAME_BY_DEPTH, FAMILY_BY_DEPTH } from "./geoarrow.js";
 /**
- * Validate and normalize `COGeoParquetLayer`'s `manifestUrl` / `manifest` props: exactly
- * one of the two must be supplied. Split out as its own pure function so this validation
- * -- easy to get subtly wrong, e.g. silently preferring one prop when both are set -- is
- * unit-testable without constructing the layer itself.
+ * Validate and normalize `COGeoParquetLayer`'s `manifestUrl` / `manifest` / `parquetUrl`
+ * props: exactly one of the three names the artifact. Split out as its own pure function so
+ * this validation -- easy to get subtly wrong, e.g. silently preferring one prop when both
+ * are set -- is unit-testable without constructing the layer itself.
+ *
+ * `parquetUrl` carries TWO meanings, distinguished by whether a manifest source is also
+ * present, and both are deliberate:
+ *
+ *   - ALONE, it is the artifact-naming prop this function returns as `kind: "parquet"`: the
+ *     caller has a `.parquet` URL and nothing else, which is the ordinary situation for
+ *     anyone who did not build a cogp artifact.
+ *   - BESIDE `manifestUrl` or `manifest`, it keeps the older meaning it has always had --
+ *     the companion-Parquet OVERRIDE (see {@link resolveParquetUrl}): the manifest is the
+ *     source, and this says where its companion file actually lives (a mirror, a signed
+ *     URL, or an inline manifest with no base URL to resolve against). It is not a second
+ *     source, so it is not a conflict.
+ *
+ * `manifestUrl` and `manifest` together IS a conflict -- two manifests, no rule for
+ * choosing -- and so is naming nothing at all.
  */
 export function resolveManifestSource(props) {
     const hasUrl = props.manifestUrl !== undefined && props.manifestUrl !== null;
     const hasManifest = props.manifest !== undefined && props.manifest !== null;
-    if (hasUrl === hasManifest) {
-        throw new Error("COGeoParquetLayer: exactly one of `manifestUrl` or `manifest` must be supplied" +
-            (hasUrl ? " (both were)" : " (neither was)"));
+    const hasParquet = props.parquetUrl !== undefined && props.parquetUrl !== null;
+    if (hasUrl && hasManifest) {
+        throw new Error("COGeoParquetLayer: exactly one of `manifestUrl`, `manifest` or `parquetUrl` must be " +
+            "supplied to name the artifact (`manifestUrl` and `manifest` both were)");
     }
     if (hasUrl) {
         // Non-null: hasUrl is true only when props.manifestUrl is neither undefined nor null.
         return { kind: "url", url: props.manifestUrl };
     }
-    // Non-null: hasManifest is true only when props.manifest is neither undefined nor null
-    // (the `if` above returned already when hasUrl, so this branch means hasManifest).
-    return { kind: "inline", manifest: props.manifest };
+    if (hasManifest) {
+        // Non-null: hasManifest is true only when props.manifest is neither undefined nor null.
+        return { kind: "inline", manifest: props.manifest };
+    }
+    if (hasParquet) {
+        // Non-null: hasParquet is true only when props.parquetUrl is neither undefined nor null.
+        return { kind: "parquet", parquetUrl: props.parquetUrl };
+    }
+    throw new Error("COGeoParquetLayer: exactly one of `manifestUrl`, `manifest` or `parquetUrl` must be " +
+        "supplied to name the artifact (neither was)");
+}
+/** Parquet file extensions {@link companionManifestUrl} recognises, matched
+ *  case-insensitively. `.parquet` is what cogp writes and what every producer in this
+ *  project's orbit writes; `.parq`/`.pq` exist in the wild (Dask and some Hive exports) and
+ *  cost one entry each to accept. */
+const PARQUET_EXTENSIONS = [".parquet", ".parq", ".pq"];
+/** Extension of a cogp manifest, per docs/FORMAT.md -- the file `cogp build` writes beside
+ *  the Parquet it produces. */
+const MANIFEST_EXTENSION = ".gpqm";
+/**
+ * The manifest that WOULD sit beside a Parquet file: the same URL with its final
+ * `.parquet` (or `.parq` / `.pq`, case-insensitively) replaced by `.gpqm`.
+ *
+ * This is a convention, not a format rule, and it is the convention `cogp build <input>
+ * <output>` itself establishes: it writes `<output>.gpqm` next to `<output>.parquet`, and
+ * every artifact pair in this repo and in the S3 bucket follows it. Which is what makes a
+ * bare `.parquet` URL a usable input at all -- a caller who was handed one link can be
+ * pointed at the artifact without also being told the manifest's name.
+ *
+ * Deliberately STRING arithmetic rather than `new URL`, on three counts:
+ *
+ *   - a relative URL stays relative (`./data/x.parquet` -> `./data/x.gpqm`); the viewer
+ *     serves its shipped datasets that way, and absolutizing against a placeholder base
+ *     the way `resolveParquetUrl` has to would produce a URL the page cannot fetch;
+ *   - a query string and fragment are split off first and reattached untouched, so a
+ *     signed URL's `?X-Amz-...=...parquet` is neither searched for the extension nor lost;
+ *   - nothing is re-encoded, so the probed URL is byte-for-byte the one the caller gave
+ *     apart from the extension -- which matters on a host where `%20` and `+` are not
+ *     interchangeable.
+ *
+ * A URL whose path ends in none of the recognised extensions gets `.gpqm` APPENDED rather
+ * than rejected: an object key with no suffix at all is unusual but legal, the probe is
+ * what actually settles whether the companion exists, and refusing here would make such a
+ * file unloadable even in `"plain"` mode, where no manifest is wanted anyway.
+ */
+export function companionManifestUrl(parquetUrl) {
+    // Split at the FIRST of `?`/`#`, so a fragment containing a `?` is not mistaken for a
+    // query and neither is searched for the extension.
+    const cut = Math.min(...[parquetUrl.indexOf("?"), parquetUrl.indexOf("#")]
+        .filter((at) => at >= 0)
+        .concat([parquetUrl.length]));
+    const pathPart = parquetUrl.slice(0, cut);
+    const suffix = parquetUrl.slice(cut);
+    const lower = pathPart.toLowerCase();
+    const extension = PARQUET_EXTENSIONS.find((ext) => lower.endsWith(ext));
+    const stem = extension === undefined ? pathPart : pathPart.slice(0, pathPart.length - extension.length);
+    return `${stem}${MANIFEST_EXTENSION}${suffix}`;
+}
+/**
+ * There is no manifest beside the Parquet file the caller named, and they did not ask for
+ * the plain-GeoParquet fallback.
+ *
+ * Its own error type, and exported, because it is the ONE failure of this path a consuming
+ * app should present differently from a network error: nothing is broken, the file simply
+ * is not a cogp artifact, and the two ways forward are both actions the user can take --
+ * build a manifest, or accept a whole-file download. An app that cannot name the error
+ * cannot offer either.
+ *
+ * The message says which URL was probed, because a wrong-looking probe (a signed URL whose
+ * query was carried over, an object key with a double extension) is otherwise invisible.
+ */
+export class MissingManifestError extends Error {
+    name = "MissingManifestError";
+    /** The Parquet the caller named. */
+    parquetUrl;
+    /** The companion manifest URL that was probed and found absent. */
+    manifestUrl;
+    constructor(parquetUrl, probedManifestUrl) {
+        super(`COGeoParquetLayer: no cogp manifest beside ${parquetUrl} -- probed ${probedManifestUrl} ` +
+            "and it is not there. Build one with `cogp build <input> <output>` (which writes the " +
+            "`.gpqm` next to the `.parquet`), or pass `missingManifest: \"plain\"` to read this file " +
+            "as ordinary GeoParquet -- which has no LOD ladder and no viewport planning, so it " +
+            "downloads the file WHOLE.");
+        this.parquetUrl = parquetUrl;
+        this.manifestUrl = probedManifestUrl;
+    }
+}
+/**
+ * The Parquet file is GeoParquet these layers cannot draw -- raised on the plain path,
+ * where there is no manifest whose header could have been checked instead (which is what
+ * {@link assertRenderableEncoding} does for an artifact).
+ *
+ * Same substance as that guard, different evidence: the file's own GeoParquet `geo`
+ * metadata rather than a manifest header. `@geoarrow/deck.gl-geoarrow` recognises exactly
+ * six `geoarrow.*` extension types and has no WKB support at all, so a `geo` metadata
+ * saying `wkb` -- which is the DEFAULT GeoParquet encoding, and therefore the common case
+ * for a file nobody built for this reader -- describes bytes that cannot be rendered.
+ * Failing loudly beats fetching the whole file and drawing nothing.
+ *
+ * `encoding` is `null` when the file carries no readable `geo` metadata at all: not a
+ * variety of the above but a distinct problem (it may not be GeoParquet in any sense), and
+ * it gets its own message.
+ */
+export class UnsupportedGeoParquetError extends Error {
+    name = "UnsupportedGeoParquetError";
+    /** The Parquet that cannot be rendered. */
+    parquetUrl;
+    /** The GeoParquet geometry encoding the file declared, or `null` if it declared none. */
+    encoding;
+    constructor(parquetUrl, encoding) {
+        super(encoding === null
+            ? `COGeoParquetLayer: ${parquetUrl} carries no readable GeoParquet \`geo\` metadata, so ` +
+                "nothing says how (or whether) its geometry column is encoded. These layers render " +
+                "GeoArrow-native geometry only (geoarrow.point .. geoarrow.multipolygon); convert the " +
+                "file with `cogp build <input> <output> --encoding geoarrow`."
+            : encoding.toLowerCase() === "wkb"
+                ? `COGeoParquetLayer: ${parquetUrl} declares GeoParquet encoding "wkb", and ` +
+                    "@geoarrow/deck.gl-geoarrow has no WKB support at all -- it recognises only its six " +
+                    "geoarrow.* extension types (point, linestring, polygon, multipoint, multilinestring, " +
+                    "multipolygon). Convert the file with `cogp build <input> <output> --encoding geoarrow`."
+                : `COGeoParquetLayer: ${parquetUrl} declares GeoParquet encoding ` +
+                    `${JSON.stringify(encoding)}, which is not one of the GeoArrow encodings these layers ` +
+                    "render (point, linestring, polygon, multipoint, multilinestring, multipolygon). " +
+                    "Convert the file with `cogp build <input> <output> --encoding geoarrow`.");
+        this.parquetUrl = parquetUrl;
+        this.encoding = encoding;
+    }
+}
+/**
+ * Look for the manifest beside a Parquet file and decide how it will be read -- the whole
+ * of `COGeoParquetLayer`'s `parquetUrl` + `missingManifest` behaviour, as one function the
+ * layer calls.
+ *
+ * It lives here rather than inline in `layers.ts#_open` for the reason that module's
+ * docstring gives: `layers.ts` cannot be imported under plain Node at all, so logic left
+ * inside it is logic that cannot be tested. This is the piece with real decisions in it --
+ * which URL gets probed, which statuses count as "absent", and which of the two very
+ * different outcomes a missing manifest produces -- so it is the piece worth having tests
+ * for.
+ *
+ * `"error"` is the default deliberately. The plain path is not a graceful degradation of
+ * the manifest path; it downloads the entire file (see `COGeoParquetLayer`'s
+ * `missingManifest` docstring), which for the artifacts this project exists to serve is
+ * gigabytes. Silently doing that because a URL was mistyped -- `.parquet` against a bucket
+ * whose manifest is one directory up, say -- would be the worst possible default.
+ */
+export async function planParquetSource(parquetUrl, { missingManifest = "error", fetchImpl, signal } = {}) {
+    const manifestUrl = companionManifestUrl(parquetUrl);
+    const { present, status } = await probeExists(manifestUrl, {
+        ...(fetchImpl === undefined ? {} : { fetchImpl }),
+        signal,
+    });
+    if (present)
+        return { kind: "manifest", parquetUrl, manifestUrl, status };
+    if (missingManifest === "plain")
+        return { kind: "plain", parquetUrl, manifestUrl, status };
+    throw new MissingManifestError(parquetUrl, manifestUrl);
+}
+/**
+ * The one-layer {@link Manifest} that describes a plain GeoParquet file: its row groups, in
+ * file order, and nothing else.
+ *
+ * Plain mode reads through exactly the same machinery the manifest path does --
+ * `view-plan.ts`'s `streamViewPlan`, one `RowGroupBatch` per row group, one deck.gl
+ * sublayer per batch, the same concurrency gate and decode cache -- and that machinery is
+ * driven by a manifest layer's `row_start`/`row_count` fields. Synthesizing those two
+ * arrays from the Parquet footer's own per-row-group row counts is what lets the plain path
+ * be a different SOURCE of the same numbers rather than a second streaming implementation.
+ *
+ * What it deliberately does not pretend to have: LOD layers (there is one "level", 0, and
+ * it is the whole file) and Hilbert indices (`hilbertStart` is zero-filled, and nothing on
+ * this path reads it -- `query.ts`'s `planView` is never called, since
+ * {@link plainPlan} selects every row group unconditionally). A viewer that draws the
+ * Hilbert overlay from a manifest must therefore not be handed this one; `COGeoParquetLayer`
+ * does not call `onPlan` in plain mode for exactly that reason.
+ */
+export function plainManifest(rowCounts) {
+    const n = rowCounts.length;
+    const rowStart = new Float64Array(n);
+    const rowCount = new Float64Array(n);
+    let at = 0;
+    for (let i = 0; i < n; i++) {
+        // Non-null: `i` indexes `rowCounts` directly.
+        const rows = rowCounts[i];
+        rowStart[i] = at;
+        rowCount[i] = rows;
+        at += rows;
+    }
+    const fields = new Map([
+        ["row_start", { representation: "number", values: rowStart }],
+        ["row_count", { representation: "number", values: rowCount }],
+    ]);
+    return {
+        magic: "GPQM3",
+        header: {
+            fields: ["row_start", "row_count"],
+            kind: "geometry",
+            // True by construction: the plain path refuses anything but GeoArrow-encoded
+            // geometry before it gets this far (see `UnsupportedGeoParquetError`).
+            encoding: "geoarrow",
+            rows: at,
+        },
+        // `hilbertStart` is n+1 entries per FORMAT.md (one per row group plus a sentinel), all
+        // zero: the file is not Hilbert-ordered as far as this reader knows, and nothing on the
+        // plain path consults it.
+        layers: n === 0 ? [] : [{ rowGroupCount: n, hilbertStart: new BigInt64Array(n + 1), fields }],
+    };
+}
+/**
+ * The `ViewPlan` that reads a whole file: level 0, every row group, no Hilbert ranges.
+ *
+ * Not a plan in the sense `query.ts#planView` means -- nothing was decided, because with no
+ * manifest there is nothing to decide FROM. It exists so the plain path can hand
+ * `streamViewPlan` the shape it expects, and so the row-group set arithmetic downstream
+ * (`planKeys`/`retainKeys`, the per-row-group sublayers) is the same code on both paths.
+ *
+ * A file with no row groups yields `level: -1` and picks nothing, matching what `planView`
+ * returns for a manifest with no layers -- which is the value `COGeoParquetLayer`'s `_load`
+ * already treats as "draw nothing".
+ */
+export function plainPlan(manifest) {
+    const layer = manifest.layers[0];
+    if (layer === undefined) {
+        return { level: -1, picked: [], ranges: [], plannedRows: 0, estimatedRows: 0 };
+    }
+    const rowCount = layer.fields.get("row_count");
+    let rows = 0;
+    if (rowCount !== undefined) {
+        for (const count of rowCount.values)
+            rows += Number(count);
+    }
+    return {
+        level: 0,
+        picked: [{ level: 0, groups: Array.from({ length: layer.rowGroupCount }, (_, i) => i) }],
+        ranges: [],
+        // Every row is read and every row is expected on screen: there is no LOD filtering and
+        // no viewport selection to discount by.
+        plannedRows: rows,
+        estimatedRows: rows,
+    };
+}
+/**
+ * Where the companion Parquet file is, for a `COGeoParquetLayer` that was given no
+ * `fetchRowGroup` of its own and therefore has to build the default one (see
+ * `layers.ts`'s `_openFetcher`).
+ *
+ * Only the MANIFEST url is normally supplied: the companion is read from the manifest's
+ * own `parquet` header field and resolved relative to the manifest's URL -- which is
+ * exactly what that field is for (docs/FORMAT.md), and means a correctly-built artifact
+ * pair needs one input rather than two. The same rule `viewer/app.js#loadRemote` applied
+ * by hand before this moved into the layer.
+ *
+ * Split out as a pure function, and tested, because all three failure modes are ones a
+ * consumer will actually hit and each needs a DIFFERENT fix:
+ *
+ *   - an inline `manifest` with neither `manifestUrl` nor `parquetUrl`: there is no base
+ *     URL to resolve against, and no amount of manifest inspection can invent one;
+ *   - a manifest with no `parquet` field: the artifact was written by a producer that
+ *     omits it, so the caller must name the file themselves;
+ *   - a `parquetUrl` given explicitly: nothing to resolve, and the manifest's own field
+ *     (if any) is deliberately ignored, so a caller can point at a copy of the Parquet on
+ *     a different host without rewriting the manifest.
+ */
+export function resolveParquetUrl(manifest, props) {
+    if (props.parquetUrl !== undefined && props.parquetUrl !== null)
+        return props.parquetUrl;
+    if (props.manifestUrl === undefined || props.manifestUrl === null) {
+        throw new Error("COGeoParquetLayer: no `fetchRowGroup` was supplied, so the layer must read the " +
+            "companion Parquet itself -- but the manifest was supplied inline, with neither " +
+            "`manifestUrl` (to resolve the manifest's own `parquet` field against) nor " +
+            "`parquetUrl` (to name the file directly). Pass one of them, or pass `fetchRowGroup`.");
+    }
+    const companion = manifest.header.parquet;
+    if (typeof companion !== "string" || companion === "") {
+        throw new Error("COGeoParquetLayer: this manifest has no `parquet` field, so its companion file " +
+            "cannot be resolved (it was written by a producer that omits it). Pass `parquetUrl` " +
+            "explicitly, or pass your own `fetchRowGroup`.");
+    }
+    // `document.baseURI` as the base for a RELATIVE manifest URL -- the shipped demo
+    // datasets are served as `./data/tx.gpqm`, which is not a valid absolute URL on its own.
+    // In a non-DOM context (SSR, `node --test`) there is no `baseURI`, so a relative manifest
+    // URL resolves against a placeholder and the caller gets an absolute URL they can still
+    // reason about, rather than a `TypeError` from `new URL`.
+    const base = typeof document !== "undefined" && document.baseURI
+        ? document.baseURI
+        : "file:///";
+    return new URL(companion, new URL(props.manifestUrl, base)).href;
 }
 /**
  * Guard against artifacts `@geoarrow/deck.gl-geoarrow` cannot render at all.
@@ -83,6 +384,59 @@ export function assertRenderableEncoding(header) {
 export function viewportBoundsToBbox(bounds) {
     const [west, south, east, north] = bounds;
     return [west, south, east, north];
+}
+/**
+ * Identity of one ROW GROUP on screen, as `L{level}:{group}` -- the key a progressive
+ * renderer holds its per-row-group Arrow batches and deck.gl sublayers under.
+ *
+ * `(level, group)` and not a row range: a row group's `[start, end)` row bounds are what
+ * `RowGroupFetcher` receives, but its INDEX within the level is the shorter, stabler name
+ * for the same thing, and both are properties of the file rather than of the viewport --
+ * which is the property that matters here. A pan that keeps a row group selected produces
+ * the same key, so the entry (and therefore the `data` object handed to deck.gl) survives
+ * the view change and its GPU upload is not repeated.
+ */
+export function rowGroupKey(level, group) {
+    return `L${level}:${group}`;
+}
+/** Every row group a `ViewPlan` selects, as {@link rowGroupKey} keys -- i.e. exactly what
+ *  should be on screen once the plan has fully loaded. Levels with no picked groups
+ *  contribute nothing (`planView` can pick a level and select none of its row groups). */
+export function planKeys(plan) {
+    const keys = new Set();
+    for (const { level, groups } of plan.picked) {
+        for (const group of groups)
+            keys.add(rowGroupKey(level, group));
+    }
+    return keys;
+}
+/**
+ * Drop every entry whose key the new plan no longer selects, keeping the rest AS THEY ARE;
+ * returns the keys dropped.
+ *
+ * The two halves both matter, and for different reasons. Dropping is what makes stale
+ * geometry disappear from the map the moment a new plan is known, before any of its own
+ * reads have come back -- otherwise a pan leaves the previous view's row groups drawn
+ * underneath the new one. Keeping is what makes a pan cheap: the surviving entries are the
+ * SAME objects, so the deck.gl sublayers built from them get the identical `data` prop and
+ * deck.gl skips re-uploading geometry that is already on the GPU. Replacing a shared
+ * entry with an equal-but-new batch would be invisible on screen and cost a full re-upload
+ * of everything the two views have in common -- which is most of the screen, on a pan.
+ *
+ * Mutates in place (the caller's map is long-lived state, not a value being derived) and
+ * deliberately does NOT add the keys it was asked to keep: a key the new plan wants but
+ * nothing has fetched yet has no entry to hold, and inventing one would mean rendering an
+ * empty sublayer for it.
+ */
+export function retainKeys(held, keep) {
+    const dropped = [];
+    for (const key of held.keys()) {
+        if (!keep.has(key))
+            dropped.push(key);
+    }
+    for (const key of dropped)
+        held.delete(key);
+    return dropped;
 }
 const DEPTHS = [0, 1, 2, 3];
 /** `ARROW:extension:name` -> `GeometryFamily`, the reverse of `geoarrow.ts`'s
