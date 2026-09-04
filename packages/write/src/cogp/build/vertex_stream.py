@@ -4,7 +4,8 @@ back to the source and stream it out sorted by `(lod_level, hilbert)` via
 DuckDB's spilling external sort.
 
 Stage 1 (already built, `io/sidecar.py`'s `feature_metadata`) produces one small
-row per feature - `feature_index`, `lod_input`, `cx`, `cy`, `ext` - without
+row per feature - `feature_index`, `lod_input`, `cx`, `cy`, `ext`, `renderable`,
+`npoints` (and `length` for the class selector) - without
 decoding geometry. `cx`/`cy` are ALREADY the quantized bounding-box center (see
 that module's docstring for why it must be bbox center, not a true centroid,
 and why the arithmetic order matters for bit-exact agreement with
@@ -14,10 +15,14 @@ one DuckDB bbox-corner scan, so this module runs no DuckDB pass of its own.
 
 Stage 2 (`assign_levels`) Hilbert-indexes `cx`/`cy` directly (no further
 quantization - Stage 1 already did that) and ranks `lod_input` into levels via
-`lod.feature.levels_by_area`/`levels_by_class`, then applies `oversize_span`
+`lod.feature.levels_by_area_bytes`/`levels_by_class_bytes` - the byte-capped
+ladder, cutting at cumulative `npoints * 16` against `level_bytes * ratio**L`
+(`levels_by_area`/`levels_by_class` and their count targets when
+`level_bytes=None`) - then applies `oversize_span`
 (`build/vertex.py`'s rule that forces a pathologically large feature to level 0
-regardless of its area rank) from Stage 1's `ext` column - all over those small
-arrays, never geometry.
+regardless of its byte rank) from Stage 1's `ext` column - all over those small
+arrays, never geometry. The ladder inputs are the reason Stage 1 carries
+`npoints`/`length` at all.
 
 Stage 3 (`stream_sorted`) registers Stage 2's level/hilbert lookup as a small
 Arrow table (`con.register`), joins it to the source on `feature_index` (same
@@ -47,16 +52,28 @@ from ..build.rowgroup import DEFAULT_TARGET_BYTES, find_take as _find_take
 from ..core.hilbert import ORDER, xy_to_hilbert
 from ..io.sidecar import _detect_geometry_column, feature_metadata
 from ..io.sources import connect
-from ..io.writer import (NULL_LEVEL, column_span_single, column_spans, geo_metadata,
-                          make_layer, resolve_leaf_index)
-from ..lod.feature import levels_by_area, levels_by_class
-from ..manifest.format import _DILATED_FIELDS, _WKB_DILATED_FIELDS, Manifest, write_manifest
+from ..io.footer import geometry_leaf_paths
+from ..io.writer import (LOD_COLUMN, NULL_LEVEL, check_lod_column_free,
+                          column_span_single, column_spans,
+                          footer_free_header, geo_metadata, make_layer,
+                          resolve_leaf_index)
+from ..lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
+                            levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
+from ..manifest.format import _DILATED_FIELDS_02, Manifest, write_manifest
 
 #: Same default as `build/vertex.py`'s `build_geometry`/`VertexConfig.oversize_span`.
 DEFAULT_OVERSIZE_SPAN = 2**31 // 64
 
+#: The sort's level column, hidden from the output alongside `_h`/`_ext`/`_bytes`
+#: (see `_prepare_batch`). Deliberately NOT called `lod_level`: with
+#: `lod_column=False` a source column of that name is a legal passthrough
+#: attribute, and aliasing the LUT's level to the same name would leave the join's
+#: projection with two `lod_level` columns.
+_LEVEL = "_lv"
+
 def assign_levels(src, *, selector="area", geometry_column=None, class_column=None,
                    sidecar=None, n_levels=4, ratio=4, targets=None, class_order=None,
+                   level_bytes=DEFAULT_LEVEL_BYTES, level_ratio=DEFAULT_LEVEL_RATIO,
                    oversize_span=DEFAULT_OVERSIZE_SPAN, threads=10, memory_limit="24GB"):
     """Stage 2: one row per feature - `feature_index`, `lod_level` (uint8),
     `hilbert` (int64) - assigned entirely from Stage 1's small sidecar arrays.
@@ -64,14 +81,21 @@ def assign_levels(src, *, selector="area", geometry_column=None, class_column=No
     `sidecar` lets a caller reuse an already-computed `feature_metadata` table
     (e.g. to avoid scanning the source twice); by default this calls it itself.
 
-    `selector="area"`: `lod_level` comes from `lod.feature.levels_by_area` over
-    the sidecar's `lod_input` (ST_Area). `selector="class"`: from
-    `lod.feature.levels_by_class`, and `class_order` is required (there is no
-    default taxonomy, matching `VertexConfig.class_order`).
+    `level_bytes` (default 2 MiB) cuts the ladder at cumulative geometry-byte
+    budgets - `lod.feature.levels_by_area_bytes`/`levels_by_class_bytes` over the
+    sidecar's `npoints` (and `length`, for the class selector) - and MUST match
+    what `pipeline.VertexPipeline` passes the in-memory path: both paths cut the
+    same ladder or the byte-identity guarantee breaks.
+
+    `level_bytes=None` restores the count ladder: `selector="area"` then comes
+    from `lod.feature.levels_by_area` over the sidecar's `lod_input` (ST_Area)
+    against `targets`/`ratio`, `selector="class"` from
+    `lod.feature.levels_by_class`. `class_order` is required either way (there is
+    no default taxonomy, matching `VertexConfig.class_order`).
 
     `oversize_span` reproduces `build/vertex.py`'s rule exactly (see module
     docstring): any feature whose quantized bounding-box extent exceeds it is
-    forced to level 0, regardless of its area/class rank.
+    forced to level 0, regardless of its byte/area/class rank.
     """
     if selector not in ("area", "class"):
         raise ValueError(f"unknown selector {selector!r}; expected 'area' or 'class'")
@@ -89,9 +113,24 @@ def assign_levels(src, *, selector="area", geometry_column=None, class_column=No
     y = np.asarray(sidecar.column("cy").to_pylist(), dtype=np.int64)
     hilbert = xy_to_hilbert(x, y)
 
+    # The byte ladder needs two more of Stage 1's columns and nothing else: the
+    # vertex count it charges the budget against, and renderability (an
+    # unrenderable feature is forced to NULL_LEVEL below, so its geometry must
+    # not consume any level's budget on the way there).
+    if level_bytes:
+        npoints = np.asarray(sidecar.column("npoints").to_pylist(), dtype=np.int64)
+        renderable_for_ladder = np.asarray(
+            sidecar.column("renderable").to_pylist(), dtype=bool)
+
     if selector == "area":
         lod_input = np.asarray(sidecar.column("lod_input").to_pylist(), dtype=np.float64)
-        level = levels_by_area(lod_input, targets=targets, n_levels=n_levels, ratio=ratio)
+        if level_bytes:
+            level = levels_by_area_bytes(lod_input, npoints, level_bytes=level_bytes,
+                                          n_levels=n_levels, ratio=level_ratio,
+                                          renderable=renderable_for_ladder)
+        else:
+            level = levels_by_area(lod_input, targets=targets, n_levels=n_levels,
+                                    ratio=ratio)
     else:
         if class_order is None:
             raise ValueError(
@@ -99,7 +138,14 @@ def assign_levels(src, *, selector="area", geometry_column=None, class_column=No
                 "priority order, coarsest first. There is no default taxonomy."
             )
         classes = sidecar.column("lod_input").to_pylist()
-        level = levels_by_class(classes, list(class_order), n_levels)
+        if level_bytes:
+            lengths = np.asarray(sidecar.column("length").to_pylist(), dtype=np.float64)
+            level = levels_by_class_bytes(classes, list(class_order), npoints,
+                                           lengths=lengths, level_bytes=level_bytes,
+                                           n_levels=n_levels, ratio=level_ratio,
+                                           renderable=renderable_for_ladder)
+        else:
+            level = levels_by_class(classes, list(class_order), n_levels)
 
     # ext is also already computed by feature_metadata, from the same bbox-corner
     # scan as cx/cy - no second DuckDB pass needed here.
@@ -141,7 +187,9 @@ def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
     `lut` is Stage 2's output (`assign_levels`'s return value) - `feature_index`,
     `lod_level`, `hilbert`. Registered as an Arrow table and joined back to `src`
     on `feature_index`, derived on the source side the same way Stage 1 does
-    (`row_number() OVER () - 1`), so both sides agree on identity.
+    (`row_number() OVER () - 1`), so both sides agree on identity. The joined
+    level arrives as `_lv`, not `lod_level`: see this module's `_LEVEL` - a source
+    column named `lod_level` is a passthrough attribute and must not be shadowed.
 
     Rows are streamed `ORDER BY (lod_level, hilbert, feature_index)` via
     `to_arrow_reader` - NOT `fetch_record_batch`, which is deprecated in duckdb
@@ -174,7 +222,7 @@ def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
     con.register("lut", lut)
     src_str = str(src).replace("'", "''")
     query = f"""
-        SELECT s.*, lut.lod_level AS lod_level, lut.hilbert AS hilbert
+        SELECT s.*, lut.lod_level AS _lv, lut.hilbert AS hilbert
         FROM (SELECT row_number() OVER () - 1 AS feature_index, *
               FROM read_parquet('{src_str}')) AS s
         JOIN lut ON s.feature_index = lut.feature_index
@@ -187,6 +235,7 @@ def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
 
 def spilling_sort(src, *, selector="area", geometry_column=None, class_column=None,
                    n_levels=4, ratio=4, targets=None, class_order=None,
+                   level_bytes=DEFAULT_LEVEL_BYTES, level_ratio=DEFAULT_LEVEL_RATIO,
                    oversize_span=DEFAULT_OVERSIZE_SPAN, threads=10,
                    sidecar_memory_limit="24GB", sort_memory_limit="8GB",
                    temp_directory=None, batch_size=100_000):
@@ -199,6 +248,7 @@ def spilling_sort(src, *, selector="area", geometry_column=None, class_column=No
     lut = assign_levels(src, selector=selector, geometry_column=geometry_column,
                         class_column=class_column, n_levels=n_levels, ratio=ratio,
                         targets=targets, class_order=class_order,
+                        level_bytes=level_bytes, level_ratio=level_ratio,
                         oversize_span=oversize_span, threads=threads,
                         memory_limit=sidecar_memory_limit)
     yield from stream_sorted(src, lut, geometry_column=geometry_column,
@@ -288,9 +338,11 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box):
     (hilbert, carried through only to seed each row group's manifest entry).
 
     Returns a table with the same column SET `build/vertex.py` writes (every
-    source attribute except the raw geometry column, plus `lod_level` and the
-    decoded `geometry`) plus those three hidden columns, dropped again in
-    `_write_geometry_stream.flush` right before `write_table`.
+    source attribute except the raw geometry column, plus the decoded
+    `geometry`) plus those three hidden columns and the sort's own `_lv` level,
+    all four dropped again in `_write_geometry_stream.flush` right before
+    `write_table` - where `_lv` is instead renamed to `lod_level`, in place, when
+    the caller asked for the column.
     """
     wkb = np.asarray(tb.column(geom_col).to_pylist(), dtype=object)
     geometry, geom_type = _decode_geometry_batch(wkb, promote_multi)
@@ -316,13 +368,14 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box):
 
 def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
                            row_group_size, target_bytes, promote_multi, bbox, n_layers,
-                           encoding="geoarrow"):
+                           level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
+                           encoding="geoarrow", lod_column=False):
     """Stage 4 proper: consume Stage 3's `(lod_level, hilbert)`-sorted
     `RecordBatch`es and write the GeoParquet geometry artifact plus its
     manifest - byte-bounded row groups, never straddling an LOD level.
 
     Mirrors `build/vertex.py`'s `_write_geometry_artifact` for the manifest
-    assembly (`column_spans`/`make_layer`, `_DILATED_FIELDS` for `max_extent`)
+    assembly (`column_spans`/`make_layer`, `_DILATED_FIELDS_02` for `max_extent`)
     and pyarrow write options (`WRITE_OPTS`, no BYTE_STREAM_SPLIT - measured
     byte-identical with and without on nested geometry) - the difference is
     entirely in how row groups are decided, not in what a row group looks
@@ -332,6 +385,10 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     flat binary WKB via `build.vertex._wkb_storage` right before writing -
     everything upstream (row-group boundary decisions, stats) still runs over
     the nested storage, exactly as `_write_geometry_artifact` does.
+
+    `level_bytes`/`level_ratio` are recorded in the header and nothing else -
+    the ladder they describe was already cut in Stage 2. Same as
+    `_write_geometry_artifact`.
     """
     writer = None
     groups = []       # (level, hilbert_first, hilbert_last, row_start, row_count, max_extent)
@@ -341,10 +398,19 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
 
     def flush(chunk):
         nonlocal written, writer
-        lv = chunk.column("lod_level").to_numpy(zero_copy_only=False)
+        lv = chunk.column(_LEVEL).to_numpy(zero_copy_only=False)
         hh = chunk.column("_h").to_numpy(zero_copy_only=False)
         ee = chunk.column("_ext").to_numpy(zero_copy_only=False)
-        out = chunk.drop_columns(["_bytes", "_ext", "_h"])
+        if lod_column:
+            # Renamed in place rather than dropped and re-appended: `_lv` already
+            # sits where `build/vertex.py` appends `lod_level` (after the
+            # passthrough attributes, before `geometry`), and the two paths must
+            # agree on column order to write the same bytes.
+            out = chunk.rename_columns([LOD_COLUMN if n == _LEVEL else n
+                                        for n in chunk.column_names])
+            out = out.drop_columns(["_bytes", "_ext", "_h"])
+        else:
+            out = chunk.drop_columns(["_bytes", "_ext", "_h", _LEVEL])
         gt = geom_type_box["t"]
         if encoding == "wkb":
             geom_arr = out.column("geometry")
@@ -369,7 +435,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         buf.append(prepared)
         merged = pa.concat_tables(buf) if len(buf) > 1 else buf[0]
         while True:
-            lv = merged.column("lod_level").to_numpy(zero_copy_only=False)
+            lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
             byt = merged.column("_bytes").to_numpy(zero_copy_only=False)
             take = _find_take(lv, byt, row_group_size, target_bytes, final=False)
             if take is None:
@@ -385,7 +451,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     if buf:
         merged = pa.concat_tables(buf) if len(buf) > 1 else buf[0]
         while merged.num_rows:
-            lv = merged.column("lod_level").to_numpy(zero_copy_only=False)
+            lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
             byt = merged.column("_bytes").to_numpy(zero_copy_only=False)
             take = _find_take(lv, byt, row_group_size, target_bytes, final=True)
             flush(merged.slice(0, take))
@@ -399,9 +465,13 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     md = pq.ParquetFile(out_parquet).metadata
     assert md.num_row_groups == len(groups), (
         f"writer emitted {md.num_row_groups} row groups, tracked {len(groups)}")
+    # Full dotted leaf paths, not `md.schema.names.index("x")` - see
+    # `build/vertex.py`'s counterpart for why that would prefer a passthrough
+    # attribute column also named "x" over the real coordinate leaf.
     if encoding == "geoarrow":
-        xi = md.schema.names.index("x")
-        yi = md.schema.names.index("y")
+        xpath, ypath = geometry_leaf_paths(out_parquet)
+        xi = resolve_leaf_index(md, xpath)
+        yi = resolve_leaf_index(md, ypath)
     else:
         gi = resolve_leaf_index(md, "geometry")
 
@@ -422,10 +492,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
             rc.append(count)
             mx.append(ext_max)
         starts.append(groups[idxs[-1]][2] + 1)
-        if encoding == "geoarrow":
-            layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx))
-        else:
-            layers.append(make_layer(starts, rs, row_counts=rc, max_extent=mx, geom_spans=spans))
+        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx))
 
     # Matches build/vertex.py's n_good exactly: the count of rows actually
     # covered by a manifest layer, i.e. every group EXCEPT the NULL_LEVEL tail
@@ -434,15 +501,21 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
                 if lv != NULL_LEVEL)
 
     header = {
-        "kind": "geometry", "version": "0.1", "order": ORDER,
+        "kind": "geometry", "version": "0.2", "order": ORDER,
         "row_group_size": row_group_size, "target_bytes": target_bytes,
+        "level_bytes": level_bytes, "level_ratio": level_ratio,
         "rows": written, "features": written, "renderable_features": n_good,
-        "geometry_types": [geom_type], "parquet": os.path.basename(out_parquet),
+        "parquet": os.path.basename(out_parquet),
         "encoding": encoding, "streaming": True,
+        # Present only when the column is; see build/feature.py.
+        **({"lod_column": True} if lod_column else {}),
+        # Every key build/vertex.py writes plus `streaming: True`; the two paths
+        # write byte-identical Parquet, so `parquet_schema` and `bbox` match too.
+        **footer_free_header(out_parquet, bbox, [geom_type],
+                             _VERTEX_WRITE_OPTS["compression"]),
     }
-    fields = _DILATED_FIELDS if encoding == "geoarrow" else _WKB_DILATED_FIELDS
     manifest_bytes = write_manifest(Manifest(header=header, layers=layers),
-                                    out_manifest, fields=fields)
+                                    out_manifest, fields=_DILATED_FIELDS_02)
 
     if encoding == "geoarrow":
         geom_bytes = sum(md.row_group(i).column(c).total_compressed_size
@@ -461,11 +534,13 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
 def build_geometry_streaming(src, out_parquet, out_manifest, *,
                              selector="area", geometry_column=None, class_column=None,
                              n_levels=4, ratio=4, targets=None, class_order=None,
+                             level_bytes=DEFAULT_LEVEL_BYTES,
+                             level_ratio=DEFAULT_LEVEL_RATIO,
                              oversize_span=DEFAULT_OVERSIZE_SPAN,
                              row_group_size=10_000, target_bytes=DEFAULT_TARGET_BYTES,
                              threads=10, sidecar_memory_limit="24GB",
                              sort_memory_limit="8GB", temp_directory=None,
-                             batch_size=100_000, encoding="geoarrow"):
+                             batch_size=100_000, encoding="geoarrow", lod_column=False):
     """Stages 1-4 wired together: the cheap sidecar, level/hilbert assignment,
     the spilling sort, and finally the byte-bounded-row-group write - the
     streaming counterpart to `build/vertex.py`'s `build_geometry`.
@@ -475,10 +550,12 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
     """
     if encoding not in _VALID_ENCODINGS:
         raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+    check_lod_column_free(pq.ParquetFile(str(src)).schema_arrow.names, lod_column)
 
     lut = assign_levels(src, selector=selector, geometry_column=geometry_column,
                         class_column=class_column, n_levels=n_levels, ratio=ratio,
                         targets=targets, class_order=class_order,
+                        level_bytes=level_bytes, level_ratio=level_ratio,
                         oversize_span=oversize_span, threads=threads,
                         memory_limit=sidecar_memory_limit)
     # NULL_LEVEL (255) rows are excluded here exactly as build/vertex.py's
@@ -501,4 +578,5 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
     return _write_geometry_stream(batches, geom_col, out_parquet, out_manifest,
                                   row_group_size=row_group_size, target_bytes=target_bytes,
                                   promote_multi=has_multi, bbox=bbox, n_layers=n_layers,
-                                  encoding=encoding)
+                                  level_bytes=level_bytes, level_ratio=level_ratio,
+                                  encoding=encoding, lod_column=lod_column)

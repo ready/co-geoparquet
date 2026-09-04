@@ -53,8 +53,12 @@ def main():
     src, parquet, manifest = out / "src.parquet", out / "out.parquet", out / "out.gpqm"
 
     write_source(src)
+    # `lod_column=True`: this demo PRINTS each row's LOD level next to its Hilbert index,
+    # so it needs the level in the file. It is opt-in (a normal build leaves it out -- the
+    # manifest's layer index is the level, and no reader reads the column; see
+    # docs/FORMAT.md "Output encoding").
     r = cogp.build(str(src), str(parquet), str(manifest),
-                   targets=TARGETS, row_group_size=ROW_GROUP_SIZE)
+                   targets=TARGETS, row_group_size=ROW_GROUP_SIZE, lod_column=True)
     print(f"built {r.rows} rows, {r.levels} levels, "
           f"{r.parquet_bytes} parquet bytes, {r.manifest_bytes} manifest bytes\n")
 

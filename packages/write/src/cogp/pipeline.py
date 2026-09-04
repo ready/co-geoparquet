@@ -25,19 +25,31 @@ from .core.hilbert import xy_to_hilbert
 from .core.quantize import lonlat_to_xy
 from .io import sources as _sources
 from .io.geoparquet import _find_geometry_column
-from .lod.feature import levels_by_area, levels_by_class
+from .lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
+                          levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
 
 _VALID_ENCODINGS = ("geoarrow", "wkb")
 
 
 @dataclass(frozen=True)
 class BuildConfig:
+    """`lod_column` writes the per-row `lod_level: uint8` column into the output
+    Parquet. OFF by default: manifest 0.2's layer index IS the level (a row group
+    never straddles one) and the geometry span deliberately excludes the column,
+    so this format's own reader never fetches it - writing it would add a column
+    to someone's data for nobody. Turn it on for a consumer that wants LOD
+    filtering in a plain GeoParquet reader (`WHERE lod_level <= 1`); the manifest
+    header then records `lod_column: true` so a reader can tell without the
+    footer. Either way the level still decides row order and row-group
+    boundaries internally - only the output column is optional.
+    """
     out_parquet: Path
     out_manifest: Path
     row_group_size: int = 10_000
     threads: int = 10
     memory_limit: str = "24GB"
     encoding: str = "geoarrow"
+    lod_column: bool = False
 
     def __post_init__(self):
         if self.encoding not in _VALID_ENCODINGS:
@@ -79,7 +91,16 @@ class BuildResult:
 COGP_X = "__cogp_x"
 COGP_Y = "__cogp_y"
 COGP_HILBERT = "__cogp_hilbert"
-_RESERVED_INTERNAL_COLUMNS = (COGP_X, COGP_Y, COGP_HILBERT)
+# The SOURCE lon/lat, carried through so the writer never has to reconstruct a coordinate
+# from its quantized form. `__cogp_x`/`__cogp_y` are index inputs -- they feed the Hilbert
+# key and the density quota, both of which work in grid space -- and they are lossy by
+# construction (18.7mm). Writing the de-quantized grid value back out made every point
+# artifact unfaithful to its source for no benefit: the output is float64 either way, so it
+# was paying 16 bytes per vertex to store ~31 bits per axis. See build/vertex.py, which has
+# always read source coordinates and is bit-faithful as a result.
+COGP_LON = "__cogp_lon"
+COGP_LAT = "__cogp_lat"
+_RESERVED_INTERNAL_COLUMNS = (COGP_X, COGP_Y, COGP_HILBERT, COGP_LON, COGP_LAT)
 _RESERVED_PREFIX = "__cogp_"
 
 
@@ -152,6 +173,11 @@ class FeaturePipeline:
         table = table.append_column(COGP_X, pa.array(x))
         table = table.append_column(COGP_Y, pa.array(y))
         table = table.append_column(COGP_HILBERT, pa.array(h))
+        # Exact source coordinates, for the writer to emit verbatim. A non-finite input
+        # stays non-finite here rather than being coerced: those rows are already marked
+        # unrenderable by `hilbert = -1` and land in the NULL_LEVEL tail.
+        table = table.append_column(COGP_LON, pa.array(lon))
+        table = table.append_column(COGP_LAT, pa.array(lat))
         # The source table's schema metadata still carries the GeoParquet `geo` key,
         # which names `source.geometry_column` as the primary geometry column - a
         # column this table no longer has. DuckDB's Parquet reader (build_streaming's
@@ -178,7 +204,8 @@ class FeaturePipeline:
         pq.write_table(table, ingested, compression="zstd")
 
         common = dict(row_group_size=cfg.row_group_size,
-                      targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha)
+                      targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha,
+                      lod_column=cfg.lod_column)
 
         if cfg.streaming:
             stats = _build_stream.build_streaming(
@@ -214,7 +241,26 @@ class VertexConfig(BuildConfig):
     """One row per feature (GeoParquet line/polygon). LOD selects which features
     appear, same as FeatureConfig; there is no vertex-level decimation anymore, so
     unlike the old chunked path there is no `tolerances` or chunking threshold to
-    configure."""
+    configure.
+
+    `level_bytes`/`level_ratio` are the LOD ladder's cumulative geometry-byte
+    budgets: level L holds features up to `level_bytes * level_ratio**L` of
+    accumulated raw geometry (16 B/vertex), and `n_feature_levels` of them are
+    budgeted before one remainder level. This is what bounds first paint, since
+    the reader always fetches all of level 0 - see `lod.feature` and
+    docs/superpowers/specs/2026-09-03-byte-capped-lod-ladder-design.md.
+    `level_bytes=None` restores the count-based ladder (a fraction of the feature
+    count by area, or whole classes), which is what anyone who needs unpunctured
+    road classes wants.
+
+    `oversize_span` still overrides the ladder afterwards - a feature wider than it
+    is forced to level 0 whatever the budget said, because every viewport it touches
+    needs it - so level 0 can exceed `level_bytes` by exactly those features. That
+    interaction is unchanged by the byte cap.
+
+    `target_bytes` is a different budget with a similar name: it closes a ROW
+    GROUP, downstream of the ladder, and is unaffected by `level_bytes`.
+    """
     n_feature_levels: int = 4
     oversize_span: int = 2**31 // 64
     selector: str = "area"
@@ -222,6 +268,8 @@ class VertexConfig(BuildConfig):
     streaming: bool = False
     target_bytes: int = 262_144
     batch_size: int = 100_000
+    level_bytes: int | None = DEFAULT_LEVEL_BYTES
+    level_ratio: int = DEFAULT_LEVEL_RATIO
 
 
 class VertexPipeline:
@@ -233,43 +281,86 @@ class VertexPipeline:
     def levels(self, src):
         """One LOD level per feature, in file row order.
 
-        Areas come from DuckDB's ST_Area; the class selector needs no geometry
-        at all, only the class column.
+        The byte ladder (`cfg.level_bytes`, the default) needs the selector's
+        ranking key, each feature's vertex count and its renderability; all three
+        come out of ONE DuckDB scan (`io.sources.geometry_stats_from_wkb`) because
+        this path has no cheap sidecar to re-read the way the streaming path does.
+        The count ladder needs only the ranking key, so it keeps the narrower
+        queries: ST_Area, or nothing at all but the class column.
         """
         cfg = self.config
+        self._check_selector()
+        if cfg.level_bytes:
+            stats = _sources.geometry_stats_from_wkb(
+                src, wkb_col=_resolve_geometry_column(src),
+                area=cfg.selector == "area", length=cfg.selector == "class",
+                threads=cfg.threads, memory_limit=cfg.memory_limit)
+            classes = (None if cfg.selector == "area" else
+                       pq.read_table(src, columns=["class"]).column("class").to_pylist())
+            return self._levels_from_stats(stats, classes)
+
         if cfg.selector == "area":
             wkb_col = _resolve_geometry_column(src)
             areas = _sources.areas_from_wkb(
                 src, wkb_col=wkb_col, threads=cfg.threads, memory_limit=cfg.memory_limit)
             return levels_by_area(areas, n_levels=cfg.n_feature_levels)
-        if cfg.selector == "class":
-            if cfg.class_order is None:
-                raise ValueError(
-                    "selector='class' requires class_order: pass the class names in "
-                    "priority order, coarsest first. There is no default taxonomy."
-                )
-            classes = pq.read_table(src, columns=["class"]).column("class").to_pylist()
-            return levels_by_class(classes, list(cfg.class_order), cfg.n_feature_levels)
-        raise ValueError(f"unknown selector {cfg.selector!r}; expected 'area' or 'class'")
+        classes = pq.read_table(src, columns=["class"]).column("class").to_pylist()
+        return levels_by_class(classes, list(cfg.class_order), cfg.n_feature_levels)
 
     def _levels_from_source(self, source):
         """Same as `levels()`, but from an already-decoded `GeoSource` — no file to re-read."""
         cfg = self.config
+        self._check_selector()
+        if cfg.level_bytes:
+            wkb = np.asarray(
+                source.table.column(source.geometry_column).to_pylist(), dtype=object)
+            stats = _sources.geometry_stats_from_wkb_array(
+                wkb, area=cfg.selector == "area", length=cfg.selector == "class",
+                threads=cfg.threads, memory_limit=cfg.memory_limit)
+            classes = (None if cfg.selector == "area"
+                       else source.table.column("class").to_pylist())
+            return self._levels_from_stats(stats, classes)
+
         if cfg.selector == "area":
             wkb = np.asarray(
                 source.table.column(source.geometry_column).to_pylist(), dtype=object)
             areas = _sources.areas_from_wkb_array(
                 wkb, threads=cfg.threads, memory_limit=cfg.memory_limit)
             return levels_by_area(areas, n_levels=cfg.n_feature_levels)
-        if cfg.selector == "class":
-            if cfg.class_order is None:
-                raise ValueError(
-                    "selector='class' requires class_order: pass the class names in "
-                    "priority order, coarsest first. There is no default taxonomy."
-                )
-            classes = source.table.column("class").to_pylist()
-            return levels_by_class(classes, list(cfg.class_order), cfg.n_feature_levels)
-        raise ValueError(f"unknown selector {cfg.selector!r}; expected 'area' or 'class'")
+        classes = source.table.column("class").to_pylist()
+        return levels_by_class(classes, list(cfg.class_order), cfg.n_feature_levels)
+
+    def _check_selector(self):
+        """Validate the selector/class_order pair before any scan runs, so both
+        `levels()` and `_levels_from_source()` reject the same inputs the same way."""
+        cfg = self.config
+        if cfg.selector not in ("area", "class"):
+            raise ValueError(
+                f"unknown selector {cfg.selector!r}; expected 'area' or 'class'")
+        if cfg.selector == "class" and cfg.class_order is None:
+            raise ValueError(
+                "selector='class' requires class_order: pass the class names in "
+                "priority order, coarsest first. There is no default taxonomy."
+            )
+
+    def _levels_from_stats(self, stats, classes):
+        """Cut the byte ladder over one `io.sources.geometry_stats_from_wkb` result.
+
+        Shared by both entry points, and it is the same pair of calls
+        `build/vertex_stream.py`'s `assign_levels` makes over the sidecar's columns
+        - the two paths must cut the identical ladder or the byte-identity
+        guarantee between them breaks.
+        """
+        cfg = self.config
+        if cfg.selector == "area":
+            return levels_by_area_bytes(
+                stats["area"], stats["npoints"], level_bytes=cfg.level_bytes,
+                n_levels=cfg.n_feature_levels, ratio=cfg.level_ratio,
+                renderable=stats["renderable"])
+        return levels_by_class_bytes(
+            classes, list(cfg.class_order), stats["npoints"], lengths=stats["length"],
+            level_bytes=cfg.level_bytes, n_levels=cfg.n_feature_levels,
+            ratio=cfg.level_ratio, renderable=stats["renderable"])
 
     def build_from_source(self, source) -> BuildResult:
         """Build from an already-decoded `GeoSource` — no re-read of the GeoParquet file."""
@@ -280,7 +371,9 @@ class VertexPipeline:
         stats = _build_vertex.build_geometry(
             source, lv, str(cfg.out_parquet), str(cfg.out_manifest),
             row_group_size=cfg.row_group_size, oversize_span=cfg.oversize_span,
-            target_bytes=cfg.target_bytes, encoding=cfg.encoding)
+            target_bytes=cfg.target_bytes, encoding=cfg.encoding,
+            level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio,
+            lod_column=cfg.lod_column)
 
         seconds = time.perf_counter() - t0
         return BuildResult(
@@ -322,10 +415,12 @@ class VertexPipeline:
             str(src), str(cfg.out_parquet), str(cfg.out_manifest),
             selector=cfg.selector, class_column=class_column,
             n_levels=cfg.n_feature_levels, class_order=cfg.class_order,
+            level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio,
             oversize_span=cfg.oversize_span, row_group_size=cfg.row_group_size,
             target_bytes=cfg.target_bytes, threads=cfg.threads,
             sidecar_memory_limit=cfg.memory_limit, sort_memory_limit=cfg.memory_limit,
-            batch_size=cfg.batch_size, encoding=cfg.encoding)
+            batch_size=cfg.batch_size, encoding=cfg.encoding,
+            lod_column=cfg.lod_column)
         seconds = time.perf_counter() - t0
 
         return BuildResult(

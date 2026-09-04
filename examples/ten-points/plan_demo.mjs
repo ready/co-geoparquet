@@ -11,7 +11,7 @@
 import { readFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
 
-import { decodeManifest, hilbertRanges, depthForBox, rowGroupsForRanges,
+import { decodeManifest, geometrySpan, hilbertRanges, depthForBox, rowGroupsForRanges,
          coveredFraction, requireField, lonlatToXY } from "@cogp/render";
 
 const BUDGET = Number(process.env.BUDGET ?? 100);
@@ -47,24 +47,25 @@ function plan(bbox, budget) {
 }
 
 /**
- * Byte ranges for a plan. A GeoArrow artifact stores coordinates in two leaves, so
- * each selected row group contributes an x chunk and a y chunk; contiguous chunks
- * are merged so the fetch is as few requests as the layout allows.
+ * Byte ranges for a plan, via the shipped `geometrySpan` — one range per selected row
+ * group, regardless of which manifest layout the artifact uses.
+ *
+ * That is the whole point of the helper. Layout 0.2 records the geometry column group as a
+ * single `byte_offset_geom`/`byte_length_geom` pair; 0.1 recorded a GeoArrow artifact's `x`
+ * and `y` leaves separately — but wrote them adjacently, so a reader always fetched their
+ * union as one request anyway. Reading the fields by name here would mean this demo, like
+ * every reader, carrying two code paths for one fetch.
+ *
+ * Ranges from different row groups are still merged where they happen to be contiguous,
+ * which is what the buffer layer's `planSpans`/`planSpansFromRanges` do with `runBytes`.
  */
 function byteRanges(picked) {
   const spans = [];
   for (const { level, groups } of picked) {
     const layer = m.layers[level];
-    const geo = layer.fields.has("byte_offset_x");
-    const pairs = geo
-      ? [["byte_offset_x", "byte_length_x"], ["byte_offset_y", "byte_length_y"]]
-      : [["byte_offset_geom", "byte_length_geom"]];
     for (const i of groups) {
-      for (const [o, l] of pairs) {
-        const off = requireField(layer, o, "number")[i];
-        const len = requireField(layer, l, "number")[i];
-        spans.push({ start: off, end: off + len, label: `L${level}rg${i}${geo ? (o.endsWith("x") ? ".x" : ".y") : ""}` });
-      }
+      const [start, end] = geometrySpan(layer, i);
+      spans.push({ start, end, label: `L${level}rg${i}` });
     }
   }
   spans.sort((a, b) => a.start - b.start);
