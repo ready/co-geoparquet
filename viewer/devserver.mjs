@@ -85,9 +85,11 @@ const server = http.createServer((req, res) => {
     // to the ETag its byte-length probe saw, and a host that sends none leaves the session
     // UNPINNED: an artifact rebuilt under the same path mid-session would then be read as a
     // mix of old cached ranges and new ones, silently. Without this the local viewer could
-    // never exercise the pinned path at all (S3 sends an ETag but its CORS config allows
-    // only the `range` request header, so a cross-origin `If-Match` is refused at preflight
-    // and the reader falls back to comparing response ETags -- see `RangeBufferOptions`).
+    // never exercise the pinned path at all. (The demo bucket now allows `If-Match`
+    // cross-origin too -- its CORS answers a preflight with `Access-Control-Allow-Headers:
+    // range, if-match, if-none-match` -- but it allowed `range` alone for most of this
+    // project's life, and a host that does refuses the preflight and sends the reader down
+    // the response-ETag fallback; see `RangeBufferOptions.ifMatch`.)
     // mtime+size is the standard weak-but-adequate derivation: rebuilding a file changes it.
     const etag = `"${stat.mtimeMs.toString(36)}-${stat.size.toString(36)}"`;
     if (req.headers["if-match"] !== undefined && req.headers["if-match"] !== etag) {
