@@ -52,6 +52,21 @@ _FIELDS_02 = (
 _EXTENT_FIELDS = (("max_extent", "<i8"),)
 _DILATED_FIELDS_02 = _FIELDS_02 + _EXTENT_FIELDS
 
+# One array holding the byte length of the row group's `vertex_err` chunk, for an
+# artifact built with `vertex_err=True` (off by default). No matching OFFSET array:
+# the column is written immediately before `geometry`, so its chunk ends exactly
+# where the geometry span begins and `byte_offset_geom - byte_length_verr`
+# addresses it - which also means a reader wanting both fetches one contiguous
+# range. `io/writer.py`'s `verr_length` asserts that adjacency at write time.
+#
+# APPENDED, never inserted: the field groups compose as a prefix chain
+# (_FIELDS_02, then max_extent, then this), so every fixture written before a
+# group existed still decodes as a prefix of the newer list, and `header.fields`
+# tells a reader which groups are actually present.
+_VERR_FIELDS = (("byte_length_verr", "<i4"),)
+_FIELDS_02_VERR = _FIELDS_02 + _VERR_FIELDS
+_DILATED_FIELDS_02_VERR = _DILATED_FIELDS_02 + _VERR_FIELDS
+
 # 0.1's GeoArrow field set. READ-ONLY: no writer emits it any more, and it is kept
 # because `header.fields` is self-describing, so 0.1 artifacts (the shipped
 # `conformance/fixtures/small_points.gpqm` among them) must keep decoding. It is also
@@ -67,7 +82,7 @@ _FIELDS_01 = (
 )
 # Every name any version has declared, so `read_manifest` narrows each array to the width
 # it was written at whichever version wrote it. A name missing here decodes as int64.
-_DTYPE = dict(_FIELDS_02 + _EXTENT_FIELDS + _FIELDS_01)
+_DTYPE = dict(_FIELDS_02 + _EXTENT_FIELDS + _VERR_FIELDS + _FIELDS_01)
 
 
 def _zigzag(a):
@@ -124,6 +139,9 @@ class Layer:
     byte_length_geom: np.ndarray = None
     num_values: np.ndarray = None
     max_extent: np.ndarray = None
+    # 0.2's second optional field group: the `vertex_err` chunk's byte length,
+    # present only on an artifact built with `vertex_err=True`.
+    byte_length_verr: np.ndarray = None
     # 0.1's GeoArrow x/y pair. Populated only when reading a 0.1 manifest, so
     # `cogp inspect` can still show what such an artifact actually carries; no
     # writer sets them. A 0.1 layer's 0.2-equivalent span is
@@ -139,12 +157,18 @@ class Layer:
         shapes uniform so every Layer has every attribute regardless of which
         field group its manifest actually serialises."""
         n = len(self.row_count)
-        for f, _ in _FIELDS_02[2:] + _EXTENT_FIELDS + _FIELDS_01[1:-1]:
+        for f, _ in (_FIELDS_02[2:] + _EXTENT_FIELDS + _VERR_FIELDS
+                      + _FIELDS_01[1:-1]):
             if getattr(self, f) is None:
                 setattr(self, f, np.zeros(n, dtype=np.int64))
 
     def has_extent(self):
         return bool(np.any(self.max_extent > 0))
+
+    def has_verr(self):
+        """True when this layer carries a `vertex_err` chunk length, i.e. the
+        companion Parquet has the opt-in per-vertex error column."""
+        return bool(np.any(self.byte_length_verr > 0))
 
     def has_geom_field(self):
         """True when this layer carries a geometry span - every 0.2 layer, and a

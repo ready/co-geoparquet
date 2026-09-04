@@ -18,3 +18,8 @@ node_modules/
 *.log
 */superpowers/
 *.playwright-mcp/
+
+# The VitePress docs site (`npm run docs:build`). Both are generated: `cache/` is Vite's
+# dependency and markdown cache, `dist/` is the built site the Pages workflow uploads.
+docs/.vitepress/cache/
+docs/.vitepress/dist/

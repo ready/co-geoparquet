@@ -27,20 +27,28 @@ import type { Bbox, ViewPlan } from "./query.js";
 import type { RowGroupFetcher } from "./view-plan.js";
 
 /**
- * What `COGeoParquetLayer` hands to its `onFetcher` prop when it built the default
- * hyparquet-backed fetcher itself (i.e. the caller passed no `fetchRowGroup`) -- the
- * handle an app needs for the two things the layer cannot do for it: frame the artifact
- * (`ready.bbox`) and show what has crossed the wire (`stats()`).
+ * What `COGeoParquetLayer` hands to its `onFetcher` prop when it opened the artifact itself
+ * (i.e. the caller passed no `fetchRowGroup`) -- the handle an app needs for the two things
+ * the layer cannot do for it: frame the artifact (`ready.bbox`) and show what has crossed
+ * the wire (`stats()`).
  *
- * Structurally the `HyparquetFetcher` that `@cogp/render/hyparquet` returns, restated here
- * WITHOUT hyparquet's own types so that `layers.d.ts` stays type-checkable for a consumer
- * who never installed hyparquet (it is an optional peer dependency). `metadata` is
- * therefore `unknown` here: a caller who actually wants the typed `FileMetaData` should
- * construct the fetcher themselves via `createHyparquetFetcher` and pass its
- * `fetchRowGroup` in, which is the more explicit arrangement anyway.
+ * Structurally the `HyparquetFetcher` that `@cogp/render/hyparquet` returns, minus its
+ * `fetchRowGroup`, and restated here WITHOUT hyparquet's own types so that `layers.d.ts`
+ * stays type-checkable for a consumer who never installed hyparquet (it is an optional peer
+ * dependency). `metadata` is therefore `unknown` here: a caller who actually wants the
+ * typed `FileMetaData` should construct the fetcher themselves via
+ * `createHyparquetFetcher` and pass its `fetchRowGroup` in, which is the more explicit
+ * arrangement anyway.
+ *
+ * `fetchRowGroup` is not part of THIS interface because the two read paths do not share
+ * one: a manifest-backed read goes through hyparquet's `RowGroupFetcher`
+ * ({@link COGeoParquetFetcher} below), while a manifest-less one goes through parquet-wasm,
+ * which produces Arrow record batches directly and has no `FeatureBatch` stage to expose
+ * (`@cogp/render/plain`). Everything an app actually reads off the handle -- `ready`,
+ * `schema()`, `stats()` -- is common to both, so `onFetcher` is typed against the common
+ * part.
  */
-export interface COGeoParquetFetcher {
-  readonly fetchRowGroup: RowGroupFetcher;
+export interface COGeoParquetSource {
   readonly ready: Promise<{
     /** GeoArrow nesting depth (0 Point .. 3 MultiPolygon), from the manifest's own
      *  `geometry_types` (layout 0.2) or the Parquet's GeoParquet `geo` metadata. */
@@ -69,17 +77,25 @@ export interface COGeoParquetFetcher {
   dispose(): void;
 }
 
+/** A {@link COGeoParquetSource} that also turns row ranges into decoded columns -- what
+ *  `@cogp/render/hyparquet`'s `createHyparquetFetcher` returns, and what a caller passes to
+ *  `COGeoParquetLayer`'s `fetchRowGroup` prop or to `streamViewPlan` directly. */
+export interface COGeoParquetFetcher extends COGeoParquetSource {
+  readonly fetchRowGroup: RowGroupFetcher;
+}
+
 /** Where a fetcher's byte offsets came from: `"manifest"` when a manifest layout 0.2
  *  manifest supplied them and the Parquet footer was never read, `"footer"` when it was.
  *  Surfaced rather than internal because the difference is 10.40 MB on a real artifact
  *  (ca-buildings' Parquet footer), and a HUD claiming a footer-free read should be able to
  *  prove it.
  *
- *  `"plain"` is the third case and not a variety of `"footer"`, even though it reads one:
- *  there is no manifest at all, so there is no LOD ladder and no viewport planning either
- *  -- every row group of the file is read (see `COGeoParquetLayer`'s `missingManifest`
- *  prop). A HUD showing `"footer"` for it would be telling the user their artifact could be
- *  rebuilt into a footer-free one, when what they actually have is not an artifact. */
+ *  `"plain"` is the third case and not a variety of `"footer"`: there is no manifest at
+ *  all, so there is no LOD ladder and no viewport planning either -- every row group of the
+ *  file is read, and by a different reader entirely (`plain.ts`, parquet-wasm straight to
+ *  Arrow; see `COGeoParquetLayer`'s `missingManifest` prop). A HUD showing `"footer"` for it
+ *  would be telling the user their artifact could be rebuilt into a footer-free one, when
+ *  what they actually have is not an artifact. */
 export type GeometrySource = "manifest" | "footer" | "plain";
 
 /** One top-level column of the companion Parquet, as {@link COGeoParquetFetcher.schema}
@@ -134,6 +150,17 @@ export interface COGeoParquetLoadStats {
   readonly features: number;
   /** Total row groups fetched across every loaded level. */
   readonly rowGroups: number;
+  /** Vertices DECODED for this view, i.e. what came off the wire and out of the decode
+   *  cache, before any `vertex_err` thinning. */
+  readonly verticesDecoded: number;
+  /** Vertices actually handed to the GPU for this view. Equal to {@link verticesDecoded}
+   *  when nothing was thinned -- an artifact with no `vertex_err` column, `simplify: false`,
+   *  or a zoom deep enough that no vertex falls below the threshold. */
+  readonly verticesDrawn: number;
+  /** The `vertex_err` threshold this view was drawn at (`geoarrow.ts`'s `qMinForZoom`), or
+   *  `0` when nothing was thinned. Worth surfacing because it is the one number that
+   *  explains the two above: it moves with the CAMERA, not with the data. */
+  readonly qMin: number;
 }
 
 /**
@@ -654,28 +681,63 @@ export function retainKeys<T>(held: Map<string, T>, keep: ReadonlySet<string>): 
 
 const DEPTHS: readonly GeometryDepth[] = [0, 1, 2, 3];
 
-/** `ARROW:extension:name` -> `GeometryFamily`, the reverse of `geoarrow.ts`'s
- *  `EXTENSION_NAME_BY_DEPTH`/`FAMILY_BY_DEPTH` composed together. */
-const FAMILY_BY_EXTENSION_NAME: ReadonlyMap<string, GeometryFamily> = new Map(
-  DEPTHS.map((depth) => [EXTENSION_NAME_BY_DEPTH[depth], FAMILY_BY_DEPTH[depth]] as const),
-);
+/**
+ * `ARROW:extension:name` -> `GeometryFamily`, for all SIX GeoArrow extension types.
+ *
+ * Four of them are the reverse of `geoarrow.ts`'s `EXTENSION_NAME_BY_DEPTH` /
+ * `FAMILY_BY_DEPTH` composed together -- the four this package's own writer produces, keyed
+ * by nesting depth. The other two, `geoarrow.multipoint` and `geoarrow.multilinestring`,
+ * cannot be derived from a depth at all: multipoint nests exactly as deeply as linestring
+ * and multilinestring exactly as deeply as polygon, so depth alone cannot tell them apart.
+ * They reach this table from a PLAIN GeoParquet (`plain.ts`), where the extension name
+ * comes from the file's own `geo` encoding rather than from a depth -- and getting it wrong
+ * would draw a bag of points as a path, which is a wrong picture rather than an error.
+ *
+ * `@geoarrow/deck.gl-geoarrow` handles all six (its Scatterplot layer looks for POINT and
+ * then MULTIPOINT, its Path layer LINESTRING and then MULTILINESTRING, its Polygon layers
+ * POLYGON and then MULTIPOLYGON), so a `Multi*` name maps to the same family as its
+ * singular -- the family names which of its layer classes to build, not what the geometry
+ * literally is.
+ */
+const FAMILY_BY_EXTENSION_NAME: ReadonlyMap<string, GeometryFamily> = new Map([
+  ...DEPTHS.map((depth) => [EXTENSION_NAME_BY_DEPTH[depth], FAMILY_BY_DEPTH[depth]] as const),
+  ["geoarrow.multipoint", "Point"] as const,
+  ["geoarrow.multilinestring", "LineString"] as const,
+]);
 
 /**
- * Determine which `GeometryFamily` a `RecordBatch` built by `geoarrow.ts`'s
- * `buildRecordBatch` carries, by reading its `geometry` field's `ARROW:extension:name`
- * metadata -- the same tag `@geoarrow/deck.gl-geoarrow`'s own layers use for
- * auto-inference (see `geoarrow.ts`'s module docstring). This is how
- * `COGeoParquetLayer` picks a sublayer WITHOUT ever being told a geometry depth: the
- * depth was already baked into the batch's schema by `view-plan.ts`'s `loadViewPlan`
- * (which itself infers it from what `fetchRowGroup` returns), and this function reads
- * it back out as the one thing an actual GeoArrow-consuming deck.gl layer cares about --
- * which sublayer class to construct.
+ * Determine which `GeometryFamily` a `RecordBatch` carries, by reading its geometry
+ * field's `ARROW:extension:name` metadata -- the same tag
+ * `@geoarrow/deck.gl-geoarrow`'s own layers use for auto-inference (see `geoarrow.ts`'s
+ * module docstring). This is how `COGeoParquetLayer` picks a sublayer WITHOUT ever being
+ * told a geometry depth: the depth was already baked into the batch's schema by
+ * `geoarrow.ts`'s `buildRecordBatch` (which itself infers it from what `fetchRowGroup`
+ * returns) or, on the plain path, by `plain.ts` from the file's `geo` encoding -- and this
+ * function reads it back out as the one thing an actual GeoArrow-consuming deck.gl layer
+ * cares about: which sublayer class to construct.
+ *
+ * The extension TAG is what identifies the column, not the column's name. A cogp artifact's
+ * geometry column is always called `geometry`, but a plain GeoParquet's `primary_column`
+ * can be anything (`geom`, `the_geom`, `wkb_geometry`), and the plain path keeps the file's
+ * own name -- deck.gl's auto-inference finds the column by extension name too, so renaming
+ * it purely to satisfy this function would be a rewrite for nothing. The `"geometry"` name
+ * is still accepted as a fallback so the "you forgot the metadata" error below stays
+ * specific rather than degrading into "no geometry field".
  */
 export function familyForRecordBatch(batch: RecordBatch): GeometryFamily {
+  for (const field of batch.schema.fields) {
+    const tagged = field.metadata.get("ARROW:extension:name");
+    if (tagged !== undefined && FAMILY_BY_EXTENSION_NAME.has(tagged)) {
+      // Non-null: `has` was just checked.
+      return FAMILY_BY_EXTENSION_NAME.get(tagged)!;
+    }
+  }
   const field = batch.schema.fields.find((f) => f.name === "geometry");
   if (field === undefined) {
     throw new Error(
-      "COGeoParquetLayer: RecordBatch has no 'geometry' field -- was it built by geoarrow.ts's buildRecordBatch?",
+      "COGeoParquetLayer: RecordBatch has no field carrying a geoarrow.* " +
+        "ARROW:extension:name, and no 'geometry' field either -- was it built by " +
+        "geoarrow.ts's buildRecordBatch (or plain.ts)?",
     );
   }
   const extensionName = field.metadata.get("ARROW:extension:name");
@@ -685,9 +747,5 @@ export function familyForRecordBatch(batch: RecordBatch): GeometryFamily {
         "was it built by geoarrow.ts's buildRecordBatch?",
     );
   }
-  const family = FAMILY_BY_EXTENSION_NAME.get(extensionName);
-  if (family === undefined) {
-    throw new Error(`COGeoParquetLayer: unrecognized geometry extension name "${extensionName}"`);
-  }
-  return family;
+  throw new Error(`COGeoParquetLayer: unrecognized geometry extension name "${extensionName}"`);
 }

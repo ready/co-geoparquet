@@ -60,6 +60,7 @@ Keys written by `cogp` 0.2:
 | `encoding` | Geometry encoding of the companion Parquet: `"geoarrow"` (default) or `"wkb"` (see "Output encoding" below) | both |
 | `streaming` | `true` on an artifact built by a streaming path (`--streaming`); absent otherwise, never `false` | both, streaming only |
 | `lod_column` | `true` on an artifact whose companion Parquet carries the optional `lod_level` column (`lod_column=True` / `--lod-column`); absent otherwise, never `false` — same convention as `streaming`. Nothing in the read path needs it: the layer index is the level either way. It exists so a consumer can tell, without the footer, whether `WHERE lod_level <= 1` is available in a plain GeoParquet reader | both, `--lod-column` only |
+| `vertex_err` | Present only on an artifact whose companion Parquet carries the optional `vertex_err` column (`vertex_err=True` / `--vertex-err`); absent otherwise, never `false`. The value is an object describing the quantisation — `{"encoding": "log2x8", "units": "grid"}` is the only form written so far — so a reader can decode the column without knowing which cogp version wrote it. When present, `fields` also carries `byte_length_verr`. See "`vertex_err`" below | geometry only, `--vertex-err` only |
 | `alpha`, `targets` | LOD assignment parameters (the point pipeline's density quota; the geometry pipeline ranks by feature area or class and cuts at `level_bytes` instead) | points only |
 | `renderable_rows` | Rows with valid geometry | points only |
 | `kind` | `"geometry"` on vertex-grain artifacts; absent on feature-grain | geometry only |
@@ -119,9 +120,12 @@ carries every intermediate group, so a polygon's is eight:
      {"name": "x",        "repetition_type": "REQUIRED", "type": "DOUBLE"},
      {"name": "y",        "repetition_type": "REQUIRED", "type": "DOUBLE"}]
 
-Note what is **not** there: any passthrough attribute column, and `lod_level` on the
-artifacts that carry one at all. That is deliberate, and it is the same rule the byte span
-follows — see "Output encoding" below.
+Note what is **not** there: any passthrough attribute column, and `lod_level`/`vertex_err`
+on the artifacts that carry them at all. That is deliberate, and it is the same rule the
+byte span follows — see "Output encoding" below. (`vertex_err` is the one column outside
+`parquet_schema` that the manifest nonetheless addresses, via `byte_length_verr`; a reader
+that wants to decode it needs the footer for its schema subtree, or a hand-written one —
+see "`vertex_err`" below.)
 
 "points" is `build/feature.py` (in-memory) and `build/stream.py` (streaming); "geometry" is
 `build/vertex.py` and `build/vertex_stream.py`. The two streaming paths write exactly their
@@ -203,6 +207,10 @@ Either way, the schema also carries:
 - `lod_level: uint8` — the level of detail this row was assigned to — **only** when the
   artifact was built with `lod_column=True` (`cogp build --lod-column`). It is off by
   default, and the manifest header records `lod_column: true` when it is on.
+- `vertex_err: list<uint8>` — per-vertex Douglas–Peucker importance — **only** on a
+  line/polygon artifact built with `vertex_err=True` (`cogp build --vertex-err`), never on
+  a point one. Also off by default; the header records the `vertex_err` key when it is on.
+  See "`vertex_err`" below.
 
 **Why the column is opt-in.** Nothing in this format reads it. The manifest's layer index
 *is* the level (a row group never straddles one — see "One geometry span, both encodings"),
@@ -316,7 +324,9 @@ running `cogp build` on point and polygon fixtures and inspecting the output.
   whatever depth the family needs (e.g. `list<struct<x, y>>` for a line, one more list
   level for a polygon's rings), or its WKB conversion when `encoding="wkb"`. Alongside it:
   any passthrough attribute columns from the input, plus `lod_level: uint8` if the build
-  asked for it (`--lod-column`; off by default, exactly as for points). The `geo` file
+  asked for it (`--lod-column`; off by default, exactly as for points) and
+  `vertex_err: list<uint8>` if it asked for that (`--vertex-err`; off by default, and
+  available on this pipeline only). The `geo` file
   metadata's `columns.geometry.encoding` is the lowercase GeoParquet family name (e.g.
   `"polygon"`) for the geoarrow case, or `"WKB"` for the wkb case — verified directly:
   building a small polygon fixture through `cogp build` produced
@@ -366,6 +376,182 @@ centre, so half the extent is the exact bound); over-fetch is the intended price
 field, a miss is a rendering bug. Layers without the field — every point artifact — are
 planned against the undilated box: a point has no extent to stick out by.
 `packages/render/src/query.ts`'s `planView` is the reference implementation.
+
+### `vertex_err`: per-vertex Douglas–Peucker importance
+
+**Optional, off by default, lines and polygons only.** `cogp build --vertex-err`
+(`vertex_err=True`) writes one extra Parquet column beside the geometry —
+
+    vertex_err: list<element: uint8 not null>
+
+— one list per row, one value per vertex of that row's geometry. Its presence is declared
+two ways in the manifest: the header key `vertex_err`, and the extra per-row-group array
+`byte_length_verr` in `header.fields`. Both are absent when the column is.
+
+The structure the column is a flattening of — van Oosterom's BLG-tree, why an
+ancestor-capped Douglas–Peucker deviation is the one number a reader can threshold, and what
+the alternatives (a per-zoom vertex pyramid, a stored simplified geometry per level) would
+have cost instead — is written up in [BLG_TREE.md](BLG_TREE.md); this section specifies the
+bytes.
+
+A point artifact never carries it: a point *is* its own geometry, so there is no chord it
+could deviate from. Asking for it on a point input is a warning and a no-op, not an error.
+A **MultiPoint** input is refused outright rather than warned about — it has the same Arrow
+shape as a LineString, so a silently-written column over it would be indistinguishable from
+a real one and mean nothing.
+
+#### What a value means
+
+Each value is the vertex's Douglas–Peucker deviation — the perpendicular distance from the
+chord that DP selected it against, capped at its parent's deviation, i.e. exactly the
+BLG-tree of van Oosterom 1990 flattened into an array (`core/simplify.py`). The cap is what
+makes `{v : err[v] >= t}` **ancestor-closed**: if a vertex is kept, so is its parent. That
+is the property the whole column rests on — thresholding the array at `t` yields precisely
+the vertex set Douglas–Peucker would produce at tolerance `t`, and bounds the resulting
+deviation by `t`.
+
+Errors are measured in **order-31 grid units** — the quantized Web Mercator grid of
+`core/quantize.py`, ~18.7 mm at the equator — not in degrees. A degree of longitude is
+~111 km at the equator and ~50 km in Anchorage, so a degree-space error would make a
+reader's single tolerance mean a different distance in every part of the world. Grid units
+make one tolerance mean one thing everywhere.
+
+#### The quantisation — a wire contract
+
+    q(err) = 255                                        if err is not finite
+           = clip(rint(8 * log2(1 + err_grid)), 0, 254)  otherwise
+
+- **8 codes per octave**, so the resolution of a tolerance is `2^(1/8) - 1` ≈ **9 %** —
+  finer than any zoom step a reader picks a tolerance for.
+- **0 means collinear.** `log2(1 + err)` rather than `log2(err)` so that an exactly
+  collinear vertex lands on code 0 instead of negative infinity.
+- **254 is 2^31.75 grid units** — wider than the whole world, so the clamp is headroom
+  rather than a live ceiling. The widest span the grid can express, `2^31 - 1`, encodes as
+  248.
+- **255 is reserved for "never drop".** `vertex_errors` returns `+inf` for a ring's first
+  and last vertex, and for every vertex of a ring too short to have an interior (a
+  2-vertex line, a degenerate ring), so those all encode 255. Keeping 255 distinct from 254
+  is what lets a reader tell a *mandatory* vertex from a merely enormous error.
+- `rint` is **round-half-to-even**. The tie is unreachable for any real error (it needs
+  `8*log2(1+err)` to be exactly `k.5`), so a reader that rounds half away from zero when
+  converting its own tolerance agrees with this writer on every value it will ever meet.
+
+`{"encoding": "log2x8", "units": "grid"}` is the header key that names this scheme. A
+reader that does not recognise the `encoding` string must not interpret the column.
+
+#### Alignment
+
+Values are in the geometry's own **leaf-vertex order**: parts, then rings, then vertices —
+the order a reader gets by flattening the GeoArrow nesting all the way down, which is the
+same order the geometry column's `x`/`y` leaves are already in. So the alignment needs no
+extra structure at all:
+
+- the *n*-th value of row *r*'s `vertex_err` list is the error of the *n*-th vertex of row
+  *r*'s geometry;
+- flattened across a row group, value *i* of the `vertex_err` leaf is the vertex at index
+  *i* of the `x`/`y` leaves.
+
+Errors are computed **per ring or part**, not per feature: each of a polygon's rings gets
+its own DP pass, so a hole's endpoints are 255 in their own right and thresholding never
+tears a ring open at its seam. A ring's closing vertex duplicates its first, so both are
+255.
+
+**`num_values` is already the count.** On a GeoArrow artifact the manifest's `num_values`
+is the geometry leaf's value count, i.e. the row group's vertex count — which is exactly
+the `vertex_err` leaf's value count too. No separate count array is written or needed. (On
+a **WKB** artifact `num_values` is the row count instead — one binary value per row — so a
+WKB reader takes the vertex count from the decoded geometry, not from the manifest. The
+column itself is written and addressed identically either way.)
+
+#### Placement, and how a reader fetches it
+
+`vertex_err` is written as the column **immediately before `geometry`**, so its chunk ends
+exactly where the geometry span begins. That is why the manifest stores only a length:
+
+    vertex_err chunk = [byte_offset_geom - byte_length_verr, byte_offset_geom)
+    both together    = [byte_offset_geom - byte_length_verr,
+                        byte_offset_geom + byte_length_geom)
+
+One contiguous range fetches the geometry and its per-vertex errors together. The writer
+asserts the adjacency for every row group in every manifest layer rather than trusting it
+(`io/writer.py`'s `verr_length`), the same way it asserts that the `x` and `y` leaf chunks
+are adjacent.
+
+The column is **outside** `parquet_schema`, which declares the geometry subtree alone. A
+reader on the footer-free path therefore has the column's *bytes* but not its schema; it
+needs the Parquet footer, or a hand-written schema subtree for a `list<uint8>`, to decode
+them. That is the deliberate trade: `parquet_schema` stays the geometry's, and the ~300 B
+it costs does not grow with optional columns.
+
+#### Reader recipe
+
+**The manifest is what licenses reading this column — nothing else.** A reader must decide
+whether to read `vertex_err` from the header key alone (and its `encoding`, and the
+per-row-group `byte_length_verr` that locates the bytes), never from the Parquet schema. Two
+reasons, and the second is the one that bites:
+
+- the header is the only place the QUANTISATION is stated. A column merely *named*
+  `vertex_err` — written by another producer, a later cogp with a different encoding, or a
+  user's own pipeline — holds values on a scale nobody declared, and thresholding those
+  against the recipe below drops real geometry at a tolerance nobody chose. That is a wrong
+  picture, not an error, so it is not self-correcting. A reader that does not recognise the
+  `encoding` string must not interpret the column;
+- a reader that asked the file instead would give the same artifact different answers
+  depending on which read path it happened to take — a 0.1 manifest (footer path) reading the
+  column and a 0.2 one (footer-free) not, or the reverse.
+
+So: no manifest, no read. A manifest without the key, or with an unrecognised `encoding`,
+also no read. Never a failure, in any of those cases — un-thinned geometry is always a
+correct answer, and the column's absence is a documented no-op. This is why a **plain
+GeoParquet** file (one with no companion manifest at all) is read with no simplification
+whatever its columns are called; `packages/render/src/plain.ts` is the reference
+implementation of that path, and the repository README documents what it means for the
+layer's `simplify` prop.
+
+To thin geometry to a tolerance of `t` grid units, keep every vertex whose code is at
+least the code for `t`:
+
+    threshold = round(8 * log2(1 + t))
+    keep      = q >= threshold
+
+Because the underlying errors are ancestor-monotone, `keep` is exactly Douglas–Peucker at
+tolerance `t`. Thresholds are nested: a coarser tolerance's kept set is always a subset of
+a finer one's, so a reader can raise detail incrementally without recomputing.
+
+**Thin vertices, never features.** Which features are drawn is the LOD ladder's decision,
+already made and recorded in the manifest's layers; this column says only how many vertices
+each of them needs. So a reader must not drop a feature, part or ring because thresholding
+left it degenerate — at a zoom where a building footprint is a fraction of a pixel, `keep`
+is just the two 255 endpoints of every ring, and a reader that dropped those rings would
+empty a whole-artifact view of geometry the ladder had chosen. Collapse such a ring to a
+minimal valid one instead (its highest-coded vertices plus its closing vertex) and leave the
+feature count alone. `packages/render/src/geoarrow.ts`'s `simplifyBatch` is the reference
+implementation.
+
+From screen pixels at a given zoom (256 px tiles, order-31 grid):
+
+    t_grid = pixels * 2^31 / (256 * 2^zoom)
+
+so one pixel at z13 is ~1,024 grid units (code ~80), and at z18 ~32 grid units (code ~40).
+
+#### What it costs
+
+~**1.2 bytes per vertex compressed** on real data: 1,463,257 B of `vertex_err` chunks over
+1,256,780 vertices for a 100,000-feature Los Angeles buildings artifact, which is **+10.4 %**
+on that artifact's Parquet (14,216,799 B → 15,687,876 B) and +9.1 % on its manifest
+(1,987 B → 2,167 B). Sparser geometry compresses better — 0.37 B/vertex on
+`viewer/data/lines.parquet` and 0.43 B/vertex on `viewer/data/polygons.parquet`, where
+successive vertices' codes correlate. Building footprints are the worst case: almost every
+vertex is either a 255 endpoint or a distinct large corner value, so there is little for
+zstd to find. That cost is why it is opt-in: an artifact that will never be read with
+simplification on should not pay 10 % of its Parquet for a column nobody thresholds.
+
+Turning it on changes nothing else about the artifact: same rows in the same order, the
+same row-group boundaries, and the same manifest apart from the byte offsets the extra
+column chunk shifts — `conformance/fixtures/polygon_geoarrow` and
+`polygon_geoarrow_verr` are the same 300 polygons built both ways, and pin exactly that
+difference.
+
 
 ## Streaming
 
@@ -461,12 +647,12 @@ for this documentation task, not transcribed from a description.
 `cogp build --help`:
 
     usage: cogp build [-h] [--manifest MANIFEST] [--encoding {geoarrow,wkb}]
-                      [--streaming] [--lod-column] [--row-group-size N]
-                      [--threads N] [--memory-limit SIZE] [--target-bytes N]
-                      [--selector {area,class}] [--class-order A,B,C]
-                      [--feature-levels N] [--level-bytes N] [--level-ratio N]
-                      [--batch-size N] [--targets N,N,...] [--alpha F]
-                      [--batch-rows N] [--spill-dir DIR]
+                      [--streaming] [--lod-column] [--vertex-err]
+                      [--row-group-size N] [--threads N] [--memory-limit SIZE]
+                      [--target-bytes N] [--selector {area,class}]
+                      [--class-order A,B,C] [--feature-levels N] [--level-bytes N]
+                      [--level-ratio N] [--batch-size N] [--targets N,N,...]
+                      [--alpha F] [--batch-rows N] [--spill-dir DIR]
                       input output
 
     positional arguments:
@@ -485,6 +671,12 @@ for this documentation task, not transcribed from a description.
                             output Parquet (default: off — the manifest's layer
                             index is the level, so no cogp reader reads it; turn
                             it on for LOD filtering in a plain GeoParquet reader)
+      --vertex-err          [lines/polygons] also write the per-vertex vertex_err
+                            column - each vertex's Douglas-Peucker importance as a
+                            log-quantised byte, in order-31 grid units, aligned
+                            with the geometry's vertices (default: off). Ignored
+                            with a warning on a point input, which has no vertex
+                            error to record
       --row-group-size N    rows per Parquet row group within one LOD level
                             (default: 10000)
       --threads N           DuckDB worker threads (default: 10)
@@ -606,6 +798,7 @@ a wire contract — a wrong width produces a manifest that fails only at read ti
 | `hilbert_start`, `row_start`, `byte_offset_geom`, `max_extent` | int64 | 0.1, 0.2 |
 | `byte_length_geom`, `row_count` | int32 | 0.1, 0.2 |
 | `num_values` | int32 | 0.2 |
+| `byte_length_verr` | int32 | 0.2, `--vertex-err` only |
 | `byte_offset_x`, `byte_offset_y` | int64 | 0.1 only |
 | `byte_length_x`, `byte_length_y` | int32 | 0.1 only |
 

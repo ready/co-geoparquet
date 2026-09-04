@@ -200,3 +200,48 @@ def test_non_finite_coordinates_are_marked_unrenderable(tmp_path):
 
     assert quantized.num_rows == 3, "the bad row is kept, not dropped"
     assert quantized.column("name").to_pylist() == ["la", "bad", "sf"]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_a_successful_build_leaves_no_ingest_intermediate(tmp_path, ingested, streaming):
+    """A successful point build writes TWO files beside each other, and nothing else.
+
+    `build_from_source` stages a quantized copy of the input at
+    `<out_parquet>.ingested.parquet` for the builder to read, and used never to
+    remove it — so every `cogp build` on a point input left a full second copy of
+    its input beside the artifact (4.5 GB for the Overture US points build). Both
+    point paths stage the same file, hence the parametrization.
+    """
+    out = tmp_path / "artifact"
+    out.mkdir()
+    cfg = FeatureConfig(out_parquet=out / "out.parquet",
+                        out_manifest=out / "out.gpqm",
+                        row_group_size=2_000, targets=TARGETS, streaming=streaming)
+    FeaturePipeline(cfg).build(ingested)
+
+    assert sorted(p.name for p in out.iterdir()) == ["out.gpqm", "out.parquet"]
+
+
+def test_a_failed_build_keeps_the_ingest_intermediate(tmp_path, ingested, monkeypatch):
+    """The removal is deliberately conditional on success.
+
+    When the builder raises, the staged file is the one artifact of the run worth
+    having: it is what the failing call read, so it can be handed straight back to
+    `cogp.build.feature.build()` to reproduce the failure without re-quantizing.
+    """
+    from cogp.build import feature as _build_feature
+
+    def boom(*a, **kw):
+        raise RuntimeError("builder blew up")
+
+    monkeypatch.setattr(_build_feature, "build", boom)
+
+    out = tmp_path / "artifact"
+    out.mkdir()
+    cfg = FeatureConfig(out_parquet=out / "out.parquet",
+                        out_manifest=out / "out.gpqm",
+                        row_group_size=2_000, targets=TARGETS)
+    with pytest.raises(RuntimeError, match="builder blew up"):
+        FeaturePipeline(cfg).build(ingested)
+
+    assert (out / "out.parquet.ingested.parquet").exists()

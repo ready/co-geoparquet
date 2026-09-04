@@ -10,6 +10,7 @@ and `lod/`; anything here that starts doing arithmetic on coordinates belongs
 one layer down.
 """
 import time
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,6 +43,18 @@ class BuildConfig:
     header then records `lod_column: true` so a reader can tell without the
     footer. Either way the level still decides row order and row-group
     boundaries internally - only the output column is optional.
+
+    `vertex_err` writes the per-vertex `vertex_err: list<uint8>` column - each
+    vertex's Douglas-Peucker importance, log-quantised, in order-31 grid units -
+    immediately before `geometry`, and records `byte_length_verr` per row group in
+    the manifest so a reader can fetch it in the same range as the geometry. Also
+    OFF by default, and for a plainer reason than `lod_column`: it is roughly a
+    byte per vertex of data nothing in the current read path uses yet, and it only
+    means anything for lines and polygons. Declared here rather than on
+    `VertexConfig` so `cogp.build(..., vertex_err=True)` and `cogp build
+    --vertex-err` are accepted whatever the input geometry turns out to be; a
+    POINT build warns and ignores it (a point has no chord to deviate from)
+    rather than failing.
     """
     out_parquet: Path
     out_manifest: Path
@@ -50,6 +63,7 @@ class BuildConfig:
     memory_limit: str = "24GB"
     encoding: str = "geoarrow"
     lod_column: bool = False
+    vertex_err: bool = False
 
     def __post_init__(self):
         if self.encoding not in _VALID_ENCODINGS:
@@ -199,7 +213,23 @@ class FeaturePipeline:
         cfg = self.config
         t0 = time.perf_counter()
 
+        if cfg.vertex_err:
+            # Not an error: `vertex_err` lives on BuildConfig so one flag works
+            # for any input (see BuildConfig), and a user pointing it at a point
+            # file has asked for something that does not exist rather than
+            # something wrong. A point IS its own geometry - there is no chord it
+            # deviates from - so there is nothing to record.
+            warnings.warn(
+                "vertex_err=True has no effect on a point build: a point has no "
+                "vertex error to record. Ignoring it; the output carries no "
+                f"{_build_vertex.VERTEX_ERR_COLUMN!r} column.",
+                UserWarning, stacklevel=3)
+
         table = self._quantize_and_index(source)
+        # A staging file, not an output: the quantized table written where both
+        # builders below can read it back (the streaming one reads it through
+        # DuckDB, which needs a path rather than an in-memory table). It is
+        # removed after a successful build - see below.
         ingested = Path(str(cfg.out_parquet) + ".ingested.parquet")
         pq.write_table(table, ingested, compression="zstd")
 
@@ -217,6 +247,16 @@ class FeaturePipeline:
             stats = _build_feature.build(
                 str(ingested), str(cfg.out_parquet), str(cfg.out_manifest),
                 encoding=cfg.encoding, **common)
+
+        # The staging file has served its purpose: a build writes TWO files and
+        # nothing else. Deliberately AFTER the builder returned rather than in a
+        # `finally`, so a failed build keeps it - it is what the failing call read,
+        # and it can be handed straight back to `cogp.build.feature.build()` to
+        # reproduce the failure without re-quantizing. It is a full second copy of
+        # the input (4.5 GB on the Overture US points artifact), which is why
+        # leaving it behind on success was worth a bug fix rather than a shrug.
+        # `missing_ok` because a builder is free to consume it.
+        ingested.unlink(missing_ok=True)
 
         seconds = time.perf_counter() - t0
 
@@ -373,7 +413,7 @@ class VertexPipeline:
             row_group_size=cfg.row_group_size, oversize_span=cfg.oversize_span,
             target_bytes=cfg.target_bytes, encoding=cfg.encoding,
             level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio,
-            lod_column=cfg.lod_column)
+            lod_column=cfg.lod_column, vertex_err=cfg.vertex_err)
 
         seconds = time.perf_counter() - t0
         return BuildResult(
@@ -420,7 +460,7 @@ class VertexPipeline:
             target_bytes=cfg.target_bytes, threads=cfg.threads,
             sidecar_memory_limit=cfg.memory_limit, sort_memory_limit=cfg.memory_limit,
             batch_size=cfg.batch_size, encoding=cfg.encoding,
-            lod_column=cfg.lod_column)
+            lod_column=cfg.lod_column, vertex_err=cfg.vertex_err)
         seconds = time.perf_counter() - t0
 
         return BuildResult(

@@ -88,6 +88,9 @@ const KNOWN_FIELDS = [
     { wire: "row_count", camel: "rowCount", wireWidth: "int32", representation: "number" },
     { wire: "byte_offset_geom", camel: "byteOffsetGeom", wireWidth: "int64", representation: "number" },
     { wire: "byte_length_geom", camel: "byteLengthGeom", wireWidth: "int32", representation: "number" },
+    // Optional (written only with `vertex_err=True`): byte length of the `vertex_err` chunk that sits
+    // immediately before the geometry span, so its offset is `byte_offset_geom - byte_length_verr`.
+    { wire: "byte_length_verr", camel: "byteLengthVerr", wireWidth: "int32", representation: "number" },
     { wire: "num_values", camel: "numValues", wireWidth: "int32", representation: "number" },
     { wire: "max_extent", camel: "maxExtent", wireWidth: "int64", representation: "number" },
 ];
@@ -330,5 +333,31 @@ export function geometrySpan(layer, i) {
         '"byte_offset_geom" + "byte_length_geom" (manifest layout 0.2, and 0.1 WKB) or ' +
         '"byte_offset_x" + "byte_offset_y" + "byte_length_y" (0.1 GeoArrow). Declared: ' +
         `[${[...layer.fields.keys()].join(", ")}]`);
+}
+/**
+ * The `[start, end)` byte range of row group `i`'s `vertex_err` column chunk, or
+ * `undefined` when this layer does not declare one -- which is the normal case: the column
+ * is opt-in (`cogp build --vertex-err`) and most artifacts have none.
+ *
+ * The manifest stores only a LENGTH, because the column is written immediately before
+ * `geometry` and so its chunk ends exactly where the geometry span begins
+ * (docs/FORMAT.md's "`vertex_err`", which the writer asserts per row group rather than
+ * assuming). That adjacency is the whole point: one range
+ *
+ *     [byte_offset_geom - byte_length_verr, byte_offset_geom + byte_length_geom)
+ *
+ * fetches the geometry and its per-vertex errors together, so asking for the column costs a
+ * WIDER request rather than a second one.
+ *
+ * Derived from {@link geometrySpan}'s start rather than from `byte_offset_geom` directly, so
+ * it is right for whichever field set the manifest declares -- including the 0.1 GeoArrow
+ * two-leaf layout, in the (currently impossible) case a producer combined the two.
+ */
+export function vertexErrSpan(layer, i) {
+    const length = optionalNumberAt(layer, "byte_length_verr", i);
+    if (length === undefined || !(length > 0))
+        return undefined;
+    const [geomStart] = geometrySpan(layer, i);
+    return [geomStart - length, geomStart];
 }
 //# sourceMappingURL=manifest.js.map

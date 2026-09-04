@@ -1,0 +1,8 @@
+<!-- An order-2 Hilbert curve: the one idea the whole format rests on. -->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <rect width="32" height="32" rx="6" fill="#121826"/>
+  <path d="M6 6 L6 12 L12 12 L12 6 M12 6 L20 6 M20 6 L20 12 L26 12 L26 6
+           M26 12 L26 20 M26 20 L26 26 L20 26 L20 20 M20 20 L12 20 M12 20 L12 26 L6 26 L6 20"
+        fill="none" stroke="#6ee7a8" stroke-width="2.4"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

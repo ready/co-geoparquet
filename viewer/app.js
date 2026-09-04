@@ -231,14 +231,24 @@ function attributeColor({ index, data }) {
   return rampColor(hi > lo ? (Number(value) - lo) / (hi - lo) : 0.5);
 }
 
+/** The row's LOD level, or 0 for a batch that carries no such column.
+ *
+ * Every batch on the MANIFEST path has one -- the layer fills it from the manifest layer
+ * the row group was found in, even for an artifact written without a `lod_level` column.
+ * A PLAIN GeoParquet's batch is the file's own table, so it has the column only if the file
+ * happens to have one; there is one level either way (a file with no manifest has no LOD
+ * ladder), so 0 is the answer rather than a fallback. */
+function lodOf({ index, data }) {
+  const column = data.data.getChild("lod_level");
+  return column ? column.get(index) : 0;
+}
 function lodColor({ index, data }) {
   if (state.colorColumn) return attributeColor({ index, data });
-  const lvl = data.data.getChild("lod_level").get(index);
+  const lvl = lodOf({ index, data });
   return LOD_COLORS[lvl % LOD_COLORS.length];
 }
 function lodElevation({ index, data }) {
-  const lvl = data.data.getChild("lod_level").get(index);
-  return 60 + lvl * 45;
+  return 60 + lodOf({ index, data }) * 45;
 }
 
 // `build(props)` receives everything `COGeoParquetLayer` would have handed its own
@@ -360,6 +370,17 @@ const state = {
   /** From `onPlan` -- the layer fetches and decodes the manifest, this file just observes
    *  the one it used, which is what the inspector and the Hilbert overlay read. */
   manifest: null,
+  /**
+   * Where the current load's byte offsets came from, from `fetcher.ready` -- `"manifest"`,
+   * `"footer"` or `"plain"`; `null` before anything has opened.
+   *
+   * Worth its own field rather than being read off `state.manifest`, because `"plain"` is
+   * exactly the case where there IS no manifest: a manifest-less file produces no `onPlan`,
+   * so `state.manifest` stays null and "nothing loaded yet" and "loaded, but not an
+   * artifact" would otherwise be indistinguishable. Several controls below turn on that
+   * distinction (see `renderSimplifyNote` and `renderSimplifies`).
+   */
+  source: null,
   family: null,
   layerId: null,
   budget: 5000,
@@ -398,6 +419,20 @@ const state = {
   /** Plans the layer has run this session -- the counter that shows whether a zoom gesture
    *  is spawning plans faster than they can drain. */
   plans: 0,
+  /**
+   * Screen-pixel tolerance handed to the layer's `simplify` prop -- how far a dropped vertex
+   * is allowed to move the line -- or `false` for off.
+   *
+   * A pure render-side switch either way: the layer reads the `vertex_err` column whenever
+   * the artifact advertises it, whatever this says, so toggling is an Arrow rebuild from the
+   * decode cache and never a refetch.
+   */
+  simplify: 1,
+  /** From `onRowGroup`/`onLodLoad`: vertices decoded vs. actually uploaded for this view,
+   *  and the `vertex_err` threshold they were thinned at. */
+  verticesDecoded: 0,
+  verticesDrawn: 0,
+  qMin: 0,
   fileBytes: 0,
   // Hilbert overlay + manifest inspector state (see hilbert-overlay.js / manifest-inspector.js).
   hilbert: "off", // 'off' | 'curve' | 'both' | 'rowgroups'
@@ -691,13 +726,26 @@ function cogpLayer() {
       // toggle has to re-open the layer or it would change nothing. It is left OUT of the id
       // for a `.gpqm` dataset, where the prop is never consulted and including it would
       // throw away a loaded artifact on an irrelevant click.
-      id: `cogp-${state.datasetId}-${state.colorColumn ?? "geometry"}` +
+      // ...EXCEPT on a plain read, where it deliberately is not. A manifest-less file is
+      // read as its whole TABLE -- every column comes along, because there is nothing to
+      // select from and no footer step to pay for -- so choosing a colour column needs no
+      // different read, and tearing the layer down for one would re-download the entire
+      // file to show data it already holds. `state.source` only becomes `"plain"` after the
+      // first `ready`, by which point `loadDataset` has already reset `colorColumn` to
+      // null, so this pins the component at its initial value rather than changing it.
+      id: `cogp-${state.datasetId}-${state.source === "plain" ? "geometry" : state.colorColumn ?? "geometry"}` +
         (ds.parquet ? `-${state.missingManifest}` : ""),
       ...(ds.parquet
         ? { parquetUrl: ds.parquet, missingManifest: state.missingManifest }
         : { manifestUrl: ds.manifest }),
-      ...(state.colorColumn ? { columns: [state.colorColumn] } : {}),
+      // Ignored on the plain path (see above), so it is not sent there at all.
+      ...(state.colorColumn && state.source !== "plain" ? { columns: [state.colorColumn] } : {}),
       budget: state.budget,
+      // Thinning is a RENDER-side prop, not a read-side one: the layer reads the column
+      // whenever the artifact advertises it, and it rides inside the geometry's own byte
+      // range -- so changing this rebuilds the Arrow batches the layer already holds and
+      // never refetches. Hence it is absent from the id above, unlike `columns`.
+      simplify: state.simplify,
       // The viewer's own 180ms feel, rather than the layer's more conservative 200ms
       // default -- this is the number the "zoom hard and watch `inflight`" reproduction in
       // devserver.mjs was tuned against.
@@ -732,19 +780,27 @@ function onPlan({ bbox, plan, manifest }) {
   const wire = state.fetcher?.stats();
   state.wire0 = wire ? { bytes: wire.bytes, requests: wire.requests } : null;
   inspector.observe({ bbox, plan, manifest });
+  // Only now is the manifest in hand, so only now can the note say whether this artifact
+  // has a `vertex_err` column at all.
+  renderSimplifyNote();
   finishRemoteUi();
 }
 
 /** The one figure that moves WHILE a view loads: row groups drawn so far out of what the
  *  current plan selected. */
-function onRowGroup({ arrived, planned }) {
+function onRowGroup({ arrived, planned, verticesDecoded, verticesDrawn }) {
   state.arrived = arrived;
   state.plannedGroups = planned;
+  state.verticesDecoded = verticesDecoded;
+  state.verticesDrawn = verticesDrawn;
   updateProgress();
 }
 
 function onLodLoad(stats) {
   state.plannedGroups = stats.rowGroups;
+  state.verticesDecoded = stats.verticesDecoded;
+  state.verticesDrawn = stats.verticesDrawn;
+  state.qMin = stats.qMin;
   updateHud(stats);
   const waiting = loadWaiters;
   loadWaiters = [];
@@ -773,6 +829,11 @@ function onFetcher(fetcher) {
     // A stale `ready` from a dataset that has since been switched away from must not move
     // the camera or relabel the HUD.
     if (state.fetcher !== fetcher) return;
+    // Before anything else: `plain` is what several controls below key off, and a plain
+    // load never produces the `onPlan` that would otherwise have told this file anything.
+    state.source = source;
+    renderSimplifies();
+    renderSimplifyNote();
     state.fileBytes = byteLength;
     $("filetotal").textContent = fmtB(byteLength);
     // Shown because it is the thing that makes a mid-session artifact replacement
@@ -816,14 +877,21 @@ function onFetcher(fetcher) {
 async function loadAttributeColumns() {
   const fetcher = state.fetcher;
   if (!fetcher) return;
-  $("attrState").textContent = "reading footer…";
+  const plain = state.source === "plain";
+  $("attrState").textContent = plain ? "reading table schema…" : "reading footer…";
   $("attrLoad").disabled = true;
   try {
     const columns = await fetcher.schema();
     if (state.fetcher !== fetcher) return;
     state.schemaColumns = columns;
     const wire = fetcher.stats();
-    $("attrState").textContent = `${columns.length} columns · footer ${fmtB(wire.footerBytes)}`;
+    // On a plain read there is no footer step to report: parquet-wasm has the whole table's
+    // schema in hand from the metadata it already read, so listing the columns costs no
+    // request at all -- which is the one thing this mode is better at than the manifest
+    // path, and worth saying rather than showing a bare `0 B`.
+    $("attrState").textContent = plain
+      ? `${columns.length} columns · from the table, no footer read`
+      : `${columns.length} columns · footer ${fmtB(wire.footerBytes)}`;
   } catch (e) {
     showError(e);
     $("attrState").textContent = "failed";
@@ -854,7 +922,7 @@ function renderAttrButtons() {
         const cls = [c.nested ? "dim" : "", state.colorColumn === c.name ? "sel" : ""].filter(Boolean).join(" ");
         const title = c.nested
           ? "nested column (geometry, struct or list) — cannot be carried as an attribute"
-          : `Parquet ${c.type ?? "?"}`;
+          : `type ${c.type ?? "?"}`;
         return `<button data-c="${c.name}" class="${cls}" title="${title}">${c.name}</button>`;
       })
       .join("");
@@ -869,9 +937,18 @@ function renderAttrButtons() {
       state.domainKey = column ? `${column}:pending` : "";
       state.domainSeen = new Set();
       renderAttrButtons();
-      // A new layer id (see `cogpLayer`) tears the old layer down and opens a fetcher that
-      // reads the new column set. That is a re-plan and a refetch, unlike the layer-type
-      // buttons -- which is the honest cost of asking for another column.
+      // On the MANIFEST path a new layer id (see `cogpLayer`) tears the old layer down and
+      // opens a fetcher that reads the new column set -- a re-plan and a refetch, which is
+      // the honest cost of asking for another column when only the footer says where its
+      // chunks are.
+      //
+      // On the PLAIN path the id deliberately does not change, because the batches on
+      // screen already carry every column. Nothing about the layer's props moves, then, so
+      // a bare `repaint()` would leave `renderLayers` un-re-run and the map showing the old
+      // colours -- so the `sublayer` factory is rebuilt, exactly as the layer-type buttons
+      // do it: a new function OBJECT is a changed prop, and the row groups are recoloured
+      // from the Arrow they already hold with no request at all.
+      if (state.source === "plain") sublayerFactory = buildSublayerFactory();
       repaint();
     };
   }
@@ -990,6 +1067,83 @@ function noteFamily(family) {
  *  while a view loads. Updated on every arrival. */
 function updateProgress() {
   $("rgs").textContent = `${state.arrived} / ${state.plannedGroups}`;
+  updateVertices();
+}
+
+/**
+ * "vertices drawn X of Y (-Z %)" -- what geometry thinning actually bought for this view.
+ *
+ * Both numbers come from the layer, which counts them per row group as it builds each Arrow
+ * batch: `verticesDecoded` is what came off the wire (or out of the decode cache) and
+ * `verticesDrawn` is what reached the GPU. They are EQUAL, and the note below says why, on
+ * any artifact built without `--vertex-err` -- there is nothing to threshold, so the layer
+ * draws every vertex it decoded and the prop is a documented no-op.
+ */
+function updateVertices() {
+  const { verticesDecoded: dec, verticesDrawn: drawn } = state;
+  if (!dec) {
+    $("verts").textContent = "–";
+    $("verts").className = "v";
+  } else {
+    const cut = 100 * (1 - drawn / dec);
+    $("verts").textContent = `${drawn.toLocaleString()} of ${dec.toLocaleString()}` +
+      (cut >= 0.05 ? ` (−${cut.toFixed(1)}%)` : "");
+    $("verts").className = cut >= 0.05 ? "v hi" : "v";
+  }
+  // The threshold itself, because it is the one number that explains the ratio: it comes
+  // from the CAMERA (`qMinForZoom(zoom, pixels)`), not from the data, so it moves on every
+  // zoom while the decoded count does not.
+  const on = state.simplify !== false && state.simplify > 0;
+  $("qmin").textContent = on ? String(state.qMin) : "off";
+  $("qmin").className = on ? "v" : "v dim";
+  renderSimplifyNote();
+}
+
+/**
+ * Whether the loaded file carries the optional `vertex_err` column -- `true`/`false` from
+ * the MANIFEST HEADER, and `null` only while nothing is loaded.
+ *
+ * A plain GeoParquet read is a definite `false`, not an unknown. The column's meaning comes
+ * from the manifest header (`vertex_err: {encoding: "log2x8"}`, which is what says the
+ * values are quantised deviations a reader may threshold), so a file with no manifest has
+ * nothing to declare one -- and the reader therefore never reads a column of that name even
+ * if the Parquet happens to have one, rather than trusting bytes on an unstated scale. So
+ * simplify is off on that path, and it is off for a reason the UI can state.
+ */
+function hasVertexErr() {
+  if (state.source === "plain") return false;
+  if (!state.manifest) return null;
+  return state.manifest.header?.vertex_err ? true : false;
+}
+
+function renderSimplifyNote() {
+  const el = $("simplifyNote");
+  if (!el) return;
+  if (state.source === "plain") {
+    el.innerHTML =
+      "Simplify <b>needs a cogp manifest</b>. This file has none, so nothing declares a " +
+      "<code>vertex_err</code> quantisation for the reader to threshold against — every " +
+      "decoded vertex is drawn, whatever this is set to. Build an artifact with " +
+      "<code>cogp build &lt;input&gt; &lt;output&gt; --vertex-err</code> to thin geometry " +
+      "by zoom.";
+    return;
+  }
+  const has = hasVertexErr();
+  if (has === false) {
+    el.innerHTML =
+      "This artifact carries no <code>vertex_err</code> column, so simplify is a no-op — " +
+      "every decoded vertex is drawn. Rebuild it with <code>cogp build --vertex-err</code> " +
+      "to thin geometry by zoom.";
+    return;
+  }
+  if (has === null) {
+    el.textContent = "";
+    return;
+  }
+  el.innerHTML =
+    "Drops each vertex whose stored Douglas–Peucker deviation is under the tolerance at " +
+    "this zoom. The column is fetched inside the geometry's own byte range, so changing " +
+    "this rebuilds the Arrow batches from cache — <b>no new request</b>.";
 }
 
 /** The whole-view numbers, once a plan has fully loaded (`onLodLoad`). The one figure that
@@ -1009,8 +1163,18 @@ function updateHud({ level, features }) {
   $("cache").textContent = wire ? `${wire.cachedRowGroups} row groups` : "–";
   // 0 B here is the whole point of manifest layout 0.2 -- and the number a 0.1 artifact
   // pays before its first pixel (10.40 MB for the California buildings artifact).
-  $("footerb").textContent = wire ? fmtB(wire.footerBytes) : "–";
-  $("footerb").className = wire && wire.footerBytes === 0 ? "v hi" : "v warn";
+  //
+  // A plain read reports 0 for a different reason and must not be shown as the good one:
+  // parquet-wasm reads the file's metadata itself, inside the wasm module, so those bytes
+  // are not observable here. Neutral, and the title says so -- a green "0 B" would tell the
+  // user their file is a footer-free artifact, which is the opposite of what it is.
+  const plain = state.source === "plain";
+  $("footerb").textContent = wire ? (plain ? "n/a" : fmtB(wire.footerBytes)) : "–";
+  $("footerb").className = plain ? "v dim" : wire && wire.footerBytes === 0 ? "v hi" : "v warn";
+  $("footerb").title = plain
+    ? "plain GeoParquet: parquet-wasm reads the file's metadata inside the wasm module, so " +
+      "those bytes are not counted here"
+    : "";
   $("levels").innerHTML = (state.manifest?.layers ?? [])
     .map((_, i) => {
       const on = i <= level;
@@ -1078,12 +1242,18 @@ function loadDataset(id) {
   // `state.fetcher` in particular must not be read again until `onFetcher` hands over the
   // new layer's own.
   state.manifest = null;
+  // Cleared with the manifest, and for the same reason: until the incoming file's own
+  // `ready` resolves, nothing is known about which read path it will take.
+  state.source = null;
   state.family = null;
   state.layerId = null;
   state.fetcher = null;
   state.wire0 = null;
   state.arrived = 0;
   state.plannedGroups = 0;
+  state.verticesDecoded = 0;
+  state.verticesDrawn = 0;
+  state.qMin = 0;
   state.fileBytes = 0;
   state.lastPlan = null;
   state.pickedRg = null;
@@ -1110,6 +1280,14 @@ function loadDataset(id) {
   $("footerb").textContent = "–";
   $("footerb").className = "v";
   $("attrState").textContent = "–";
+  $("verts").textContent = "–";
+  $("verts").className = "v";
+  $("qmin").textContent = "–";
+  $("qmin").className = "v";
+  $("simplifyNote").textContent = "";
+  // Re-enabled: `state.source` is null again, so the control is live until the incoming
+  // file turns out to be a manifest-less one.
+  renderSimplifies();
 
   repaint();
 }
@@ -1224,6 +1402,46 @@ function markBudgetButtons() {
   }
 }
 
+/** `data-s` is `"false"` for the off button and a pixel count otherwise -- the layer's own
+ *  `simplify` prop type (`number | false`). */
+const simplifyOf = (attr) => (attr === "false" ? false : Number(attr));
+
+/**
+ * Mark the selected tolerance, and DISABLE the whole control on a plain GeoParquet.
+ *
+ * Disabled rather than hidden, and with `#simplifyNote` saying why (the same reason a
+ * nested attribute column is greyed rather than dropped): the control is a real feature of
+ * this format, and a user who pasted a plain `.parquet` link should be told what building
+ * an artifact would buy them, not left to wonder where the buttons went. Greyed is also the
+ * honest state -- the layer pins its threshold at 0 there, so clicking would change
+ * nothing.
+ */
+function renderSimplifies() {
+  const plain = state.source === "plain";
+  for (const b of document.querySelectorAll("#simplifies button")) {
+    b.classList.toggle("sel", !plain && simplifyOf(b.dataset.s) === state.simplify);
+    b.classList.toggle("dim", plain);
+    b.disabled = plain;
+    b.title = plain ? "needs a cogp manifest — see the note below" : "";
+  }
+}
+/** Kept as the old name for the boot sequence and the click handler, which only ever want
+ *  the selection re-marked. */
+const markSimplifyButtons = renderSimplifies;
+for (const b of document.querySelectorAll("#simplifies button")) {
+  b.onclick = () => {
+    if (state.source === "plain") return;
+    const px = simplifyOf(b.dataset.s);
+    if (px === state.simplify) return;
+    state.simplify = px;
+    renderSimplifies();
+    // A prop change, not a new layer id: the layer's `updateState` sees `simplify` move and
+    // re-thins the row groups it already holds from their cached `FeatureBatch`es. No plan,
+    // no request -- which is the whole claim this control demonstrates.
+    repaint();
+  };
+}
+
 function markBasemapButtons() {
   for (const b of document.querySelectorAll("#basemaps button")) {
     b.classList.toggle("sel", b.dataset.m === state.basemap);
@@ -1315,6 +1533,7 @@ $("rgin").oninput = (e) => {
 
 renderDatasetButtons();
 markBudgetButtons();
+markSimplifyButtons();
 markBasemapButtons();
 markMissingButtons();
 markHilbertButtons();
@@ -1325,7 +1544,9 @@ $("note").textContent =
   "Parquet reads: @cogp/render/hyparquet, via HTTP Range requests pinned to the object's ETag. " +
   "With a manifest layout 0.2 artifact the Parquet footer is never read -- every byte range " +
   "comes from the manifest (see 'offsets from' above). Colors are by lod_level (this format's " +
-  "own field) unless a passthrough attribute column is chosen; carrying one needs the footer.";
+  "own field) unless a passthrough attribute column is chosen; carrying one needs the footer. " +
+  "A .parquet with NO manifest beside it is read instead by @cogp/render/plain (parquet-wasm) " +
+  "-- the whole file, every column, no LOD ladder, no simplify and no ETag pin.";
 
 // ---- diagnostics ---------------------------------------------------------------------
 // Exposed for manual reproduction of the zoom crash. The interesting number is `inflight`:
@@ -1351,6 +1572,18 @@ window.__cogpDiag = () => {
     source: wire?.source ?? "unknown",
     footerBytes: wire?.footerBytes ?? 0,
     colorColumn: state.colorColumn,
+    // Geometry thinning. `simplify` is the screen tolerance asked for, `qMin` the
+    // `vertex_err` code it becomes at the current zoom, and the two vertex counts what that
+    // cost/saved. `verticesDrawn === verticesDecoded` with a non-zero `qMin` means either a
+    // zoom deep enough that nothing is droppable or -- see `hasVertexErr` -- an artifact
+    // with no such column.
+    simplify: state.simplify,
+    qMin: state.qMin,
+    verticesDecoded: state.verticesDecoded,
+    verticesDrawn: state.verticesDrawn,
+    verticesCutPct: state.verticesDecoded
+      ? +(100 * (1 - state.verticesDrawn / state.verticesDecoded)).toFixed(2) : 0,
+    hasVertexErr: hasVertexErr(),
     completed: wire?.completed ?? 0,
     aborted: wire?.aborted ?? 0,
     failed: wire?.failed ?? 0,

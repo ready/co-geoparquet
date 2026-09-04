@@ -1,6 +1,6 @@
 import { requireField } from "./manifest.js";
 import { isAbort } from "./buffer.js";
-import { buildRecordBatch, concatFeatureBatches, selectLevel } from "./geoarrow.js";
+import { buildRecordBatch, concatFeatureBatches, selectLevel, simplifyBatch } from "./geoarrow.js";
 /** Thrown by {@link loadViewPlan} when its `signal` aborts. Distinguishable from a real
  *  failure so a caller can drop it silently: a superseded plan is expected, not an error. */
 export class PlanAbortedError extends Error {
@@ -38,6 +38,31 @@ export function isPlanAborted(e) {
         return true;
     return typeof e === "object" && e !== null && "name" in e &&
         e.name === "AbortError";
+}
+/**
+ * One row group's `RowGroupBatch`: thin `part` to `qMin`, then build the Arrow batch.
+ *
+ * Exported because it is called from two places that must agree exactly -- once per ARRIVAL
+ * inside {@link streamViewPlan}, and again whenever a caller's `qMin` changes and it
+ * rebuilds from the parts it already holds. A caller that reimplemented the second would be
+ * one `selectLevel`/`simplifyBatch` ordering mistake away from drawing a different picture
+ * after a zoom than during one.
+ */
+export function buildRowGroupBatch(level, group, part, depth, { qMin = 0, lists } = {}) {
+    const thinned = lists === undefined ? simplifyBatch(part, qMin) : simplifyBatch(part, qMin, lists);
+    // Depth is inferred from the UNSIMPLIFIED part: thinning never changes the nesting depth
+    // (it rebuilds every level and drops none), but reading it off the input keeps the answer
+    // independent of whether anything was thinned at all.
+    const partDepth = depth ?? inferDepth(part.offsets.length);
+    return {
+        level,
+        group,
+        rows: thinned.lodLevel.length,
+        batch: buildRecordBatch(partDepth, thinned),
+        part,
+        verticesDecoded: part.x.length,
+        verticesDrawn: thinned.x.length,
+    };
 }
 function rowFields(layer) {
     return {
@@ -206,10 +231,9 @@ async function* streamParts(manifest, plan, fetchRowGroup, signal) {
  * consumer's loop; a read that rejects after the abort is dropped rather than reported
  * (same rule `loadViewPlan` has always applied).
  */
-export async function* streamViewPlan(manifest, plan, depth, fetchRowGroup, signal) {
+export async function* streamViewPlan(manifest, plan, depth, fetchRowGroup, signal, simplify = {}) {
     for await (const { level, group, part } of streamParts(manifest, plan, fetchRowGroup, signal)) {
-        const partDepth = depth ?? inferDepth(part.offsets.length);
-        yield { level, group, rows: part.lodLevel.length, batch: buildRecordBatch(partDepth, part) };
+        yield buildRowGroupBatch(level, group, part, depth, simplify);
     }
 }
 /**
@@ -242,7 +266,7 @@ export async function* streamViewPlan(manifest, plan, depth, fetchRowGroup, sign
  * supported for callers that already know it (and is exercised by this module's own
  * tests, which predate the inference and continue to pass an explicit depth).
  */
-export async function loadViewPlan(manifest, plan, depth, fetchRowGroup, signal) {
+export async function loadViewPlan(manifest, plan, depth, fetchRowGroup, signal, { qMin = 0, lists } = {}) {
     // Collect the arrival-ordered stream, then re-impose plan order. Two orderings matter and
     // they are not the same one: `streamParts` hands parts over as the network delivers them,
     // while a level's concatenation must follow `plan.picked[..].groups` -- ascending file
@@ -271,7 +295,12 @@ export async function loadViewPlan(manifest, plan, depth, fetchRowGroup, signal)
         // `levelParts` is non-empty: `groups` was checked above, and there is one part per group.
         const merged = concatFeatureBatches(levelParts);
         const mergedDepth = depth ?? inferDepth(merged.offsets.length);
-        out.push({ level, batch: buildRecordBatch(mergedDepth, merged) });
+        // Thinning AFTER the concat, not per part: the two give the same vertex set (the
+        // threshold is per-vertex and the concat only renumbers offsets), and doing it once
+        // over the merged batch means one pass instead of one per row group.
+        const thinned = lists === undefined
+            ? simplifyBatch(merged, qMin) : simplifyBatch(merged, qMin, lists);
+        out.push({ level, batch: buildRecordBatch(mergedDepth, thinned) });
     }
     return out;
 }

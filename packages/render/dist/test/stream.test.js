@@ -22,7 +22,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { familyForRecordBatch } from "../src/layer-support.js";
-import { ForeignAbortError, isPlanAborted, loadViewPlan, streamViewPlan } from "../src/view-plan.js";
+import { buildRowGroupBatch, ForeignAbortError, isPlanAborted, loadViewPlan, streamViewPlan } from "../src/view-plan.js";
 function numberField(values) {
     return { representation: "number", values: Float64Array.from(values) };
 }
@@ -277,5 +277,69 @@ test("streamViewPlan: a read cancelled by something OTHER than this plan is a fa
     assert.match(e.message, /cancelled by something other than this view plan/);
     assert.equal(e.cause.name, "AbortError", "the original abort is kept as `cause`");
     assert.ok(!ac.signal.aborted, "this plan's own signal was never aborted");
+});
+// ---- geometry thinning through the stream ---------------------------------------------
+//
+// The seam `COGeoParquetLayer` rebuilds through: `part` survives on every yielded item, so a
+// camera move that changes the threshold is an Arrow rebuild rather than a refetch.
+/** A one-feature polygon row group whose ring thins from 6 vertices to 4 at `qMin >= 40`. */
+function thinnableBatch(level) {
+    return {
+        lodLevel: Uint8Array.from([level]),
+        x: Float64Array.from([0, 1, 4, 4, 1, 0]),
+        y: Float64Array.from([0, 1, 1, 4, 4, 0]),
+        offsets: [Int32Array.from([0, 1]), Int32Array.from([0, 6])],
+        vertexErr: Uint8Array.from([255, 3, 90, 90, 3, 255]),
+    };
+}
+test("streamViewPlan: with no qMin, every decoded vertex is drawn and `part` is the batch's own", async () => {
+    const items = [];
+    for await (const item of streamViewPlan(manifestOf([1]), planOf([1]), undefined, async () => thinnableBatch(0))) {
+        items.push(item);
+    }
+    assert.equal(items.length, 1);
+    const only = items[0];
+    assert.equal(only.verticesDecoded, 6);
+    assert.equal(only.verticesDrawn, 6, "no threshold means no thinning");
+    assert.equal(only.part.x.length, 6, "the UNSIMPLIFIED columns ride along");
+});
+test("streamViewPlan: a qMin thins each row group's batch and reports both counts", async () => {
+    const items = [];
+    for await (const item of streamViewPlan(manifestOf([1]), planOf([1]), undefined, async () => thinnableBatch(0), undefined, { qMin: 40 })) {
+        items.push(item);
+    }
+    const only = items[0];
+    assert.equal(only.verticesDecoded, 6, "decoded is what came off the wire");
+    assert.equal(only.verticesDrawn, 4, "drawn is what survived the threshold");
+    assert.equal(only.rows, 1, "the feature survives -- its outer ring still has 4 vertices");
+    assert.equal(only.part.x.length, 6, "`part` is untouched, so a coarser view can rebuild from it");
+});
+test("buildRowGroupBatch: rebuilding a held item at a new qMin needs no fetch at all", async () => {
+    // The layer's zoom path in miniature: stream once, then re-derive from `part`.
+    let fetches = 0;
+    const items = [];
+    for await (const item of streamViewPlan(manifestOf([1]), planOf([1]), undefined, async () => { fetches += 1; return thinnableBatch(0); })) {
+        items.push(item);
+    }
+    assert.equal(fetches, 1);
+    const held = items[0];
+    const coarser = buildRowGroupBatch(held.level, held.group, held.part, undefined, { qMin: 40 });
+    assert.equal(fetches, 1, "no refetch");
+    assert.equal(coarser.verticesDrawn, 4);
+    assert.equal(coarser.batch.numRows, 1);
+    // Rebuilding at the SAME threshold the item already had produces an equal batch -- and a
+    // new object, which is why the layer only rebuilds when the threshold actually moved.
+    const same = buildRowGroupBatch(held.level, held.group, held.part, undefined, { qMin: 0 });
+    assert.equal(same.verticesDrawn, held.verticesDrawn);
+    assert.notEqual(same.batch, held.batch);
+});
+test("loadViewPlan: a qMin thins the CONCATENATED level batch, once", async () => {
+    const batches = await loadViewPlan(manifestOf([2]), planOf([2]), undefined, async () => thinnableBatch(0), undefined, { qMin: 40 });
+    assert.equal(batches.length, 1);
+    // Two row groups of one 6-vertex ring each, thinned to 4 apiece: thinning after the
+    // concat must give the same answer as thinning each part would.
+    const geometry = batches[0].batch.getChild("geometry");
+    assert.equal(geometry.length, 2, "two features");
+    assert.equal(batches[0].batch.numRows, 2);
 });
 //# sourceMappingURL=stream.test.js.map

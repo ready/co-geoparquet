@@ -14,10 +14,10 @@ computes nothing new.
 Option coverage, against the dataclass fields in `pipeline.py`:
 
   BuildConfig      out_manifest, row_group_size, threads, memory_limit,
-                   encoding, lod_column — all exposed (--manifest,
+                   encoding, lod_column, vertex_err — all exposed (--manifest,
                    --row-group-size, --threads, --memory-limit, --encoding,
-                   --lod-column). `out_parquet` is the positional OUTPUT
-                   argument, not a flag.
+                   --lod-column, --vertex-err). `out_parquet` is the positional
+                   OUTPUT argument, not a flag.
 
   FeatureConfig    (points) adds targets, alpha, streaming, batch_rows,
                    spill_dir — all exposed (--targets, --alpha, --streaming,
@@ -94,6 +94,13 @@ def _add_build_args(sub):
              "(default: off — the manifest's layer index is the level, so no cogp "
              "reader reads it; turn it on for LOD filtering in a plain GeoParquet "
              "reader)")
+    sub.add_argument(
+        "--vertex-err", action="store_true", default=None, dest="vertex_err",
+        help="[lines/polygons] also write the per-vertex vertex_err column - each "
+             "vertex's Douglas-Peucker importance as a log-quantised byte, in "
+             "order-31 grid units, aligned with the geometry's vertices (default: "
+             "off). Ignored with a warning on a point input, which has no vertex "
+             "error to record")
     sub.add_argument(
         "--row-group-size", type=int, default=None, dest="row_group_size", metavar="N",
         help="rows per Parquet row group within one LOD level (default: 10000)")
@@ -177,6 +184,8 @@ def _build_kwargs(args):
         kw["streaming"] = True
     if args.lod_column:
         kw["lod_column"] = True
+    if args.vertex_err:
+        kw["vertex_err"] = True
     if args.row_group_size is not None:
         kw["row_group_size"] = args.row_group_size
     if args.threads is not None:
@@ -287,6 +296,8 @@ def _cmd_inspect(args, out=None):
             extras.append("num_values")
         if layer.has_extent():
             extras.append("dilated-extent")
+        if layer.has_verr():
+            extras.append("vertex-err")
         extras_str = f", {'/'.join(extras)}" if extras else ""
         print(f"-- layer L{li}: {n} row groups, {rows:,} rows "
               f"(rows {row_start_end[0]:,}..{row_start_end[1]:,}, {kind}{extras_str})", file=out)
@@ -307,10 +318,15 @@ def _cmd_inspect(args, out=None):
                 off, length = int(layer.byte_offset_geom[i]), int(layer.byte_length_geom[i])
             nv = (f"  values {int(layer.num_values[i]):>8,}"
                   if layer.has_num_values() else "")
+            # Printed as the range it addresses, since that is how a reader uses
+            # it: the vertex_err chunk ends where the geometry span begins.
+            vr = (f"  verr {off - int(layer.byte_length_verr[i]):,}"
+                  f"+{int(layer.byte_length_verr[i]):,}"
+                  if layer.has_verr() else "")
             print(f"   rg {i:>5}  hilbert_start {int(layer.hilbert_start[i]):>20,}  "
                   f"row_start {int(layer.row_start[i]):>10,}  "
                   f"rows {int(layer.row_count[i]):>8,}  "
-                  f"geom {off:,}+{length:,}{nv}", file=out)
+                  f"geom {off:,}+{length:,}{nv}{vr}", file=out)
             prev = i
         print(f"   end        hilbert_start {int(layer.hilbert_start[-1]):>20,}  <- sentinel",
               file=out)

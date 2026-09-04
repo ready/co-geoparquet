@@ -16,12 +16,16 @@
  *      `fetch`: 206/200 mean the manifest is there, 403/404/a network failure mean it is
  *      not, and what happens then is the caller's `missingManifest` choice --
  *      `MissingManifestError` or the plain path.
- *   4. **The plain read itself**, over a real GeoParquet file (`viewer/data/lines.parquet`,
- *      served by a file-backed `fetch` shim exactly as `footer-free.test.ts` does): every
- *      row group, all rows, at level 0, with `stats().source === "plain"`. The assertion
- *      that matters is the ROW COUNT -- the manifest path reads a Hilbert-planned,
- *      LOD-filtered subset, and plain mode must read the file WHOLE or it is quietly
- *      showing a fraction of the data.
+ *   4. **The synthetic manifest and plan** a plain file is read through -- `plainManifest`
+ *      and `plainPlan`, which tile the file contiguously and select every row group at
+ *      level 0, so the row-group set arithmetic downstream (`planKeys`/`retainKeys`, one
+ *      sublayer per row group) is the same code on both paths.
+ *
+ * The plain READ itself is not here: it does not go through hyparquet at all. A
+ * manifest-less file is read on the standard GeoArrow route -- parquet-wasm straight to
+ * Arrow record batches -- which is `src/plain.ts`, tested in `plain-mode.test.ts` (over a
+ * real HTTP listener, because parquet-wasm owns its own fetches and there is no `fetchImpl`
+ * seam to shim).
  *
  * `layers.ts` itself is not imported here, for the reason its own docstring gives
  * (`@geoarrow/deck.gl-geoarrow`'s compiled ESM does not load under plain Node), which is
@@ -33,10 +37,9 @@ import assert from "node:assert/strict";
 import { openSync, readSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { MissingManifestError, UnsupportedGeoParquetError, companionManifestUrl, planParquetSource, plainManifest, plainPlan, resolveManifestSource, } from "../src/layer-support.js";
-import { createHyparquetFetcher, plainGeometry, rowsToFeatureBatch } from "../src/hyparquet.js";
+import { MissingManifestError, companionManifestUrl, planParquetSource, plainManifest, plainPlan, resolveManifestSource, } from "../src/layer-support.js";
+import { createHyparquetFetcher, rowsToFeatureBatch } from "../src/hyparquet.js";
 import { requireField } from "../src/manifest.js";
-import { streamViewPlan } from "../src/view-plan.js";
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const LINES = path.join(REPO_ROOT, "viewer/data/lines.parquet");
 const STUB_MANIFEST = { magic: "GPQM3", header: { fields: [] }, layers: [] };
@@ -179,54 +182,6 @@ test("planParquetSource: an unclear Range answer falls back to HEAD, mirroring p
     assert.equal(plan.kind, "manifest");
     assert.deepEqual(seen.map((s) => s.method), ["GET", "HEAD"]);
 });
-// ---- UnsupportedGeoParquetError: what plain mode refuses to guess at -------------------
-test("plainGeometry: GeoArrow linestring metadata gives the column and its depth", () => {
-    const metadata = {
-        key_value_metadata: [{
-                key: "geo",
-                value: JSON.stringify({
-                    primary_column: "geometry",
-                    columns: { geometry: { encoding: "linestring" } },
-                }),
-            }],
-    };
-    assert.deepEqual(plainGeometry(metadata, "https://host/x.parquet"), { column: "geometry", depth: 1 });
-});
-test("plainGeometry: a non-default primary_column is honoured", () => {
-    const metadata = {
-        key_value_metadata: [{
-                key: "geo",
-                value: JSON.stringify({ primary_column: "geom", columns: { geom: { encoding: "multipolygon" } } }),
-            }],
-    };
-    assert.deepEqual(plainGeometry(metadata, "https://host/x.parquet"), { column: "geom", depth: 3 });
-});
-test("plainGeometry: no `geo` metadata at all throws UnsupportedGeoParquetError", () => {
-    assert.throws(() => plainGeometry({ key_value_metadata: [] }, "https://host/x.parquet"), (err) => {
-        assert.ok(err instanceof UnsupportedGeoParquetError);
-        assert.equal(err.name, "UnsupportedGeoParquetError");
-        assert.equal(err.parquetUrl, "https://host/x.parquet");
-        assert.equal(err.encoding, null);
-        assert.match(err.message, /geo/);
-        assert.match(err.message, /GeoArrow/);
-        return true;
-    });
-});
-test("plainGeometry: WKB geometry throws, with its own message and the rebuild flag", () => {
-    const metadata = {
-        key_value_metadata: [{
-                key: "geo",
-                value: JSON.stringify({ primary_column: "geometry", columns: { geometry: { encoding: "wkb" } } }),
-            }],
-    };
-    assert.throws(() => plainGeometry(metadata, "https://host/x.parquet"), (err) => {
-        assert.ok(err instanceof UnsupportedGeoParquetError);
-        assert.equal(err.encoding, "wkb");
-        assert.match(err.message, /"wkb"/);
-        assert.match(err.message, /--encoding geoarrow/);
-        return true;
-    });
-});
 // ---- the synthetic manifest + plan a plain file is read through ------------------------
 //
 // Plain mode has no manifest and no viewport planning, but it streams through exactly the
@@ -258,14 +213,18 @@ test("plainPlan: a file with no row groups plans nothing (level -1), like planVi
     assert.deepEqual(plan.picked, []);
 });
 // ---- rowsToFeatureBatch with a geometry column that is not called "geometry" -----------
-test("rowsToFeatureBatch: the geometry column name is configurable (plain GeoParquet)", () => {
+//
+// The manifest's `parquet_schema` names the geometry column, and cogp always calls it
+// `geometry` -- but the name is read from the artifact rather than assumed, and this is
+// the seam where a differently-named one would break.
+test("rowsToFeatureBatch: the geometry column name is configurable", () => {
     const batch = rowsToFeatureBatch([[{ x: 1, y: 2 }, "res"]], 0, {
         columns: ["geom", "class"], geometryColumn: "geom",
     });
     assert.deepEqual([...batch.x], [1]);
     assert.deepEqual(Array.from(batch.attributes.get("class")), ["res"]);
 });
-// ---- 4. the plain read, over a real GeoParquet file ------------------------------------
+// ---- stats().manifestUrl: which manifest a manifest-backed read actually used ---------
 /** The same file-backed `fetch` shim `footer-free.test.ts` uses: real Range semantics over
  *  a local file, so the whole buffer/coalescing/decode stack runs unmodified. */
 function fileServer(filePath) {
@@ -296,45 +255,6 @@ function fileServer(filePath) {
     };
     return { impl, size };
 }
-test("plain mode: a real GeoParquet reads WHOLE -- every row group, every row, level 0", async () => {
-    const { impl, size } = fileServer(LINES);
-    const fetcher = createHyparquetFetcher({
-        parquetUrl: "https://host/lines.parquet", plain: true, fetchImpl: impl,
-    });
-    try {
-        const ready = await fetcher.ready;
-        // lines.parquet is a GeoArrow LineString artifact: 10 row groups, 3,000 rows.
-        assert.equal(ready.source, "plain");
-        assert.equal(ready.depth, 1);
-        assert.equal(ready.byteLength, size);
-        assert.equal(ready.rowGroupRows.length, 10);
-        assert.equal(ready.rowGroupRows.reduce((a, b) => a + b, 0), 3000);
-        assert.ok(ready.bbox, "a plain file's `geo` bbox still frames it");
-        const manifest = plainManifest(ready.rowGroupRows);
-        const plan = plainPlan(manifest);
-        const seen = [];
-        let rows = 0;
-        for await (const item of streamViewPlan(manifest, plan, undefined, fetcher.fetchRowGroup)) {
-            assert.equal(item.level, 0);
-            seen.push(item.group);
-            rows += item.rows;
-        }
-        // Every row group, and -- the point of "plain" -- every ROW. `lines.parquet` carries a
-        // `lod_level` column whose levels are NOT all 0; reading it here would filter most of
-        // the file away, so plain mode deliberately does not read it.
-        assert.deepEqual(seen.sort((a, b) => a - b), [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
-        assert.equal(rows, 3000);
-        const stats = fetcher.stats();
-        assert.equal(stats.source, "plain");
-        // Offsets came from the footer -- the one path where that read is required.
-        assert.ok(stats.footerBytes > 0, "plain mode must read the footer");
-        assert.equal(stats.coalescedSpans, 10, "one coalesced span per row group");
-        assert.equal(stats.manifestUrl, null, "there is no manifest to record");
-    }
-    finally {
-        fetcher.dispose();
-    }
-});
 test("plain mode: stats().manifestUrl records the manifest a manifest-backed read used", async () => {
     const { impl } = fileServer(LINES);
     const fetcher = createHyparquetFetcher({

@@ -7,7 +7,7 @@
 export const VERSION = "0.1.0";
 export { SCALE, MAX_LAT, ORDER, lonlatToXY, xyToLonLat } from "./mercator.js";
 export { depthForBox, hilbertRanges } from "./hilbert.js";
-export { decodeManifest, geometrySpan, requireField } from "./manifest.js";
+export { decodeManifest, geometrySpan, requireField, vertexErrSpan } from "./manifest.js";
 export { toSafeNumber } from "./manifest.js";
 export { readManifest } from "./io.js";
 // The range-fetch stack (`buffer.ts`), which imports nothing at all -- no Parquet reader,
@@ -16,11 +16,19 @@ export { readManifest } from "./io.js";
 // here: an app that shows "the dataset changed, reload" has to be able to name the error,
 // and doing so must not cost it a hyparquet dependency.
 export { DEFAULT_CONCURRENCY, DEFAULT_RUN_BYTES, DEFAULT_WHOLE_FILE_BYTES, ObjectChangedError, coalescedBuffer, createFetchStats, evictingCache, isAbort, limiter, planSpans, planSpansFromRanges, probeExists, probeObject, rangeBuffer, spanBuffer, } from "./buffer.js";
-// `hyparquet.ts` is deliberately NOT re-exported here: it is the ONE module in this
-// package with a Parquet-reading dependency, and the whole point of its separate
+// `hyparquet.ts` is deliberately NOT re-exported here: it is one of the two modules in
+// this package with a Parquet-reading dependency, and the whole point of its separate
 // `@cogp/render/hyparquet` export path is that importing anything from "@cogp/render"
 // must not require `hyparquet`/`hyparquet-compressors` to be installed (they are optional
 // peer dependencies). See that module's own docstring.
+//
+// `plain.ts` (`@cogp/render/plain`) is out for the same reason and the other Parquet
+// reader: it statically imports `parquet-wasm`, whose wasm binary is 5.5 MB, and it exists
+// only for a manifest-LESS file -- so a consumer who only ever opens real artifacts must
+// not be made to install it. `layers.ts` reaches it through a dynamic import on the plain
+// path alone, exactly as it reaches `hyparquet.ts`. `UnsupportedGeoParquetError`, which is
+// the one thing from that path an app has to be able to NAME, lives in `layer-support.ts`
+// and IS exported below.
 export { coveredFraction, rowGroupsForRanges, planView } from "./query.js";
 // Cancellation surface: a consumer driving `loadViewPlan` itself needs these to tell a
 // superseded plan apart from a real failure. `COGeoParquetLayer` handles it internally.
@@ -32,7 +40,10 @@ export { ForeignAbortError, PlanAbortedError, isPlanAborted } from "./view-plan.
 // `RecordBatch` by hand, only to pass `manifestUrl`/`manifest` + `fetchRowGroup` to the
 // layer and let it pick the right sublayer from what the data actually contains. Their
 // tests import them directly (e.g. "../src/geoarrow.js"), same as `layers.ts` already did
-// before this change.
+// before this change. `qMinForZoom`/`simplifyBatch`/`VERTEX_ERR_KEEP` stay behind that line
+// too: a `COGeoParquetLayer` consumer says `simplify: 1` and reads the threshold back off
+// `onLodLoad`'s `qMin`, and the only caller that needs the functions themselves is one
+// driving `loadViewPlan` by hand -- which is already importing `view-plan.js` by path.
 // `COGeoParquetLayer` (layers.ts) is deliberately NOT re-exported from this barrel either,
 // for a second, independent reason: importing it pulls in
 // `@geoarrow/deck.gl-geoarrow`'s compiled output, whose `dist/layers/a5-layer.js` imports

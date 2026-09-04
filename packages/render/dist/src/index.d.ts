@@ -9,7 +9,7 @@ export { SCALE, MAX_LAT, ORDER, lonlatToXY, xyToLonLat } from "./mercator.js";
 export type { GridXY, LonLat } from "./mercator.js";
 export { depthForBox, hilbertRanges } from "./hilbert.js";
 export type { HilbertRange, HilbertRangesOptions } from "./hilbert.js";
-export { decodeManifest, geometrySpan, requireField } from "./manifest.js";
+export { decodeManifest, geometrySpan, requireField, vertexErrSpan } from "./manifest.js";
 export { toSafeNumber } from "./manifest.js";
 export type { GeometrySpan, Manifest, ManifestHeader, ManifestLayer, ManifestMagic, ManifestFieldArray, FieldRepresentation, ParquetSchemaElement, } from "./manifest.js";
 export { readManifest } from "./io.js";
@@ -17,9 +17,9 @@ export { DEFAULT_CONCURRENCY, DEFAULT_RUN_BYTES, DEFAULT_WHOLE_FILE_BYTES, Objec
 export type { AsyncBuffer, Awaitable, CoalescedBuffer, ColumnChunk, ColumnChunkMetaData, EtagEnforcement, FetchLike, FetchStats, ForeignAbortOptions, FooterMetadata, IfMatchMode, ObjectPin, ObjectPresence, RangeBufferOptions, RowGroupFooter, SignalSource, Span, } from "./buffer.js";
 export { coveredFraction, rowGroupsForRanges, planView } from "./query.js";
 export { ForeignAbortError, PlanAbortedError, isPlanAborted } from "./view-plan.js";
-export type { RowGroupFetcher, LevelBatch, RowGroupBatch } from "./view-plan.js";
+export type { RowGroupFetcher, DrawableRowGroup, LevelBatch, RowGroupBatch, SimplifyOptions } from "./view-plan.js";
 export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
 export { resolveParquetUrl } from "./layer-support.js";
 export { MissingManifestError, UnsupportedGeoParquetError, companionManifestUrl, planParquetSource, plainManifest, plainPlan, } from "./layer-support.js";
-export type { COGeoParquetColumn, COGeoParquetFetchStats, COGeoParquetFetcher, COGeoParquetLoadStats, GeometrySource, ManifestSource, MissingManifestMode, ParquetSourcePlan, } from "./layer-support.js";
+export type { COGeoParquetColumn, COGeoParquetFetchStats, COGeoParquetFetcher, COGeoParquetSource, COGeoParquetLoadStats, GeometrySource, ManifestSource, MissingManifestMode, ParquetSourcePlan, } from "./layer-support.js";
 //# sourceMappingURL=index.d.ts.map

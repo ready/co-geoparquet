@@ -16,9 +16,12 @@ machinery (Parquet flattens the nested geometry to leaf columns still named `x` 
 feature is never dropped, only pushed to a NULL_LEVEL tail with no manifest layer,
 one row per input feature either way.
 
-`core/simplify.py` and `lod/vertex.py` (vertex-level chunking) are no longer used
-here; they remain as tested, documented modules for possible future per-level
-simplification. BYTE_STREAM_SPLIT is not applied to the geometry columns: measured
+`core/simplify.py` is used only by the opt-in `vertex_err` column (off by default,
+`vertex_err=True`), which records each vertex's Douglas-Peucker importance beside
+the geometry instead of acting on it — no vertex is ever dropped here. `lod/vertex.py`
+(vertex-level chunking) is not used at all; it remains a tested, documented module
+for possible future per-level simplification. BYTE_STREAM_SPLIT is not applied to the
+geometry columns: measured
 byte-identical with and without on nested geometry (RESULTS.md in the
 geoparquet-tiling research repo), so it buys nothing here unlike for points.
 """
@@ -33,12 +36,16 @@ import pyarrow.parquet as pq
 from ..build.rowgroup import DEFAULT_TARGET_BYTES, plan_byte_bounded_row_groups
 from ..core.hilbert import ORDER, xy_to_hilbert
 from ..core.quantize import lonlat_to_xy
+from ..core.simplify import VERR_INFINITE, quantize_errors, vertex_errors_ranges
 from ..io.footer import geometry_leaf_paths
-from ..io.writer import (LOD_COLUMN, NULL_LEVEL, check_lod_column_free,
-                          column_span_single, column_spans, footer_free_header,
-                          geo_metadata, make_layer, resolve_leaf_index)
+from ..io.writer import (LOD_COLUMN, NULL_LEVEL, VERTEX_ERR_COLUMN,
+                          VERTEX_ERR_HEADER, check_lod_column_free,
+                          check_vertex_err_free, column_span_single, column_spans,
+                          footer_free_header, geo_metadata, make_layer,
+                          resolve_leaf_index, verr_length)
 from ..lod.feature import DEFAULT_LEVEL_RATIO
-from ..manifest.format import _DILATED_FIELDS_02, Manifest, write_manifest
+from ..manifest.format import (_DILATED_FIELDS_02, _DILATED_FIELDS_02_VERR,
+                                Manifest, write_manifest)
 
 WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
 
@@ -126,6 +133,113 @@ def _flatten_with_counts(cur):
     return cur, counts
 
 
+def _ring_bounds(geometry):
+    """(leaf vertex struct array, ring/part boundaries in leaf-vertex index space).
+
+    The same descent as `_flatten_with_counts`, stopped one level earlier: the
+    INNERMOST list level's own lengths are exactly the ring boundaries a
+    Douglas-Peucker pass needs, for every family the vertex path writes - a
+    LineString's single part, a MultiLineString's parts, a Polygon's exterior and
+    holes, a MultiPolygon's rings across all its parts. Because the descent is
+    the same, the leaf indices these offsets address are the same leaf indices
+    `_flatten_with_counts` composes its per-feature counts over, which is what
+    makes a flat per-vertex array alignable with the geometry column without any
+    extra structure.
+
+    Lengths, not raw offset values: a sliced list array's `offsets` are absolute
+    into an unsliced child buffer while `.flatten()` returns only the used window,
+    so anything but a diff would be off by the slice. Same reason
+    `_flatten_with_counts` diffs.
+    """
+    cur = geometry
+    innermost = None
+    while pa.types.is_list(cur.type) or pa.types.is_large_list(cur.type):
+        innermost = cur
+        cur = cur.flatten()
+    if innermost is None:
+        raise ValueError(
+            "vertex_err needs a geometry with at least one list level (a line or "
+            "polygon family); a point has no ring to measure a deviation across")
+    counts = np.diff(np.asarray(innermost.offsets)).astype(np.int64)
+    offsets = np.zeros(len(counts) + 1, dtype=np.int64)
+    np.cumsum(counts, out=offsets[1:])
+    return cur, offsets
+
+
+#: The `vertex_err` list's child field. Named and non-nullable explicitly rather
+#: than left to pyarrow's default `item: uint8 nullable`, because the name lands
+#: in the Parquet schema as the leaf's `path_in_schema` (`vertex_err.list.element`)
+#: and both build paths have to produce the same one to stay byte-identical.
+#: "element" matches what the geometry column's own list levels are called.
+_VERR_FIELD = pa.field("element", pa.uint8(), nullable=False)
+
+
+#: Geometry families `vertex_err` refuses. A MultiPoint has the same Arrow shape as
+#: a LineString (`list<struct<x, y>>`), so nothing about the array says which it is -
+#: and running Douglas-Peucker down a bag of unordered points would produce a
+#: perfectly deterministic column of nonsense. Refused explicitly instead, on the
+#: geometry TYPE, which both build paths know before they write anything. Plain
+#: Point never reaches here at all (FeaturePipeline handles depth 0, and warns).
+_VERR_UNSUPPORTED = ("Point", "MultiPoint")
+
+
+def vertex_err_array(geometry, geom_type=None):
+    """The `vertex_err` column for `geometry`: `list<element: uint8>`, one list
+    per feature, one value per leaf vertex, in leaf-vertex order.
+
+    Errors are Douglas-Peucker deviations computed per RING (not per feature) on
+    the QUANTIZED order-31 grid (`core/quantize.lonlat_to_xy`), then log-quantised
+    to a byte by `core.simplify.quantize_errors`. Grid units, not degrees, so one
+    tolerance means the same distance at every latitude - a degree of longitude is
+    ~111 km at the equator and ~50 km in Anchorage, so a degree-space error would
+    make a reader's single tolerance mean different things in different places.
+
+    A ring with any non-finite source coordinate gets 255 throughout: the grid
+    value for a NaN is meaningless, so is any deviation computed from it, and 255
+    means "keep" - over-keeping a feature that is already excluded from every
+    manifest layer (`_feature_stats` marks it unrenderable) is the harmless
+    direction. Deterministic, so both build paths agree on it.
+
+    `geom_type` is the GeoParquet family name, checked against
+    `_VERR_UNSUPPORTED` when given.
+    """
+    if geom_type in _VERR_UNSUPPORTED:
+        raise ValueError(
+            f"vertex_err is not defined for {geom_type!r}: a point carries no "
+            "Douglas-Peucker deviation, since there is no chord it is measured "
+            "against. Build without vertex_err (the default).")
+    leaf, ring_offsets = _ring_bounds(geometry)
+    lon = np.asarray(leaf.field(0))
+    lat = np.asarray(leaf.field(1))
+    x, y = lonlat_to_xy(lon, lat)
+    values = quantize_errors(vertex_errors_ranges(
+        x.astype(np.float64), y.astype(np.float64), ring_offsets))
+
+    finite = np.isfinite(lon) & np.isfinite(lat)
+    if not finite.all():
+        # Per-ring "contains a non-finite vertex", by cumulative count over the
+        # ring boundaries - no Python loop, and correct for empty rings (whose
+        # boundaries coincide, giving a zero difference) unlike reduceat.
+        csum = np.zeros(len(finite) + 1, dtype=np.int64)
+        np.cumsum(~finite, out=csum[1:])
+        ring_bad = np.diff(csum[ring_offsets]) > 0
+        values[np.repeat(ring_bad, np.diff(ring_offsets))] = VERR_INFINITE
+
+    _leaf, counts = _flatten_with_counts(geometry)
+    offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+    if offsets[-1] > np.iinfo(np.int32).max:
+        raise ValueError(
+            f"{offsets[-1]} vertices exceeds what a 32-bit list offset can "
+            "address; the geometry column has the same limit")
+    assert int(offsets[-1]) == len(values), (
+        f"vertex_err has {len(values)} values for {int(offsets[-1])} leaf "
+        "vertices - the ring walk and the feature walk disagree")
+    return pa.ListArray.from_arrays(
+        pa.array(offsets.astype(np.int32), type=pa.int32()),
+        pa.array(values, type=pa.uint8()),
+        type=pa.list_(_VERR_FIELD))
+
+
 def _feature_stats(geometry, min_vertices=2):
     """Per-feature centroid, extent and renderability, batched Hilbert index.
 
@@ -169,7 +283,7 @@ def build_geometry(source, levels, out_parquet, out_manifest,
                     row_group_size=10_000, oversize_span=2**31 // 64,
                     target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
                     level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
-                    lod_column=False):
+                    lod_column=False, vertex_err=False):
     """Writes GeoParquet: a `geometry` column (whatever line or polygon family
     the input actually is, GeoArrow-native by default or WKB when
     `encoding="wkb"`) plus `geo` file metadata, plus any passthrough attribute
@@ -208,7 +322,7 @@ def build_geometry(source, levels, out_parquet, out_manifest,
                                      out_parquet, out_manifest, row_group_size,
                                      oversize_span, target_bytes, encoding=encoding,
                                      level_bytes=level_bytes, level_ratio=level_ratio,
-                                     lod_column=lod_column)
+                                     lod_column=lod_column, vertex_err=vertex_err)
 
 
 # GeoArrow extension name -> extra list-nesting levels below the per-feature vertex
@@ -261,7 +375,7 @@ def build_geometry_from_arrays(x, y, counts, levels, ids, geom_type, out_parquet
                                 row_group_size=10_000, oversize_span=2**31 // 64,
                                 target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
                                 level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
-                                lod_column=False):
+                                lod_column=False, vertex_err=False):
     """Array-based entry point: same output as `build_geometry`, without ever
     materialising `io.prepare.features_from_wkb`'s list of per-feature dicts.
 
@@ -298,14 +412,14 @@ def build_geometry_from_arrays(x, y, counts, levels, ids, geom_type, out_parquet
                                      out_parquet, out_manifest, row_group_size,
                                      oversize_span, target_bytes, encoding=encoding,
                                      level_bytes=level_bytes, level_ratio=level_ratio,
-                                     lod_column=lod_column)
+                                     lod_column=lod_column, vertex_err=vertex_err)
 
 
 def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
                               out_parquet, out_manifest, row_group_size, oversize_span,
                               target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
                               level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
-                              lod_column=False):
+                              lod_column=False, vertex_err=False):
     """Shared tail of `build_geometry` and `build_geometry_from_arrays`: sort,
     row-group, write Parquet + manifest. `attrs` is any passthrough attribute
     table (zero columns is fine); `geometry` is the full-fidelity nested GeoArrow
@@ -322,10 +436,17 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
     exists to save.
 
     `level_bytes`/`level_ratio` are header metadata only - see `build_geometry`.
+
+    `vertex_err=True` writes the per-vertex Douglas-Peucker importance column
+    (`vertex_err_array`) as the column IMMEDIATELY BEFORE `geometry`, so its chunk
+    is contiguous with the geometry span and the manifest needs only a length for
+    it (`byte_length_verr`), not an offset. Errors are computed from the SORTED
+    nested geometry, so the column is aligned with the rows as written.
     """
     if encoding not in _VALID_ENCODINGS:
         raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
     check_lod_column_free(attrs.column_names, lod_column)
+    check_vertex_err_free(attrs.column_names, vertex_err)
 
     h, ext, keep, lon, lat, finite = _feature_stats(geometry)
 
@@ -372,6 +493,12 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
     # `lod_level`, when asked for, sits between the passthrough attributes and
     # `geometry` - where the streaming path's projection puts it too. The two must
     # agree on column ORDER, not just content, to stay byte-identical.
+    # `vertex_err` goes between `lod_level` and `geometry` - adjacent to the
+    # geometry chunk on purpose (see `io/writer.py`'s `verr_length`). Computed
+    # from `geom_sorted`, the nested array, not from `geom_out`: with
+    # encoding="wkb" `geom_out` is opaque bytes by then, and decoding it again to
+    # find the rings would be a second full decode of the same data.
+    verr_out = vertex_err_array(geom_sorted, geom_type) if vertex_err else None
     if attrs.num_columns:
         # A zero-column pyarrow Table has no row count of its own to `.take()` from
         # (drop_columns([col]) on a geometry-only table leaves nothing to carry N
@@ -379,11 +506,17 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         write_table = attrs.take(order_arr)
         if lod_column:
             write_table = write_table.append_column(LOD_COLUMN, pa.array(level_sorted))
+        if verr_out is not None:
+            write_table = write_table.append_column(VERTEX_ERR_COLUMN, verr_out)
         write_table = write_table.append_column("geometry", geom_out)
-    elif lod_column:
-        write_table = pa.table({LOD_COLUMN: pa.array(level_sorted), "geometry": geom_out})
     else:
-        write_table = pa.table({"geometry": geom_out})
+        cols = {}
+        if lod_column:
+            cols[LOD_COLUMN] = pa.array(level_sorted)
+        if verr_out is not None:
+            cols[VERTEX_ERR_COLUMN] = verr_out
+        cols["geometry"] = geom_out
+        write_table = pa.table(cols)
 
     good_lonlat = finite
     if good_lonlat.any():
@@ -417,6 +550,12 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         yi = resolve_leaf_index(md, ypath)
     else:
         gi = resolve_leaf_index(md, "geometry")
+    # One leaf under `vertex_err`, whose dotted path depends on how pyarrow names
+    # a LIST group's child - read off the written file rather than spelled out, the
+    # same way the geometry leaves are.
+    if vertex_err:
+        (vpath,) = geometry_leaf_paths(out_parquet, column=VERTEX_ERR_COLUMN)
+        vi = resolve_leaf_index(md, vpath)
 
     per_layer = {L: [] for L in range(n_layers)}
     for rg_idx, (L, lo, hi) in enumerate(plan):
@@ -427,7 +566,7 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         entries = per_layer[L]
         if not entries:
             continue
-        starts, rs, spans, rc, mx = [], [], [], [], []
+        starts, rs, spans, rc, mx, vl = [], [], [], [], [], []
         for rg_idx, lo, hi in entries:
             starts.append(int(h_sorted[lo]))
             rs.append(lo)
@@ -435,10 +574,13 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
                 spans.append(column_spans(md, rg_idx, xi, yi))
             else:
                 spans.append(column_span_single(md, rg_idx, gi))
+            if vertex_err:
+                vl.append(verr_length(md, rg_idx, vi, spans[-1]))
             rc.append(hi - lo)
             mx.append(int(ext_sorted[lo:hi].max()))
         starts.append(int(h_sorted[entries[-1][2] - 1]) + 1)
-        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx))
+        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx,
+                                  byte_length_verr=vl if vertex_err else None))
 
     header = {
         "kind": "geometry", "version": "0.2", "order": ORDER,
@@ -452,13 +594,17 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         "parquet": os.path.basename(out_parquet), "encoding": encoding,
         # Present only when the column is; see build/feature.py.
         **({"lod_column": True} if lod_column else {}),
+        # Ditto, and it carries the quantisation a reader needs rather than a
+        # bare flag - see io/writer.py's VERTEX_ERR_HEADER and docs/FORMAT.md.
+        **({VERTEX_ERR_COLUMN: VERTEX_ERR_HEADER} if vertex_err else {}),
         # `geometry_types` was already written here; it now arrives with `bbox`,
         # `codec` and `parquet_schema` from the one helper both pipelines use.
         **footer_free_header(out_parquet, bbox, [geom_type],
                              WRITE_OPTS["compression"]),
     }
-    manifest_bytes = write_manifest(Manifest(header=header, layers=layers),
-                                    out_manifest, fields=_DILATED_FIELDS_02)
+    manifest_bytes = write_manifest(
+        Manifest(header=header, layers=layers), out_manifest,
+        fields=_DILATED_FIELDS_02_VERR if vertex_err else _DILATED_FIELDS_02)
 
     if encoding == "geoarrow":
         geom_bytes = sum(md.row_group(i).column(c).total_compressed_size

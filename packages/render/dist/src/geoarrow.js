@@ -1,4 +1,5 @@
 import { Bool, Field, Float64, Int64, List, Null, RecordBatch, Schema, Struct, Uint8, Utf8, makeData, vectorFromArray, } from "apache-arrow";
+import { ORDER } from "./mercator.js";
 /** The GeoArrow extension name written to the `geometry` field's `ARROW:extension:name`
  *  metadata, keyed by nesting depth -- what `@geoarrow/deck.gl-geoarrow`'s layers key
  *  their auto-inference off (see its `utils/utils.ts: findGeometryColumnIndex`). */
@@ -14,6 +15,11 @@ export const FAMILY_BY_DEPTH = {
     2: "Polygon",
     3: "MultiPolygon",
 };
+/** The reserved `vertex_err` code meaning "never drop this vertex" -- a ring's first and
+ *  last vertex, and every vertex of a ring too short to have an interior. Kept distinct
+ *  from 254 (a merely enormous error) precisely so a reader can tell a MANDATORY vertex
+ *  from a large one; see docs/FORMAT.md's "`vertex_err`". */
+export const VERTEX_ERR_KEEP = 255;
 /** Number of items {@link FeatureBatch} carries at nesting `level` (0 = outermost,
  *  matching `offsets[level]`; `level === depth` is the virtual vertex level, sized by
  *  `x`/`y` directly rather than an offsets array). */
@@ -28,21 +34,28 @@ function sizeAtLevel(batch, level, depth) {
  * producing a fresh, tightly-packed structure containing only the requested ranges.
  * `depthIdx` is which entry of `offsetsChain` `ranges` currently indexes into;
  * `depthIdx === offsetsChain.length` means `ranges` indexes directly into `x`/`y`.
+ *
+ * `vertexErr`, where the batch carries it, rides along at the leaf level: it is indexed by
+ * VERTEX exactly as `x`/`y` are, so the same ranges gather it and no separate walk is
+ * needed. (Thinning is a different problem -- it picks individual vertices out of a range
+ * rather than whole ranges -- and lives in {@link simplifyBatch}.)
  */
-function gatherRanges(offsetsChain, depthIdx, ranges, x, y) {
+function gatherRanges(offsetsChain, depthIdx, ranges, x, y, vertexErr) {
     if (depthIdx >= offsetsChain.length) {
         let total = 0;
         for (const [s, e] of ranges)
             total += e - s;
         const outX = new Float64Array(total);
         const outY = new Float64Array(total);
+        const outErr = vertexErr === undefined ? undefined : new Uint8Array(total);
         let o = 0;
         for (const [s, e] of ranges) {
             outX.set(x.subarray(s, e), o);
             outY.set(y.subarray(s, e), o);
+            outErr?.set(vertexErr.subarray(s, e), o);
             o += e - s;
         }
-        return { offsets: [], x: outX, y: outY };
+        return { offsets: [], x: outX, y: outY, ...(outErr === undefined ? {} : { vertexErr: outErr }) };
     }
     // Non-null: depthIdx < offsetsChain.length here (the `if` above returned otherwise).
     const childOffsets = offsetsChain[depthIdx];
@@ -72,8 +85,13 @@ function gatherRanges(offsetsChain, depthIdx, ranges, x, y) {
         }
     }
     newOffsets[idx] = acc;
-    const inner = gatherRanges(offsetsChain, depthIdx + 1, childRanges, x, y);
-    return { offsets: [newOffsets, ...inner.offsets], x: inner.x, y: inner.y };
+    const inner = gatherRanges(offsetsChain, depthIdx + 1, childRanges, x, y, vertexErr);
+    return {
+        offsets: [newOffsets, ...inner.offsets],
+        x: inner.x,
+        y: inner.y,
+        ...(inner.vertexErr === undefined ? {} : { vertexErr: inner.vertexErr }),
+    };
 }
 /** The attribute columns of `batch`, restricted to the feature indices in `keep` (in that
  *  order), or `undefined` when the batch carries none. */
@@ -127,23 +145,31 @@ export function selectLevel(batch, level) {
         const x = new Float64Array(keep.length);
         const y = new Float64Array(keep.length);
         const lodLevel = new Uint8Array(keep.length);
+        const vertexErr = batch.vertexErr === undefined ? undefined : new Uint8Array(keep.length);
         keep.forEach((srcIdx, i) => {
             // Non-null: srcIdx is always a valid index into batch.x/y/lodLevel (same length).
             x[i] = batch.x[srcIdx];
             y[i] = batch.y[srcIdx];
             lodLevel[i] = batch.lodLevel[srcIdx];
+            if (vertexErr !== undefined)
+                vertexErr[i] = batch.vertexErr[srcIdx];
         });
-        return { lodLevel, x, y, offsets: [], ...(attributes === undefined ? {} : { attributes }) };
+        return {
+            lodLevel, x, y, offsets: [],
+            ...(attributes === undefined ? {} : { attributes }),
+            ...(vertexErr === undefined ? {} : { vertexErr }),
+        };
     }
     // One unit range per kept FEATURE: `gatherRanges` walks the offsets chain from there, so
     // the same indices that select attributes above select geometry here.
-    const gathered = gatherRanges(batch.offsets, 0, keep.map((i) => [i, i + 1]), batch.x, batch.y);
+    const gathered = gatherRanges(batch.offsets, 0, keep.map((i) => [i, i + 1]), batch.x, batch.y, batch.vertexErr);
     return {
         lodLevel: new Uint8Array(keep.length).fill(level),
         x: gathered.x,
         y: gathered.y,
         offsets: gathered.offsets,
         ...(attributes === undefined ? {} : { attributes }),
+        ...(gathered.vertexErr === undefined ? {} : { vertexErr: gathered.vertexErr }),
     };
 }
 /** The attribute columns of `parts`, concatenated in order. Throws when the parts disagree
@@ -200,10 +226,19 @@ export function concatFeatureBatches(parts) {
     const totalCoords = parts.reduce((a, p) => a + p.x.length, 0);
     const x = new Float64Array(totalCoords);
     const y = new Float64Array(totalCoords);
+    // All-or-nothing, unlike `attributes` (which throws on a mismatch): `vertex_err` is an
+    // OPTIONAL column, so one part carrying it and another not is a legitimate shape -- a
+    // manifest whose layers do not all declare `byte_length_verr`, say. Filling the gap with
+    // a default would be a per-vertex error nobody measured, and thresholding it would drop
+    // real geometry, so the merged batch simply has no column and thinning becomes the
+    // documented no-op.
+    const withErr = parts.every((p) => p.vertexErr !== undefined);
+    const vertexErr = withErr ? new Uint8Array(totalCoords) : undefined;
     let co = 0;
     for (const p of parts) {
         x.set(p.x, co);
         y.set(p.y, co);
+        vertexErr?.set(p.vertexErr, co);
         co += p.x.length;
     }
     // Non-null: parts is non-empty (checked above).
@@ -224,7 +259,250 @@ export function concatFeatureBatches(parts) {
         merged[idx] = base;
         offsets.push(merged);
     }
-    return { lodLevel, x, y, offsets, ...(attributes === undefined ? {} : { attributes }) };
+    return {
+        lodLevel, x, y, offsets,
+        ...(attributes === undefined ? {} : { attributes }),
+        ...(vertexErr === undefined ? {} : { vertexErr }),
+    };
+}
+// ---- thinning by zoom ------------------------------------------------------------------
+/**
+ * The `vertex_err` code below which a vertex may be dropped, for a screen tolerance of
+ * `pixels` at Web Mercator `zoom`.
+ *
+ * docs/FORMAT.md's reader recipe, exactly: a world tile is 256 px at zoom 0 and the
+ * quantized grid is order 31 (`mercator.ts`'s {@link ORDER}), so
+ *
+ *     t_grid = pixels * 2^31 / (256 * 2^zoom)
+ *     qMin   = round(8 * log2(1 + t_grid))
+ *
+ * and keeping every vertex whose code is `>= qMin` is precisely Douglas-Peucker at
+ * tolerance `t_grid`. One pixel is ~1,024 grid units at z13 (code 80) and ~32 at z18
+ * (code 40), so a zoom step of one moves the threshold by ~8 codes -- which is why a layer
+ * recomputes this per view rather than per artifact.
+ *
+ * Clamped to `[0, 255]` at both ends, and both ends matter. Below 0 (a zoom so deep that a
+ * pixel is finer than the grid's own 18.7 mm cell) a negative threshold would compare
+ * against nothing sensible; the honest answer is 0, "drop only the exactly collinear". At
+ * the top, 255 is the reserved "never drop" code, so a threshold above it would drop even
+ * the mandatory vertices and tear every ring open -- 255 IS maximum thinning.
+ */
+export function qMinForZoom(zoom, pixels) {
+    const tGrid = (pixels * 2 ** ORDER) / (256 * 2 ** zoom);
+    if (!Number.isFinite(tGrid))
+        return VERTEX_ERR_KEEP;
+    return Math.min(VERTEX_ERR_KEEP, Math.max(0, Math.round(8 * Math.log2(1 + tGrid))));
+}
+/**
+ * Line/ring-ness from a manifest header's `geometry_types` ALONE, or `undefined` where that
+ * key cannot answer: absent, empty, naming only types this reader does not recognise, or
+ * naming both kinds at once.
+ *
+ * `undefined` is the useful half of this function, not a failure: it is what a caller passes
+ * straight through to {@link simplifyBatch}, which then falls back to the batch's own
+ * nesting depth -- the answer that was right before `geometry_types` was consulted, and one
+ * a header cannot be wrong about. A layer therefore reads this ONCE per artifact and does
+ * not have to know any batch's depth to do it.
+ */
+export function vertexListKindFromTypes(types) {
+    if (types === undefined || types.length === 0)
+        return undefined;
+    let rings = false;
+    let lines = false;
+    for (const type of types) {
+        switch (type.toLowerCase()) {
+            case "polygon":
+            case "multipolygon":
+                rings = true;
+                break;
+            case "linestring":
+            case "multilinestring":
+            case "point":
+            case "multipoint":
+                lines = true;
+                break;
+            default: break;
+        }
+    }
+    // Both kinds at once is ambiguous, and the tie goes to depth for the same reason the
+    // absent case does: a ring floor on a line only over-keeps two vertices, while a line
+    // floor on a ring leaves a sliver.
+    if (rings === lines)
+        return undefined;
+    return rings ? "rings" : "lines";
+}
+/** {@link vertexListKindFromTypes} with nesting `depth` as the fallback: depth 0-1 cannot be
+ *  a closed ring (a Polygon is depth 2), and depth 2-3 is a Polygon in every artifact cogp
+ *  has written. This is exactly what {@link simplifyBatch} applies internally, exported so a
+ *  caller can see the answer it will get. */
+export function vertexListKindFor(types, depth) {
+    return vertexListKindFromTypes(types) ?? (depth >= 2 ? "rings" : "lines");
+}
+/**
+ * Thin a batch's geometry to the Douglas-Peucker vertex set at threshold `qMin`, rebuilding
+ * the vertex offsets level -- WITHOUT ever removing a feature.
+ *
+ * PURE: the input batch is untouched, which is what lets a layer keep the full decoded
+ * batch cached and re-derive a coarser one whenever the camera moves enough to change
+ * `qMin`, with no refetch and no re-decode.
+ *
+ * Returns the SAME OBJECT when there is nothing to do -- no `vertex_err` column, a
+ * non-positive threshold, a Point batch (a point is its own geometry; there is no chord it
+ * could deviate from), or a threshold that drops no vertex at all. Identity rather than an
+ * equal copy because a caller keying GPU uploads off the built batch would otherwise be
+ * charged a re-upload for a no-op.
+ *
+ * ## The division of labour, which is what the floor rule protects
+ *
+ * **The LOD ladder decides WHICH features are drawn; `vertex_err` decides HOW MANY vertices
+ * each of them keeps.** Thinning must not overrule the ladder, and left to itself it would:
+ * at a zoom where a 30 m building footprint is a twentieth of a pixel, Douglas-Peucker at a
+ * one-pixel tolerance says every one of its vertices is redundant, thresholding leaves the
+ * ring at first+last, and a "drop the degenerate ring" rule then empties the whole view --
+ * measured, before this rule existed, as 0 of 131,119 vertices and 0 of 14,639 features at
+ * the whole-artifact view of an LA buildings artifact. The ladder had chosen those features;
+ * the tolerance is not entitled to un-choose them.
+ *
+ * So no ring, no part and no feature is ever removed. Where thresholding leaves an innermost
+ * list below a valid minimum, the list collapses to its most important vertices instead:
+ *
+ *   - a RING (`lists === "rings"`, i.e. Polygon/MultiPolygon) keeps its 3 highest-coded
+ *     non-closing vertices, ordered by `(code desc, original index asc)` and then restored
+ *     to original order, plus its closing vertex -- a minimal valid closed ring of 4. Its
+ *     first vertex codes 255, so it is always among the 3, and the result is always closed;
+ *   - a LINE (`lists === "lines"`: LineString, MultiLineString, MultiPoint) has a floor of 2,
+ *     which thresholding already guarantees, since both of a line's ends code 255;
+ *   - a HOLE follows the ring rule like any other ring, so it becomes a tiny quad rather
+ *     than vanishing. That is both simpler and monotone; a hole that disappeared while its
+ *     outer ring shrank would change which way the fill went.
+ *
+ * The floor can only ever put back vertices the list already had, so a list at or below its
+ * minimum is a fixed point of it -- a 4-vertex quad, or a 3-vertex ring in the source data,
+ * comes back untouched however coarse the threshold, with nothing padded and nothing lost.
+ *
+ * Because nothing is removed, every offsets level ABOVE the vertex level is unchanged and is
+ * passed through by reference, as are `lodLevel` and `attributes`: the only array that moves
+ * is the innermost one. That is what makes a re-thin cheap as well as safe.
+ *
+ * ## Monotone, which is the property a layer relies on
+ *
+ * Thresholds are nested (docs/FORMAT.md: a coarser tolerance's kept set is a subset of a
+ * finer one's) and the floor rule preserves that, so thinning at `q` and then at `q' >= q`
+ * gives exactly what thinning at `q'` directly would -- pinned by a property test in
+ * `test/simplify.test.ts`. The floor is what makes this need an argument rather than being
+ * obvious, and the argument is: if thresholding at `q` keeps 4 or more of a ring's vertices
+ * then it has kept all 3 of the ring's top-ranked ones (any of them missing would mean 3+
+ * other vertices outrank it, contradicting its rank), so the ring's top-3 is unchanged in
+ * the intermediate result; and if the floor fired at `q` then fewer than 3 vertices had
+ * `code >= q`, so at `q' >= q` it fires again on both paths and selects the same three.
+ *
+ * Hand-written rather than expressed through {@link gatherRanges}: that walks whole
+ * sub-RANGES of each level, and this picks individual vertices out of one -- so the two
+ * share the shape of the problem but not the loop.
+ *
+ * @param lists whether the innermost lists are rings or lines; defaults to nesting depth's
+ *              own answer (`>= 2` is rings). Get it from a manifest header with
+ *              {@link vertexListKindFor}, which is what tells a depth-2 MultiLineString
+ *              apart from a Polygon.
+ */
+export function simplifyBatch(batch, qMin, lists) {
+    const err = batch.vertexErr;
+    // The two "nothing to do" tests that need nothing but the arguments come FIRST, so a
+    // caller that is not thinning at all (`simplify: false`, or any artifact without the
+    // column) does not so much as read `offsets` -- which is what keeps this an exact
+    // pass-through on the path that has always existed.
+    if (err === undefined || qMin <= 0)
+        return batch;
+    const depth = batch.offsets.length;
+    if (depth === 0)
+        return batch;
+    // A ring needs 4 vertices to enclose anything (first == last); a line needs 2, which the
+    // 255 sentinels guarantee it always has. Depth 0-1 can never be a closed ring whatever a
+    // caller passes, since a Polygon is depth 2 -- so `lists` can only ever LOWER the floor,
+    // never raise it past what the nesting admits.
+    const ringed = depth >= 2 && lists !== "lines";
+    const minVertices = ringed ? 4 : 2;
+    const inner = batch.offsets[depth - 1];
+    const keep = new Uint8Array(batch.x.length);
+    /** Reused across lists, so the floor does not allocate per ring over a million-vertex
+     *  batch. Holds candidate indices while they are ranked. */
+    const ranked = [];
+    /** Vertices the THRESHOLD removed, before the floor gave any back -- a cheap "is this an
+     *  identity?" pre-check, not the final count. */
+    let thresholdDropped = 0;
+    for (let l = 0; l < inner.length - 1; l++) {
+        const from = inner[l];
+        const to = inner[l + 1];
+        if (to <= from)
+            continue;
+        let kept = 0;
+        for (let v = from; v < to; v++) {
+            if (err[v] >= qMin) {
+                keep[v] = 1;
+                kept += 1;
+            }
+        }
+        if (kept === to - from)
+            continue; // nothing thinned: leave it exactly as it was
+        thresholdDropped += (to - from) - kept;
+        if (kept >= minVertices)
+            continue;
+        // ---- the floor: put back the most important vertices this list has ----
+        // Candidates are every vertex but the CLOSING one, which is added back unconditionally
+        // so the result's last vertex is the list's own last -- for a ring, a duplicate of its
+        // first, i.e. still closed.
+        for (let v = from; v < to; v++)
+            keep[v] = 0;
+        ranked.length = 0;
+        for (let v = from; v < to - 1; v++)
+            ranked.push(v);
+        // `(code desc, original index asc)`: a stable, total order, so two readers -- and one
+        // reader at two thresholds -- pick the same vertices for a ring full of ties.
+        ranked.sort((a, b) => (err[b] - err[a]) || (a - b));
+        const take = Math.min(minVertices - 1, ranked.length);
+        for (let i = 0; i < take; i++)
+            keep[ranked[i]] = 1;
+        keep[to - 1] = 1;
+    }
+    // The common case at a deep zoom, and the one worth not copying a million coordinates
+    // for: the threshold is below every vertex's error, so this is an identity.
+    if (thresholdDropped === 0)
+        return batch;
+    let keptVertices = 0;
+    for (let v = 0; v < keep.length; v++)
+        keptVertices += keep[v];
+    // The floor can restore vertices the threshold dropped, so "something was thinned" does
+    // not imply "fewer vertices survive" -- a batch of nothing but minimal quads comes back
+    // whole, and copying it would cost a GPU re-upload for an identical picture.
+    if (keptVertices === batch.x.length)
+        return batch;
+    const x = new Float64Array(keptVertices);
+    const y = new Float64Array(keptVertices);
+    const vertexErr = new Uint8Array(keptVertices);
+    const innerOffsets = new Int32Array(inner.length);
+    let acc = 0;
+    for (let l = 0; l < inner.length - 1; l++) {
+        innerOffsets[l] = acc;
+        for (let v = inner[l]; v < inner[l + 1]; v++) {
+            if (keep[v] === 0)
+                continue;
+            x[acc] = batch.x[v];
+            y[acc] = batch.y[v];
+            vertexErr[acc] = err[v];
+            acc += 1;
+        }
+    }
+    innerOffsets[inner.length - 1] = acc;
+    // Every level above the vertex level is unchanged -- no list lost a child and no feature
+    // was removed -- so they are passed through by REFERENCE rather than rebuilt, and so are
+    // the per-feature arrays. `offsets` itself is a fresh array only because its last entry
+    // differs; the arrays inside it are the caller's own.
+    const offsets = [...batch.offsets.slice(0, depth - 1), innerOffsets];
+    return {
+        lodLevel: batch.lodLevel,
+        x, y, vertexErr, offsets,
+        ...(batch.attributes === undefined ? {} : { attributes: batch.attributes }),
+    };
 }
 function vertexStructData(x, y) {
     const xField = Field.new({ name: "x", type: new Float64(), nullable: false });

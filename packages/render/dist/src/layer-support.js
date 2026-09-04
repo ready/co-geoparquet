@@ -439,34 +439,67 @@ export function retainKeys(held, keep) {
     return dropped;
 }
 const DEPTHS = [0, 1, 2, 3];
-/** `ARROW:extension:name` -> `GeometryFamily`, the reverse of `geoarrow.ts`'s
- *  `EXTENSION_NAME_BY_DEPTH`/`FAMILY_BY_DEPTH` composed together. */
-const FAMILY_BY_EXTENSION_NAME = new Map(DEPTHS.map((depth) => [EXTENSION_NAME_BY_DEPTH[depth], FAMILY_BY_DEPTH[depth]]));
 /**
- * Determine which `GeometryFamily` a `RecordBatch` built by `geoarrow.ts`'s
- * `buildRecordBatch` carries, by reading its `geometry` field's `ARROW:extension:name`
- * metadata -- the same tag `@geoarrow/deck.gl-geoarrow`'s own layers use for
- * auto-inference (see `geoarrow.ts`'s module docstring). This is how
- * `COGeoParquetLayer` picks a sublayer WITHOUT ever being told a geometry depth: the
- * depth was already baked into the batch's schema by `view-plan.ts`'s `loadViewPlan`
- * (which itself infers it from what `fetchRowGroup` returns), and this function reads
- * it back out as the one thing an actual GeoArrow-consuming deck.gl layer cares about --
- * which sublayer class to construct.
+ * `ARROW:extension:name` -> `GeometryFamily`, for all SIX GeoArrow extension types.
+ *
+ * Four of them are the reverse of `geoarrow.ts`'s `EXTENSION_NAME_BY_DEPTH` /
+ * `FAMILY_BY_DEPTH` composed together -- the four this package's own writer produces, keyed
+ * by nesting depth. The other two, `geoarrow.multipoint` and `geoarrow.multilinestring`,
+ * cannot be derived from a depth at all: multipoint nests exactly as deeply as linestring
+ * and multilinestring exactly as deeply as polygon, so depth alone cannot tell them apart.
+ * They reach this table from a PLAIN GeoParquet (`plain.ts`), where the extension name
+ * comes from the file's own `geo` encoding rather than from a depth -- and getting it wrong
+ * would draw a bag of points as a path, which is a wrong picture rather than an error.
+ *
+ * `@geoarrow/deck.gl-geoarrow` handles all six (its Scatterplot layer looks for POINT and
+ * then MULTIPOINT, its Path layer LINESTRING and then MULTILINESTRING, its Polygon layers
+ * POLYGON and then MULTIPOLYGON), so a `Multi*` name maps to the same family as its
+ * singular -- the family names which of its layer classes to build, not what the geometry
+ * literally is.
+ */
+const FAMILY_BY_EXTENSION_NAME = new Map([
+    ...DEPTHS.map((depth) => [EXTENSION_NAME_BY_DEPTH[depth], FAMILY_BY_DEPTH[depth]]),
+    ["geoarrow.multipoint", "Point"],
+    ["geoarrow.multilinestring", "LineString"],
+]);
+/**
+ * Determine which `GeometryFamily` a `RecordBatch` carries, by reading its geometry
+ * field's `ARROW:extension:name` metadata -- the same tag
+ * `@geoarrow/deck.gl-geoarrow`'s own layers use for auto-inference (see `geoarrow.ts`'s
+ * module docstring). This is how `COGeoParquetLayer` picks a sublayer WITHOUT ever being
+ * told a geometry depth: the depth was already baked into the batch's schema by
+ * `geoarrow.ts`'s `buildRecordBatch` (which itself infers it from what `fetchRowGroup`
+ * returns) or, on the plain path, by `plain.ts` from the file's `geo` encoding -- and this
+ * function reads it back out as the one thing an actual GeoArrow-consuming deck.gl layer
+ * cares about: which sublayer class to construct.
+ *
+ * The extension TAG is what identifies the column, not the column's name. A cogp artifact's
+ * geometry column is always called `geometry`, but a plain GeoParquet's `primary_column`
+ * can be anything (`geom`, `the_geom`, `wkb_geometry`), and the plain path keeps the file's
+ * own name -- deck.gl's auto-inference finds the column by extension name too, so renaming
+ * it purely to satisfy this function would be a rewrite for nothing. The `"geometry"` name
+ * is still accepted as a fallback so the "you forgot the metadata" error below stays
+ * specific rather than degrading into "no geometry field".
  */
 export function familyForRecordBatch(batch) {
+    for (const field of batch.schema.fields) {
+        const tagged = field.metadata.get("ARROW:extension:name");
+        if (tagged !== undefined && FAMILY_BY_EXTENSION_NAME.has(tagged)) {
+            // Non-null: `has` was just checked.
+            return FAMILY_BY_EXTENSION_NAME.get(tagged);
+        }
+    }
     const field = batch.schema.fields.find((f) => f.name === "geometry");
     if (field === undefined) {
-        throw new Error("COGeoParquetLayer: RecordBatch has no 'geometry' field -- was it built by geoarrow.ts's buildRecordBatch?");
+        throw new Error("COGeoParquetLayer: RecordBatch has no field carrying a geoarrow.* " +
+            "ARROW:extension:name, and no 'geometry' field either -- was it built by " +
+            "geoarrow.ts's buildRecordBatch (or plain.ts)?");
     }
     const extensionName = field.metadata.get("ARROW:extension:name");
     if (extensionName === undefined) {
         throw new Error("COGeoParquetLayer: RecordBatch's 'geometry' field has no ARROW:extension:name metadata -- " +
             "was it built by geoarrow.ts's buildRecordBatch?");
     }
-    const family = FAMILY_BY_EXTENSION_NAME.get(extensionName);
-    if (family === undefined) {
-        throw new Error(`COGeoParquetLayer: unrecognized geometry extension name "${extensionName}"`);
-    }
-    return family;
+    throw new Error(`COGeoParquetLayer: unrecognized geometry extension name "${extensionName}"`);
 }
 //# sourceMappingURL=layer-support.js.map
