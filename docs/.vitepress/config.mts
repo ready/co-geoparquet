@@ -5,7 +5,10 @@ import { stageViewer, viewerDevServer } from "./stage-viewer.mts";
 // `/cogp/` for a project Pages site (https://ready.github.io/cogp/). It has to be known at
 // BUILD time — VitePress bakes it into every asset URL — so it is an env var the deploy
 // workflow sets, not something detected at runtime.
-const base = process.env.DOCS_BASE ?? "/";
+// Normalised to exactly one leading and one trailing slash, because the deploy workflow
+// derives it from actions/configure-pages, whose `base_path` is "/<repo>" or "" (no slashes
+// to speak of), and VitePress requires "/x/" form.
+const base = ("/" + (process.env.DOCS_BASE ?? "") + "/").replace(/\/{2,}/g, "/");
 
 // Where the embedded viewer lives, as seen by the browser. Normally the staged copy on
 // this same origin (see stage-viewer.mts). `VIEWER_DEV_URL=http://127.0.0.1:5199` points
