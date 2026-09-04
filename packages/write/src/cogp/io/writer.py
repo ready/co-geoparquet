@@ -5,10 +5,10 @@ that build/feature.py writes GeoArrow-encoded GeoParquet unconditionally (see
 GEOARROW_WRITE_OPTS). build/vertex.py writes a `seq` column instead of `x`/`y`
 and uses its own encoding.
 
-The dtypes in `make_layer` are a wire contract with `manifest.format._FIELDS`:
-byte_length_* and row_count are int32, everything else int64. They lived in three
-copies across build/feature.py, build/vertex.py and build/stream.py, where one
-wrong dtype would have produced a manifest that failed only at read time.
+The dtypes in `make_layer` are a wire contract with `manifest.format._FIELDS_02`:
+byte_length_geom, num_values and row_count are int32, everything else int64. They
+lived in three copies across build/feature.py, build/vertex.py and build/stream.py,
+where one wrong dtype would have produced a manifest that failed only at read time.
 
 The three builds still enumerate their own row groups - they differ for real
 reasons - and each ends with one make_layer() call.
@@ -16,8 +16,16 @@ reasons - and each ends with one make_layer() call.
 import numpy as np
 
 from ..manifest.format import Layer
+from .footer import geometry_schema_elements
 
 NULL_LEVEL = 255
+
+#: Name of the optional per-row LOD column (`BuildConfig.lod_column`, off by
+#: default). Named once here because all four builders write it, all four have to
+#: refuse to shadow an input column of the same name, and `check_lod_column_free`
+#: below is the shared half of that rule.
+LOD_COLUMN = "lod_level"
+
 GEOM_ENCODING = {"x": "DELTA_BINARY_PACKED", "y": "DELTA_BINARY_PACKED"}
 WRITE_OPTS = dict(compression="zstd", use_dictionary=False,
                   data_page_version="2.0", column_encoding=GEOM_ENCODING)
@@ -26,6 +34,27 @@ GEOARROW_WRITE_OPTS = dict(
     compression="zstd", use_dictionary=False, data_page_version="2.0",
     column_encoding={"geometry.x": "BYTE_STREAM_SPLIT",
                      "geometry.y": "BYTE_STREAM_SPLIT"})
+
+
+def check_lod_column_free(names, lod_column):
+    """Refuse to write `lod_level` over an input column of the same name.
+
+    Only when the column is actually being written (`lod_column=True`): appending
+    ours next to theirs leaves two `lod_level` fields in the schema - which is
+    what the writers used to do, silently - and overwriting theirs would lose
+    their data. Both are worse than stopping.
+
+    With `lod_column=False` (the default) there is nothing to collide with, so a
+    user column happening to be called `lod_level` is just another passthrough
+    attribute and travels through untouched.
+    """
+    if lod_column and LOD_COLUMN in names:
+        raise ValueError(
+            f"the input already has a column named {LOD_COLUMN!r}, and "
+            "lod_column=True would write cogp's own level over it. Rename the "
+            "input column, or build without lod_column (the default), which "
+            "passes it through untouched."
+        )
 
 
 def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
@@ -71,9 +100,19 @@ def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
 
 
 def column_spans(md, rg_index, xi, yi):
-    """(offset_x, length_x, offset_y, length_y) for one row group.
+    """(byte_offset_geom, byte_length_geom, num_values) for one row group's x/y pair.
 
     `md` is a pyarrow ParquetFile.metadata; xi and yi are column indices.
+
+    ONE span, not two, because pyarrow writes the `x` leaf chunk immediately
+    followed by the `y` leaf chunk within a row group - which is why a reader
+    always fetched a single range even when manifest 0.1 described two. The span
+    runs from x's first data page to the end of y's chunk; a reader recovers the
+    boundary between them by walking x's page headers until `num_values` values
+    are accounted for (docs/FORMAT.md).
+
+    Adjacency is asserted, not assumed: if pyarrow ever interleaved another
+    column's chunk between them, one span would silently cover unrelated bytes.
     """
     rg = md.row_group(rg_index)
     cx, cy = rg.column(xi), rg.column(yi)
@@ -82,21 +121,34 @@ def column_spans(md, rg_index, xi, yi):
     # silently wrong at read time. Every writer here sets use_dictionary=False.
     assert cx.dictionary_page_offset is None and cy.dictionary_page_offset is None, (
         "column_spans requires dictionary encoding to be disabled")
-    return (cx.data_page_offset, cx.total_compressed_size,
-            cy.data_page_offset, cy.total_compressed_size)
+    assert cx.data_page_offset + cx.total_compressed_size == cy.data_page_offset, (
+        f"row group {rg_index}: the x and y leaf chunks are not adjacent "
+        f"(x ends at {cx.data_page_offset + cx.total_compressed_size}, "
+        f"y starts at {cy.data_page_offset}), so one span cannot address both")
+    # x and y are the two children of one struct, written from the same rows, so
+    # their value counts agree by construction. Asserted because `num_values` is
+    # what a reader uses to split the span, and a disagreement would put the
+    # boundary in the middle of a page.
+    assert cx.num_values == cy.num_values, (
+        f"row group {rg_index}: x has {cx.num_values} values but y has "
+        f"{cy.num_values}")
+    length = cy.data_page_offset + cy.total_compressed_size - cx.data_page_offset
+    return (cx.data_page_offset, length, cx.num_values)
 
 
 def column_span_single(md, rg_index, ci):
-    """(offset, length) for one row group's single leaf column `ci`.
+    """(byte_offset_geom, byte_length_geom, num_values) for one row group's single
+    leaf column `ci`.
 
-    Same shape as `column_spans` but for a WKB build's one binary `geometry`
-    leaf, where there is no y counterpart.
+    Same 3-tuple `column_spans` returns, for a WKB build's one binary `geometry`
+    leaf where there is no y counterpart and so no page walk to do: `num_values`
+    equals the row count and the span is the chunk.
     """
     rg = md.row_group(rg_index)
     c = rg.column(ci)
     assert c.dictionary_page_offset is None, (
         "column_span_single requires dictionary encoding to be disabled")
-    return (c.data_page_offset, c.total_compressed_size)
+    return (c.data_page_offset, c.total_compressed_size, c.num_values)
 
 
 def resolve_leaf_index(md, path):
@@ -120,47 +172,61 @@ def resolve_leaf_index(md, path):
 
 
 def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
-              max_extent=None, geom_spans=None):
-    """Assemble a Layer with the dtypes manifest.format._FIELDS requires.
+              max_extent=None):
+    """Assemble a Layer with the dtypes manifest.format._FIELDS_02 requires.
 
     `hilbert_starts` holds one more entry than `row_counts`: the trailing sentinel
-    bounds the last row group. Exactly one of `spans` (GeoArrow: an iterable of
-    the 4-tuples `column_spans` returns, one per row group) or `geom_spans` (WKB:
-    an iterable of the 2-tuples `column_span_single` returns) must be given.
+    bounds the last row group. `spans` is an iterable of the 3-tuples
+    `column_spans` (GeoArrow) or `column_span_single` (WKB) returns, one per row
+    group - the same shape for both encodings, since manifest 0.2 declares one
+    field set for both.
     """
-    if (spans is None) == (geom_spans is None):
-        raise ValueError("make_layer requires exactly one of spans or geom_spans")
+    if spans is None:
+        raise ValueError("make_layer requires spans")
 
     extra = {}
     if max_extent is not None:
         extra["max_extent"] = np.array(max_extent, dtype=np.int64)
 
-    if spans is not None:
-        spans = list(spans)
-        if spans:
-            ox, lx, oy, ly = (list(v) for v in zip(*spans))
-        else:
-            ox, lx, oy, ly = [], [], [], []
-        extra.update(
-            byte_offset_x=np.array(ox, dtype=np.int64),
-            byte_length_x=np.array(lx, dtype=np.int32),
-            byte_offset_y=np.array(oy, dtype=np.int64),
-            byte_length_y=np.array(ly, dtype=np.int32),
-        )
+    spans = list(spans)
+    if spans:
+        og, lg, nv = (list(v) for v in zip(*spans))
     else:
-        geom_spans = list(geom_spans)
-        if geom_spans:
-            og, lg = (list(v) for v in zip(*geom_spans))
-        else:
-            og, lg = [], []
-        extra.update(
-            byte_offset_geom=np.array(og, dtype=np.int64),
-            byte_length_geom=np.array(lg, dtype=np.int32),
-        )
+        og, lg, nv = [], [], []
 
     return Layer(
         hilbert_start=np.array(hilbert_starts, dtype=np.int64),
         row_start=np.array(row_starts, dtype=np.int64),
         row_count=np.array(row_counts, dtype=np.int32),
+        byte_offset_geom=np.array(og, dtype=np.int64),
+        byte_length_geom=np.array(lg, dtype=np.int32),
+        num_values=np.array(nv, dtype=np.int32),
         **extra,
     )
+
+
+def footer_free_header(out_parquet, bbox, geometry_types, codec):
+    """The manifest 0.2 header keys that let a reader decode geometry without
+    ever fetching the Parquet footer.
+
+    `hyparquet` needs a `FileMetaData` to read a column: schema tree, plus per
+    row group a `ColumnMetaData` with `data_page_offset`, `total_compressed_size`,
+    `num_values`, `type`, `path_in_schema` and `codec`. The per-row-group half of
+    that comes from the manifest's own span/`num_values` arrays; these four keys
+    supply the rest, which is otherwise footer-only. Measured motivation: the
+    footer is 10.40 MB for the ca-buildings artifact and 3.42 MB for ca-segments,
+    read and thrift-parsed before the first pixel - for offsets the manifest
+    already had. Over S3 on the same bytes read both ways that is first pixels at
+    699 ms / 10.61 MB against 137 ms / 218 KB (docs/MEASUREMENTS.md).
+
+    `bbox` is the whole artifact's lon/lat extent, previously only in the
+    Parquet's `geo` metadata (so also footer-only, so also unavailable for the
+    initial `fitToArtifact`). `codec` is recorded rather than assumed even though
+    every writer here uses zstd. `parquet_schema` is COPIED from the written
+    file's footer (see `io/footer.py`) rather than reconstructed, so nullability
+    is exactly pyarrow's; ~300 B gzipped.
+    """
+    return {"bbox": [float(v) for v in bbox],
+            "geometry_types": list(geometry_types),
+            "codec": codec,
+            "parquet_schema": geometry_schema_elements(out_parquet)}

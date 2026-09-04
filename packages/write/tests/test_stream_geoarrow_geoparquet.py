@@ -57,34 +57,46 @@ class TestStreamingPointGeoArrowIsRealGeoParquet:
 #    acceptance criterion.
 # ---------------------------------------------------------------------------
 
-def _build_both_geoarrow(tmp_path, src):
-    cfg_mem = _fcfg(tmp_path / "mem")
+#: Both `lod_column` modes: the level rides through the streaming sort as a hidden
+#: column (`build/stream.py`'s `_LEVEL`) and is only projected into the output when
+#: asked for, so the two modes take different projection paths to the same rows -
+#: byte-identity has to hold in each. Off is the default and therefore the shipped
+#: shape; on is what a consumer opting into `WHERE lod_level <= 1` gets.
+_BOTH_MODES = pytest.mark.parametrize("lod_column", [False, True])
+
+
+def _build_both_geoarrow(tmp_path, src, lod_column=False):
+    cfg_mem = _fcfg(tmp_path / "mem", lod_column=lod_column)
     (tmp_path / "mem").mkdir()
     r_mem = FeaturePipeline(cfg_mem).build(str(src))
-    cfg_stream = _fcfg(tmp_path / "stream", streaming=True)
+    cfg_stream = _fcfg(tmp_path / "stream", streaming=True, lod_column=lod_column)
     (tmp_path / "stream").mkdir()
     r_stream = FeaturePipeline(cfg_stream).build(str(src))
     return cfg_mem, r_mem, cfg_stream, r_stream
 
 
+@_BOTH_MODES
 class TestPointGeoArrowStreamingIsByteIdenticalToInMemory:
-    def test_parquet_bytes_are_identical(self, tmp_path, geoparquet_points):
-        cfg_mem, r_mem, cfg_stream, r_stream = _build_both_geoarrow(tmp_path, geoparquet_points)
+    def test_parquet_bytes_are_identical(self, tmp_path, geoparquet_points, lod_column):
+        cfg_mem, r_mem, cfg_stream, r_stream = _build_both_geoarrow(
+            tmp_path, geoparquet_points, lod_column)
         pb_mem = cfg_mem.out_parquet.read_bytes()
         pb_stream = cfg_stream.out_parquet.read_bytes()
         assert pb_mem == pb_stream, (
             f"GeoArrow Parquet bytes differ: in-memory {len(pb_mem)} B vs streaming "
             f"{len(pb_stream)} B")
 
-    def test_manifest_layer_arrays_are_identical(self, tmp_path, geoparquet_points):
-        cfg_mem, r_mem, cfg_stream, r_stream = _build_both_geoarrow(tmp_path, geoparquet_points)
+    def test_manifest_layer_arrays_are_identical(self, tmp_path, geoparquet_points,
+                                                 lod_column):
+        cfg_mem, r_mem, cfg_stream, r_stream = _build_both_geoarrow(
+            tmp_path, geoparquet_points, lod_column)
         m_mem = read_manifest(str(cfg_mem.out_manifest))
         m_stream = read_manifest(str(cfg_stream.out_manifest))
         assert len(m_mem.layers) == len(m_stream.layers)
         assert len(m_mem.layers) >= 1
 
         fields = ("hilbert_start", "row_start", "row_count",
-                  "byte_offset_x", "byte_length_x", "byte_offset_y", "byte_length_y")
+                  "byte_offset_geom", "byte_length_geom", "num_values")
         for i, (la, lb) in enumerate(zip(m_mem.layers, m_stream.layers)):
             for field in fields:
                 va, vb = getattr(la, field), getattr(lb, field)
@@ -95,25 +107,30 @@ class TestPointGeoArrowStreamingIsByteIdenticalToInMemory:
 # 3. Same, for WKB - a regression guard (this direction already worked).
 # ---------------------------------------------------------------------------
 
-def _build_both_wkb(tmp_path, src):
-    cfg_mem = _fcfg(tmp_path / "mem", encoding="wkb")
+def _build_both_wkb(tmp_path, src, lod_column=False):
+    cfg_mem = _fcfg(tmp_path / "mem", encoding="wkb", lod_column=lod_column)
     (tmp_path / "mem").mkdir()
     r_mem = FeaturePipeline(cfg_mem).build(str(src))
-    cfg_stream = _fcfg(tmp_path / "stream", encoding="wkb", streaming=True)
+    cfg_stream = _fcfg(tmp_path / "stream", encoding="wkb", streaming=True,
+                       lod_column=lod_column)
     (tmp_path / "stream").mkdir()
     r_stream = FeaturePipeline(cfg_stream).build(str(src))
     return cfg_mem, r_mem, cfg_stream, r_stream
 
 
+@_BOTH_MODES
 class TestPointWKBStreamingIsByteIdenticalToInMemory:
-    def test_parquet_bytes_are_identical(self, tmp_path, geoparquet_points):
-        cfg_mem, r_mem, cfg_stream, r_stream = _build_both_wkb(tmp_path, geoparquet_points)
+    def test_parquet_bytes_are_identical(self, tmp_path, geoparquet_points, lod_column):
+        cfg_mem, r_mem, cfg_stream, r_stream = _build_both_wkb(
+            tmp_path, geoparquet_points, lod_column)
         pb_mem = cfg_mem.out_parquet.read_bytes()
         pb_stream = cfg_stream.out_parquet.read_bytes()
         assert pb_mem == pb_stream
 
-    def test_manifest_layer_arrays_are_identical(self, tmp_path, geoparquet_points):
-        cfg_mem, r_mem, cfg_stream, r_stream = _build_both_wkb(tmp_path, geoparquet_points)
+    def test_manifest_layer_arrays_are_identical(self, tmp_path, geoparquet_points,
+                                                 lod_column):
+        cfg_mem, r_mem, cfg_stream, r_stream = _build_both_wkb(
+            tmp_path, geoparquet_points, lod_column)
         m_mem = read_manifest(str(cfg_mem.out_manifest))
         m_stream = read_manifest(str(cfg_stream.out_manifest))
         assert len(m_mem.layers) == len(m_stream.layers)
@@ -252,15 +269,17 @@ def test_fixture_actually_creates_hilbert_ties():
         assert h[src_i] == h[tgt_i], f"pair ({src_i}, {tgt_i}) did not collide"
 
 
+@_BOTH_MODES
 class TestPointStreamingIsByteIdenticalWithHilbertTies:
     """The same byte-identity contract as
     TestPointGeoArrowStreamingIsByteIdenticalToInMemory, but on a fixture with
     genuine Hilbert ties - the case that fixture, and the plain
     `geoparquet_points` fixture, cannot exercise at all."""
 
-    def test_parquet_bytes_are_identical(self, tmp_path, geoparquet_points_with_hilbert_ties):
+    def test_parquet_bytes_are_identical(self, tmp_path,
+                                         geoparquet_points_with_hilbert_ties, lod_column):
         cfg_mem, r_mem, cfg_stream, r_stream = _build_both_geoarrow(
-            tmp_path, geoparquet_points_with_hilbert_ties)
+            tmp_path, geoparquet_points_with_hilbert_ties, lod_column)
         pb_mem = cfg_mem.out_parquet.read_bytes()
         pb_stream = cfg_stream.out_parquet.read_bytes()
         first_diff = next((i for i, (a, b) in enumerate(zip(pb_mem, pb_stream)) if a != b), None)
@@ -271,15 +290,16 @@ class TestPointStreamingIsByteIdenticalWithHilbertTies:
             f"differently than in-memory's stable np.lexsort")
 
     def test_manifest_layer_arrays_are_identical(self, tmp_path,
-                                                 geoparquet_points_with_hilbert_ties):
+                                                 geoparquet_points_with_hilbert_ties,
+                                                 lod_column):
         cfg_mem, r_mem, cfg_stream, r_stream = _build_both_geoarrow(
-            tmp_path, geoparquet_points_with_hilbert_ties)
+            tmp_path, geoparquet_points_with_hilbert_ties, lod_column)
         m_mem = read_manifest(str(cfg_mem.out_manifest))
         m_stream = read_manifest(str(cfg_stream.out_manifest))
         assert len(m_mem.layers) == len(m_stream.layers)
 
         fields = ("hilbert_start", "row_start", "row_count",
-                  "byte_offset_x", "byte_length_x", "byte_offset_y", "byte_length_y")
+                  "byte_offset_geom", "byte_length_geom", "num_values")
         for i, (la, lb) in enumerate(zip(m_mem.layers, m_stream.layers)):
             for field in fields:
                 va, vb = getattr(la, field), getattr(lb, field)

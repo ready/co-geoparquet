@@ -80,7 +80,11 @@ def test_levels_by_area_assigns_one_level_per_feature(tmp_path, buildings):
 
 
 def test_levels_by_class_uses_the_class_column(tmp_path, buildings):
-    levels = VertexPipeline(_config(tmp_path, selector="class",
+    """`level_bytes` is explicit and small because the default budget is 2 MiB and
+    these 400 five-vertex buildings are 32 KB in total - the whole fixture lands in
+    level 0 under the default ladder, which would make the several-levels assertion
+    below vacuous rather than wrong."""
+    levels = VertexPipeline(_config(tmp_path, selector="class", level_bytes=800,
                                     class_order=ROAD_CLASSES)).levels(buildings)
     assert len(levels) == 400
     assert len(np.unique(levels)) > 1
@@ -93,7 +97,7 @@ def test_build_produces_an_artifact_and_a_versioned_manifest(tmp_path, buildings
     assert result.parquet.exists()
     assert result.manifest.exists()
     m = read_manifest(str(result.manifest))
-    assert m.header["version"] == "0.1"
+    assert m.header["version"] == "0.2"
     assert m.header["kind"] == "geometry"
     assert "layout" not in m.header
 
@@ -174,7 +178,9 @@ def test_levels_and_build_agree_on_a_geometry_named_geoparquet(tmp_path):
     not row-for-row alignment.
     """
     p = _no_geometry_types_geoparquet(tmp_path, "geometry", "agree.parquet")
-    pipeline = VertexPipeline(_config(tmp_path))
+    # `lod_column=True`: the comparison is against the levels the artifact
+    # records, and the column is opt-in (tests/test_lod_column_optin.py).
+    pipeline = VertexPipeline(_config(tmp_path, lod_column=True))
     levels_direct = pipeline.levels(p)
     result = pipeline.build(p)
     assert result.features == 20

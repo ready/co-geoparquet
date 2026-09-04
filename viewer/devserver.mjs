@@ -80,6 +80,21 @@ const server = http.createServer((req, res) => {
     if (!stat || !stat.isFile()) return void res.writeHead(404).end(`not found: ${rel}`);
 
     const type = MIME[path.extname(filePath)] ?? "application/octet-stream";
+    // An ETag, and `If-Match` enforcement, so the local artifacts are read the way an S3
+    // one is -- including the version PIN. @cogp/render's `buffer.ts` pins every range read
+    // to the ETag its byte-length probe saw, and a host that sends none leaves the session
+    // UNPINNED: an artifact rebuilt under the same path mid-session would then be read as a
+    // mix of old cached ranges and new ones, silently. Without this the local viewer could
+    // never exercise the pinned path at all. (The demo bucket now allows `If-Match`
+    // cross-origin too -- its CORS answers a preflight with `Access-Control-Allow-Headers:
+    // range, if-match, if-none-match` -- but it allowed `range` alone for most of this
+    // project's life, and a host that does refuses the preflight and sends the reader down
+    // the response-ETag fallback; see `RangeBufferOptions.ifMatch`.)
+    // mtime+size is the standard weak-but-adequate derivation: rebuilding a file changes it.
+    const etag = `"${stat.mtimeMs.toString(36)}-${stat.size.toString(36)}"`;
+    if (req.headers["if-match"] !== undefined && req.headers["if-match"] !== etag) {
+      return void res.writeHead(412, { etag, "cache-control": "no-store" }).end();
+    }
     // Range support is not optional here: the whole format depends on it, and the local
     // Texas artifact is read exactly the way an S3 one would be.
     const range = req.headers.range;
@@ -96,6 +111,7 @@ const server = http.createServer((req, res) => {
           "accept-ranges": "bytes",
           "content-range": `bytes ${start}-${end}/${size}`,
           "content-length": end - start + 1,
+          etag,
           "cache-control": "no-store",   // never serve a stale app.js while debugging
         });
         return void fs.createReadStream(filePath, { start, end }).pipe(res);
@@ -103,7 +119,7 @@ const server = http.createServer((req, res) => {
     }
     res.writeHead(200, {
       "content-type": type, "accept-ranges": "bytes",
-      "content-length": stat.size, "cache-control": "no-store",
+      "content-length": stat.size, etag, "cache-control": "no-store",
     });
     fs.createReadStream(filePath).pipe(res);
   } catch (err) {

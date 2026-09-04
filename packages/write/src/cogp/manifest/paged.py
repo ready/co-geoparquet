@@ -1,9 +1,11 @@
 """Paged manifest (GPQM2) - COPC's hierarchy-page idea applied to our linear index.
 
 The flat manifest (cogp.manifest.format) is one gzip blob: to plan any view the client must
-download the directory for *every* row group in the dataset. At 10M points that is 23 KB
-and irrelevant. It grows linearly, so at 1B points it is megabytes fetched before the
-first pixel.
+download the directory for *every* row group in the dataset. At 10M points that is 10.9 KB
+(the ca-fabric manifest under layout 0.2; 14.7 KB under 0.1) and irrelevant. It grows
+linearly - 125M Overture points is 128.4 KB across 12,546 row groups - so at 1B points it
+is around a megabyte fetched before the first pixel, and a wide feature artifact gets there
+sooner: 16.1M California buildings is already 139.7 KB.
 
 COPC solves this with a tree of hierarchy pages, each independently addressable, so a
 reader walks only the branches it needs. Our index is linear rather than an octree, which
@@ -20,7 +22,10 @@ the viewport.
 
     PageRef { layer u16; n u32; h_start i64; h_end i64; offset u64; size u32 }
 
-Each page holds the same six arrays as the flat manifest, for its slice of row groups.
+Each page holds the same arrays as the flat manifest's current field set
+(`format._FIELDS_02`), for its slice of row groups. Unlike the flat manifest this
+format is not self-describing per page - the field set is fixed at module level
+here, since `unpack_page` is handed a page blob with no header to read it from.
 """
 import gzip
 import json
@@ -29,7 +34,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .format import _FIELDS, Layer, decode_varints, encode_varints
+from .format import _FIELDS_02 as _FIELDS, Layer, decode_varints, encode_varints
 
 MAGIC = b"GPQM2\0\0\0"
 PAGEREF = struct.Struct("<HIqqQI")   # layer, n, h_start, h_end, offset, size

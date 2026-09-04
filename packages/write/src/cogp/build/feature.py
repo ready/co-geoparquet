@@ -17,11 +17,12 @@ import pyarrow.parquet as pq
 
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
-from ..io.writer import (GEOARROW_WRITE_OPTS, NULL_LEVEL,
-                          column_span_single, column_spans, geo_metadata,
-                          make_layer, resolve_leaf_index)
+from ..io.writer import (GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
+                          check_lod_column_free, column_span_single, column_spans,
+                          footer_free_header, geo_metadata, make_layer,
+                          resolve_leaf_index)
 from ..lod.density import LAYER_TARGETS, assign_lod_levels
-from ..manifest.format import _BASE_FIELDS, _WKB_BASE_FIELDS, Manifest, write_manifest
+from ..manifest.format import _FIELDS_02, Manifest, write_manifest
 
 # Same shape as GEOARROW_WRITE_OPTS but with no column_encoding entry: WKB's
 # `geometry` column is a flat binary leaf, not a nested struct with `.x`/`.y`
@@ -46,6 +47,21 @@ def _resolve_coord_columns(table):
     if "__cogp_hilbert" in table.column_names:
         return "__cogp_x", "__cogp_y", "__cogp_hilbert"
     return "x", "y", "hilbert"
+
+
+def _exact_coord_columns(table):
+    """(lon_col, lat_col) if the ingested file carries source coordinates, else None.
+
+    `FeaturePipeline` writes these; a caller invoking `build()` directly with its own
+    pre-quantized x/y/hilbert file does not, and must still work. When they are absent the
+    writer falls back to de-quantizing the grid, which is lossy at 18.7mm -- correct for
+    that legacy contract, since the exact values no longer exist by then, but never the
+    path taken for a pipeline-produced artifact.
+    """
+    names = table.column_names
+    if "__cogp_lon" in names and "__cogp_lat" in names:
+        return "__cogp_lon", "__cogp_lat"
+    return None
 
 
 # 32-bit-offset types and their 64-bit counterparts. Any single array of these
@@ -73,13 +89,21 @@ def _row_group_plan_a(level_sorted, n_good, row_group_size):
 
 
 def build(ingested_path, out_parquet, out_manifest,
-          row_group_size=10_000, targets=None, alpha=0.6, encoding="geoarrow"):
+          row_group_size=10_000, targets=None, alpha=0.6, encoding="geoarrow",
+          lod_column=False):
     """Writes GeoParquet.
 
     `encoding="geoarrow"` (default) writes a GeoArrow-native `geometry`
     struct<x: double, y: double> column. `encoding="wkb"` writes a single
     binary `geometry` column instead - both are valid GeoParquet 1.1, chosen
     for whichever downstream reader needs it (see `cogp.build`'s docstring).
+
+    `lod_column=False` (the default) leaves the per-row `lod_level` column OUT
+    of the output: the manifest's layer index is the level and its geometry span
+    excludes the column, so no reader of this format reads it (see
+    `pipeline.BuildConfig`). The level still decides the sort order and the row
+    group boundaries below - it is computed here either way, only the emitted
+    column is conditional.
 
     `ingested_path` carries `__cogp_x`/`__cogp_y`/`__cogp_hilbert`, the reserved
     names `pipeline.py`'s `FeaturePipeline._quantize_and_index` writes so they
@@ -94,6 +118,7 @@ def build(ingested_path, out_parquet, out_manifest,
 
     targets = LAYER_TARGETS if targets is None else targets
     table = pq.read_table(ingested_path)
+    check_lod_column_free(table.column_names, lod_column)
     xcol, ycol, hcol = _resolve_coord_columns(table)
     h = table.column(hcol).to_numpy()
     x = table.column(xcol).to_numpy()
@@ -108,7 +133,8 @@ def build(ingested_path, out_parquet, out_manifest,
                             order[level[order] == NULL_LEVEL]])
 
     table = table.drop_columns([hcol])
-    table = table.append_column("lod_level", pa.array(level))
+    if lod_column:
+        table = table.append_column(LOD_COLUMN, pa.array(level))
 
     h_sorted = h[order]
     level_sorted = level[order]
@@ -166,14 +192,26 @@ def build(ingested_path, out_parquet, out_manifest,
             [flat.take(idx.slice(lo, hi - lo)) for lo, hi in bounds])
         del flat
 
-    # De-quantized back to lon/lat because GeoParquet 1.1 mandates float64
-    # coordinates, for either output encoding.
-    xs = table.column(xcol).to_numpy()
-    ys = table.column(ycol).to_numpy()
-    lon_a, lat_a = xy_to_lonlat(xs, ys)
-    bbox = [float(lon_a.min()), float(lat_a.min()),
-            float(lon_a.max()), float(lat_a.max())]
-    attrs_table = table.drop_columns([xcol, ycol])
+    # GeoParquet 1.1 mandates float64 coordinates for either output encoding. Emit the
+    # SOURCE values when the pipeline carried them through, so the artifact is bit-faithful
+    # to its input; de-quantizing the grid is the fallback for the legacy direct-call
+    # contract only (see `_exact_coord_columns`).
+    exact = _exact_coord_columns(table)
+    if exact is not None:
+        lon_a = table.column(exact[0]).to_numpy()
+        lat_a = table.column(exact[1]).to_numpy()
+    else:
+        lon_a, lat_a = xy_to_lonlat(table.column(xcol).to_numpy(),
+                                    table.column(ycol).to_numpy())
+    # Unrenderable rows carry non-finite coordinates; they must not poison the bbox.
+    finite = np.isfinite(lon_a) & np.isfinite(lat_a)
+    if finite.any():
+        bbox = [float(lon_a[finite].min()), float(lat_a[finite].min()),
+                float(lon_a[finite].max()), float(lat_a[finite].max())]
+    else:
+        bbox = [0.0, 0.0, 0.0, 0.0]
+    drop = [xcol, ycol] + (list(exact) if exact is not None else [])
+    attrs_table = table.drop_columns(drop)
 
     if encoding == "geoarrow":
         # GeoArrow native point encoding: struct<x: double, y: double>.
@@ -235,21 +273,26 @@ def build(ingested_path, out_parquet, out_manifest,
                 spans.append(column_span_single(md, rg_idx, gi))
             rc.append(hi - lo)
         starts.append(int(h_sorted[entries[-1][2] - 1]) + 1)
-        if encoding == "geoarrow":
-            layers.append(make_layer(starts, rs, spans=spans, row_counts=rc))
-        else:
-            layers.append(make_layer(starts, rs, row_counts=rc, geom_spans=spans))
+        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc))
 
     header = {
-        "version": "0.1", "order": ORDER, "row_group_size": row_group_size,
+        "version": "0.2", "order": ORDER, "row_group_size": row_group_size,
         "alpha": alpha, "targets": list(targets), "rows": int(len(h)),
         "renderable_rows": n_good,
         "parquet": os.path.basename(out_parquet),
         "encoding": encoding,
+        # Only when the column is actually there: absent means absent, never `false`,
+        # the same convention `streaming` follows.
+        **({"lod_column": True} if lod_column else {}),
+        # The point pipeline only ever writes points, so `geometry_types` is a
+        # constant here - but it is written all the same, because a reader that
+        # gets the geometry family from the header must not have to special-case
+        # its absence on point artifacts.
+        **footer_free_header(out_parquet, bbox, ["Point"],
+                             write_opts["compression"]),
     }
-    fields = _BASE_FIELDS if encoding == "geoarrow" else _WKB_BASE_FIELDS
     manifest_bytes = write_manifest(Manifest(header=header, layers=layers),
-                                    out_manifest, fields=fields)
+                                    out_manifest, fields=_FIELDS_02)
 
     if encoding == "geoarrow":
         geom_bytes = sum(md.row_group(i).column(c).total_compressed_size

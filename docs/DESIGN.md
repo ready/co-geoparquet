@@ -117,6 +117,13 @@ precisely why §7 exists.
 A wins every trace on both bytes and requests. `gpq/stream.py:54` already refuses anything else
 (`raise ValueError("streaming build implements layout A only")`).
 
+Those four rows are a **`geoparquet-tiling`-era measurement** of a 10M-point California
+artifact under manifest 0.1, kept because they are the evidence for the layout decision
+and layout B no longer exists to re-measure. They are not current artifact numbers: the
+equivalent statewide first paint on today's rebuilt `ca-fabric` is 1.16 MB in 13 requests
+(51 row groups, 4.51 MB, at the 500,000-row budget this trace used), and its manifest is
+10.9 KB. See `docs/MEASUREMENTS.md` §3 and §6.
+
 `cogp` drops entirely: the `layout` parameter, `_row_group_plan_b`, `_auto_cell_order`, and the
 `cell_order` knob. B survives in frozen `gpq/` as the evidence for the verdict.
 
@@ -139,7 +146,10 @@ added:    "version": "0.1"
   readers need new parsing code. The binary layout is unchanged here (same varints, same fields
   list; only JSON header keys differ), so it does not bump.
 - *Producer version* — the new `"version": "0.1"`, recording which writer produced the artifact
-  and with which header key set.
+  and with which header key set. It has since moved on: every artifact any current writer
+  produces declares `"version": "0.2"`, which is the same GPQM3 binary layout with a
+  different field set and header keys — exactly the kind of change this bullet exists to
+  absorb without touching the magic. `docs/FORMAT.md` specifies both.
 
 Bumping the magic would break `viewer/gpq.js` for no gain.
 
