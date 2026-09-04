@@ -489,6 +489,16 @@ Because the underlying errors are ancestor-monotone, `keep` is exactly Douglasâ€
 tolerance `t`. Thresholds are nested: a coarser tolerance's kept set is always a subset of
 a finer one's, so a reader can raise detail incrementally without recomputing.
 
+**Thin vertices, never features.** Which features are drawn is the LOD ladder's decision,
+already made and recorded in the manifest's layers; this column says only how many vertices
+each of them needs. So a reader must not drop a feature, part or ring because thresholding
+left it degenerate â€” at a zoom where a building footprint is a fraction of a pixel, `keep`
+is just the two 255 endpoints of every ring, and a reader that dropped those rings would
+empty a whole-artifact view of geometry the ladder had chosen. Collapse such a ring to a
+minimal valid one instead (its highest-coded vertices plus its closing vertex) and leave the
+feature count alone. `packages/render/src/geoarrow.ts`'s `simplifyBatch` is the reference
+implementation.
+
 From screen pixels at a given zoom (256 px tiles, order-31 grid):
 
     t_grid = pixels * 2^31 / (256 * 2^zoom)

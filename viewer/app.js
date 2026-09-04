@@ -398,6 +398,20 @@ const state = {
   /** Plans the layer has run this session -- the counter that shows whether a zoom gesture
    *  is spawning plans faster than they can drain. */
   plans: 0,
+  /**
+   * Screen-pixel tolerance handed to the layer's `simplify` prop -- how far a dropped vertex
+   * is allowed to move the line -- or `false` for off.
+   *
+   * A pure render-side switch either way: the layer reads the `vertex_err` column whenever
+   * the artifact advertises it, whatever this says, so toggling is an Arrow rebuild from the
+   * decode cache and never a refetch.
+   */
+  simplify: 1,
+  /** From `onRowGroup`/`onLodLoad`: vertices decoded vs. actually uploaded for this view,
+   *  and the `vertex_err` threshold they were thinned at. */
+  verticesDecoded: 0,
+  verticesDrawn: 0,
+  qMin: 0,
   fileBytes: 0,
   // Hilbert overlay + manifest inspector state (see hilbert-overlay.js / manifest-inspector.js).
   hilbert: "off", // 'off' | 'curve' | 'both' | 'rowgroups'
@@ -698,6 +712,11 @@ function cogpLayer() {
         : { manifestUrl: ds.manifest }),
       ...(state.colorColumn ? { columns: [state.colorColumn] } : {}),
       budget: state.budget,
+      // Thinning is a RENDER-side prop, not a read-side one: the layer reads the column
+      // whenever the artifact advertises it, and it rides inside the geometry's own byte
+      // range -- so changing this rebuilds the Arrow batches the layer already holds and
+      // never refetches. Hence it is absent from the id above, unlike `columns`.
+      simplify: state.simplify,
       // The viewer's own 180ms feel, rather than the layer's more conservative 200ms
       // default -- this is the number the "zoom hard and watch `inflight`" reproduction in
       // devserver.mjs was tuned against.
@@ -732,19 +751,27 @@ function onPlan({ bbox, plan, manifest }) {
   const wire = state.fetcher?.stats();
   state.wire0 = wire ? { bytes: wire.bytes, requests: wire.requests } : null;
   inspector.observe({ bbox, plan, manifest });
+  // Only now is the manifest in hand, so only now can the note say whether this artifact
+  // has a `vertex_err` column at all.
+  renderSimplifyNote();
   finishRemoteUi();
 }
 
 /** The one figure that moves WHILE a view loads: row groups drawn so far out of what the
  *  current plan selected. */
-function onRowGroup({ arrived, planned }) {
+function onRowGroup({ arrived, planned, verticesDecoded, verticesDrawn }) {
   state.arrived = arrived;
   state.plannedGroups = planned;
+  state.verticesDecoded = verticesDecoded;
+  state.verticesDrawn = verticesDrawn;
   updateProgress();
 }
 
 function onLodLoad(stats) {
   state.plannedGroups = stats.rowGroups;
+  state.verticesDecoded = stats.verticesDecoded;
+  state.verticesDrawn = stats.verticesDrawn;
+  state.qMin = stats.qMin;
   updateHud(stats);
   const waiting = loadWaiters;
   loadWaiters = [];
@@ -990,6 +1017,66 @@ function noteFamily(family) {
  *  while a view loads. Updated on every arrival. */
 function updateProgress() {
   $("rgs").textContent = `${state.arrived} / ${state.plannedGroups}`;
+  updateVertices();
+}
+
+/**
+ * "vertices drawn X of Y (-Z %)" -- what geometry thinning actually bought for this view.
+ *
+ * Both numbers come from the layer, which counts them per row group as it builds each Arrow
+ * batch: `verticesDecoded` is what came off the wire (or out of the decode cache) and
+ * `verticesDrawn` is what reached the GPU. They are EQUAL, and the note below says why, on
+ * any artifact built without `--vertex-err` -- there is nothing to threshold, so the layer
+ * draws every vertex it decoded and the prop is a documented no-op.
+ */
+function updateVertices() {
+  const { verticesDecoded: dec, verticesDrawn: drawn } = state;
+  if (!dec) {
+    $("verts").textContent = "–";
+    $("verts").className = "v";
+  } else {
+    const cut = 100 * (1 - drawn / dec);
+    $("verts").textContent = `${drawn.toLocaleString()} of ${dec.toLocaleString()}` +
+      (cut >= 0.05 ? ` (−${cut.toFixed(1)}%)` : "");
+    $("verts").className = cut >= 0.05 ? "v hi" : "v";
+  }
+  // The threshold itself, because it is the one number that explains the ratio: it comes
+  // from the CAMERA (`qMinForZoom(zoom, pixels)`), not from the data, so it moves on every
+  // zoom while the decoded count does not.
+  const on = state.simplify !== false && state.simplify > 0;
+  $("qmin").textContent = on ? String(state.qMin) : "off";
+  $("qmin").className = on ? "v" : "v dim";
+  renderSimplifyNote();
+}
+
+/** Whether the loaded artifact carries the optional `vertex_err` column, from its manifest
+ *  header -- `null` while nothing is loaded, and for a PLAIN GeoParquet read, which has no
+ *  manifest to declare it (the layer looks for a column of that name in the footer instead,
+ *  so the honest answer there is "the numbers above will tell you"). */
+function hasVertexErr() {
+  if (!state.manifest) return null;
+  return state.manifest.header?.vertex_err ? true : false;
+}
+
+function renderSimplifyNote() {
+  const el = $("simplifyNote");
+  if (!el) return;
+  const has = hasVertexErr();
+  if (has === false) {
+    el.innerHTML =
+      "This artifact carries no <code>vertex_err</code> column, so simplify is a no-op — " +
+      "every decoded vertex is drawn. Rebuild it with <code>cogp build --vertex-err</code> " +
+      "to thin geometry by zoom.";
+    return;
+  }
+  if (has === null) {
+    el.textContent = "";
+    return;
+  }
+  el.innerHTML =
+    "Drops each vertex whose stored Douglas–Peucker deviation is under the tolerance at " +
+    "this zoom. The column is fetched inside the geometry's own byte range, so changing " +
+    "this rebuilds the Arrow batches from cache — <b>no new request</b>.";
 }
 
 /** The whole-view numbers, once a plan has fully loaded (`onLodLoad`). The one figure that
@@ -1084,6 +1171,9 @@ function loadDataset(id) {
   state.wire0 = null;
   state.arrived = 0;
   state.plannedGroups = 0;
+  state.verticesDecoded = 0;
+  state.verticesDrawn = 0;
+  state.qMin = 0;
   state.fileBytes = 0;
   state.lastPlan = null;
   state.pickedRg = null;
@@ -1110,6 +1200,11 @@ function loadDataset(id) {
   $("footerb").textContent = "–";
   $("footerb").className = "v";
   $("attrState").textContent = "–";
+  $("verts").textContent = "–";
+  $("verts").className = "v";
+  $("qmin").textContent = "–";
+  $("qmin").className = "v";
+  $("simplifyNote").textContent = "";
 
   repaint();
 }
@@ -1224,6 +1319,28 @@ function markBudgetButtons() {
   }
 }
 
+/** `data-s` is `"false"` for the off button and a pixel count otherwise -- the layer's own
+ *  `simplify` prop type (`number | false`). */
+const simplifyOf = (attr) => (attr === "false" ? false : Number(attr));
+
+function markSimplifyButtons() {
+  for (const b of document.querySelectorAll("#simplifies button")) {
+    b.classList.toggle("sel", simplifyOf(b.dataset.s) === state.simplify);
+  }
+}
+for (const b of document.querySelectorAll("#simplifies button")) {
+  b.onclick = () => {
+    const px = simplifyOf(b.dataset.s);
+    if (px === state.simplify) return;
+    state.simplify = px;
+    markSimplifyButtons();
+    // A prop change, not a new layer id: the layer's `updateState` sees `simplify` move and
+    // re-thins the row groups it already holds from their cached `FeatureBatch`es. No plan,
+    // no request -- which is the whole claim this control demonstrates.
+    repaint();
+  };
+}
+
 function markBasemapButtons() {
   for (const b of document.querySelectorAll("#basemaps button")) {
     b.classList.toggle("sel", b.dataset.m === state.basemap);
@@ -1315,6 +1432,7 @@ $("rgin").oninput = (e) => {
 
 renderDatasetButtons();
 markBudgetButtons();
+markSimplifyButtons();
 markBasemapButtons();
 markMissingButtons();
 markHilbertButtons();
@@ -1351,6 +1469,18 @@ window.__cogpDiag = () => {
     source: wire?.source ?? "unknown",
     footerBytes: wire?.footerBytes ?? 0,
     colorColumn: state.colorColumn,
+    // Geometry thinning. `simplify` is the screen tolerance asked for, `qMin` the
+    // `vertex_err` code it becomes at the current zoom, and the two vertex counts what that
+    // cost/saved. `verticesDrawn === verticesDecoded` with a non-zero `qMin` means either a
+    // zoom deep enough that nothing is droppable or -- see `hasVertexErr` -- an artifact
+    // with no such column.
+    simplify: state.simplify,
+    qMin: state.qMin,
+    verticesDecoded: state.verticesDecoded,
+    verticesDrawn: state.verticesDrawn,
+    verticesCutPct: state.verticesDecoded
+      ? +(100 * (1 - state.verticesDrawn / state.verticesDecoded)).toFixed(2) : 0,
+    hasVertexErr: hasVertexErr(),
     completed: wire?.completed ?? 0,
     aborted: wire?.aborted ?? 0,
     failed: wire?.failed ?? 0,
