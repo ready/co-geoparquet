@@ -88,6 +88,9 @@ const KNOWN_FIELDS = [
     { wire: "row_count", camel: "rowCount", wireWidth: "int32", representation: "number" },
     { wire: "byte_offset_geom", camel: "byteOffsetGeom", wireWidth: "int64", representation: "number" },
     { wire: "byte_length_geom", camel: "byteLengthGeom", wireWidth: "int32", representation: "number" },
+    // Optional (written only with `vertex_err=True`): byte length of the `vertex_err` chunk that sits
+    // immediately before the geometry span, so its offset is `byte_offset_geom - byte_length_verr`.
+    { wire: "byte_length_verr", camel: "byteLengthVerr", wireWidth: "int32", representation: "number" },
     { wire: "num_values", camel: "numValues", wireWidth: "int32", representation: "number" },
     { wire: "max_extent", camel: "maxExtent", wireWidth: "int64", representation: "number" },
 ];

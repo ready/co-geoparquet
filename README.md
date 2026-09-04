@@ -131,6 +131,7 @@ landing in one remainder level.
 | `--level-ratio N` | `level_ratio=` | `4` | Factor between consecutive levels' byte budgets |
 | `--feature-levels N` | `n_feature_levels=` | `4` | Budgeted LOD levels before the remainder level |
 | `--target-bytes N` | `target_bytes=` | `262144` | Byte budget that closes a row group (a different budget from `--level-bytes`) |
+| `--vertex-err` | `vertex_err=True` | off | Also write the per-vertex `vertex_err` column: each vertex's Douglas–Peucker importance as a log-quantised byte, in grid units, aligned with the geometry's vertices ([FORMAT.md](docs/FORMAT.md#vertex_err-per-vertex-douglaspeucker-importance)). Costs ~1.2 B/vertex compressed — +10.4% on a 100k LA-buildings artifact |
 | `--batch-size N` | `batch_size=` | `100000` | `--streaming` only |
 
 `--level-bytes` is the knob that bounds first paint: level 0 holds features up to that much
@@ -177,6 +178,13 @@ It costs ~0.16% of a point artifact's bytes (47,483,050 B without it, 47,558,256
 on a 5M-point artifact) and changes nothing else — same rows, same order, same row groups,
 same manifest but for the offsets the extra column chunk shifts, plus a `lod_column: true`
 header key recording that it is there.
+
+`--vertex-err` is the other opt-in column, for lines and polygons: one `list<uint8>` per
+row holding each vertex's Douglas–Peucker importance, written immediately before `geometry`
+so one range still fetches both, so a reader can thin a geometry to a tolerance without
+recomputing anything. Off by default — ~1.2 B/vertex compressed, and nothing in the current
+read path uses it yet. Fully specified in
+[FORMAT.md](docs/FORMAT.md#vertex_err-per-vertex-douglaspeucker-importance).
 
 **The manifest** (`.gpqm`) is a gzipped sidecar, 5–140 KB for the artifacts here. Read it
 with `cogp inspect`:

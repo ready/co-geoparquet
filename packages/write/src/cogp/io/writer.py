@@ -6,7 +6,8 @@ GEOARROW_WRITE_OPTS). build/vertex.py writes a `seq` column instead of `x`/`y`
 and uses its own encoding.
 
 The dtypes in `make_layer` are a wire contract with `manifest.format._FIELDS_02`:
-byte_length_geom, num_values and row_count are int32, everything else int64. They
+byte_length_geom, num_values, row_count and byte_length_verr are int32, everything
+else int64. They
 lived in three copies across build/feature.py, build/vertex.py and build/stream.py,
 where one wrong dtype would have produced a manifest that failed only at read time.
 
@@ -26,6 +27,22 @@ NULL_LEVEL = 255
 #: below is the shared half of that rule.
 LOD_COLUMN = "lod_level"
 
+#: Name of the optional per-vertex Douglas-Peucker importance column
+#: (`VertexConfig.vertex_err`, off by default). Written by the two geometry
+#: builders only - a point has no vertex error - and always as the column
+#: IMMEDIATELY BEFORE `geometry`, so its chunk is physically contiguous with the
+#: geometry span and a reader fetches both in one range (see `verr_length` and
+#: docs/FORMAT.md's "vertex_err" section).
+VERTEX_ERR_COLUMN = "vertex_err"
+
+#: The manifest header value that declares the column's encoding, written
+#: verbatim under the `vertex_err` key and absent when the column is off. A dict
+#: rather than a bare `true` because the quantisation is the part a reader has to
+#: know: `log2x8` is `core.simplify.quantize_errors`, `grid` says the errors were
+#: measured on the order-31 quantized grid (`core/quantize.py`), not in degrees -
+#: which is what makes one tolerance mean the same thing at every latitude.
+VERTEX_ERR_HEADER = {"encoding": "log2x8", "units": "grid"}
+
 GEOM_ENCODING = {"x": "DELTA_BINARY_PACKED", "y": "DELTA_BINARY_PACKED"}
 WRITE_OPTS = dict(compression="zstd", use_dictionary=False,
                   data_page_version="2.0", column_encoding=GEOM_ENCODING)
@@ -34,6 +51,17 @@ GEOARROW_WRITE_OPTS = dict(
     compression="zstd", use_dictionary=False, data_page_version="2.0",
     column_encoding={"geometry.x": "BYTE_STREAM_SPLIT",
                      "geometry.y": "BYTE_STREAM_SPLIT"})
+
+
+def _check_column_free(names, column, flag):
+    """Shared half of the two opt-in column collision rules below."""
+    if column in names:
+        raise ValueError(
+            f"the input already has a column named {column!r}, and "
+            f"{flag}=True would write cogp's own column over it. Rename the "
+            f"input column, or build without {flag} (the default), which "
+            "passes it through untouched."
+        )
 
 
 def check_lod_column_free(names, lod_column):
@@ -48,13 +76,19 @@ def check_lod_column_free(names, lod_column):
     user column happening to be called `lod_level` is just another passthrough
     attribute and travels through untouched.
     """
-    if lod_column and LOD_COLUMN in names:
-        raise ValueError(
-            f"the input already has a column named {LOD_COLUMN!r}, and "
-            "lod_column=True would write cogp's own level over it. Rename the "
-            "input column, or build without lod_column (the default), which "
-            "passes it through untouched."
-        )
+    if lod_column:
+        _check_column_free(names, LOD_COLUMN, "lod_column")
+
+
+def check_vertex_err_free(names, vertex_err):
+    """Same rule as `check_lod_column_free`, for `vertex_err`.
+
+    Same reasoning, and the same asymmetry: off (the default) a user column
+    called `vertex_err` is an ordinary passthrough attribute, on it is a
+    collision this refuses rather than resolves.
+    """
+    if vertex_err:
+        _check_column_free(names, VERTEX_ERR_COLUMN, "vertex_err")
 
 
 def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
@@ -151,6 +185,33 @@ def column_span_single(md, rg_index, ci):
     return (c.data_page_offset, c.total_compressed_size, c.num_values)
 
 
+def verr_length(md, rg_index, vi, span):
+    """`byte_length_verr` for one row group: the `vertex_err` leaf chunk's size,
+    with the adjacency the manifest relies on ASSERTED rather than assumed.
+
+    `span` is the 3-tuple `column_spans`/`column_span_single` returned for the
+    same row group. The manifest stores no offset for this column because it
+    does not need one: the chunk ends exactly where the geometry span begins, so
+    `byte_offset_geom - byte_length_verr` addresses it, and a reader that wants
+    both fetches `[byte_offset_geom - byte_length_verr, byte_offset_geom +
+    byte_length_geom)` as ONE range. That only holds if pyarrow really writes the
+    two chunks back to back, which is why `vertex_err` is written as the column
+    immediately before `geometry` - and why this asserts it, the same way
+    `column_spans` asserts x/y adjacency instead of trusting it.
+    """
+    byte_offset_geom, _byte_length_geom, _num_values = span
+    c = md.row_group(rg_index).column(vi)
+    assert c.dictionary_page_offset is None, (
+        "verr_length requires dictionary encoding to be disabled")
+    end = c.data_page_offset + c.total_compressed_size
+    assert end == byte_offset_geom, (
+        f"row group {rg_index}: the {VERTEX_ERR_COLUMN} leaf chunk is not "
+        f"adjacent to the geometry span (it ends at {end}, geometry starts at "
+        f"{byte_offset_geom}), so byte_offset_geom - byte_length_verr would not "
+        "address it")
+    return c.total_compressed_size
+
+
 def resolve_leaf_index(md, path):
     """The column index whose full dotted leaf path is exactly `path` (e.g.
     "geometry.x"), NOT `md.schema.names.index(...)`.
@@ -172,7 +233,7 @@ def resolve_leaf_index(md, path):
 
 
 def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
-              max_extent=None):
+              max_extent=None, byte_length_verr=None):
     """Assemble a Layer with the dtypes manifest.format._FIELDS_02 requires.
 
     `hilbert_starts` holds one more entry than `row_counts`: the trailing sentinel
@@ -180,6 +241,10 @@ def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
     `column_spans` (GeoArrow) or `column_span_single` (WKB) returns, one per row
     group - the same shape for both encodings, since manifest 0.2 declares one
     field set for both.
+
+    `max_extent` and `byte_length_verr` are the two optional field groups (see
+    `manifest.format`): passed when the build writes them, left None otherwise,
+    and the caller declares the matching `fields=` tuple to `write_manifest`.
     """
     if spans is None:
         raise ValueError("make_layer requires spans")
@@ -187,6 +252,8 @@ def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
     extra = {}
     if max_extent is not None:
         extra["max_extent"] = np.array(max_extent, dtype=np.int64)
+    if byte_length_verr is not None:
+        extra["byte_length_verr"] = np.array(byte_length_verr, dtype=np.int32)
 
     spans = list(spans)
     if spans:
