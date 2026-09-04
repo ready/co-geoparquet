@@ -28,9 +28,12 @@ def _polygon(cx, cy, r, n=16):
 
 
 def _build_via_table(tmp_path, wkb, levels, name, encoding="geoarrow"):
-    # Same basename ("g.gpqm") in both subdirectories: gzip's header embeds the
-    # original filename, so two different names would make the manifest bytes
-    # differ even when their decompressed content is identical.
+    # Same basename ("g.gpqm") in both subdirectories, and the manifest header
+    # records that basename - so keeping it equal is what makes the two
+    # manifests comparable byte-for-byte. (It used to matter twice over: gzip's
+    # header embedded the output filename and the current clock too, which made
+    # this comparison flake across a second boundary. `write_manifest` now gzips
+    # with mtime=0 and no FNAME.)
     d = tmp_path / name
     d.mkdir()
     table = pa.table({"geometry": pa.array(wkb, type=pa.binary())})

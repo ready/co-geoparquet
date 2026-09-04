@@ -56,6 +56,11 @@ np.lexsort((h, level))                -- build/feature.py, level primary
 That is what makes each level a contiguous block, which is what makes a level's row
 groups addressable as byte ranges.
 
+The level is the sort key whether or not it is also written out as a column. The demo
+above passes `lod_column=True` so it can print each row's level; a normal build leaves the
+column out, because the manifest's layer index already is the level (docs/FORMAT.md,
+"Output encoding").
+
 ### Levels are cumulative and disjoint
 
 Each point is assigned **exactly one** level (`lod/density.py` removes a point from
@@ -147,24 +152,38 @@ L2rg1: rows 8 .. 9
 **7. Rows to byte ranges**, merging contiguous chunks
 
 ```
-Range: bytes=112-283      (172 B)  L0rg0.x L0rg0.y
-Range: bytes=404-591      (188 B)  L1rg0.x L1rg0.y
-Range: bytes=712-899      (188 B)  L2rg0.x L2rg0.y
-Range: bytes=1008-1179    (172 B)  L2rg1.x L2rg1.y
+Range: bytes=112-283   (  172 B)  L0rg0
+Range: bytes=404-591   (  188 B)  L1rg0
+Range: bytes=712-899   (  188 B)  L2rg0
+Range: bytes=1008-1179   (  172 B)  L2rg1
 
 4 request(s), 720 bytes of geometry
 ```
 
-Those are real HTTP `Range` headers. The offsets come from the manifest's
-`byte_offset_x`/`byte_length_x` (and `_y`), and they match the Parquet column
-chunks exactly — `L0rg0` is `(112, 86)` in the manifest and `(112, 86)` in the
-Parquet footer. **The footer is never read.** The manifest alone is enough to
-address the bytes, which is what makes the first paint one round trip.
+Those are real HTTP `Range` headers. Each one comes from `geometrySpan(layer, rg)` —
+the manifest's `byte_offset_geom`/`byte_length_geom` — and matches the Parquet column
+chunks exactly: `L0rg0` is `(112, 172)` in the manifest, and `(112, 86)` + `(198, 86)`
+for the `x` and `y` leaves in the Parquet footer, which is the same 172 bytes.
 
-A GeoArrow artifact keeps x and y in separate leaves, so each row group nominally
-needs two ranges; they are written adjacently, so each pair merges into one request
-(`112-283` covers both `L0rg0.x` and `L0rg0.y`). A WKB artifact has a single
-`geometry` leaf and one range per row group.
+**The footer is never read** — and as of manifest layout 0.2 that is true of the
+TypeScript reader too, not just of this walkthrough's arithmetic. `hyparquet.ts`
+synthesizes the Parquet metadata its decoder needs from four header keys the manifest
+now carries (`parquet_schema`, `codec`, `geometry_types`, `bbox`) plus the per-row-group
+`num_values`, so opening an artifact costs one one-byte probe. On the California
+buildings artifact the footer it no longer fetches is 10.40 MB.
+
+One range per row group, whatever the encoding. A GeoArrow artifact keeps x and y in
+separate Parquet leaves and a WKB artifact has one, but cogp writes the GeoArrow pair
+adjacently, so the fetch was always their union — which is why 0.2 records the union
+and nothing else. (Splitting the two leaves back apart is the *reader's* problem, and it
+solves it without extra bytes: Parquet page headers are self-describing, so it walks
+`num_values` worth of pages from the start of the range to find where `x` ends. See
+`packages/render/src/hyparquet.ts`'s `splitGeometrySpan`.)
+
+Layout 0.1 wrote the two leaves as separate `byte_offset_x`/`byte_length_x` and
+`byte_offset_y`/`byte_length_y` fields; `geometrySpan` reads either layout, so a 0.1
+artifact produces byte-identical ranges — the only difference in this output is that a
+row group used to be labelled `L0rg0.x L0rg0.y` instead of `L0rg0`.
 
 ### SF close-up — same code, same file
 
@@ -174,9 +193,9 @@ level 1: rg0(rows=3, covered=2.10e-6)
 level 2: rg0(rows=3, covered=4.59e-6)
 => levels 0..2
 
-Range: bytes=112-283      (172 B)  L0rg0.x L0rg0.y
-Range: bytes=404-591      (188 B)  L1rg0.x L1rg0.y
-Range: bytes=712-899      (188 B)  L2rg0.x L2rg0.y
+Range: bytes=112-283   (  172 B)  L0rg0
+Range: bytes=404-591   (  188 B)  L1rg0
+Range: bytes=712-899   (  188 B)  L2rg0
 
 3 request(s), 548 bytes of geometry
 ```
@@ -222,6 +241,13 @@ The three zoom-14 views all land on level 4, but not because z14 maps to 4: it i
 last level available and the budget affords it. They still select different row
 groups (6 vs 5), which a zoom→LOD table could not express.
 
+These numbers survived the 0.2 rebuild unchanged, and verifiably so: the point pipeline
+cuts its ladder by cumulative ROW COUNT (`targets`), which `level_bytes` does not touch,
+and the rebuilt `ca-fabric` manifest's `hilbert_start`, `row_start` and `row_count`
+arrays compare equal to the 0.1 manifest's, layer for layer and value for value. The
+geometry pipeline is the one the byte-capped ladder reshapes — statewide L0 there went
+from 98 row groups to 8 (`docs/MEASUREMENTS.md` §2).
+
 The loop is literally:
 
 ```js
@@ -236,13 +262,67 @@ for (const { level, groups } of plan.picked) { ... }   // view-plan.ts, loadView
 
 ## 5. Fetching
 
-Selected row groups become row runs, and only **adjacent** ones merge
-(`runsForGroups`); the rest stay separate HTTP Range requests. A statewide plan on
-the California file selects 51 row groups.
+Each selected row group is fetched on its own — one `fetchRowGroup` call per row
+group, all of a level's groups in flight at once. A statewide plan on the California
+points file selects 51 row groups at the 500,000-row budget §4 uses, so that is 51
+calls; 13 at the viewer's default 5,000, which stops at level 0. Merging *adjacent* groups into row
+runs to save HTTP requests used to happen here and no longer does: a run's row bounds
+shift with the viewport, which makes them useless as a decode-cache key, and the
+requests are already coalesced a layer lower down — `packages/render/src/buffer.ts`
+plans one byte range per row group, either from the manifest's own geometry ranges
+(`planSpansFromRanges`, the layout-0.2 path) or from the Parquet footer (`planSpans`,
+for a 0.1 artifact, or for any read that also wants attribute columns).
+
+Which of those two it is shows up in `fetcher.stats().source` and in the demo viewer's
+"offsets from" row. Measured on the shipped Texas artifact (47.48 MB, 5M points, 501 row
+groups) — one file, one set of row groups, read both ways, served from a local file so
+the footer read is the only difference. The footer row is the same 0.2 manifest with its
+footer-free header keys removed, which is the read path every 0.1 artifact takes:
+
+| | open (`ready`) | first row group drawn | whole statewide L0 (13 row groups) |
+|---|---|---|---|
+| footer path | 6 ms · 1 req · 524.3 KB | 12 ms · 2 req · 637.7 KB | 81 ms · 14 req · 1.95 MB |
+| 0.2, footer-free | 1 ms · 0 req · 0 B | 7 ms · 1 req · 113.4 KB | 78 ms · 13 req · 1.42 MB |
+
+The gap grows with the file, because a Parquet footer grows with the row-group count
+while a manifest header does not. Over S3 on the 2.14 GB California buildings artifact
+(8,849 row groups, 10.40 MB footer), first pixels go from 699 ms / 10.61 MB to
+137 ms / 218.3 KB — and the whole statewide L0, all 8 row groups of it, from
+785 ms / 12.10 MB to 216 ms / 1.70 MB.
+
+
+## Attribute columns
+
+Geometry and the LOD level are what a view needs to *draw* — and it has both from the
+manifest alone, the level being the layer the row group came from (no `lod_level` column
+is read, or even required to exist). A view that wants to **style** by the data needs
+more. `createHyparquetFetcher({ columns: ["class", "height"] })`
+carries any top-level Parquet column through to each row group's Arrow batch, so a
+deck.gl accessor can read it (`data.data.getChild("height").get(index)`).
+
+That is the one read that still needs the Parquet footer, because nothing else says
+where an attribute column's chunks are. The columns themselves are close to free — the
+chunks sit inside row groups the read already fetches, so each row group's span simply
+widens — but asking for any of them puts the whole read back on the footer path, and
+that footer is the real price. On the California buildings statewide L0 (8 row groups,
+4,370 features, 131,192 vertices):
+
+| columns carried | offsets from | open | whole L0 | payload past the footer |
+|---|---|---|---|---|
+| geometry only | manifest | 0 req · 0 B | 8 req · 1.70 MB | 1.70 MB |
+| `["class", "height"]` | footer | 2 req · 10.40 MB | 10 req · 12.17 MB | 1.77 MB (+4.1%) |
+| all 4 (`id`, `class`, `subtype`, `height`) | footer | 2 req · 10.40 MB | 10 req · 12.26 MB | 1.86 MB (+9.4%) |
+
+So two attribute columns cost 4% more geometry-path bytes and all four cost 9%, against
+a one-off 10.40 MB for the footer that locates them. A view that styles by the data pays
+that once per session; a view that only draws never pays it at all.
 
 
 ## See also
 
 - `docs/FORMAT.md` — normative GPQM3 spec.
+- `docs/MEASUREMENTS.md` — every number quoted here, on the real artifacts, and how to
+  re-run it.
 - `docs/DESIGN.md` — why the pyramid, and the layout alternatives measured.
 - `packages/render/src/query.ts` — `planView`, `coveredFraction`, `rowGroupsForRanges`.
+- `packages/render/src/hyparquet.ts` — `planManifestGeometry`, `splitGeometrySpan`.

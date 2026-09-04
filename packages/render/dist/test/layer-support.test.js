@@ -15,7 +15,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { assertRenderableEncoding, familyForRecordBatch, resolveManifestSource, viewportBoundsToBbox } from "../src/layer-support.js";
+import { assertRenderableEncoding, familyForRecordBatch, planKeys, resolveManifestSource, resolveParquetUrl, retainKeys, rowGroupKey, viewportBoundsToBbox } from "../src/layer-support.js";
 import { buildRecordBatch } from "../src/geoarrow.js";
 const STUB_MANIFEST = { magic: "GPQM3", header: { fields: [] }, layers: [] };
 test("resolveManifestSource: a URL alone resolves to kind 'url'", () => {
@@ -124,5 +124,96 @@ test("assertRenderableEncoding: an absent encoding key throws a DISTINCT message
 });
 test("assertRenderableEncoding: an unrecognized non-'wkb' encoding value also throws", () => {
     assert.throws(() => assertRenderableEncoding({ fields: [], encoding: "geojson" }), /unrecognized encoding "geojson"/);
+});
+// ---- row-group keys: what a progressively-rendered plan draws --------------------------
+//
+// A progressive renderer holds one entry (and one deck.gl sublayer) per ROW GROUP rather
+// than one per level, keyed by `(level, group)`. The set arithmetic below is what makes a
+// view change cheap: a pan drops the keys the new plan no longer selects and KEEPS the
+// entries for the ones it still does, so a shared row group's Arrow batch stays the same
+// object and deck.gl skips re-uploading it. Getting the arithmetic wrong is either a
+// re-upload of everything on screen (dropping too much) or stale geometry left drawn
+// (dropping too little), so it lives here as pure functions rather than inline in the
+// layer or the viewer -- both of which need exactly this and neither of which is testable.
+test("rowGroupKey: identifies a row group by level and index, stably", () => {
+    assert.equal(rowGroupKey(0, 7), "L0:7");
+    assert.equal(rowGroupKey(3, 0), "L3:0");
+    // Distinct levels never collide, whatever the group indices.
+    assert.notEqual(rowGroupKey(1, 12), rowGroupKey(11, 2));
+});
+test("planKeys: every selected group of every picked level, empty levels contributing none", () => {
+    const plan = {
+        level: 2,
+        picked: [
+            { level: 0, groups: [0, 2] },
+            { level: 1, groups: [] },
+            { level: 2, groups: [5] },
+        ],
+        ranges: [],
+        plannedRows: 0,
+        estimatedRows: 0,
+    };
+    assert.deepEqual([...planKeys(plan)].sort(), ["L0:0", "L0:2", "L2:5"]);
+});
+test("retainKeys: drops what the new plan no longer selects and keeps shared entries BY IDENTITY", () => {
+    const shared = { batch: "shared" };
+    const held = new Map([
+        ["L0:0", { batch: "gone" }],
+        ["L0:1", shared],
+        ["L1:4", { batch: "also gone" }],
+    ]);
+    const dropped = retainKeys(held, new Set(["L0:1", "L1:9"]));
+    assert.deepEqual(dropped.sort(), ["L0:0", "L1:4"]);
+    assert.deepEqual([...held.keys()], ["L0:1"]);
+    // The whole point: the surviving entry is the SAME object, not an equal copy -- deck.gl
+    // diffs sublayer `data` props by identity and skips the GPU upload when it matches.
+    assert.equal(held.get("L0:1"), shared);
+    // A key the new plan wants but nothing has fetched yet is not invented here.
+    assert.ok(!held.has("L1:9"));
+});
+test("retainKeys: an empty keep-set clears the map (a plan that selects nothing)", () => {
+    const held = new Map([["L0:0", 1], ["L0:1", 2]]);
+    assert.deepEqual(retainKeys(held, new Set()).sort(), ["L0:0", "L0:1"]);
+    assert.equal(held.size, 0);
+});
+// ---- resolveParquetUrl ---------------------------------------------------------------
+//
+// The rule `viewer/app.js#loadRemote` applied by hand and `COGeoParquetLayer` now applies
+// itself when no `fetchRowGroup` prop was supplied: only the MANIFEST url is ever asked
+// for, and the companion Parquet comes out of the manifest's own `parquet` header field
+// resolved relative to it -- which is exactly what that field is for, and means a
+// correctly-built artifact pair needs one input rather than two.
+/** A manifest whose header declares `parquet: companion` (or omits it, for `null`). */
+function manifestWithCompanion(companion) {
+    return {
+        magic: "GPQM3",
+        header: companion === null ? { fields: [] } : { fields: [], parquet: companion },
+        layers: [],
+    };
+}
+test("resolveParquetUrl: an explicit parquetUrl wins and needs no manifest field", () => {
+    const url = resolveParquetUrl(manifestWithCompanion(null), {
+        parquetUrl: "https://host/elsewhere/data.parquet",
+        manifestUrl: "https://host/a/b.gpqm",
+    });
+    assert.equal(url, "https://host/elsewhere/data.parquet");
+});
+test("resolveParquetUrl: the companion resolves RELATIVE to the manifest URL", () => {
+    assert.equal(resolveParquetUrl(manifestWithCompanion("ca-buildings.parquet"), { manifestUrl: "https://host/cogp/ca-buildings.gpqm" }), "https://host/cogp/ca-buildings.parquet");
+    // A sibling directory, and an absolute path, both behave as `new URL` says they should.
+    assert.equal(resolveParquetUrl(manifestWithCompanion("../data/x.parquet"), { manifestUrl: "https://host/cogp/m/x.gpqm" }), "https://host/cogp/data/x.parquet");
+    assert.equal(resolveParquetUrl(manifestWithCompanion("/bulk/x.parquet"), { manifestUrl: "https://host/cogp/x.gpqm" }), "https://host/bulk/x.parquet");
+});
+test("resolveParquetUrl: a relative manifest URL (a local demo path) resolves too", () => {
+    // The shipped datasets are served as `./data/tx.gpqm`, which is not a valid absolute URL.
+    const url = resolveParquetUrl(manifestWithCompanion("tx.parquet"), { manifestUrl: "./data/tx.gpqm" });
+    assert.ok(url.endsWith("/data/tx.parquet"), `unexpected ${url}`);
+});
+test("resolveParquetUrl: an inline manifest with no URLs at all says which prop is missing", () => {
+    assert.throws(() => resolveParquetUrl(manifestWithCompanion("x.parquet"), {}), /parquetUrl/);
+    assert.throws(() => resolveParquetUrl(manifestWithCompanion("x.parquet"), {}), /manifestUrl/);
+});
+test("resolveParquetUrl: a manifest with no `parquet` field says so, and names the producer problem", () => {
+    assert.throws(() => resolveParquetUrl(manifestWithCompanion(null), { manifestUrl: "https://host/x.gpqm" }), /no `parquet` field/);
 });
 //# sourceMappingURL=layer-support.test.js.map

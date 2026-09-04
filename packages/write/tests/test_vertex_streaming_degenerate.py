@@ -95,8 +95,17 @@ def _levels_by_label(out_parquet, labels):
 
 
 def _build(tmp_path, name, src, streaming, **extra):
+    # `level_bytes=160` is two squares' worth of geometry (5 stored vertices x 16 B
+    # each), so the byte ladder spreads these 20 features over several levels instead
+    # of dropping the whole fixture into level 0 under the 2 MiB default - and the
+    # NaN polygon, which carries 80 B of its own, must not shift that cut on either
+    # path (an unrenderable feature is excluded from the ranking, see
+    # lod/feature.py's `rank_by_area`).
+    # `lod_column=True` throughout: what this file compares between the two paths
+    # IS the per-row level (including the NULL_LEVEL set), read back off the
+    # artifact, and the column is opt-in now - see tests/test_lod_column_optin.py.
     common = dict(row_group_size=100, target_bytes=1 << 30, n_feature_levels=4,
-                  selector="area")
+                  selector="area", level_bytes=160, lod_column=True)
     common.update(extra)
     cfg = VertexConfig(out_parquet=tmp_path / f"{name}.parquet",
                        out_manifest=tmp_path / f"{name}.gpqm",

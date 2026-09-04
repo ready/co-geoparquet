@@ -6,7 +6,8 @@ goes in. Measured on the real production path that costs ~2,667 B/feature
 marginal, which extrapolates to ~43 GB for California's 16.1M buildings (the
 geoparquet-tiling research repo's task brief for this stage). `feature_metadata`
 produces one small row per feature instead - `feature_index`, `lod_input`, `cx`,
-`cy`, `ext`, `renderable` - without decoding geometry into Python at all: DuckDB's
+`cy`, `ext`, `renderable`, `npoints` (plus `length` for the class selector) - without
+decoding geometry into Python at all: DuckDB's
 spatial extension computes ST_Area/ST_XMin/ST_XMax/ST_YMin/ST_YMax/ST_NPoints
 inside the scan, and only those numbers per feature ever reach pyarrow.
 
@@ -14,7 +15,9 @@ inside the scan, and only those numbers per feature ever reach pyarrow.
 (fewer than 2 vertices, or any non-finite coordinate) entirely in SQL, as a
 plain per-row scalar expression - no second pass, no JOIN: `ST_NPoints >= 2`
 for the vertex-count half, and `isfinite(ST_Area(geom)) AND
-isfinite(ST_Length(geom))` for the finiteness half.
+isfinite(ST_Length(geom))` for the finiteness half. The expression itself lives in
+io/sources.py (`renderable_expr`) because the in-memory ladder needs the identical
+rule over the identical geometry - see that function's docstring.
 
 Two things had to be verified empirically before trusting that finiteness
 expression, both confirmed directly against hand-built WKB (every vertex
@@ -81,7 +84,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ..core.quantize import lonlat_to_xy
-from .sources import connect
+from .sources import connect, renderable_expr
 
 
 def _detect_geometry_column(src, geometry_column):
@@ -112,7 +115,7 @@ def _detect_geometry_column(src, geometry_column):
 def feature_metadata(src, *, selector="area", geometry_column=None, class_column=None,
                       threads=10, memory_limit="24GB"):
     """One small row per feature, in source row order: feature_index, lod_input,
-    cx, cy, ext.
+    cx, cy, ext, renderable, npoints (and `length` for the class selector).
 
     `feature_index` is the 0-based position in the source file - the join key a
     later stage uses to re-associate this metadata with its feature.
@@ -137,6 +140,16 @@ def feature_metadata(src, *, selector="area", geometry_column=None, class_column
     `renderable` is always computed too - see the module docstring for exactly
     what it means and why the finiteness half is checked via ST_Area/ST_Length
     rather than the bbox corners already computed here.
+
+    `npoints` (ST_NPoints) is always carried out as its own column: it is what the
+    byte-capped ladder charges 16 B against per vertex (`lod.feature.levels_by_bytes`),
+    and `renderable` was already evaluating it, so this is one more reference to a
+    scalar the scan computes anyway. `length` (ST_Length) is carried only for
+    `selector="class"`, where it is the within-class tie-break
+    (`lod.feature.rank_by_class`); the area selector would pay 8 B/feature of sidecar
+    for a column it never reads, and 8 B/feature is 24 MB on the 2,957,071-row LA
+    buildings file and 129 MB on California's 16,145,036 - exactly the kind of cost
+    this module exists to refuse.
 
     The geometry column name is auto-detected (GeoParquet's declared
     primary_column, else 'geometry', else 'wkb') unless `geometry_column` is
@@ -166,14 +179,14 @@ def feature_metadata(src, *, selector="area", geometry_column=None, class_column
     # corners already being computed) is what makes the finiteness half work,
     # and why a per-vertex explosion (an earlier version of this query) is
     # the wrong trade here even though it would also be correct.
+    length_col = (f", ST_Length({geom_expr}) AS length" if selector == "class" else "")
     query = f"""
         SELECT row_number() OVER () - 1        AS feature_index,
                {lod_expr}                      AS lod_input,
                ST_XMin({geom_expr}) AS lon_min, ST_XMax({geom_expr}) AS lon_max,
                ST_YMin({geom_expr}) AS lat_min, ST_YMax({geom_expr}) AS lat_max,
-               (ST_NPoints({geom_expr}) >= 2
-                AND isfinite(ST_Area({geom_expr}))
-                AND isfinite(ST_Length({geom_expr}))) AS renderable
+               ST_NPoints({geom_expr}) AS npoints,
+               {renderable_expr(geom_expr)} AS renderable{length_col}
         FROM read_parquet('{src_str}')
     """
     t = con.execute(query).to_arrow_table()
@@ -208,11 +221,18 @@ def feature_metadata(src, *, selector="area", geometry_column=None, class_column
     ext = np.maximum(x1.astype(np.int64) - x0.astype(np.int64),
                      y_at_lat_min.astype(np.int64) - y_at_lat_max.astype(np.int64))
 
-    return pa.table({
+    columns = {
         "feature_index": t.column("feature_index").cast(pa.int64()),
         "lod_input": t.column("lod_input"),
         "cx": pa.array(cx, type=pa.int64()),
         "cy": pa.array(cy, type=pa.int64()),
         "ext": pa.array(ext, type=pa.int64()),
         "renderable": t.column("renderable"),
-    })
+        # A null geometry has a null ST_NPoints; 0 is what `build/vertex.py`'s
+        # `_flatten_with_counts` sees for the same row, and such a row is
+        # unrenderable anyway (`renderable=False` forces NULL_LEVEL).
+        "npoints": t.column("npoints").fill_null(0).cast(pa.int64()),
+    }
+    if selector == "class":
+        columns["length"] = t.column("length")
+    return pa.table(columns)

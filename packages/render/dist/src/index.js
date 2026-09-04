@@ -7,11 +7,47 @@
 export const VERSION = "0.1.0";
 export { SCALE, MAX_LAT, ORDER, lonlatToXY, xyToLonLat } from "./mercator.js";
 export { depthForBox, hilbertRanges } from "./hilbert.js";
-export { decodeManifest, requireField } from "./manifest.js";
+export { decodeManifest, geometrySpan, requireField } from "./manifest.js";
 export { toSafeNumber } from "./manifest.js";
 export { readManifest } from "./io.js";
+// The range-fetch stack (`buffer.ts`), which imports nothing at all -- no Parquet reader,
+// no deck.gl, no Arrow -- so it is safe in this barrel and usable on its own by anything
+// that reads a cloud object over HTTP ranges. `ObjectChangedError` in particular belongs
+// here: an app that shows "the dataset changed, reload" has to be able to name the error,
+// and doing so must not cost it a hyparquet dependency.
+export { DEFAULT_CONCURRENCY, DEFAULT_RUN_BYTES, DEFAULT_WHOLE_FILE_BYTES, ObjectChangedError, coalescedBuffer, createFetchStats, evictingCache, isAbort, limiter, planSpans, planSpansFromRanges, probeExists, probeObject, rangeBuffer, spanBuffer, } from "./buffer.js";
+// `hyparquet.ts` is deliberately NOT re-exported here: it is the ONE module in this
+// package with a Parquet-reading dependency, and the whole point of its separate
+// `@cogp/render/hyparquet` export path is that importing anything from "@cogp/render"
+// must not require `hyparquet`/`hyparquet-compressors` to be installed (they are optional
+// peer dependencies). See that module's own docstring.
 export { coveredFraction, rowGroupsForRanges, planView } from "./query.js";
 // Cancellation surface: a consumer driving `loadViewPlan` itself needs these to tell a
 // superseded plan apart from a real failure. `COGeoParquetLayer` handles it internally.
-export { PlanAbortedError, isPlanAborted } from "./view-plan.js";
+export { ForeignAbortError, PlanAbortedError, isPlanAborted } from "./view-plan.js";
+// `geoarrow.ts` and `view-plan.ts` are deliberately NOT re-exported from this barrel.
+// They carry this package's Arrow-building and viewport-plan-to-fetch plumbing, but that
+// plumbing is an implementation detail of `layers.ts`'s `COGeoParquetLayer` -- a deck.gl
+// consumer never needs to think in terms of "geometry nesting depth" or build a
+// `RecordBatch` by hand, only to pass `manifestUrl`/`manifest` + `fetchRowGroup` to the
+// layer and let it pick the right sublayer from what the data actually contains. Their
+// tests import them directly (e.g. "../src/geoarrow.js"), same as `layers.ts` already did
+// before this change.
+// `COGeoParquetLayer` (layers.ts) is deliberately NOT re-exported from this barrel either,
+// for a second, independent reason: importing it pulls in
+// `@geoarrow/deck.gl-geoarrow`'s compiled output, whose `dist/layers/a5-layer.js` imports
+// "../utils/picking" with no `.js` extension -- invalid under plain Node ESM resolution
+// (works fine under a bundler's more lenient resolver, e.g. webpack/esbuild/vite, which is
+// presumably why it shipped). Re-exporting it here would make importing ANYTHING from
+// "@cogp/render" fail under plain `node --test`/ts-node, for consumers who never even
+// construct a `COGeoParquetLayer`. Import it directly from "./layers.js" instead, in a
+// bundler context (exactly how a real deck.gl app already consumes deck.gl's own layers).
+export { resolveParquetUrl } from "./layer-support.js";
+// Accepting a bare `.parquet` URL: the companion-manifest convention, the probe that
+// applies it, and the two failures a consuming app has to be able to NAME rather than just
+// print. `MissingManifestError` in particular belongs in this barrel for the same reason
+// `ObjectChangedError` does: an app that offers "build a manifest, or read the whole file"
+// has to identify the error to offer it, and identifying it must not cost a
+// `@geoarrow/deck.gl-geoarrow` dependency (which importing `layers.ts` would).
+export { MissingManifestError, UnsupportedGeoParquetError, companionManifestUrl, planParquetSource, plainManifest, plainPlan, } from "./layer-support.js";
 //# sourceMappingURL=index.js.map

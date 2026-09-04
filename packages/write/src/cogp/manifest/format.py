@@ -21,9 +21,43 @@ MAGIC = b"GPQM3\0\0\0"
 LEGACY_MAGIC = b"GPQM1\0\0\0"
 
 # The manifest is self-describing: the header lists the per-row-group arrays it carries,
-# in order, so adding a field does not need a new magic number. Files written before the
-# header carried `fields` fall back to _BASE_FIELDS.
-_BASE_FIELDS = (
+# in order, so adding a field does not need a new magic number.
+#
+# Manifest 0.2 declares ONE field set for every encoding. 0.1 had two - an x/y byte-range
+# pair for GeoArrow and a single geom pair for WKB - which was two layouts describing one
+# fetch: the `x` and `y` leaves are written adjacently, so a reader always asked for a
+# single range either way. `byte_offset_geom`/`byte_length_geom` now address that range
+# for both encodings: for GeoArrow the x leaf followed immediately by the y leaf, for WKB
+# the one binary leaf. `num_values` is the Parquet `num_values` of each geometry leaf
+# chunk (x and y are equal by construction), which is what lets a reader find the x/y
+# boundary INSIDE the span by walking x's page headers - see docs/FORMAT.md, "Splitting
+# x from y inside the span".
+#
+# The span deliberately excludes `lod_level`: a row group never straddles a level, so the
+# layer index IS the level and a reader must not read that column.
+_FIELDS_02 = (
+    ("row_start", "<i8"),
+    ("row_count", "<i4"),
+    ("byte_offset_geom", "<i8"),
+    ("byte_length_geom", "<i4"),
+    ("num_values", "<i4"),
+)
+# One array holding the row group's largest feature extent, for vertex-grain artifacts.
+# The Hilbert breakpoints already say which row groups hold *centroids* in a region, and
+# a feature can stick out by at most that extent - so a reader expands the query box
+# instead of the manifest storing the index box. Measured at +17% on the manifest against
+# +72% for four per-row-group bbox arrays, i.e. 4x cheaper, at the price of slight
+# over-fetch. (Those four `bbox_*` arrays were declared here through 0.1 and written by
+# nothing; 0.2 removes them.)
+_EXTENT_FIELDS = (("max_extent", "<i8"),)
+_DILATED_FIELDS_02 = _FIELDS_02 + _EXTENT_FIELDS
+
+# 0.1's GeoArrow field set. READ-ONLY: no writer emits it any more, and it is kept
+# because `header.fields` is self-describing, so 0.1 artifacts (the shipped
+# `conformance/fixtures/small_points.gpqm` among them) must keep decoding. It is also
+# the fallback for GPQM1 and for a header with no `fields` key at all, both of which
+# predate the list.
+_FIELDS_01 = (
     ("row_start", "<i8"),
     ("byte_offset_x", "<i8"),
     ("byte_length_x", "<i4"),
@@ -31,47 +65,9 @@ _BASE_FIELDS = (
     ("byte_length_y", "<i4"),
     ("row_count", "<i4"),
 )
-# Two ways to make row-group lookup correct once features have size.
-#
-# EXACT: four arrays holding the row group's bounding box. Costs +72% on the manifest.
-# DILATED: one array holding the row group's largest feature extent. The Hilbert
-#   breakpoints already say which row groups hold *centroids* in a region, and a feature
-#   can stick out by at most that extent - so expand the query box instead of storing the
-#   index box. Costs +17%, i.e. 4x cheaper, at the price of slight over-fetch.
-#
-# Either way the values come free from GeoParquet 1.1's bbox covering: Parquet keeps
-# per-row-group min/max statistics on bbox.xmin/xmax/ymin/ymax, so the build reads them
-# rather than computing them. They are copied into the manifest because fetching the
-# Parquet footer to get them costs 33-198x the manifest (the geoparquet-tiling research
-# repo's docs/RESULTS.md §18).
-_BBOX_FIELDS = (
-    ("bbox_xmin", "<i8"),
-    ("bbox_ymin", "<i8"),
-    ("bbox_xmax", "<i8"),
-    ("bbox_ymax", "<i8"),
-)
-_EXTENT_FIELDS = (("max_extent", "<i8"),)
-# WKB artifacts have one binary `geometry` leaf column, not an x/y pair - there is
-# nothing for byte_offset_y to address. Added as its own field-pair group, exactly
-# how _BBOX_FIELDS/_EXTENT_FIELDS are declared, and threaded through the same
-# `fields=` mechanism so GPQM3's magic never needs to change (docs/FORMAT.md).
-_GEOM_FIELDS = (
-    ("byte_offset_geom", "<i8"),
-    ("byte_length_geom", "<i4"),
-)
-_FIELDS = _BASE_FIELDS + _BBOX_FIELDS
-_EXACT_FIELDS = _FIELDS
-_DILATED_FIELDS = _BASE_FIELDS + _EXTENT_FIELDS
-# WKB counterparts of the field groups above: same shape, x/y pair swapped for the
-# single geom pair.
-_WKB_BASE_FIELDS = (
-    ("row_start", "<i8"),
-    ("byte_offset_geom", "<i8"),
-    ("byte_length_geom", "<i4"),
-    ("row_count", "<i4"),
-)
-_WKB_DILATED_FIELDS = _WKB_BASE_FIELDS + _EXTENT_FIELDS
-_DTYPE = dict(_FIELDS + _EXTENT_FIELDS + _GEOM_FIELDS)
+# Every name any version has declared, so `read_manifest` narrows each array to the width
+# it was written at whichever version wrote it. A name missing here decodes as int64.
+_DTYPE = dict(_FIELDS_02 + _EXTENT_FIELDS + _FIELDS_01)
 
 
 def _zigzag(a):
@@ -123,41 +119,45 @@ class Layer:
     hilbert_start: np.ndarray
     row_start: np.ndarray
     row_count: np.ndarray
-    # GeoArrow builds populate these (a real x/y coordinate pair); WKB builds
-    # populate byte_offset_geom/byte_length_geom instead and leave these zeroed.
+    # 0.2: one geometry span and its value count, for every encoding.
+    byte_offset_geom: np.ndarray = None
+    byte_length_geom: np.ndarray = None
+    num_values: np.ndarray = None
+    max_extent: np.ndarray = None
+    # 0.1's GeoArrow x/y pair. Populated only when reading a 0.1 manifest, so
+    # `cogp inspect` can still show what such an artifact actually carries; no
+    # writer sets them. A 0.1 layer's 0.2-equivalent span is
+    # [byte_offset_x, byte_offset_y + byte_length_y) - the reader derives it,
+    # rather than this class inventing a byte_offset_geom the file never had.
     byte_offset_x: np.ndarray = None
     byte_length_x: np.ndarray = None
     byte_offset_y: np.ndarray = None
     byte_length_y: np.ndarray = None
-    bbox_xmin: np.ndarray = None
-    bbox_ymin: np.ndarray = None
-    bbox_xmax: np.ndarray = None
-    bbox_ymax: np.ndarray = None
-    max_extent: np.ndarray = None
-    # WKB builds populate these instead of byte_offset_x/y; GeoArrow builds leave
-    # them zeroed. See _GEOM_FIELDS.
-    byte_offset_geom: np.ndarray = None
-    byte_length_geom: np.ndarray = None
 
     def __post_init__(self):
         """Whichever of these a given build doesn't populate; zeros keep the array
         shapes uniform so every Layer has every attribute regardless of which
         field group its manifest actually serialises."""
         n = len(self.row_count)
-        for f, _ in (("byte_offset_x", None), ("byte_length_x", None),
-                     ("byte_offset_y", None), ("byte_length_y", None)) + \
-                _BBOX_FIELDS + _EXTENT_FIELDS + _GEOM_FIELDS:
+        for f, _ in _FIELDS_02[2:] + _EXTENT_FIELDS + _FIELDS_01[1:-1]:
             if getattr(self, f) is None:
                 setattr(self, f, np.zeros(n, dtype=np.int64))
-
-    def has_bbox(self):
-        return bool(np.any(self.bbox_xmax != self.bbox_xmin))
 
     def has_extent(self):
         return bool(np.any(self.max_extent > 0))
 
     def has_geom_field(self):
+        """True when this layer carries a geometry span - every 0.2 layer, and a
+        0.1 WKB one. In 0.1 this told the encodings apart; since 0.2 both write
+        the span, so the header's `encoding` key is what distinguishes them."""
         return bool(np.any(self.byte_length_geom > 0))
+
+    def has_num_values(self):
+        return bool(np.any(self.num_values > 0))
+
+    def has_legacy_xy(self):
+        """True for a 0.1 GeoArrow layer: it carries the x/y pair, not a span."""
+        return bool(np.any(self.byte_length_x > 0))
 
 
 @dataclass
@@ -175,15 +175,25 @@ def _fields_from_header(header):
 
 
 def write_manifest(m, path, fields=None):
+    """Serialise `m` to `path`. Returns the file size in bytes.
+
+    Gzipped with `mtime=0` through a plain file object, deliberately: `gzip.open`
+    stamps the current clock into the 4-byte MTIME field and sets FNAME to the
+    output filename, so two manifests with identical content used to differ raw -
+    and differ in SIZE, since gzip compresses two different filename strings to
+    two different lengths. That churned every conformance fixture on every
+    regeneration and made byte-identity tests flake across a second boundary
+    (`tests/test_vertex_array_entry.py`). With neither field carried, identical
+    content is identical bytes, whatever the file is called and whenever it is
+    written.
+    """
     # When the caller does not say, believe the manifest over the default. A
-    # DILATED manifest carries `max_extent` and no bbox arrays; the old
-    # unconditional `_FIELDS` default (base + bbox) meant a plain
+    # geometry manifest carries `max_extent`; a fixed default would mean a plain
     # read_manifest -> write_manifest round-trip silently declared the wrong
-    # field set and wrote zeros over real `max_extent` values, with no error.
-    # Every build call site passes `fields` explicitly and is unaffected; this
-    # only changes the round-trip case, which was broken.
+    # field set and wrote zeros over real values, with no error. Every build call
+    # site passes `fields` explicitly and is unaffected.
     if fields is None:
-        fields = _fields_from_header(m.header) or _FIELDS
+        fields = _fields_from_header(m.header) or _FIELDS_02
     header = dict(m.header)
     header["fields"] = [n for n, _ in fields]
     hdr = json.dumps(header, separators=(",", ":")).encode()
@@ -194,8 +204,12 @@ def write_manifest(m, path, fields=None):
             enc = encode_varints(arr)
             buf.append(struct.pack("<I", len(enc)))
             buf.append(enc)
-    with gzip.open(path, "wb", compresslevel=9) as fh:
-        fh.write(b"".join(buf))
+    # filename="" as well as mtime=0: GzipFile otherwise takes the name off the
+    # file object it was handed, which puts it right back in the FNAME field.
+    with open(path, "wb") as raw:
+        with gzip.GzipFile(filename="", fileobj=raw, mode="wb",
+                           compresslevel=9, mtime=0) as fh:
+            fh.write(b"".join(buf))
     return os.path.getsize(path)
 
 
@@ -211,7 +225,7 @@ def read_manifest(path):
     header = json.loads(raw[pos:pos + hdr_len])
     pos += hdr_len
 
-    names = header.get("fields") or [n for n, _ in _BASE_FIELDS]
+    names = header.get("fields") or [n for n, _ in _FIELDS_01]
     fields = [(n, _DTYPE.get(n, "<i8")) for n in names]
 
     layers = []
@@ -244,7 +258,7 @@ def _read_legacy(raw):
         hs = np.frombuffer(raw, dtype="<i8", count=n + 1, offset=pos).copy()
         pos += 8 * (n + 1)
         vals = {}
-        for name, code in _BASE_FIELDS:
+        for name, code in _FIELDS_01:
             width = np.dtype(code).itemsize
             vals[name] = np.frombuffer(raw, dtype=code, count=n, offset=pos).copy()
             pos += width * n
@@ -265,18 +279,6 @@ def row_groups_for_ranges(layer, ranges):
         hi = min(hi, n)
         if hi > lo:
             hit[lo:hi] = True
-    return np.flatnonzero(hit).astype(np.int64)
-
-
-def row_groups_for_bbox(layer, x0, y0, x1, y1):
-    """Row groups whose bbox intersects the query box.
-
-    A feature's extent is not its centroid's Hilbert value, so once features have size the
-    Hilbert breakpoints stop being a sufficient spatial filter. Linear scan: at ~10k row
-    groups this is microseconds and an interval tree would not pay for itself.
-    """
-    hit = ~((layer.bbox_xmax < x0) | (layer.bbox_xmin > x1)
-            | (layer.bbox_ymax < y0) | (layer.bbox_ymin > y1))
     return np.flatnonzero(hit).astype(np.int64)
 
 

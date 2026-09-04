@@ -28,6 +28,12 @@ export interface ViewPlan {
     /** Highest LOD level index included in the plan, or -1 if the manifest has no layers. */
     readonly level: number;
     readonly picked: readonly PlannedLevel[];
+    /**
+     * The viewport's own Hilbert decomposition — **undilated**, i.e. not the ranges a
+     * `max_extent` layer was actually planned with (see {@link dilationFor}). This is the
+     * viewport's footprint on the curve, which is what `viewer/hilbert-overlay.js` draws;
+     * the dilation is a fetch-side correction and would misrepresent it.
+     */
     readonly ranges: readonly HilbertRange[];
     /** Rows actually read (sum of full row_count for every selected row group). */
     readonly plannedRows: number;

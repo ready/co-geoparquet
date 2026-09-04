@@ -10,7 +10,7 @@
  * ## 64-bit fields: spec vs. reference implementation vs. this port
  *
  * docs/FORMAT.md's "Types" table declares `hilbert_start`, `row_start`, `byte_offset_x`,
- * `byte_offset_y`, `max_extent`, `bbox_xmin/ymin/xmax/ymax`, and `byte_offset_geom` as
+ * `byte_offset_y`, `max_extent`, and `byte_offset_geom` as
  * int64 on the wire — i.e. capable of exceeding 2^53, where JS `number` starts losing
  * integer precision. `viewer/gpq.js`'s `decodeVarints(dv, pos, count, asBigInt)` is only
  * ever called with `asBigInt = true` for `hilbert_start`; every other field — including
@@ -27,9 +27,10 @@
  *   - `row_start` — bounded by total row count (max observed 10,060,000).
  *   - `byte_offset_x`, `byte_offset_y`, `byte_offset_geom` — bounded by Parquet file size
  *     (max observed 218,981,502); a byte offset would need a >9 PB file to reach 2^53.
- *   - `bbox_xmin`/`bbox_ymin`/`bbox_xmax`/`bbox_ymax`, `max_extent` — these are quantized
- *     grid coordinates on the order-31 Hilbert grid (`mercator.ts`'s `SCALE = 2^31 - 1`,
- *     ~2.1e9), not byte offsets; nowhere near 2^53 either way.
+ *   - `max_extent` — a quantized extent on the order-31 Hilbert grid (`mercator.ts`'s
+ *     `SCALE = 2^31 - 1`, ~2.1e9), not a byte offset; nowhere near 2^53 either way.
+ *   - `num_values` (0.2) — a Parquet leaf chunk's value count, bounded by `row_count`
+ *     times the vertices per feature; int32 on the wire in the first place.
  *
  * This narrowing follows FORMAT.md's reader-guidance paragraph in "Types" (added alongside
  * this change) — but unlike `gpq.js`, it *checks*: `toSafeNumber` below throws rather than
@@ -42,7 +43,7 @@
  * Assert that a decoded int64 value actually fits in a JS `number` without losing
  * precision, and return it narrowed. Used only at narrowing sites for fields FORMAT.md's
  * "Types" section documents as structurally bounded (`row_start`, byte offsets/lengths,
- * `bbox_*`, `max_extent`) — never for `hilbert_start`, which has no such bound and must
+ * `num_values`, `max_extent`) — never for `hilbert_start`, which has no such bound and must
  * stay `bigint`.
  *
  * Throwing here (rather than silently rounding, as `viewer/gpq.js` does) is the whole
@@ -72,14 +73,46 @@ export type ManifestFieldArray = {
     readonly values: Float64Array;
 };
 /**
+ * One element of a Parquet schema, in hyparquet's own field naming, as manifest layout
+ * 0.2's `header.parquet_schema` carries them: the geometry column's schema subtree in
+ * depth-first order, copied verbatim out of the written file's footer (NOT reconstructed,
+ * so nullability matches the writer's exactly). Absent keys are omitted.
+ *
+ * Every field is optional except `name` because this is JSON a producer wrote, not a value
+ * this reader constructed: it is validated where it is USED (`hyparquet.ts`'s
+ * `planManifestGeometry`, which is the only consumer and which falls back to the Parquet
+ * footer rather than trusting a malformed subtree).
+ */
+export interface ParquetSchemaElement {
+    readonly name: string;
+    /** Physical type — set on leaf elements only, which is how a leaf is recognised. */
+    readonly type?: string;
+    readonly type_length?: number;
+    readonly repetition_type?: string;
+    /** Set on group elements only; the number of immediate children that follow. */
+    readonly num_children?: number;
+    readonly converted_type?: string;
+    readonly logical_type?: unknown;
+}
+/**
  * Manifest header. `fields` is the one key GPQM3 requires (FORMAT.md); everything else is
  * producer metadata a reader must tolerate and ignore if unrecognized — including keys not
  * yet named in the spec (`layout`, `cell_order` are pre-cogp leftovers docs/FORMAT.md
  * calls out by name) — hence the index signature rather than a closed set of keys.
+ *
+ * The keys named below are the ones this reader actually reads; the four added by manifest
+ * layout 0.2 (`bbox`, `geometry_types`, `codec`, `parquet_schema`) are exactly what lets it
+ * synthesize the Parquet column metadata hyparquet needs and skip the footer entirely (see
+ * `hyparquet.ts`). They are declared, not required: a 0.1 manifest has none of them and
+ * still decodes, and the fetcher falls back to the footer for it.
  */
 export interface ManifestHeader {
     readonly fields: readonly string[];
     readonly order?: number;
+    /** Manifest layout version — `"0.2"` for the single-geometry-range layout, `"0.1"` (or
+     *  absent) for the two-leaf one. A reader keys off `fields` and the 0.2 header keys
+     *  rather than off this string, which is why nothing branches on it; it is here to be
+     *  reported. */
     readonly version?: string;
     readonly row_group_size?: number;
     readonly rows?: number;
@@ -87,6 +120,18 @@ export interface ManifestHeader {
     readonly parquet?: string;
     readonly kind?: "geometry";
     readonly encoding?: "geoarrow" | "wkb";
+    /** `[west, south, east, north]` in lon/lat that the whole artifact covers — 0.2's
+     *  replacement for reading the Parquet footer's GeoParquet `geo` bbox just to frame a
+     *  camera. */
+    readonly bbox?: readonly number[];
+    /** GeoJSON-style geometry type names present in the artifact, e.g. `["Point"]` — 0.2's
+     *  replacement for reading `geo`'s `encoding` just to learn the GeoArrow nesting depth. */
+    readonly geometry_types?: readonly string[];
+    /** Parquet compression codec of the geometry column chunks, e.g. `"zstd"`. Recorded
+     *  rather than assumed, since the reader has to hand it to the page decoder. */
+    readonly codec?: string;
+    /** The geometry column's Parquet schema subtree — see {@link ParquetSchemaElement}. */
+    readonly parquet_schema?: readonly ParquetSchemaElement[];
     readonly [key: string]: unknown;
 }
 /**
@@ -126,4 +171,28 @@ export declare function decodeManifest(buffer: ArrayBuffer): Manifest;
  *  assumed. */
 export declare function requireField(layer: ManifestLayer, wire: string, representation: "bigint"): BigInt64Array;
 export declare function requireField(layer: ManifestLayer, wire: string, representation: "number"): Float64Array;
+/** Half-open byte range `[start, end)` of one row group's geometry column group. */
+export type GeometrySpan = readonly [start: number, end: number];
+/**
+ * The `[start, end)` byte range of row group `i`'s GEOMETRY column group, from whichever
+ * field set this manifest happens to declare.
+ *
+ * One function rather than two code paths because there was never more than one fetch. A
+ * 0.1 GeoArrow manifest describes the geometry column as two leaf chunks and a 0.1 WKB
+ * manifest as one, but cogp writes the GeoArrow `x` and `y` leaves ADJACENTLY inside every
+ * row group, so a reader has always fetched `[byte_offset_x, byte_offset_y + byte_length_y)`
+ * as a single range — the two-field layout described a range it never used separately.
+ * Manifest layout 0.2 therefore writes the single-range form
+ * (`byte_offset_geom`/`byte_length_geom`) for both encodings, and this function returns the
+ * same answer for all three shapes.
+ *
+ * Preference order is 0.2 first: if a manifest somehow carries both field sets, the
+ * single-range fields are the normative ones from 0.2 on.
+ *
+ * Throws rather than returning a sentinel when neither field set is declared. A manifest
+ * with no addressable geometry cannot be read at all, and the alternative — `NaN`, or a
+ * `[0, 0)` span — turns into a range request for the wrong bytes and a decode failure whose
+ * message says nothing about the manifest.
+ */
+export declare function geometrySpan(layer: ManifestLayer, i: number): GeometrySpan;
 //# sourceMappingURL=manifest.d.ts.map

@@ -14,13 +14,14 @@ import type { RowGroupFetcher } from "../src/view-plan.js";
 import type { Manifest, ManifestLayer } from "../src/manifest.js";
 import type { ViewPlan } from "../src/query.js";
 
-/** A manifest layer with `n` row groups of `rows` rows each, deliberately non-adjacent so
- *  `runsForGroups` cannot coalesce them into one run -- we want many fetches to cancel. */
+/** A manifest layer with `n` ADJACENT row groups of `rows` rows each -- the shape a real
+ *  statewide plan has. Adjacency no longer merges anything (`loadViewPlan` fetches one row
+ *  group per call), so this is still `n` fetches to cancel. */
 function layer(n: number, rows = 10): ManifestLayer {
   const rowStart = new Float64Array(n);
   const rowCount = new Float64Array(n);
   for (let i = 0; i < n; i++) {
-    rowStart[i] = i * rows * 2;   // gap between runs prevents coalescing
+    rowStart[i] = i * rows;
     rowCount[i] = rows;
   }
   const hilbertStart = new BigInt64Array(n + 1);

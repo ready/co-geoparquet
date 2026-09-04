@@ -77,14 +77,16 @@ def test_geometry_is_stored_at_full_precision_with_no_simplification(tmp_path):
 
 def test_levels_form_contiguous_blocks(tmp_path):
     source, levels = _source(n=200, seed=7)
-    _build(tmp_path, source, levels)
+    # `lod_column=True`: the sort key is the level either way, but reading it back
+    # off the artifact needs the opt-in column (tests/test_lod_column_optin.py).
+    _build(tmp_path, source, levels, lod_column=True)
     lv = np.array(pq.read_table(tmp_path / "g.parquet").to_pydict()["lod_level"])
     assert np.all(np.diff(lv.astype(int)) >= 0)
 
 
 def test_row_groups_never_straddle_a_level(tmp_path):
     source, levels = _source(n=400, seed=8)
-    _build(tmp_path, source, levels, row_group_size=50)
+    _build(tmp_path, source, levels, row_group_size=50, lod_column=True)
     pf = pq.ParquetFile(str(tmp_path / "g.parquet"))
     for i in range(pf.metadata.num_row_groups):
         lv = pf.read_row_group(i, columns=["lod_level"]).column("lod_level").to_numpy()
@@ -99,7 +101,7 @@ def test_manifest_layers_match_the_renderable_rows(tmp_path):
     assert sum(int(l.row_count.sum()) for l in m.layers) == stats["renderable_features"]
 
 
-def test_manifest_carries_max_extent_not_four_bbox_arrays(tmp_path):
+def test_manifest_carries_max_extent_and_no_bbox_arrays(tmp_path):
     """RESULTS §18: one array plus query dilation, at 4x less manifest cost."""
     source, levels = _source(n=200, seed=10)
     _build(tmp_path, source, levels)
@@ -144,7 +146,7 @@ def test_oversized_features_are_forced_to_level_zero(tmp_path):
     wkb = source.table.column("geometry").to_pylist() + [to_wkb(huge)]
     t = pa.table({"geometry": pa.array(wkb, type=pa.binary())})
     levels = np.concatenate([levels, [2]]).astype(np.uint8)
-    _build(tmp_path, _Source(t), levels)
+    _build(tmp_path, _Source(t), levels, lod_column=True)
     # the huge feature is identifiable by its extreme extent, wherever sorting put it
     d = pq.read_table(tmp_path / "g.parquet").to_pydict()
     coords = [_flatten_xy(g) for g in d["geometry"]]
