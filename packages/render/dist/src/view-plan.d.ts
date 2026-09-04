@@ -33,7 +33,7 @@
  */
 import type { Manifest } from "./manifest.js";
 import type { ViewPlan } from "./query.js";
-import type { FeatureBatch, GeometryDepth } from "./geoarrow.js";
+import type { FeatureBatch, GeometryDepth, VertexListKind } from "./geoarrow.js";
 import type { RecordBatch } from "apache-arrow";
 /** Fetch and decode ONE row group's rows (`[start, end)` in file row order) at a given
  *  LOD level. The caller (backed by whichever Parquet reader it chooses) is responsible
@@ -104,7 +104,49 @@ export interface RowGroupBatch {
     /** Rows this row group contributes AFTER `lod_level` filtering, i.e. `batch.numRows`. */
     readonly rows: number;
     readonly batch: RecordBatch;
+    /**
+     * The DECODED, UNSIMPLIFIED columns `batch` was built from -- level-filtered, but before
+     * any `vertex_err` thinning.
+     *
+     * Carried so a caller can rebuild `batch` at a different threshold without refetching or
+     * re-decoding: geometry thinning is a pure function of this plus a `qMin`
+     * (`geoarrow.ts`'s `simplifyBatch`), and `qMin` moves with the CAMERA while this moves
+     * only with the file. `COGeoParquetLayer` keeps it for exactly that, and
+     * {@link buildRowGroupBatch} is the function it rebuilds through.
+     */
+    readonly part: FeatureBatch;
+    /** Vertices this row group DECODED, i.e. before thinning. */
+    readonly verticesDecoded: number;
+    /** Vertices `batch` actually carries -- equal to {@link verticesDecoded} whenever nothing
+     *  was thinned (no `vertex_err` column, or a threshold nothing fell below). */
+    readonly verticesDrawn: number;
 }
+/** How much geometry thinning to apply when building a `RecordBatch`. */
+export interface SimplifyOptions {
+    /**
+     * The `vertex_err` threshold below which a vertex may be dropped -- from
+     * `geoarrow.ts`'s `qMinForZoom(zoom, pixels)`. Omitted or `0` draws every decoded vertex,
+     * which is also what happens on any artifact that carries no `vertex_err` column.
+     */
+    readonly qMin?: number;
+    /**
+     * Whether the artifact's innermost vertex lists are closed rings or open lines -- what
+     * tells a depth-2 MultiLineString apart from a Polygon, which nesting depth alone cannot.
+     * Omitted lets `geoarrow.ts`'s `simplifyBatch` fall back to depth; get it from a manifest
+     * header with `vertexListKindFor(header.geometry_types, depth)`.
+     */
+    readonly lists?: VertexListKind;
+}
+/**
+ * One row group's `RowGroupBatch`: thin `part` to `qMin`, then build the Arrow batch.
+ *
+ * Exported because it is called from two places that must agree exactly -- once per ARRIVAL
+ * inside {@link streamViewPlan}, and again whenever a caller's `qMin` changes and it
+ * rebuilds from the parts it already holds. A caller that reimplemented the second would be
+ * one `selectLevel`/`simplifyBatch` ordering mistake away from drawing a different picture
+ * after a zoom than during one.
+ */
+export declare function buildRowGroupBatch(level: number, group: number, part: FeatureBatch, depth: GeometryDepth | undefined, { qMin, lists }?: SimplifyOptions): RowGroupBatch;
 /**
  * Turn a `ViewPlan` into one drawable Arrow RecordBatch PER ROW GROUP, yielded in arrival
  * order, so a caller can draw each row group the moment it lands instead of waiting for
@@ -129,7 +171,7 @@ export interface RowGroupBatch {
  * consumer's loop; a read that rejects after the abort is dropped rather than reported
  * (same rule `loadViewPlan` has always applied).
  */
-export declare function streamViewPlan(manifest: Manifest, plan: ViewPlan, depth: GeometryDepth | undefined, fetchRowGroup: RowGroupFetcher, signal?: AbortSignal): AsyncGenerator<RowGroupBatch, void, void>;
+export declare function streamViewPlan(manifest: Manifest, plan: ViewPlan, depth: GeometryDepth | undefined, fetchRowGroup: RowGroupFetcher, signal?: AbortSignal, simplify?: SimplifyOptions): AsyncGenerator<RowGroupBatch, void, void>;
 /**
  * Turn a `ViewPlan` (from `planView`) into the per-level Arrow RecordBatches a
  * GeoArrow-consuming deck.gl layer draws. For each picked level: fetch every selected row
@@ -160,5 +202,5 @@ export declare function streamViewPlan(manifest: Manifest, plan: ViewPlan, depth
  * supported for callers that already know it (and is exercised by this module's own
  * tests, which predate the inference and continue to pass an explicit depth).
  */
-export declare function loadViewPlan(manifest: Manifest, plan: ViewPlan, depth: GeometryDepth | undefined, fetchRowGroup: RowGroupFetcher, signal?: AbortSignal): Promise<readonly LevelBatch[]>;
+export declare function loadViewPlan(manifest: Manifest, plan: ViewPlan, depth: GeometryDepth | undefined, fetchRowGroup: RowGroupFetcher, signal?: AbortSignal, { qMin, lists }?: SimplifyOptions): Promise<readonly LevelBatch[]>;
 //# sourceMappingURL=view-plan.d.ts.map

@@ -37,6 +37,7 @@
   #err { color: #ff8080; white-space: pre-wrap; font-size: 11px; margin-top: 8px; }
   #note { color: #7d8797; font-size: 11px; }
   #layerNote { color: #5d6675; font-size: 10.5px; margin-top: 4px; }
+  #simplifyNote { color: #5d6675; font-size: 10.5px; margin-top: 5px; line-height: 1.45; }
   .row select { background: #1a2130; color: #b8c0cd; border: 1px solid #2b3444;
                 border-radius: 5px; padding: 3px 5px; font: inherit; font-size: 10.5px; }
   .row input[type=number] { flex: 1; background: #0d1117; border: 1px solid #222a36;
@@ -121,6 +122,11 @@
     <tr><td class="k">features drawn</td><td class="v" id="feats">–</td></tr>
     <tr><td class="k">row groups fetched</td><td class="v" id="rgs">–</td></tr>
     <tr><td class="k">hilbert ranges</td><td class="v" id="rng">–</td></tr>
+    <!-- Geometry thinning: vertices actually uploaded to the GPU out of the vertices
+         decoded, and the vertex_err threshold the current zoom implies. Both are the same
+         number on an artifact without the optional column (see #simplifyNote). -->
+    <tr><td class="k">vertices drawn</td><td class="v" id="verts">–</td></tr>
+    <tr><td class="k">vertex_err ≥ qMin</td><td class="v" id="qmin">–</td></tr>
   </table>
   <!-- Per-level breakdown of the CURRENT view: which levels are contributing, and how many
        row groups / rows from each. Reuses ManifestInspector's own `perLevel` computation
@@ -162,6 +168,22 @@
   </table>
   <div class="prog"><i id="dlfill"></i></div>
   <div id="dlpct">–</div>
+
+  <h2>simplify</h2>
+  <!-- Douglas-Peucker tolerance in SCREEN PIXELS. The artifact stores each vertex's own DP
+       deviation (`cogp build --vertex-err`), so thinning is a threshold on a column that is
+       already fetched inside the geometry's byte range whenever the manifest advertises it --
+       changing this rebuilds the Arrow batches from the decode cache, with no new request.
+       It only ever drops VERTICES: the LOD ladder decides which features are drawn, so a
+       footprint too small to keep its shape collapses to a 4-vertex quad rather than
+       vanishing. -->
+  <div class="row" id="simplifies">
+    <button data-s="false">off</button>
+    <button data-s="0.5">0.5 px</button>
+    <button data-s="1">1 px</button>
+    <button data-s="2">2 px</button>
+  </div>
+  <div id="simplifyNote"></div>
 
   <h2>budget</h2>
   <div class="row" id="budgets">

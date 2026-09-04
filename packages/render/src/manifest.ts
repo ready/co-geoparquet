@@ -213,6 +213,18 @@ export interface ManifestHeader {
   readonly codec?: string;
   /** The geometry column's Parquet schema subtree — see {@link ParquetSchemaElement}. */
   readonly parquet_schema?: readonly ParquetSchemaElement[];
+  /**
+   * Present only on an artifact whose companion Parquet carries the optional
+   * `vertex_err: list<uint8>` column (`cogp build --vertex-err`); absent otherwise, and
+   * never `false`. The value describes the QUANTISATION, so a reader can decode the column
+   * without knowing which cogp version wrote it — `{"encoding": "log2x8", "units": "grid"}`
+   * is the only form written so far, and docs/FORMAT.md is explicit that a reader which
+   * does not recognise the `encoding` string must not interpret the column.
+   *
+   * When this is present, every layer's `fields` also carries `byte_length_verr` — see
+   * {@link vertexErrSpan}.
+   */
+  readonly vertex_err?: { readonly encoding?: string; readonly units?: string };
   readonly [key: string]: unknown;
 }
 
@@ -503,4 +515,30 @@ export function geometrySpan(layer: ManifestLayer, i: number): GeometrySpan {
       '"byte_offset_x" + "byte_offset_y" + "byte_length_y" (0.1 GeoArrow). Declared: ' +
       `[${[...layer.fields.keys()].join(", ")}]`,
   );
+}
+
+/**
+ * The `[start, end)` byte range of row group `i`'s `vertex_err` column chunk, or
+ * `undefined` when this layer does not declare one -- which is the normal case: the column
+ * is opt-in (`cogp build --vertex-err`) and most artifacts have none.
+ *
+ * The manifest stores only a LENGTH, because the column is written immediately before
+ * `geometry` and so its chunk ends exactly where the geometry span begins
+ * (docs/FORMAT.md's "`vertex_err`", which the writer asserts per row group rather than
+ * assuming). That adjacency is the whole point: one range
+ *
+ *     [byte_offset_geom - byte_length_verr, byte_offset_geom + byte_length_geom)
+ *
+ * fetches the geometry and its per-vertex errors together, so asking for the column costs a
+ * WIDER request rather than a second one.
+ *
+ * Derived from {@link geometrySpan}'s start rather than from `byte_offset_geom` directly, so
+ * it is right for whichever field set the manifest declares -- including the 0.1 GeoArrow
+ * two-leaf layout, in the (currently impossible) case a producer combined the two.
+ */
+export function vertexErrSpan(layer: ManifestLayer, i: number): GeometrySpan | undefined {
+  const length = optionalNumberAt(layer, "byte_length_verr", i);
+  if (length === undefined || !(length > 0)) return undefined;
+  const [geomStart] = geometrySpan(layer, i);
+  return [geomStart - length, geomStart];
 }

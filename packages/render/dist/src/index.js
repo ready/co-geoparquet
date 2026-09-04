@@ -7,7 +7,7 @@
 export const VERSION = "0.1.0";
 export { SCALE, MAX_LAT, ORDER, lonlatToXY, xyToLonLat } from "./mercator.js";
 export { depthForBox, hilbertRanges } from "./hilbert.js";
-export { decodeManifest, geometrySpan, requireField } from "./manifest.js";
+export { decodeManifest, geometrySpan, requireField, vertexErrSpan } from "./manifest.js";
 export { toSafeNumber } from "./manifest.js";
 export { readManifest } from "./io.js";
 // The range-fetch stack (`buffer.ts`), which imports nothing at all -- no Parquet reader,
@@ -32,7 +32,10 @@ export { ForeignAbortError, PlanAbortedError, isPlanAborted } from "./view-plan.
 // `RecordBatch` by hand, only to pass `manifestUrl`/`manifest` + `fetchRowGroup` to the
 // layer and let it pick the right sublayer from what the data actually contains. Their
 // tests import them directly (e.g. "../src/geoarrow.js"), same as `layers.ts` already did
-// before this change.
+// before this change. `qMinForZoom`/`simplifyBatch`/`VERTEX_ERR_KEEP` stay behind that line
+// too: a `COGeoParquetLayer` consumer says `simplify: 1` and reads the threshold back off
+// `onLodLoad`'s `qMin`, and the only caller that needs the functions themselves is one
+// driving `loadViewPlan` by hand -- which is already importing `view-plan.js` by path.
 // `COGeoParquetLayer` (layers.ts) is deliberately NOT re-exported from this barrel either,
 // for a second, independent reason: importing it pulls in
 // `@geoarrow/deck.gl-geoarrow`'s compiled output, whose `dist/layers/a5-layer.js` imports

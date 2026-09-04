@@ -105,7 +105,8 @@ import { CompositeLayer } from "@deck.gl/core";
 import { GeoArrowPathLayer, GeoArrowPolygonLayer, GeoArrowScatterplotLayer } from "@geoarrow/deck.gl-geoarrow";
 import { readManifest } from "./io.js";
 import { planView } from "./query.js";
-import { streamViewPlan } from "./view-plan.js";
+import { qMinForZoom, vertexListKindFromTypes } from "./geoarrow.js";
+import { buildRowGroupBatch, streamViewPlan } from "./view-plan.js";
 import { assertRenderableEncoding, familyForRecordBatch, planKeys, planParquetSource, plainManifest, plainPlan, resolveManifestSource, resolveParquetUrl, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
 const defaultProps = {
     manifestUrl: { type: "object", value: null, optional: true },
@@ -120,6 +121,9 @@ const defaultProps = {
     concurrency: { type: "object", value: null, optional: true },
     cacheBytes: { type: "object", value: null, optional: true },
     columns: { type: "object", value: null, optional: true, compare: true },
+    // `type: "object"` because the value is a number OR `false`, which deck.gl's `"number"`
+    // prop type does not admit -- same reason the nullable numbers above are objects.
+    simplify: { type: "object", value: 1 },
     budget: { type: "number", value: 60_000 },
     maxRanges: { type: "number", value: 32 },
     debounceMs: { type: "number", value: 200 },
@@ -162,14 +166,18 @@ export class COGeoParquetLayer extends CompositeLayer {
         // Runs ONCE per live layer, not once per constructed object -- see `state`'s docstring.
         this.state = {
             manifest: null, rowGroups: new Map(), fetchRowGroup: null, ownedFetcher: null,
-            plannedGroups: 0, plainPlan: null, plainLoaded: false,
-            generation: 0, abort: null, timer: undefined, cancelFlush: undefined,
+            plannedGroups: 0, lastLevel: -1, plainPlan: null, plainLoaded: false, qMin: 0,
+            lists: null,
+            generation: 0, abort: null, timer: undefined, rethinTimer: undefined,
+            cancelFlush: undefined,
         };
         void this._open();
     }
     finalizeState() {
         if (this.state.timer !== undefined)
             clearTimeout(this.state.timer);
+        if (this.state.rethinTimer !== undefined)
+            clearTimeout(this.state.rethinTimer);
         this.state.cancelFlush?.();
         // Removing the layer must not leave its reads running: a plan can be hundreds of range
         // requests, and a layer that is gone will never consume any of them.
@@ -227,11 +235,103 @@ export class COGeoParquetLayer extends CompositeLayer {
      * this whole loop.
      */
     updateState({ props, oldProps, changeFlags }) {
+        // A zoom changes BOTH: which row groups the plan wants, and how finely the ones already
+        // held should be drawn. They are scheduled separately because only the first is a
+        // re-plan -- see {@link _scheduleRethin}.
+        if (changeFlags.viewportChanged || props.simplify !== oldProps.simplify) {
+            this._scheduleRethin();
+        }
         if (changeFlags.viewportChanged ||
             props.budget !== oldProps.budget ||
             props.maxRanges !== oldProps.maxRanges) {
             this._scheduleLoad();
         }
+    }
+    /**
+     * The `vertex_err` threshold the CURRENT camera and `simplify` prop imply, or `0` for "do
+     * not thin".
+     *
+     * `0` covers both ways of asking for no thinning -- `simplify: false`, and a
+     * non-positive/unusable tolerance -- so every consumer downstream has one case to handle
+     * rather than three. A viewport this layer is rendered without (a headless test) also
+     * lands on `0`, which draws everything: the honest answer when nobody has said where the
+     * camera is.
+     */
+    _qMinNow() {
+        const simplify = this._live.props.simplify;
+        if (simplify === false || simplify === null || !(simplify > 0))
+            return 0;
+        const zoom = this.context.viewport?.zoom;
+        if (typeof zoom !== "number" || !Number.isFinite(zoom))
+            return 0;
+        return qMinForZoom(zoom, simplify);
+    }
+    /** The thinning options both build paths take -- the current threshold plus, where a
+     *  manifest header said so, whether the innermost lists are rings or lines. One accessor
+     *  so an arrival and a re-thin cannot disagree about either. */
+    _simplifyOptions(qMin) {
+        const lists = this.state.lists;
+        return lists === null ? { qMin } : { qMin, lists };
+    }
+    /**
+     * Rebuild every held row group's Arrow batch at the current threshold, if it moved.
+     *
+     * The whole point of `FeatureBatch` surviving on `RowGroupBatch.part`: thinning is a pure
+     * function of the decoded columns plus a threshold, so a camera move that changes the
+     * threshold costs an Arrow rebuild and nothing else -- no plan, no request, no Parquet
+     * decode. (Which is why `simplify` is not a "give the layer a new id" prop like `columns`
+     * is: `columns` changes what is READ, this changes only what is drawn from it.)
+     *
+     * Idempotent: called from both the re-thin debounce and the top of {@link _load}, and the
+     * second of the two is a no-op. That is deliberate -- an arrival must be built at the same
+     * threshold as everything already on screen, and the only way to guarantee that without
+     * ordering the two timers is for the threshold to be settled before either does its work.
+     *
+     * @returns whether anything changed
+     */
+    _applyQMin() {
+        const qMin = this._qMinNow();
+        if (qMin === this.state.qMin)
+            return false;
+        this.state.qMin = qMin;
+        const rowGroups = this.state.rowGroups;
+        const options = this._simplifyOptions(qMin);
+        for (const [key, held] of rowGroups) {
+            rowGroups.set(key, buildRowGroupBatch(held.level, held.group, held.part, undefined, options));
+        }
+        return true;
+    }
+    /** Debounce a re-thin of what is already on screen. Deliberately NOT folded into
+     *  {@link _scheduleLoad}: that one refuses to run once a plain read has completed (its
+     *  plan is the whole file, so no view change can select anything new), and a zoom must
+     *  still re-thin what such a read drew. Debounced at the same `debounceMs` as the load,
+     *  because a smooth zoom crosses a threshold boundary every ~1/8 of a zoom level and
+     *  rebuilding a statewide plan's batches per frame of a gesture is the one thing this
+     *  must not do. */
+    _scheduleRethin() {
+        if (this.state.rowGroups.size === 0) {
+            // Nothing drawn yet, so there is nothing to rebuild -- but the threshold still has to
+            // be current before the first arrivals are built against it.
+            this.state.qMin = this._qMinNow();
+            return;
+        }
+        if (this.state.rethinTimer !== undefined)
+            clearTimeout(this.state.rethinTimer);
+        this.state.rethinTimer = setTimeout(() => {
+            this.state.rethinTimer = undefined;
+            if (!this._applyQMin())
+                return;
+            this._flush();
+            // Reported through `onLodLoad`, because what just happened is exactly what that
+            // callback describes: this view is fully drawn, and here is what it drew. A re-thin
+            // has no plan of its own -- no row group moved, no request was made -- so `level` and
+            // `rowGroups` come from the last plan that did (`state.lastLevel`), and only the
+            // vertex counts and `qMin` are new. Without this a UI that shows the thinning ratio
+            // would go stale the moment thinning actually changed, which is the one moment it
+            // must not.
+            if (this.state.lastLevel >= 0)
+                this._reportLoaded(this.state.lastLevel);
+        }, this._live.props.debounceMs);
     }
     /**
      * Fetch (or accept) the manifest once, and settle on how row groups will be read --
@@ -282,6 +382,11 @@ export class COGeoParquetLayer extends CompositeLayer {
         assertRenderableEncoding(manifest.header);
         this.state.fetchRowGroup =
             this._live.props.fetchRowGroup ?? await this._openDefaultFetcher(manifest, manifestUrl);
+        // Read once, from the header, because it is a property of the ARTIFACT: `geometry_types`
+        // is the only thing that distinguishes a depth-2 MultiLineString from a Polygon, and the
+        // two want different thinning floors (`geoarrow.ts`'s `vertexListKindFor`). The depth
+        // handed in is the manifest's own, cross-checked against its `parquet_schema`.
+        this.state.lists = vertexListKindFromTypes(manifest.header.geometry_types) ?? null;
         this.setState({ manifest });
         this._scheduleLoad();
     }
@@ -365,6 +470,15 @@ export class COGeoParquetLayer extends CompositeLayer {
             ...(props.concurrency === null ? {} : { concurrency: props.concurrency }),
             ...(props.cacheBytes === null ? {} : { cacheBytes: props.cacheBytes }),
             ...(props.columns === null || props.columns.length === 0 ? {} : { columns: props.columns }),
+            // Always asked for, INDEPENDENT of `simplify` -- and a no-op on any artifact that does
+            // not advertise the column, so it costs nothing to ask (see
+            // `HyparquetFetcherOptions.vertexErr`). Independent because what the fetcher reads is
+            // settled once, when the layer initializes, while `simplify` is a prop an app may
+            // toggle: tying the two would make "off" a one-way door for the life of the layer.
+            // The column rides inside the geometry's own widened range at ~1.2 B/vertex (~7% of
+            // the geometry bytes) and no extra request, which is well worth never having to
+            // re-open a fetcher and throw away every decoded row group.
+            vertexErr: true,
         });
         this.state.ownedFetcher = fetcher;
         // Reported before `ready` resolves, so an app can await `ready` itself (to frame the
@@ -391,6 +505,15 @@ export class COGeoParquetLayer extends CompositeLayer {
             ...(props.concurrency === null ? {} : { concurrency: props.concurrency }),
             ...(props.cacheBytes === null ? {} : { cacheBytes: props.cacheBytes }),
             ...(props.columns === null || props.columns.length === 0 ? {} : { columns: props.columns }),
+            // Always asked for, INDEPENDENT of `simplify` -- and a no-op on any artifact that does
+            // not advertise the column, so it costs nothing to ask (see
+            // `HyparquetFetcherOptions.vertexErr`). Independent because what the fetcher reads is
+            // settled once, when the layer initializes, while `simplify` is a prop an app may
+            // toggle: tying the two would make "off" a one-way door for the life of the layer.
+            // The column rides inside the geometry's own widened range at ~1.2 B/vertex (~7% of
+            // the geometry bytes) and no extra request, which is well worth never having to
+            // re-open a fetcher and throw away every decoded row group.
+            vertexErr: true,
         });
         this.state.ownedFetcher = fetcher;
         this._live.props.onFetcher?.(fetcher);
@@ -493,6 +616,11 @@ export class COGeoParquetLayer extends CompositeLayer {
             plan = planView(manifest, bbox, props.budget, { maxRanges: props.maxRanges });
             props.onPlan?.({ bbox, plan, manifest });
         }
+        // Before the prune and before any arrival: whatever is already held and whatever is
+        // about to land must be drawn at ONE threshold, and this is the point at which the
+        // camera that produced `plan` is also the camera the threshold comes from.
+        this._applyQMin();
+        const qMin = this.state.qMin;
         const rowGroups = this.state.rowGroups;
         if (plan.level < 0) {
             rowGroups.clear();
@@ -512,7 +640,7 @@ export class COGeoParquetLayer extends CompositeLayer {
         // actually returns (see `view-plan.ts`'s `streamViewPlan` docstring) -- this layer
         // never needs to know it, let alone expose it as a prop.
         try {
-            for await (const item of streamViewPlan(manifest, plan, undefined, fetchRowGroup, controller.signal)) {
+            for await (const item of streamViewPlan(manifest, plan, undefined, fetchRowGroup, controller.signal, this._simplifyOptions(qMin))) {
                 if (generation !== this.state.generation)
                     return; // superseded by a newer view change
                 const key = rowGroupKey(item.level, item.group);
@@ -526,9 +654,16 @@ export class COGeoParquetLayer extends CompositeLayer {
                 // Per ARRIVAL, not per flush: this is the only progress signal that moves while a
                 // view loads, and coalescing it to the frame (as the repaint is) would make it a
                 // worse progress bar for no saving -- it is a callback, not a re-render.
+                let verticesDecoded = 0;
+                let verticesDrawn = 0;
+                for (const held of rowGroups.values()) {
+                    verticesDecoded += held.verticesDecoded;
+                    verticesDrawn += held.verticesDrawn;
+                }
                 props.onRowGroup?.({
                     level: item.level, group: item.group, rows: item.rows,
                     arrived: rowGroups.size, planned: this.state.plannedGroups,
+                    verticesDecoded, verticesDrawn,
                 });
                 this._scheduleFlush(generation);
             }
@@ -558,12 +693,34 @@ export class COGeoParquetLayer extends CompositeLayer {
         // by the next view change rather than left permanently half-drawn.
         if (plain !== null)
             this.state.plainLoaded = true;
-        props.onLodLoad?.({
-            level: plan.level,
-            // Summed over ENTRIES, which after the prune above are exactly this plan's row
-            // groups -- including any it inherited from the previous view without re-fetching.
-            features: [...rowGroups.values()].reduce((a, e) => a + e.rows, 0),
-            rowGroups: plan.picked.reduce((a, p) => a + p.groups.length, 0),
+        this.state.lastLevel = plan.level;
+        this._reportLoaded(plan.level);
+    }
+    /**
+     * Hand `onLodLoad` what the row groups currently held add up to.
+     *
+     * Summed over ENTRIES rather than over what this plan fetched, which is the same set after
+     * `_load`'s prune but is also the right answer for a re-thin that fetched nothing:
+     * whatever is on screen, counted. That is what makes one function serve both callers, and
+     * what stops the two from disagreeing about the ratio a HUD shows.
+     */
+    _reportLoaded(level) {
+        const rowGroups = this.state.rowGroups;
+        let features = 0;
+        let verticesDecoded = 0;
+        let verticesDrawn = 0;
+        for (const held of rowGroups.values()) {
+            features += held.rows;
+            verticesDecoded += held.verticesDecoded;
+            verticesDrawn += held.verticesDrawn;
+        }
+        this._live.props.onLodLoad?.({
+            level,
+            features,
+            rowGroups: rowGroups.size,
+            verticesDecoded,
+            verticesDrawn,
+            qMin: this.state.qMin,
         });
     }
     /** This layer's per-family prop bag, the one the built-in table would have used and the

@@ -13,7 +13,7 @@ export type { GridXY, LonLat } from "./mercator.js";
 export { depthForBox, hilbertRanges } from "./hilbert.js";
 export type { HilbertRange, HilbertRangesOptions } from "./hilbert.js";
 
-export { decodeManifest, geometrySpan, requireField } from "./manifest.js";
+export { decodeManifest, geometrySpan, requireField, vertexErrSpan } from "./manifest.js";
 export { toSafeNumber } from "./manifest.js";
 export type {
   GeometrySpan,
@@ -81,7 +81,7 @@ export { coveredFraction, rowGroupsForRanges, planView } from "./query.js";
 // Cancellation surface: a consumer driving `loadViewPlan` itself needs these to tell a
 // superseded plan apart from a real failure. `COGeoParquetLayer` handles it internally.
 export { ForeignAbortError, PlanAbortedError, isPlanAborted } from "./view-plan.js";
-export type { RowGroupFetcher, LevelBatch, RowGroupBatch } from "./view-plan.js";
+export type { RowGroupFetcher, LevelBatch, RowGroupBatch, SimplifyOptions } from "./view-plan.js";
 export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
 
 // `geoarrow.ts` and `view-plan.ts` are deliberately NOT re-exported from this barrel.
@@ -91,7 +91,10 @@ export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
 // `RecordBatch` by hand, only to pass `manifestUrl`/`manifest` + `fetchRowGroup` to the
 // layer and let it pick the right sublayer from what the data actually contains. Their
 // tests import them directly (e.g. "../src/geoarrow.js"), same as `layers.ts` already did
-// before this change.
+// before this change. `qMinForZoom`/`simplifyBatch`/`VERTEX_ERR_KEEP` stay behind that line
+// too: a `COGeoParquetLayer` consumer says `simplify: 1` and reads the threshold back off
+// `onLodLoad`'s `qMin`, and the only caller that needs the functions themselves is one
+// driving `loadViewPlan` by hand -- which is already importing `view-plan.js` by path.
 
 // `COGeoParquetLayer` (layers.ts) is deliberately NOT re-exported from this barrel either,
 // for a second, independent reason: importing it pulls in

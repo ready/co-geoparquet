@@ -134,6 +134,17 @@ export interface COGeoParquetLoadStats {
   readonly features: number;
   /** Total row groups fetched across every loaded level. */
   readonly rowGroups: number;
+  /** Vertices DECODED for this view, i.e. what came off the wire and out of the decode
+   *  cache, before any `vertex_err` thinning. */
+  readonly verticesDecoded: number;
+  /** Vertices actually handed to the GPU for this view. Equal to {@link verticesDecoded}
+   *  when nothing was thinned -- an artifact with no `vertex_err` column, `simplify: false`,
+   *  or a zoom deep enough that no vertex falls below the threshold. */
+  readonly verticesDrawn: number;
+  /** The `vertex_err` threshold this view was drawn at (`geoarrow.ts`'s `qMinForZoom`), or
+   *  `0` when nothing was thinned. Worth surfacing because it is the one number that
+   *  explains the two above: it moves with the CAMERA, not with the data. */
+  readonly qMin: number;
 }
 
 /**

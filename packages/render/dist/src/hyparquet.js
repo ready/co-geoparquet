@@ -76,7 +76,7 @@ import { deserializeTCompactProtocol } from "hyparquet/src/thrift.js";
 import { compressors } from "hyparquet-compressors";
 import { DEFAULT_CONCURRENCY, DEFAULT_RUN_BYTES, coalescedBuffer, createFetchStats, evictingCache, planSpansFromRanges, probeObject, rangeBuffer, spanBuffer, } from "./buffer.js";
 import { UnsupportedGeoParquetError } from "./layer-support.js";
-import { geometrySpan, requireField } from "./manifest.js";
+import { geometrySpan, requireField, vertexErrSpan } from "./manifest.js";
 /** The columns this package's pipeline can carry on the FOOTER path: `geometry`, which
  *  every artifact has, and `lod_level`, which is OPTIONAL -- cogp writes it only when built
  *  with `lod_column=True` / `--lod-column` (docs/FORMAT.md "Output encoding"). Attribute
@@ -127,19 +127,25 @@ export function readableDefaultColumns(metadata) {
  * caller's attribute columns. Hence {@link RowsToBatchOptions} rather than a fixed
  * destructure -- every column past the two known ones is carried through as an attribute.
  */
-export function rowsToFeatureBatch(rows, depth, { columns = DEFAULT_COLUMNS, level = 0, geometryColumn = "geometry" } = {}) {
+export function rowsToFeatureBatch(rows, depth, { columns = DEFAULT_COLUMNS, level = 0, geometryColumn = "geometry", vertexErrColumn = null, } = {}) {
     const geometryAt = columns.indexOf(geometryColumn);
     if (geometryAt < 0) {
         throw new Error(`hyparquet: a read whose columns are [${columns.join(", ")}] carries no ` +
             `${JSON.stringify(geometryColumn)} column, so there is nothing to build a FeatureBatch from`);
     }
     const lodLevelAt = columns.indexOf("lod_level");
+    const vertexErrAt = vertexErrColumn === null ? -1 : columns.indexOf(vertexErrColumn);
     const attributeAt = [];
     columns.forEach((name, at) => {
-        if (at !== geometryAt && at !== lodLevelAt)
+        if (at !== geometryAt && at !== lodLevelAt && at !== vertexErrAt)
             attributeAt.push([name, at]);
     });
     const lodLevel = new Uint8Array(rows.length);
+    // One value per vertex, in the geometry's own leaf-vertex order -- which is the order the
+    // recursion below pushes into `xs`/`ys`, so the two stay aligned with no extra structure
+    // (docs/FORMAT.md's "Alignment"). hyparquet decodes `list<uint8>` to a plain JS array per
+    // row, so this is one flatten, not a nested walk.
+    const errs = vertexErrAt < 0 ? undefined : [];
     const offsets = Array.from({ length: depth }, () => [0]);
     const xs = [];
     const ys = [];
@@ -161,7 +167,23 @@ export function rowsToFeatureBatch(rows, depth, { columns = DEFAULT_COLUMNS, lev
         // Non-null: `i` indexes `rows` directly.
         const row = rows[i];
         lodLevel[i] = lodLevelAt < 0 ? level : Number(row[lodLevelAt]);
+        const before = xs.length;
         recurse(row[geometryAt], 0);
+        if (errs !== undefined) {
+            const list = row[vertexErrAt];
+            // A row whose list length disagrees with its geometry's vertex count would silently
+            // shift every LATER row's errors onto the wrong vertices -- the whole column is one
+            // flat array keyed by position. Loud is the only safe answer.
+            const values = list == null ? [] : list;
+            if (values.length !== xs.length - before) {
+                throw new Error(`hyparquet: row ${i} has ${values.length} vertex_err values for ` +
+                    `${xs.length - before} vertices. The column is aligned by POSITION, so a ` +
+                    "mismatch would put every later row's errors on the wrong vertices -- this " +
+                    "artifact's vertex_err column does not describe its geometry.");
+            }
+            for (let v = 0; v < values.length; v++)
+                errs.push(Number(values[v]));
+        }
         for (let k = 0; k < attributeAt.length; k++) {
             attributeValues[k][i] = row[attributeAt[k][1]];
         }
@@ -175,6 +197,7 @@ export function rowsToFeatureBatch(rows, depth, { columns = DEFAULT_COLUMNS, lev
         y: Float64Array.from(ys),
         offsets: offsets.map((a) => Int32Array.from(a)),
         ...(attributes === undefined ? {} : { attributes }),
+        ...(errs === undefined ? {} : { vertexErr: Uint8Array.from(errs) }),
     };
 }
 // ---- geo metadata ---------------------------------------------------------------------
@@ -425,6 +448,87 @@ function interpretSchema(elements) {
         return rooted > forest ? asRooted : asForest;
     return first?.name === "schema" ? asRooted : asForest;
 }
+/** The `vertex_err` column's name and the one quantisation this reader understands
+ *  (docs/FORMAT.md: "A reader that does not recognise the `encoding` string must not
+ *  interpret the column"). */
+export const VERTEX_ERR_COLUMN = "vertex_err";
+export const VERTEX_ERR_ENCODING = "log2x8";
+/**
+ * Whether a manifest header declares a `vertex_err` column THIS reader can decode.
+ *
+ * Two ways to say no, and they are not the same: an artifact built without the column has
+ * no key at all (the common case, and a plain no-op), while an artifact written by a later
+ * cogp with a different quantisation has a key naming an `encoding` string this build has
+ * never heard of -- and thresholding those values against a `log2x8` code would drop real
+ * geometry at a scale nobody chose. Both answer `false`; only the second is worth a
+ * reader's attention, and neither is worth failing over, since un-thinned geometry is
+ * always a correct answer.
+ */
+export function readableVertexErr(header) {
+    const declared = header.vertex_err;
+    if (declared === null || typeof declared !== "object")
+        return false;
+    return declared.encoding === VERTEX_ERR_ENCODING;
+}
+/**
+ * The Parquet schema subtree for `vertex_err: list<uint8>`, synthesized from the GEOMETRY
+ * subtree in the same manifest header.
+ *
+ * 0.2's `parquet_schema` declares the geometry column alone -- deliberately, so those ~300
+ * bytes do not grow with every optional column (docs/FORMAT.md's "`vertex_err`" is explicit
+ * that this is the trade). But hyparquet assembles a `list<...>` from the schema TREE:
+ * `schema.js#getSchemaPath` walks `num_children`, and `rowgroup.js#assembleAsync` reads the
+ * repetition types to decide where one row's list ends. So the column's bytes are
+ * addressable from the manifest while its shape is not, and the shape has to come from
+ * somewhere.
+ *
+ * It comes from the geometry subtree in the same header, not from a hardcoded template.
+ * Both columns are written by one pyarrow call in one writer, so the list-level NAMES
+ * (`list`/`element`, versus the older `array`/`item` some writers emit) and the
+ * OPTIONAL/REPEATED/REQUIRED pattern are whatever that writer uses -- and mirroring them is
+ * how this stays right for a file this reader has never seen, rather than right for the
+ * files it was tested against. Only the leaf differs, and only in ways the format fixes:
+ * INT32 physical with a UINT_8 converted type and the matching `INTEGER(8, unsigned)`
+ * logical type, which is how `uint8` is spelled in Parquet.
+ *
+ * Returns `undefined` when the geometry subtree does not have the two levels this pattern
+ * needs to be read off (a Point artifact, whose geometry is a bare struct with no list at
+ * all -- and which never carries the column anyway, since a point is its own geometry).
+ */
+function synthesizeVertexErrSubtree(geometryColumn, geometryChildren) {
+    // The geometry column's own first two levels: `optional group geometry (List)` then
+    // `repeated group list`. A depth-0 (Point) geometry has neither.
+    const listLevel = geometryChildren[0];
+    if (listLevel === undefined || (geometryColumn.num_children ?? 0) === 0)
+        return undefined;
+    const elementName = geometryChildren[1]?.name ?? "element";
+    return [
+        {
+            name: VERTEX_ERR_COLUMN,
+            repetition_type: geometryColumn.repetition_type ?? "OPTIONAL",
+            num_children: 1,
+            ...(geometryColumn.converted_type === undefined
+                ? {} : { converted_type: geometryColumn.converted_type }),
+            ...(geometryColumn.logical_type === undefined
+                ? {} : { logical_type: geometryColumn.logical_type }),
+        },
+        {
+            name: listLevel.name,
+            repetition_type: listLevel.repetition_type ?? "REPEATED",
+            num_children: 1,
+        },
+        {
+            name: elementName,
+            // `uint8` in Parquet is a physical INT32 narrowed by its converted/logical type; both
+            // are written, because hyparquet's own decode reads `converted_type` and a future one
+            // may prefer the logical form.
+            type: "INT32",
+            repetition_type: "REQUIRED",
+            converted_type: "UINT_8",
+            logical_type: { type: "INTEGER", bitWidth: 8, isSigned: false },
+        },
+    ];
+}
 const PARQUET_TYPES = [
     "BOOLEAN", "INT32", "INT64", "INT96", "FLOAT", "DOUBLE", "BYTE_ARRAY", "FIXED_LEN_BYTE_ARRAY",
 ];
@@ -555,7 +659,7 @@ const footerFallback = (reason) => ({ kind: "footer", reason });
  * which throws: reading it either way round is silently wrong geometry, and there is no
  * honest way to choose.
  */
-export function planManifestGeometry(manifest, { runBytes = DEFAULT_RUN_BYTES } = {}) {
+export function planManifestGeometry(manifest, { runBytes = DEFAULT_RUN_BYTES, vertexErr: wantVertexErr = false, } = {}) {
     const header = manifest.header;
     const rawSchema = header.parquet_schema;
     if (!Array.isArray(rawSchema) || rawSchema.length === 0) {
@@ -610,6 +714,69 @@ export function planManifestGeometry(manifest, { runBytes = DEFAULT_RUN_BYTES } 
             "itself; rebuild it rather than rendering one of the two answers.");
     }
     const depth = declaredDepth ?? schemaDepth;
+    // ---- the optional `vertex_err` column -------------------------------------------------
+    // Asked for AND available, or nothing: an absent (or unrecognised) optional column is a
+    // NO-OP, never a fallback to the footer. That distinction is load-bearing -- the layer
+    // asks for the column by default, so a fallback here would make every artifact without it
+    // pay for a footer read it has never needed.
+    //
+    // "Available" is four conditions, all checked before a byte is planned:
+    //   - the header declares a quantisation this build understands ({@link readableVertexErr});
+    //   - the geometry is GeoArrow, i.e. more than one leaf. On a WKB artifact the manifest's
+    //     `num_values` is the ROW count rather than the vertex count (docs/FORMAT.md says so
+    //     explicitly), so the page walk that splits the leaves inside one range has no
+    //     stopping condition for the `vertex_err` leaf -- and these layers cannot draw WKB
+    //     anyway;
+    //   - the geometry subtree has the list levels the column's own shape is mirrored from
+    //     (see {@link synthesizeVertexErrSubtree}) -- which excludes a Point artifact, which
+    //     never carries the column;
+    //   - EVERY row group of every layer declares `byte_length_verr`. All-or-nothing per
+    //     artifact, because `leafCount` and the synthesized schema are per PLAN: a mixture
+    //     would mean two different page-walk shapes inside one read.
+    const geometryElementAt = elements.findIndex((e) => e === geometryElement);
+    const verrSubtree = wantVertexErr && readableVertexErr(header) && leaves.length > 1
+        ? synthesizeVertexErrSubtree(geometryElement, geometryElementAt < 0 ? [] : schemaChildren(elements.slice(geometryElementAt)))
+        : undefined;
+    let verrEverywhere = verrSubtree !== undefined;
+    let verrRowGroups = 0;
+    for (const layer of manifest.layers) {
+        if (!verrEverywhere)
+            break;
+        for (let group = 0; group < layer.rowGroupCount; group++) {
+            try {
+                if (vertexErrSpan(layer, group) === undefined) {
+                    verrEverywhere = false;
+                    break;
+                }
+                verrRowGroups += 1;
+            }
+            catch {
+                verrEverywhere = false;
+                break;
+            }
+        }
+    }
+    const verr = verrEverywhere && verrRowGroups > 0 ? verrSubtree : undefined;
+    // The subtree goes at index 1, immediately after the root and ahead of the geometry
+    // column -- which is where it sits in the file, since cogp writes it as the column
+    // immediately before `geometry`. Leaf ORDER is what makes this matter: `splitGeometrySpan`
+    // walks the leaves in file order, taking the remainder for the last, so `vertex_err` has
+    // to be first in the list its own chunk starts.
+    const allElements = verr === undefined
+        ? [...elements]
+        : [
+            { ...elements[0], num_children: (elements[0].num_children ?? 0) + 1 },
+            ...verr,
+            ...elements.slice(1),
+        ];
+    const allLeaves = verr === undefined
+        ? leaves
+        : [
+            // Non-null: `synthesizeVertexErrSubtree` always produces exactly three elements, the
+            // last of which is the leaf.
+            { path: [VERTEX_ERR_COLUMN, verr[1].name, verr[2].name], type: "INT32", repeated: 1 },
+            ...leaves,
+        ];
     const entries = [];
     for (let level = 0; level < manifest.layers.length; level++) {
         const layer = manifest.layers[level];
@@ -633,6 +800,14 @@ export function planManifestGeometry(manifest, { runBytes = DEFAULT_RUN_BYTES } 
             let span;
             try {
                 span = geometrySpan(layer, group);
+                // One contiguous range for both columns. The `vertex_err` chunk ends exactly where
+                // the geometry span begins (asserted by the writer, per row group), so asking for
+                // the column widens this range rather than adding a request.
+                if (verr !== undefined) {
+                    const verrRange = vertexErrSpan(layer, group);
+                    // Non-null: `verrEverywhere` above checked every row group of every layer.
+                    span = [verrRange[0], span[1]];
+                }
             }
             catch (e) {
                 return footerFallback(e instanceof Error ? e.message : String(e));
@@ -660,12 +835,12 @@ export function planManifestGeometry(manifest, { runBytes = DEFAULT_RUN_BYTES } 
     // cast is the one place a producer's JSON becomes hyparquet's typed schema, and every
     // field it reads has been validated above (leaf `type`s against Parquet's own list,
     // `num_children` by the tree walk that found the leaves in the first place).
-    const schema = elements;
+    const schema = allElements;
     const rowGroups = entries.map((entry) => {
         // Leaf 0 provisionally owns the whole range and the rest are empty at its end, so a
         // read that somehow reached the decoder before `resolveLeaves` would fail loudly rather
         // than read the wrong bytes. `resolveLeaves` replaces all of them.
-        const columns = leaves.map((leaf, k) => ({
+        const columns = allLeaves.map((leaf, k) => ({
             // `file_offset`, `encodings` and `total_uncompressed_size` are required by
             // hyparquet's TYPES and read by nothing on its decode path (grepped across
             // `src/*.js`: only `metadata.js`, which produces them, mentions them at all -- page
@@ -704,7 +879,8 @@ export function planManifestGeometry(manifest, { runBytes = DEFAULT_RUN_BYTES } 
         metadata,
         spans: planSpansFromRanges(entries.map((e) => e.span), { runBytes }),
         geometryColumn: geometryElement.name,
-        leafCount: leaves.length,
+        vertexErrColumn: verr === undefined ? null : VERTEX_ERR_COLUMN,
+        leafCount: allLeaves.length,
         ...(depth === undefined ? { depth: undefined } : { depth }),
         bbox: headerBbox(header.bbox),
         resolveLeaves(rowStart, file) {
@@ -713,7 +889,7 @@ export function planManifestGeometry(manifest, { runBytes = DEFAULT_RUN_BYTES } 
                 return Promise.reject(new Error(`hyparquet: no manifest row group starts at file row ${rowStart}; the fetcher was ` +
                     "asked for a row range that is not a row group's own bounds"));
             }
-            if (leaves.length <= 1)
+            if (allLeaves.length <= 1)
                 return Promise.resolve();
             const already = walked.get(i);
             if (already)
@@ -722,7 +898,7 @@ export function planManifestGeometry(manifest, { runBytes = DEFAULT_RUN_BYTES } 
             // The span is exactly one planned span, so `spanBuffer` answers this with the SAME
             // fetch the leaf reads below it will share -- the walk costs no request of its own.
             const promise = Promise.resolve(file.slice(entry.span[0], entry.span[1])).then((span) => {
-                const sizes = splitGeometrySpan(span, entry.numValues, leaves.length);
+                const sizes = splitGeometrySpan(span, entry.numValues, allLeaves.length);
                 const chunks = rowGroups[i].columns;
                 let at = entry.span[0];
                 for (let k = 0; k < sizes.length; k++) {
@@ -892,7 +1068,7 @@ function rowGroupRows(metadata) {
  * those re-issues.
  */
 export function createHyparquetFetcher(options) {
-    const { parquetUrl, manifest, manifestUrl = null, plain = false, concurrency = DEFAULT_CONCURRENCY, cacheBytes = CACHE_BYTE_BUDGET, columns: attributeColumns = [], runBytes = DEFAULT_RUN_BYTES, depth: fallbackDepth, ifMatch = "auto", fetchImpl, } = options;
+    const { parquetUrl, manifest, manifestUrl = null, plain = false, concurrency = DEFAULT_CONCURRENCY, cacheBytes = CACHE_BYTE_BUDGET, columns: attributeColumns = [], runBytes = DEFAULT_RUN_BYTES, depth: fallbackDepth, vertexErr: wantVertexErr = false, ifMatch = "auto", fetchImpl, } = options;
     if (plain && manifest !== undefined) {
         throw new Error("createHyparquetFetcher: `plain` reads a file with NO manifest, so supplying `manifest` " +
             "as well is contradictory -- drop one. (`plain` is COGeoParquetLayer's " +
@@ -967,7 +1143,16 @@ export function createHyparquetFetcher(options) {
             // where the file happens to have such a column: a plain file has no LOD ladder, so
             // every row belongs to the one level this path reads (0), and reading a stray
             // `lod_level` column would make `selectLevel` filter most of the file away.
-            const readColumns = [...new Set([column, ...attributeColumns])];
+            // `vertex_err` is read by NAME here, since the footer is already in hand and says
+            // whether the file has such a column. A plain file has no manifest and therefore no
+            // declared quantisation, so a column that happens to be called `vertex_err` is taken
+            // at face value -- the same trust a plain read already extends to the file's `geo`
+            // metadata. Asking for it on a file without one is a no-op, not a `parquetRead` throw.
+            const verrColumn = wantVertexErr && parquetColumns(metadata)
+                .some((c) => c.name === VERTEX_ERR_COLUMN) ? VERTEX_ERR_COLUMN : null;
+            const readColumns = [...new Set([
+                    column, ...(verrColumn === null ? [] : [verrColumn]), ...attributeColumns
+                ])];
             const file = coalescedBuffer(base, metadata, readColumns, { runBytes, signal: currentSignal, stats });
             spans = file.spans;
             return {
@@ -982,6 +1167,7 @@ export function createHyparquetFetcher(options) {
                 geometry: null,
                 readColumns,
                 geometryColumn: column,
+                vertexErrColumn: verrColumn,
             };
         }
         // Three ways to end up on the footer path, and a caller deserves to know which.
@@ -997,7 +1183,7 @@ export function createHyparquetFetcher(options) {
                     reason: `attribute columns [${attributeColumns.join(", ")}] were requested, and only the ` +
                         "file's own footer says where their column chunks are",
                 }
-                : planManifestGeometry(manifest, { runBytes });
+                : planManifestGeometry(manifest, { runBytes, vertexErr: wantVertexErr });
         if (planned.kind === "manifest") {
             const plan = planned.plan;
             source = "manifest";
@@ -1019,8 +1205,16 @@ export function createHyparquetFetcher(options) {
                 },
                 file,
                 geometry: plan,
-                readColumns: [plan.geometryColumn],
+                // Geometry FIRST, `vertex_err` second -- the order the two are named in, not the
+                // order they sit in the file. `rowsToFeatureBatch` finds each by name, and
+                // `planSpans` is not involved on this path (the spans came from the manifest), so
+                // nothing here depends on the order; naming geometry first keeps the array the same
+                // shape it has always had for every read that does not want the column.
+                readColumns: plan.vertexErrColumn === null
+                    ? [plan.geometryColumn]
+                    : [plan.geometryColumn, plan.vertexErrColumn],
                 geometryColumn: plan.geometryColumn,
+                vertexErrColumn: plan.vertexErrColumn,
             };
         }
         source = "footer";
@@ -1038,7 +1232,18 @@ export function createHyparquetFetcher(options) {
         // an artifact that has none still gets the right answer -- `rowsToFeatureBatch` fills
         // `lodLevel` from the row group's own layer. Any OTHER missing name is left in and
         // still throws: that is a caller asking for a column that does not exist.
-        const wanted = [...new Set([...DEFAULT_COLUMNS, ...attributeColumns])];
+        //
+        // `vertex_err` is treated the same way and for the same reason: an OPTIONAL column,
+        // read by name when the file declares one and silently skipped when it does not, so a
+        // caller that always asks for it (which the layer does) never turns an artifact without
+        // it into a failure. The footer is already in hand here, so the file itself answers
+        // "does it have one" -- no manifest header key needed.
+        const fileColumns = new Set(parquetColumns(metadata).map((c) => c.name));
+        const verrColumn = wantVertexErr && fileColumns.has(VERTEX_ERR_COLUMN)
+            ? VERTEX_ERR_COLUMN : null;
+        const wanted = [...new Set([
+                ...DEFAULT_COLUMNS, ...(verrColumn === null ? [] : [verrColumn]), ...attributeColumns
+            ])];
         const hasLodLevel = readableDefaultColumns(metadata).includes("lod_level");
         const readColumns = wanted.filter((name) => name !== "lod_level" || hasLodLevel);
         const file = coalescedBuffer(base, metadata, readColumns, { runBytes, signal: currentSignal, stats });
@@ -1062,6 +1267,7 @@ export function createHyparquetFetcher(options) {
             geometry: null,
             readColumns,
             geometryColumn: "geometry",
+            vertexErrColumn: verrColumn,
         };
     })();
     // A `ready` nobody awaits (e.g. a layer torn down before its first plan) must not become
@@ -1069,7 +1275,7 @@ export function createHyparquetFetcher(options) {
     // `await`, or through `fetchRowGroup`.
     opened.catch(() => { });
     const fetchRowGroup = async ({ level, start, end, signal }) => {
-        const { ready, file, geometry, readColumns, geometryColumn } = await opened;
+        const { ready, file, geometry, readColumns, geometryColumn, vertexErrColumn } = await opened;
         // Latched before any read is issued, so the reads this call triggers are cancellable by
         // the plan that asked for them.
         if (signal !== undefined)
@@ -1105,7 +1311,7 @@ export function createHyparquetFetcher(options) {
             // nothing for this row group, which is worse than failing.
             throw new Error(`hyparquet returned no rows for level ${level} rows [${start}, ${end})`);
         }
-        const batch = rowsToFeatureBatch(rows, ready.depth, { columns: readColumns, level, geometryColumn });
+        const batch = rowsToFeatureBatch(rows, ready.depth, { columns: readColumns, level, geometryColumn, vertexErrColumn });
         cache.put(key, batch);
         return batch;
     };

@@ -382,6 +382,7 @@ when the layer initializes, because they decide how the fetcher reads; give the 
 | `budget` | `60000` | Rows expected *on screen* (not rows fetched) before the plan stops climbing to a finer LOD level |
 | `maxRanges` | `32` | Cap on the Hilbert ranges derived from the viewport |
 | `debounceMs` | `200` | Delay between a viewport/prop change and the next fetch, so a pan gesture does not re-plan every frame |
+| `simplify` | `1` | Screen-pixel tolerance for geometry thinning, or `false` for none. On an artifact built with `--vertex-err` each row group is thinned to the Douglas–Peucker vertex set at the current zoom; a silent no-op without the column. It only ever drops **vertices** — the LOD ladder decides which features are drawn, so a ring the tolerance would flatten collapses to a minimal 4-vertex quad rather than vanishing, and zooming out makes the picture cheaper, never emptier. A render-side prop: changing it rebuilds the Arrow batches from the decode cache, with no refetch and no new layer `id` |
 | `columns` | `null` | Passthrough attribute columns to carry through to every batch, e.g. `["class", "height"]` |
 | `concurrency` | `8` | Range reads in flight, for the default fetcher. Sized for HTTP/1.1's ~6 connections per origin; try 16–32 behind an HTTP/2 CDN |
 | `cacheBytes` | 192 MiB | Decode-cache budget, for the default fetcher. Bounded by bytes, not entries, because row-group sizes vary by two orders of magnitude |

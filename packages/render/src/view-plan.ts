@@ -35,8 +35,8 @@ import type { Manifest, ManifestLayer } from "./manifest.js";
 import { requireField } from "./manifest.js";
 import { isAbort } from "./buffer.js";
 import type { ViewPlan } from "./query.js";
-import type { FeatureBatch, GeometryDepth } from "./geoarrow.js";
-import { buildRecordBatch, concatFeatureBatches, selectLevel } from "./geoarrow.js";
+import type { FeatureBatch, GeometryDepth, VertexListKind } from "./geoarrow.js";
+import { buildRecordBatch, concatFeatureBatches, selectLevel, simplifyBatch } from "./geoarrow.js";
 import type { RecordBatch } from "apache-arrow";
 
 /** Fetch and decode ONE row group's rows (`[start, end)` in file row order) at a given
@@ -124,6 +124,71 @@ export interface RowGroupBatch {
   /** Rows this row group contributes AFTER `lod_level` filtering, i.e. `batch.numRows`. */
   readonly rows: number;
   readonly batch: RecordBatch;
+  /**
+   * The DECODED, UNSIMPLIFIED columns `batch` was built from -- level-filtered, but before
+   * any `vertex_err` thinning.
+   *
+   * Carried so a caller can rebuild `batch` at a different threshold without refetching or
+   * re-decoding: geometry thinning is a pure function of this plus a `qMin`
+   * (`geoarrow.ts`'s `simplifyBatch`), and `qMin` moves with the CAMERA while this moves
+   * only with the file. `COGeoParquetLayer` keeps it for exactly that, and
+   * {@link buildRowGroupBatch} is the function it rebuilds through.
+   */
+  readonly part: FeatureBatch;
+  /** Vertices this row group DECODED, i.e. before thinning. */
+  readonly verticesDecoded: number;
+  /** Vertices `batch` actually carries -- equal to {@link verticesDecoded} whenever nothing
+   *  was thinned (no `vertex_err` column, or a threshold nothing fell below). */
+  readonly verticesDrawn: number;
+}
+
+/** How much geometry thinning to apply when building a `RecordBatch`. */
+export interface SimplifyOptions {
+  /**
+   * The `vertex_err` threshold below which a vertex may be dropped -- from
+   * `geoarrow.ts`'s `qMinForZoom(zoom, pixels)`. Omitted or `0` draws every decoded vertex,
+   * which is also what happens on any artifact that carries no `vertex_err` column.
+   */
+  readonly qMin?: number;
+  /**
+   * Whether the artifact's innermost vertex lists are closed rings or open lines -- what
+   * tells a depth-2 MultiLineString apart from a Polygon, which nesting depth alone cannot.
+   * Omitted lets `geoarrow.ts`'s `simplifyBatch` fall back to depth; get it from a manifest
+   * header with `vertexListKindFor(header.geometry_types, depth)`.
+   */
+  readonly lists?: VertexListKind;
+}
+
+/**
+ * One row group's `RowGroupBatch`: thin `part` to `qMin`, then build the Arrow batch.
+ *
+ * Exported because it is called from two places that must agree exactly -- once per ARRIVAL
+ * inside {@link streamViewPlan}, and again whenever a caller's `qMin` changes and it
+ * rebuilds from the parts it already holds. A caller that reimplemented the second would be
+ * one `selectLevel`/`simplifyBatch` ordering mistake away from drawing a different picture
+ * after a zoom than during one.
+ */
+export function buildRowGroupBatch(
+  level: number,
+  group: number,
+  part: FeatureBatch,
+  depth: GeometryDepth | undefined,
+  { qMin = 0, lists }: SimplifyOptions = {},
+): RowGroupBatch {
+  const thinned = lists === undefined ? simplifyBatch(part, qMin) : simplifyBatch(part, qMin, lists);
+  // Depth is inferred from the UNSIMPLIFIED part: thinning never changes the nesting depth
+  // (it rebuilds every level and drops none), but reading it off the input keeps the answer
+  // independent of whether anything was thinned at all.
+  const partDepth = depth ?? inferDepth(part.offsets.length);
+  return {
+    level,
+    group,
+    rows: thinned.lodLevel.length,
+    batch: buildRecordBatch(partDepth, thinned),
+    part,
+    verticesDecoded: part.x.length,
+    verticesDrawn: thinned.x.length,
+  };
 }
 
 /** One row group's decoded rows, filtered to its level but not yet built into Arrow --
@@ -317,10 +382,10 @@ export async function* streamViewPlan(
   depth: GeometryDepth | undefined,
   fetchRowGroup: RowGroupFetcher,
   signal?: AbortSignal,
+  simplify: SimplifyOptions = {},
 ): AsyncGenerator<RowGroupBatch, void, void> {
   for await (const { level, group, part } of streamParts(manifest, plan, fetchRowGroup, signal)) {
-    const partDepth = depth ?? inferDepth(part.offsets.length);
-    yield { level, group, rows: part.lodLevel.length, batch: buildRecordBatch(partDepth, part) };
+    yield buildRowGroupBatch(level, group, part, depth, simplify);
   }
 }
 
@@ -360,6 +425,7 @@ export async function loadViewPlan(
   depth: GeometryDepth | undefined,
   fetchRowGroup: RowGroupFetcher,
   signal?: AbortSignal,
+  { qMin = 0, lists }: SimplifyOptions = {},
 ): Promise<readonly LevelBatch[]> {
   // Collect the arrival-ordered stream, then re-impose plan order. Two orderings matter and
   // they are not the same one: `streamParts` hands parts over as the network delivers them,
@@ -389,7 +455,12 @@ export async function loadViewPlan(
     // `levelParts` is non-empty: `groups` was checked above, and there is one part per group.
     const merged = concatFeatureBatches(levelParts);
     const mergedDepth = depth ?? inferDepth(merged.offsets.length);
-    out.push({ level, batch: buildRecordBatch(mergedDepth, merged) });
+    // Thinning AFTER the concat, not per part: the two give the same vertex set (the
+    // threshold is per-vertex and the concat only renumbers offsets), and doing it once
+    // over the merged batch means one pass instead of one per row group.
+    const thinned = lists === undefined
+      ? simplifyBatch(merged, qMin) : simplifyBatch(merged, qMin, lists);
+    out.push({ level, batch: buildRecordBatch(mergedDepth, thinned) });
   }
   return out;
 }

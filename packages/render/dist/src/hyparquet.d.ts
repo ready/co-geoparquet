@@ -48,6 +48,16 @@ export interface RowsToBatchOptions {
      *  it likes -- every OTHER requested column still becomes an attribute, so the name has to
      *  be known rather than assumed. */
     readonly geometryColumn?: string;
+    /**
+     * Which of `columns` carries the optional `vertex_err` column, if the read asked for one.
+     * Defaults to none, i.e. the batch gets no `vertexErr`.
+     *
+     * Not folded into the attribute handling below, deliberately: an attribute is one value
+     * per FEATURE and rides straight through to a deck.gl accessor, while this is one value
+     * per VERTEX and is flattened into an array aligned with `x`/`y`, which is a different
+     * shape and a different consumer ({@link simplifyBatch}).
+     */
+    readonly vertexErrColumn?: string | null;
 }
 /**
  * Turn one `parquetRead` result into the {@link FeatureBatch} shape `geoarrow.ts` builds
@@ -73,7 +83,7 @@ export interface RowsToBatchOptions {
  * caller's attribute columns. Hence {@link RowsToBatchOptions} rather than a fixed
  * destructure -- every column past the two known ones is carried through as an attribute.
  */
-export declare function rowsToFeatureBatch(rows: readonly unknown[][], depth: GeometryDepth, { columns, level, geometryColumn }?: RowsToBatchOptions): FeatureBatch;
+export declare function rowsToFeatureBatch(rows: readonly unknown[][], depth: GeometryDepth, { columns, level, geometryColumn, vertexErrColumn, }?: RowsToBatchOptions): FeatureBatch;
 /** The footer's key/value metadata, as far as the `geo` readers below are concerned --
  *  satisfied by hyparquet's `FileMetaData`. */
 export interface GeoCarryingMetadata {
@@ -140,6 +150,23 @@ export declare function parquetColumns(metadata: FileMetaData): COGeoParquetColu
  *  these layers cannot render such as `GeometryCollection`). A list naming several types
  *  takes the deepest, since the column has to be nested deeply enough for all of them. */
 export declare function depthForGeometryTypes(types: readonly string[] | undefined): GeometryDepth | undefined;
+/** The `vertex_err` column's name and the one quantisation this reader understands
+ *  (docs/FORMAT.md: "A reader that does not recognise the `encoding` string must not
+ *  interpret the column"). */
+export declare const VERTEX_ERR_COLUMN = "vertex_err";
+export declare const VERTEX_ERR_ENCODING = "log2x8";
+/**
+ * Whether a manifest header declares a `vertex_err` column THIS reader can decode.
+ *
+ * Two ways to say no, and they are not the same: an artifact built without the column has
+ * no key at all (the common case, and a plain no-op), while an artifact written by a later
+ * cogp with a different quantisation has a key naming an `encoding` string this build has
+ * never heard of -- and thresholding those values against a `log2x8` code would drop real
+ * geometry at a scale nobody chose. Both answer `false`; only the second is worth a
+ * reader's attention, and neither is worth failing over, since un-thinned geometry is
+ * always a correct answer.
+ */
+export declare function readableVertexErr(header: Manifest["header"]): boolean;
 /**
  * Split one row group's geometry byte range into its leaf column chunks, by walking the
  * Parquet page headers inside it.
@@ -189,8 +216,15 @@ export interface ManifestGeometryPlan {
     readonly spans: readonly Span[];
     /** Name of the geometry column, i.e. what to pass as `parquetRead`'s `columns`. */
     readonly geometryColumn: string;
-    /** Leaf chunks the geometry column group holds per row group: 2 for GeoArrow (x, y),
-     *  1 for WKB. */
+    /**
+     * Name of the `vertex_err` column when this plan reads it too, or `null` -- which covers
+     * every artifact built without the column, every reader that did not ask for one, and any
+     * artifact whose quantisation this build does not recognise. Non-null means {@link spans}
+     * are the WIDENED ranges and {@link leafCount} includes its leaf.
+     */
+    readonly vertexErrColumn: string | null;
+    /** Leaf chunks each row group's span holds: 2 for GeoArrow (x, y), 1 for WKB, plus one
+     *  more when {@link vertexErrColumn} is non-null -- in FILE order, `vertex_err` first. */
     readonly leafCount: number;
     /** GeoArrow nesting depth, cross-checked between `geometry_types` and the schema. */
     readonly depth: GeometryDepth | undefined;
@@ -257,8 +291,9 @@ export type ManifestGeometryResult = {
  * which throws: reading it either way round is silently wrong geometry, and there is no
  * honest way to choose.
  */
-export declare function planManifestGeometry(manifest: Manifest, { runBytes }?: {
+export declare function planManifestGeometry(manifest: Manifest, { runBytes, vertexErr: wantVertexErr, }?: {
     readonly runBytes?: number;
+    readonly vertexErr?: boolean;
 }): ManifestGeometryResult;
 /**
  * Decoded row-group cache budget, in bytes.
@@ -400,6 +435,24 @@ export interface HyparquetFetcherOptions {
      * Read once, when the fetcher is constructed: build a new fetcher to change it.
      */
     readonly columns?: readonly string[];
+    /**
+     * Also read the optional `vertex_err` column, so every {@link FeatureBatch} carries the
+     * per-vertex Douglas-Peucker importance `geoarrow.ts`'s `simplifyBatch` thins geometry by.
+     *
+     * A NO-OP on any artifact that does not have the column, which is most of them: nothing
+     * fails, no footer is read, and the batches simply have no `vertexErr`. That is why
+     * `COGeoParquetLayer` can pass this unconditionally (its `simplify` prop is on by
+     * default) -- see {@link readableVertexErr} for the four conditions "has it" means.
+     *
+     * On the footer-free path the cost is a WIDER range per row group, not another request:
+     * the column's chunk ends exactly where the geometry span begins, so one range fetches
+     * both (~1.2 B/vertex compressed on real building footprints). On the footer path the
+     * column is read by name alongside the geometry.
+     *
+     * Defaults to `false`, so a caller that never mentions it reads exactly the bytes it read
+     * before this option existed.
+     */
+    readonly vertexErr?: boolean;
     /** Bytes of consecutive row-group spans that may be bridged into one request; defaults
      *  to 0. See `buffer.ts`'s `DEFAULT_RUN_BYTES` for the measurements. */
     readonly runBytes?: number;

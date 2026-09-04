@@ -107,7 +107,7 @@ import type { GeoArrowPathLayerProps, GeoArrowPolygonLayerProps, GeoArrowScatter
 import type { RecordBatch } from "apache-arrow";
 import type { Manifest } from "./manifest.js";
 import type { Bbox, ViewPlan } from "./query.js";
-import type { GeometryFamily } from "./geoarrow.js";
+import type { GeometryFamily, VertexListKind } from "./geoarrow.js";
 import type { RowGroupBatch, RowGroupFetcher } from "./view-plan.js";
 import type { COGeoParquetFetcher, COGeoParquetLoadStats, MissingManifestMode } from "./layer-support.js";
 /** Info handed to `onPlan`, right after `planView` runs for the current viewport and
@@ -230,6 +230,37 @@ type _COGeoParquetLayerProps = {
      * the layer a new `id` to change it. Ignored when `fetchRowGroup` is supplied.
      */
     columns?: string[] | null;
+    /**
+     * Screen-space geometry tolerance in PIXELS, or `false` for none. Default `1`.
+     *
+     * On an artifact built with `--vertex-err` this thins every row group's geometry to the
+     * Douglas-Peucker vertex set at the current zoom: a vertex whose stored importance is
+     * below `qMinForZoom(zoom, simplify)` deviates from the line by less than `simplify`
+     * pixels, so dropping it changes nothing anyone can see. A downtown view of LA buildings
+     * draws the same picture from a fraction of the vertices, and the saving is on the GPU and
+     * in Arrow construction, not on the wire -- the column is fetched either way, inside the
+     * geometry's own widened range.
+     *
+     * It thins vertices and NEVER removes a feature: the LOD ladder decides which features are
+     * drawn, and a tolerance is not entitled to un-choose them, so a ring the threshold would
+     * flatten collapses to a minimal 4-vertex quad instead of disappearing (see
+     * `geoarrow.ts`'s `simplifyBatch`). Zooming out therefore makes the picture cheaper, never
+     * emptier.
+     *
+     * Silently a NO-OP on an artifact without the column, which is most of them: nothing
+     * fails, no extra request is made, and every decoded vertex is drawn. That is why the
+     * default is on rather than off -- an artifact that paid for the column should use it
+     * without the caller having to know it did.
+     *
+     * `false`, `0`, or any non-positive number draws every decoded vertex, which is what this
+     * layer did before the prop existed. It is a pure RENDER-side switch: the column is read
+     * whenever the artifact advertises it, whatever this says, so toggling costs an Arrow
+     * rebuild from the decode cache and never a refetch or a new layer `id`. Moving the camera
+     * far enough to change the derived threshold does the same. While the threshold is
+     * unchanged every row group keeps its existing `RecordBatch` object, so deck.gl is not
+     * charged for a re-upload (see `state.rowGroups`).
+     */
+    simplify?: number | false;
     /** Row budget for `planView`: rows expected ON SCREEN (not rows fetched) before the
      *  plan stops climbing to a finer LOD level. */
     budget: number;
@@ -325,6 +356,11 @@ export interface COGeoParquetRowGroupInfo {
     readonly arrived: number;
     /** Row groups the current plan selected in total. */
     readonly planned: number;
+    /** Vertices decoded so far across the row groups now held -- the running counterpart of
+     *  `onLodLoad`'s whole-view figure, so a HUD can show thinning while a view loads. */
+    readonly verticesDecoded: number;
+    /** Vertices actually drawn so far across the row groups now held. */
+    readonly verticesDrawn: number;
 }
 /** All props supported by `COGeoParquetLayer`. */
 export type COGeoParquetLayerProps = CompositeLayerProps & _COGeoParquetLayerProps;
@@ -389,6 +425,9 @@ export declare class COGeoParquetLayer<ExtraPropsT extends object = object> exte
         ownedFetcher: COGeoParquetFetcher | null;
         /** Row groups the current plan selected, for `onRowGroup`'s `planned`. */
         plannedGroups: number;
+        /** LOD level of the most recent completed plan, so a re-thin -- which happens without a
+         *  plan of its own -- can report the same `level` the load did. `-1` before any. */
+        lastLevel: number;
         /**
          * The whole-file plan a PLAIN GeoParquet read uses, or `null` on every other path.
          *
@@ -408,8 +447,29 @@ export declare class COGeoParquetLayer<ExtraPropsT extends object = object> exte
         generation: number;
         /** Cancels the in-flight plan's row-group reads when a newer plan supersedes it. */
         abort: AbortController | null;
+        /**
+         * The `vertex_err` threshold every held `RecordBatch` was built at -- derived from the
+         * CAMERA (`geoarrow.ts`'s `qMinForZoom`) rather than from the data, and `0` when nothing
+         * is being thinned. Held in state, not recomputed per render, because it is what decides
+         * whether the batches on screen are still the right ones: while it is unchanged every
+         * row group keeps its `RecordBatch` object and its GPU buffers, and when it changes
+         * {@link _applyQMin} rebuilds them all from `part` with no refetch.
+         */
+        qMin: number;
+        /**
+         * Whether this artifact's innermost vertex lists are rings or lines, from its manifest
+         * header's `geometry_types` -- what tells a depth-2 MultiLineString apart from a Polygon,
+         * which the two want different thinning floors for. `null` until a manifest is open (and
+         * for a plain read, which has no header to ask), where `simplifyBatch` falls back to
+         * nesting depth.
+         */
+        lists: VertexListKind | null;
         /** The debounce between a viewport/prop change and the next plan. */
         timer: ReturnType<typeof setTimeout> | undefined;
+        /** The debounce between a viewport/`simplify` change and the next re-thin. Separate
+         *  from `timer` because a re-thin has to happen even where a re-plan must not -- a
+         *  completed PLAIN read, whose plan is the whole file and can select nothing new. */
+        rethinTimer: ReturnType<typeof setTimeout> | undefined;
         /** Cancels a scheduled render-state flush; see {@link _scheduleFlush}. */
         cancelFlush: (() => void) | undefined;
     };
@@ -449,6 +509,46 @@ export declare class COGeoParquetLayer<ExtraPropsT extends object = object> exte
      * this whole loop.
      */
     updateState({ props, oldProps, changeFlags }: UpdateParameters<this>): void;
+    /**
+     * The `vertex_err` threshold the CURRENT camera and `simplify` prop imply, or `0` for "do
+     * not thin".
+     *
+     * `0` covers both ways of asking for no thinning -- `simplify: false`, and a
+     * non-positive/unusable tolerance -- so every consumer downstream has one case to handle
+     * rather than three. A viewport this layer is rendered without (a headless test) also
+     * lands on `0`, which draws everything: the honest answer when nobody has said where the
+     * camera is.
+     */
+    private _qMinNow;
+    /** The thinning options both build paths take -- the current threshold plus, where a
+     *  manifest header said so, whether the innermost lists are rings or lines. One accessor
+     *  so an arrival and a re-thin cannot disagree about either. */
+    private _simplifyOptions;
+    /**
+     * Rebuild every held row group's Arrow batch at the current threshold, if it moved.
+     *
+     * The whole point of `FeatureBatch` surviving on `RowGroupBatch.part`: thinning is a pure
+     * function of the decoded columns plus a threshold, so a camera move that changes the
+     * threshold costs an Arrow rebuild and nothing else -- no plan, no request, no Parquet
+     * decode. (Which is why `simplify` is not a "give the layer a new id" prop like `columns`
+     * is: `columns` changes what is READ, this changes only what is drawn from it.)
+     *
+     * Idempotent: called from both the re-thin debounce and the top of {@link _load}, and the
+     * second of the two is a no-op. That is deliberate -- an arrival must be built at the same
+     * threshold as everything already on screen, and the only way to guarantee that without
+     * ordering the two timers is for the threshold to be settled before either does its work.
+     *
+     * @returns whether anything changed
+     */
+    private _applyQMin;
+    /** Debounce a re-thin of what is already on screen. Deliberately NOT folded into
+     *  {@link _scheduleLoad}: that one refuses to run once a plain read has completed (its
+     *  plan is the whole file, so no view change can select anything new), and a zoom must
+     *  still re-thin what such a read drew. Debounced at the same `debounceMs` as the load,
+     *  because a smooth zoom crosses a threshold boundary every ~1/8 of a zoom level and
+     *  rebuilding a statewide plan's batches per frame of a gesture is the one thing this
+     *  must not do. */
+    private _scheduleRethin;
     /**
      * Fetch (or accept) the manifest once, and settle on how row groups will be read --
      * mirrors `viewer/co-geoparquet-layer.js`'s `_open()`, called once from
@@ -560,6 +660,15 @@ export declare class COGeoParquetLayer<ExtraPropsT extends object = object> exte
      */
     private _scheduleFlush;
     private _load;
+    /**
+     * Hand `onLodLoad` what the row groups currently held add up to.
+     *
+     * Summed over ENTRIES rather than over what this plan fetched, which is the same set after
+     * `_load`'s prune but is also the right answer for a re-thin that fetched nothing:
+     * whatever is on screen, counted. That is what makes one function serve both callers, and
+     * what stops the two from disagreeing about the ratio a HUD shows.
+     */
+    private _reportLoaded;
     /** This layer's per-family prop bag, the one the built-in table would have used and the
      *  one a `sublayer` factory is handed for the same family. */
     private _familyProps;
