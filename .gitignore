@@ -16,4 +16,5 @@ node_modules/
 !viewer/data/tx.parquet
 !viewer/data/tx.gpqm
 *.log
-*/superpowers/*.playwright-mcp/
+*/superpowers/
+*.playwright-mcp/
