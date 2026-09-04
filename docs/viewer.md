@@ -1,0 +1,142 @@
+---
+title: Live viewer
+description: The cogp demo viewer, embedded — six public artifacts read straight from S3 over HTTP Range requests.
+sidebar: false
+aside: false
+outline: false
+prev: false
+next: false
+editLink: false
+---
+
+<ViewerFrame />
+
+<div class="viewer-prose">
+
+# Live viewer
+
+The frame above is `viewer/index.html` from the repo, unmodified, served from this site.
+It is a build-free page — plain ES modules, deck.gl and Arrow pulled from a CDN via an
+import map — driving `COGeoParquetLayer` against artifacts read straight from object
+storage.
+
+Pick an artifact from the row above the map, or paste a URL into the viewer's own **load
+by URL** box (it accepts a `.gpqm` manifest or a `.parquet` file). Everything else in the
+HUD is live: the LOD level bars, the plan, the request and byte counters, the simplify
+control, and the column picker.
+
+## What to look at
+
+- **The open costs nothing.** `0 req · 0 B` at `ready`: the manifest header carries the
+  bbox, geometry types, codec and schema, so no Parquet footer is read. On CA buildings
+  that footer is 10.40 MB.
+- **First paint is progressive.** Row groups are drawn as they arrive, each as its own
+  sublayer under a stable `L{level}:{group}` id. On CA buildings the first row group lands
+  at 181 ms and the last at 321 ms.
+- **Panning is cheap.** Row groups the new view still selects keep their sublayers and
+  their GPU buffers; only the difference is fetched.
+- **Raising the budget changes everything.** Statewide CA buildings is 8 row groups /
+  1.70 MB at a 5,000-row budget and 512 row groups / 103.90 MB at 500,000
+  ([Measurements §6](/MEASUREMENTS)).
+- **Asking for a column costs the footer once.** Use "list columns" and then colour by one:
+  the "offsets from" row in the HUD flips from `manifest` to `footer`.
+- **`simplify` costs no requests.** Moving the tolerance rebuilds the Arrow batches from
+  the decode cache. On an artifact built with `--vertex-err` you can watch
+  `verticesDrawn / verticesDecoded` move without a single byte on the wire.
+
+`__cogpDiag()` in the browser console dumps the live counters — plans issued, in-flight and
+peak in-flight reads, requests, `coalescedSpans`, and whether offsets came from the
+manifest, the footer, or a plain manifest-less read.
+
+## The presets
+
+The six S3 artifacts are the ones every number in [Measurements](/MEASUREMENTS) is taken
+against. They are public, CORS-enabled and Range-enabled, so they load from anywhere:
+
+| preset | kind | rows | Parquet | manifest |
+|---|---|---|---|---|
+| CA buildings | MultiPolygon | 16,145,036 | 2,137.94 MB | 139.7 KB |
+| CA road segments | LineString | 5,219,738 | 785.86 MB | 59.6 KB |
+| CA fabric | points | 10,064,611 | 85.25 MB | 10.9 KB |
+| LA buildings | MultiPolygon | 2,957,071 | 475.43 MB | 33.8 KB |
+| LA road segments | LineString | 682,066 | 68.40 MB | 5.6 KB |
+| Overture US places | points | 125,449,230 | 2,926.53 MB | 128.4 KB |
+
+**Texas (bundled)** is different: 5M Overture points that ship *with the repo*, in
+`viewer/data/tx.parquet`, so the viewer works with no external storage. It is loaded by a
+same-origin relative path rather than a `?url=` parameter, and it needs two things this
+site cannot always provide:
+
+- **A host that serves `Range` requests** for a 47 MB local file, and
+- **a host that does not gzip it.** A gzipped Parquet reports a compressed
+  `Content-Length`, and every byte offset in the manifest then points at the wrong place —
+  GitHub Pages was measured doing exactly that to this artifact
+  ([Measurements](/MEASUREMENTS#older-measurements)).
+
+So the local artifact is **not staged into the deployed site by default**, and the preset
+greys itself out when it is absent. The six S3 presets need none of this. To get the local
+one:
+
+```sh
+# the viewer's own dev server, which does Range properly:
+node viewer/devserver.mjs
+# then http://127.0.0.1:5199/viewer/index.html
+
+# or the docs dev server, which serves viewer/ from the repo with Range support:
+npm run docs:dev
+
+# or a docs build that includes the 47 MB artifact:
+DOCS_VIEWER_DATA=1 npm run docs:build && npm run docs:preview
+```
+
+## Running it from a checkout
+
+The viewer needs a static server with HTTP Range support — `viewer/devserver.mjs` is one:
+
+```sh
+node viewer/devserver.mjs [port] [logfile]
+# then open http://127.0.0.1:5199/viewer/index.html
+```
+
+`?url=` loads an artifact directly, so a link can point at one without the recipient
+pasting anything:
+
+```
+?url=https://data.example.com/cogp/ca-buildings.gpqm
+?url=https://data.example.com/cogp/la-segments.parquet
+```
+
+Point it at the `.parquet` and the page finds the manifest beside it. A `.parquet` with no
+manifest beside it is governed by the page's **missing manifest** toggle under the URL box
+(`error` by default, `plain` to download the file whole);
+[`?missingManifest=plain`](/guide/plain-geoparquet) presets it, and the HUD's "offsets
+from" row then reads `plain (whole file, <size>)`. On that path the **simplify** control is
+greyed out with a note saying it needs a cogp manifest, the "footer read" row reads `n/a`
+(parquet-wasm reads the file's metadata inside the wasm module), and the pin row reads
+`unpinned`. `?basemap=none|raster|vector` presets the basemap.
+
+## Working on the viewer and the docs together
+
+`npm run docs:dev` serves `viewer/` and `packages/render/dist/` straight from the working
+tree, so a viewer edit shows up on reload. To point the frame at the viewer's own dev
+server instead — useful when that server's request log is what you are reading:
+
+```sh
+node viewer/devserver.mjs &
+VIEWER_DEV_URL=http://127.0.0.1:5199 npm run docs:dev
+```
+
+For the deployed site the viewer is copied in at build time (`docs/.vitepress/stage-viewer.mts`),
+reproducing the repo's own layout — `/viewer/` and `/packages/render/dist/` as siblings —
+so the viewer's relative import of `../packages/render/dist/src/layers.js` resolves with no
+edit to the viewer itself.
+
+</div>
+
+<style>
+.viewer-prose {
+  max-width: 768px;
+  margin: 0 auto;
+  padding: 32px 24px 96px;
+}
+</style>

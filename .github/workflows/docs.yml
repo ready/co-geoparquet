@@ -1,0 +1,90 @@
+# Build the VitePress docs and deploy them to GitHub Pages.
+#
+# Two builds, in order, and the order is load bearing: `docs:build` stages
+# `packages/render/dist/` into the site so the embedded viewer can import the compiled
+# layer by relative path (see docs/.vitepress/stage-viewer.mts). `dist/` IS committed in
+# this repo, but a committed build is only as fresh as whoever last ran `tsc`, so the
+# TypeScript package is rebuilt FIRST and the site ships the layer that matches `src/`.
+name: docs
+
+on:
+  # Every push to master, with no path filter: the docs quote `packages/write`'s CLI flags
+  # and `packages/render`'s props, so a change to either is a reason to rebuild.
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+# Pages needs to read the repo and mint an id-token for the deploy.
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deploy at a time. `cancel-in-progress: false` because cancelling a half-finished
+# deploy leaves Pages serving a mix of two builds.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # `lastUpdated: true` reads each page's last commit date, which needs real
+          # history rather than the default depth-1 clone.
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          # Two lockfiles: the root one for VitePress, packages/render's for the layer.
+          cache-dependency-path: |
+            package-lock.json
+            packages/render/package-lock.json
+
+      # The compiled layer the staged viewer imports. `dist/` is committed, but rebuilding
+      # guarantees the deployed viewer runs the same code as `packages/render/src`.
+      - name: Build @cogp/render
+        run: npm ci && npm run build
+        working-directory: packages/render
+
+      - name: Install docs dependencies
+        run: npm ci
+
+      - name: Build docs
+        env:
+          # A project Pages site is served from https://<owner>.github.io/<repo>/, so every
+          # asset URL needs that prefix baked in. Set DOCS_BASE to "/" instead when
+          # deploying to a custom domain or a user/org Pages site.
+          DOCS_BASE: /cogp/
+          # The bundled 47 MB Texas artifact is NOT staged: GitHub Pages gzips
+          # application/octet-stream, which was measured on this exact file (47,558,256 B
+          # served as 46,661,322 B), and a gzipped Parquet makes every byte offset in the
+          # manifest point at the wrong bytes. The six S3 presets are unaffected. Set this
+          # to 1 only on a host that leaves the bytes alone.
+          DOCS_VIEWER_DATA: "0"
+        run: npm run docs:build
+
+      # Jekyll would drop anything beginning with `_`. VitePress emits none today, but the
+      # cost of being wrong later is a silently broken site.
+      - name: Disable Jekyll
+        run: touch docs/.vitepress/dist/.nojekyll
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs/.vitepress/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

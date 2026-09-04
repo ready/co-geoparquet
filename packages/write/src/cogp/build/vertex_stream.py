@@ -47,19 +47,21 @@ import pyarrow.parquet as pq
 
 from ..build.vertex import (WRITE_OPTS as _VERTEX_WRITE_OPTS, _GEOM_TYPES,
                             _VALID_ENCODINGS, _feature_stats, _flatten_with_counts,
-                            _wkb_storage)
+                            _wkb_storage, vertex_err_array)
 from ..build.rowgroup import DEFAULT_TARGET_BYTES, find_take as _find_take
 from ..core.hilbert import ORDER, xy_to_hilbert
 from ..io.sidecar import _detect_geometry_column, feature_metadata
 from ..io.sources import connect
 from ..io.footer import geometry_leaf_paths
-from ..io.writer import (LOD_COLUMN, NULL_LEVEL, check_lod_column_free,
-                          column_span_single, column_spans,
+from ..io.writer import (LOD_COLUMN, NULL_LEVEL, VERTEX_ERR_COLUMN,
+                          VERTEX_ERR_HEADER, check_lod_column_free,
+                          check_vertex_err_free, column_span_single, column_spans,
                           footer_free_header, geo_metadata, make_layer,
-                          resolve_leaf_index)
+                          resolve_leaf_index, verr_length)
 from ..lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
                             levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
-from ..manifest.format import _DILATED_FIELDS_02, Manifest, write_manifest
+from ..manifest.format import (_DILATED_FIELDS_02, _DILATED_FIELDS_02_VERR,
+                                Manifest, write_manifest)
 
 #: Same default as `build/vertex.py`'s `build_geometry`/`VertexConfig.oversize_span`.
 DEFAULT_OVERSIZE_SPAN = 2**31 // 64
@@ -330,7 +332,7 @@ def _geometry_summary(src, geom_col, threads, memory_limit):
     return bbox, bool(has_multi)
 
 
-def _prepare_batch(tb, geom_col, promote_multi, geom_type_box):
+def _prepare_batch(tb, geom_col, promote_multi, geom_type_box, vertex_err=False):
     """Decode one Stage-3 batch's geometry and attach the hidden per-row
     columns the row-group-boundary decision needs: `_bytes` (raw coordinate
     byte volume), `_ext` (quantized bbox extent, for the manifest's
@@ -343,6 +345,13 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box):
     all four dropped again in `_write_geometry_stream.flush` right before
     `write_table` - where `_lv` is instead renamed to `lod_level`, in place, when
     the caller asked for the column.
+
+    `vertex_err=True` additionally appends `vertex_err` BEFORE `geometry`, from
+    THIS batch's already-decoded nested array (`build.vertex.vertex_err_array`) -
+    never by decoding the batch's WKB a second time, and never by re-deriving
+    rings from the flat coordinates. Position matters as much as content: the
+    in-memory path appends the same column in the same place, and the two must
+    agree on column order to write the same bytes.
     """
     wkb = np.asarray(tb.column(geom_col).to_pylist(), dtype=object)
     geometry, geom_type = _decode_geometry_batch(wkb, promote_multi)
@@ -359,6 +368,9 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box):
     _, ext, _keep, _lon, _lat, _finite = _feature_stats(geometry)
 
     attrs = tb.drop_columns([geom_col, "feature_index", "hilbert"])
+    if vertex_err:
+        attrs = attrs.append_column(
+            VERTEX_ERR_COLUMN, vertex_err_array(geometry, geom_type))
     return (attrs.append_column("geometry", geometry)
                  .append_column("_bytes", pa.array(counts.astype(np.int64) * 16,
                                                     type=pa.int64()))
@@ -369,7 +381,7 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box):
 def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
                            row_group_size, target_bytes, promote_multi, bbox, n_layers,
                            level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
-                           encoding="geoarrow", lod_column=False):
+                           encoding="geoarrow", lod_column=False, vertex_err=False):
     """Stage 4 proper: consume Stage 3's `(lod_level, hilbert)`-sorted
     `RecordBatch`es and write the GeoParquet geometry artifact plus its
     manifest - byte-bounded row groups, never straddling an LOD level.
@@ -389,6 +401,11 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     `level_bytes`/`level_ratio` are recorded in the header and nothing else -
     the ladder they describe was already cut in Stage 2. Same as
     `_write_geometry_artifact`.
+
+    `vertex_err=True` carries the per-vertex error column through from
+    `_prepare_batch` (which computes it per batch, from that batch's decoded
+    geometry) and records each row group's chunk length as `byte_length_verr` -
+    see `io/writer.py`'s `verr_length` for why no offset is stored.
     """
     writer = None
     groups = []       # (level, hilbert_first, hilbert_last, row_start, row_count, max_extent)
@@ -431,7 +448,8 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         tb = pa.Table.from_batches([batch])
         if tb.num_rows == 0:
             continue
-        prepared = _prepare_batch(tb, geom_col, promote_multi, geom_type_box)
+        prepared = _prepare_batch(tb, geom_col, promote_multi, geom_type_box,
+                                   vertex_err=vertex_err)
         buf.append(prepared)
         merged = pa.concat_tables(buf) if len(buf) > 1 else buf[0]
         while True:
@@ -474,13 +492,16 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         yi = resolve_leaf_index(md, ypath)
     else:
         gi = resolve_leaf_index(md, "geometry")
+    if vertex_err:
+        (vpath,) = geometry_leaf_paths(out_parquet, column=VERTEX_ERR_COLUMN)
+        vi = resolve_leaf_index(md, vpath)
 
     layers = []
     for L in range(n_layers):
         idxs = [i for i, g in enumerate(groups) if g[0] == L]
         if not idxs:
             continue
-        starts, rs, spans, rc, mx = [], [], [], [], []
+        starts, rs, spans, rc, mx, vl = [], [], [], [], [], []
         for i in idxs:
             _, h0, _h1, row_start, count, ext_max = groups[i]
             starts.append(h0)
@@ -489,10 +510,13 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
                 spans.append(column_spans(md, i, xi, yi))
             else:
                 spans.append(column_span_single(md, i, gi))
+            if vertex_err:
+                vl.append(verr_length(md, i, vi, spans[-1]))
             rc.append(count)
             mx.append(ext_max)
         starts.append(groups[idxs[-1]][2] + 1)
-        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx))
+        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx,
+                                  byte_length_verr=vl if vertex_err else None))
 
     # Matches build/vertex.py's n_good exactly: the count of rows actually
     # covered by a manifest layer, i.e. every group EXCEPT the NULL_LEVEL tail
@@ -509,13 +533,15 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         "encoding": encoding, "streaming": True,
         # Present only when the column is; see build/feature.py.
         **({"lod_column": True} if lod_column else {}),
+        **({VERTEX_ERR_COLUMN: VERTEX_ERR_HEADER} if vertex_err else {}),
         # Every key build/vertex.py writes plus `streaming: True`; the two paths
         # write byte-identical Parquet, so `parquet_schema` and `bbox` match too.
         **footer_free_header(out_parquet, bbox, [geom_type],
                              _VERTEX_WRITE_OPTS["compression"]),
     }
-    manifest_bytes = write_manifest(Manifest(header=header, layers=layers),
-                                    out_manifest, fields=_DILATED_FIELDS_02)
+    manifest_bytes = write_manifest(
+        Manifest(header=header, layers=layers), out_manifest,
+        fields=_DILATED_FIELDS_02_VERR if vertex_err else _DILATED_FIELDS_02)
 
     if encoding == "geoarrow":
         geom_bytes = sum(md.row_group(i).column(c).total_compressed_size
@@ -540,7 +566,8 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
                              row_group_size=10_000, target_bytes=DEFAULT_TARGET_BYTES,
                              threads=10, sidecar_memory_limit="24GB",
                              sort_memory_limit="8GB", temp_directory=None,
-                             batch_size=100_000, encoding="geoarrow", lod_column=False):
+                             batch_size=100_000, encoding="geoarrow", lod_column=False,
+                             vertex_err=False):
     """Stages 1-4 wired together: the cheap sidecar, level/hilbert assignment,
     the spilling sort, and finally the byte-bounded-row-group write - the
     streaming counterpart to `build/vertex.py`'s `build_geometry`.
@@ -550,7 +577,9 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
     """
     if encoding not in _VALID_ENCODINGS:
         raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
-    check_lod_column_free(pq.ParquetFile(str(src)).schema_arrow.names, lod_column)
+    src_names = pq.ParquetFile(str(src)).schema_arrow.names
+    check_lod_column_free(src_names, lod_column)
+    check_vertex_err_free(src_names, vertex_err)
 
     lut = assign_levels(src, selector=selector, geometry_column=geometry_column,
                         class_column=class_column, n_levels=n_levels, ratio=ratio,
@@ -579,4 +608,5 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
                                   row_group_size=row_group_size, target_bytes=target_bytes,
                                   promote_multi=has_multi, bbox=bbox, n_layers=n_layers,
                                   level_bytes=level_bytes, level_ratio=level_ratio,
-                                  encoding=encoding, lod_column=lod_column)
+                                  encoding=encoding, lod_column=lod_column,
+                                  vertex_err=vertex_err)
