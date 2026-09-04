@@ -61,7 +61,8 @@
   details#rginspect .row, details#attrs .row { margin-top: 8px; }
   #attrNote { color: #5d6675; font-size: 10.5px; margin-top: 6px; line-height: 1.45; }
   #attrState { color: #5d6675; font-size: 10.5px; }
-  #attrCols button.dim { opacity: .45; cursor: not-allowed; }
+  #attrCols button.dim, .row button.dim { opacity: .45; cursor: not-allowed; }
+  .row button:disabled { cursor: not-allowed; }
   #attrLegend { display: flex; flex-wrap: wrap; gap: 3px 8px; margin-top: 6px; font-size: 10px;
                 color: #8fa0b8; }
   #attrLegend span { display: flex; align-items: center; gap: 4px; }
@@ -142,7 +143,8 @@
     <div id="attrNote">
       Colour by a passthrough Parquet column instead of by <code>lod_level</code>. Listing
       the columns reads the file's footer, and so does carrying one, which is why this is
-      off by default.
+      off by default. On a plain GeoParquet (no manifest) neither costs anything: the table
+      IS the file, so every column is already there.
     </div>
     <div class="row"><button id="attrLoad">list columns</button><span id="attrState">–</span></div>
     <div class="row" id="attrCols"></div>
@@ -234,7 +236,7 @@
 </div>
 
 <!-- The bare specifiers @cogp/render's compiled `dist/src/*.js` actually carries at
-     runtime, and nothing else. Four of them:
+     runtime, and nothing else. Five of them:
 
        * `apache-arrow`      -- geoarrow.js / view-plan.js, for RecordBatch construction;
        * `@deck.gl/core` and
@@ -247,6 +249,17 @@
                               supplied (which is this page's case). A dynamic import is
                               still resolved by the import map, so these entries are what
                               make the layer's convenience path work in a browser at all.
+
+     A fifth, `parquet-wasm`, is loaded by `plain.js` -- the MANIFEST-LESS path, reached
+     through its own dynamic import() only when a pasted `.parquet` has no `.gpqm` beside it
+     and `missingManifest` is `plain`. It is named here for the same reason the hyparquet
+     entries are (a dynamic import is still resolved by the import map), and it is the `esm`
+     build specifically: that one instantiates its 5.5 MB `parquet_wasm_bg.wasm` lazily, via
+     `new URL('parquet_wasm_bg.wasm', import.meta.url)` -- which resolves against the CDN
+     path below and so must sit beside the module, as it does on jsdelivr. (The package's
+     bare `.` export would pick the `node` build under a bundler's node condition, and that
+     one `require`s `fs`.) Nothing on the manifest path touches it, so an artifact loads
+     without fetching a byte of it.
 
      The `hyparquet/src/thrift.js` entry is the footer-free read path's one extra dependency:
      splitting a 0.2 manifest's single geometry byte range into its x and y leaves means
@@ -274,7 +287,8 @@
     "@geoarrow/deck.gl-geoarrow": "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.1?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0",
     "hyparquet": "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/+esm",
     "hyparquet/src/thrift.js": "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/src/thrift.js",
-    "hyparquet-compressors": "https://cdn.jsdelivr.net/npm/hyparquet-compressors@1.1.1/+esm"
+    "hyparquet-compressors": "https://cdn.jsdelivr.net/npm/hyparquet-compressors@1.1.1/+esm",
+    "parquet-wasm": "https://cdn.jsdelivr.net/npm/parquet-wasm@0.6.1/esm/parquet_wasm.js"
   }
 }
 </script>
