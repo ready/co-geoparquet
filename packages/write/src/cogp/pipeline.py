@@ -226,6 +226,10 @@ class FeaturePipeline:
                 UserWarning, stacklevel=3)
 
         table = self._quantize_and_index(source)
+        # A staging file, not an output: the quantized table written where both
+        # builders below can read it back (the streaming one reads it through
+        # DuckDB, which needs a path rather than an in-memory table). It is
+        # removed after a successful build - see below.
         ingested = Path(str(cfg.out_parquet) + ".ingested.parquet")
         pq.write_table(table, ingested, compression="zstd")
 
@@ -243,6 +247,16 @@ class FeaturePipeline:
             stats = _build_feature.build(
                 str(ingested), str(cfg.out_parquet), str(cfg.out_manifest),
                 encoding=cfg.encoding, **common)
+
+        # The staging file has served its purpose: a build writes TWO files and
+        # nothing else. Deliberately AFTER the builder returned rather than in a
+        # `finally`, so a failed build keeps it - it is what the failing call read,
+        # and it can be handed straight back to `cogp.build.feature.build()` to
+        # reproduce the failure without re-quantizing. It is a full second copy of
+        # the input (4.5 GB on the Overture US points artifact), which is why
+        # leaving it behind on success was worth a bug fix rather than a shrug.
+        # `missing_ok` because a builder is free to consume it.
+        ingested.unlink(missing_ok=True)
 
         seconds = time.perf_counter() - t0
 

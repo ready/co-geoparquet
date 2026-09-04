@@ -131,7 +131,7 @@ landing in one remainder level.
 | `--level-ratio N` | `level_ratio=` | `4` | Factor between consecutive levels' byte budgets |
 | `--feature-levels N` | `n_feature_levels=` | `4` | Budgeted LOD levels before the remainder level |
 | `--target-bytes N` | `target_bytes=` | `262144` | Byte budget that closes a row group (a different budget from `--level-bytes`) |
-| `--vertex-err` | `vertex_err=True` | off | Also write the per-vertex `vertex_err` column: each vertex's Douglas–Peucker importance as a log-quantised byte, in grid units, aligned with the geometry's vertices ([FORMAT.md](docs/FORMAT.md#vertex_err-per-vertex-douglaspeucker-importance)). Costs ~1.2 B/vertex compressed — +10.4% on a 100k LA-buildings artifact |
+| `--vertex-err` | `vertex_err=True` | off | Also write the per-vertex `vertex_err` column: each vertex's Douglas–Peucker importance as a log-quantised byte, in grid units, aligned with the geometry's vertices ([BLG_TREE.md](docs/BLG_TREE.md) for the structure, [FORMAT.md](docs/FORMAT.md#vertex_err-per-vertex-douglaspeucker-importance) for the encoding). Costs ~1.2 B/vertex compressed — +10.4% on a 100k LA-buildings artifact |
 | `--batch-size N` | `batch_size=` | `100000` | `--streaming` only |
 
 `--level-bytes` is the knob that bounds first paint: level 0 holds features up to that much
@@ -182,8 +182,10 @@ header key recording that it is there.
 `--vertex-err` is the other opt-in column, for lines and polygons: one `list<uint8>` per
 row holding each vertex's Douglas–Peucker importance, written immediately before `geometry`
 so one range still fetches both, so a reader can thin a geometry to a tolerance without
-recomputing anything. Off by default — ~1.2 B/vertex compressed, and nothing in the current
-read path uses it yet. Fully specified in
+recomputing anything. Off by default — ~1.2 B/vertex compressed. The layer's `simplify`
+prop is the reader side of it. Why one byte per vertex is enough, and why the byte is a
+BLG-tree rather than a per-zoom pyramid, is in
+[docs/BLG_TREE.md](docs/BLG_TREE.md); the encoding and the reader rule are specified in
 [FORMAT.md](docs/FORMAT.md#vertex_err-per-vertex-douglaspeucker-importance).
 
 **The manifest** (`.gpqm`) is a gzipped sidecar, 5–140 KB for the artifacts here. Read it
@@ -276,13 +278,23 @@ It is not on npm yet, so a consumer depends on the built directory —
 
 Peer dependencies: **deck.gl 9.3** (`@deck.gl/core`, `@deck.gl/layers`,
 `@deck.gl/geo-layers`), **`@geoarrow/deck.gl-geoarrow` 0.4**, **`@geoarrow/geoarrow-js`
-0.3** and **`apache-arrow` 15+**. `hyparquet` and `hyparquet-compressors` are *optional*
-peers: the layer reaches them through a dynamic `import()` of the package's `./hyparquet`
-export, so a consumer who passes their own `fetchRowGroup` never installs them.
+0.3** and **`apache-arrow` 15+**. Three more are *optional* peers, each reached through a
+dynamic `import()` of the module that needs it, so a consumer only installs what their read
+path actually uses:
 
-`package.json`'s `exports` map publishes two entries: `.` (the barrel — manifest decode,
-`planView`, `ObjectChangedError`) and `./hyparquet` (the default fetcher,
-`createHyparquetFetcher`). `COGeoParquetLayer` is in **neither**, because importing it pulls
+| Optional peer | Needed for | Not needed when |
+|---|---|---|
+| `hyparquet` + `hyparquet-compressors` | the default fetcher (`./hyparquet`) that reads a cogp artifact | you pass your own `fetchRowGroup` |
+| `parquet-wasm` 0.6 | `missingManifest: "plain"` — reading a `.parquet` with **no** manifest beside it (`./plain`) | you only ever open real artifacts (the default `missingManifest: "error"`) |
+
+`parquet-wasm` carries a 5.5 MB wasm binary, which is exactly why it is optional and
+dynamically imported: nothing on the manifest path touches it, and a page that never loads a
+manifest-less file never fetches a byte of it.
+
+`package.json`'s `exports` map publishes three entries: `.` (the barrel — manifest decode,
+`planView`, `ObjectChangedError`), `./hyparquet` (the default fetcher,
+`createHyparquetFetcher`) and `./plain` (the manifest-less reader, `openPlainParquet`).
+`COGeoParquetLayer` is in **none of them**, because importing it pulls
 in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolve under plain
 Node — so re-exporting it from the barrel would break `import { decodeManifest } from
 "@cogp/render"` for consumers who never construct a layer. Until a `./layers` subpath is
@@ -357,15 +369,41 @@ and the manifest's own `parquet` field is ignored in favour of the URL you gave 
 mirrored or signed Parquet URL needs no manifest edit; `onFetcher`'s `stats().manifestUrl`
 records which manifest was found. If it is missing, `missingManifest` decides — `"error"`
 (the default) reports a `MissingManifestError` through `onError` and leaves the layer empty,
-and `"plain"` reads the file as ordinary GeoParquet: the footer *is* read (with no manifest
-it is the only source of row-group offsets), every row group is fetched and drawn as its own
-sublayer through the same coalescing, concurrency gate, decode cache, abort and ETag pin, and
-`stats().source` reports `"plain"`. There is no plan in that mode, so `onPlan` is never
-called and `budget` / `maxRanges` do nothing; `onLodLoad` reports level 0 and every row
-group. It is the right escape hatch for a small file and a bad idea for a large one — the
-whole file is downloaded on first load, wherever the camera is. A file whose geometry these
-layers cannot draw (no GeoParquet `geo` metadata, or WKB) raises
-`UnsupportedGeoParquetError` before any row group is fetched.
+and `"plain"` reads the file as ordinary GeoParquet.
+
+**`missingManifest: "plain"`** does not run the manifest path with the manifest taken away;
+it runs the route every other GeoArrow tool uses — **parquet-wasm → Arrow record batches →
+the same per-row-group GeoArrow sublayers** (`@cogp/render/plain`, an optional peer
+dependency, dynamically imported only on this path). One read per row group, `{offset,
+limit}`-selected so the file is fetched exactly once end to end, each yielding one Arrow
+batch that is drawn as it arrives. `stats().source` reports `"plain"`.
+
+What that buys, and what it costs:
+
+- **Every column comes along, for free.** In this mode the table *is* the file, so an
+  attribute-column picker works with no footer step at all (`schema()` answers from metadata
+  already in hand) and `columns` is **ignored** — there is nothing to select.
+- **No LOD ladder and no viewport planning.** `onPlan` is never called and
+  `budget` / `maxRanges` do nothing; `onLodLoad` reports level 0 and every row group.
+- **No `vertex_err`, so `simplify` is a no-op.** That column's meaning comes from the
+  manifest header (`vertex_err: {encoding: "log2x8"}`, which is what says the values are
+  quantised deviations a reader may threshold), so a file with no manifest has nothing to
+  declare one — and the reader does not read a column of that name even if the Parquet has
+  one, rather than thresholding bytes on an unstated scale. `stats()` reports
+  `verticesDrawn === verticesDecoded` and `onLodLoad`'s `qMin` is `0`.
+- **No ETag pin.** parquet-wasm owns its own fetches, so there is no request to attach
+  `If-Match` to: `stats().etagEnforcement` is `"unpinned"` and `ready.etag` is `null`. A file
+  replaced on the server mid-read would be read as a mix of versions, undetected.
+- **`fetchRowGroup` is ignored** here too: a caller-supplied fetcher reads a manifest's plan,
+  and there is no plan to read.
+- **The whole file is downloaded on first load**, wherever the camera is — the layer
+  `console.warn`s once with the actual size. It is the right escape hatch for a small file
+  and a bad idea for a large one.
+
+A file whose geometry these layers cannot draw (no GeoParquet `geo` metadata, or WKB —
+GeoParquet's own default encoding) raises `UnsupportedGeoParquetError` before any row group
+is fetched. All six GeoArrow encodings are accepted, including `multipoint` and
+`multilinestring`, which a cogp artifact never carries.
 
 `missingManifest`, and identifying an artifact by `parquetUrl` alone, are the newest part of
 this API — if your build of `packages/render` predates them, pass `manifestUrl` or `manifest`
@@ -373,7 +411,9 @@ explicitly.
 
 `manifestUrl`, `manifest`, `parquetUrl`, `fetchRowGroup` and `columns` are all read **once**,
 when the layer initializes, because they decide how the fetcher reads; give the layer a new
-`id` to change any of them.
+`id` to change any of them. (`columns` is the exception on the plain path, where it is
+ignored outright rather than read once — every column is carried regardless, so a viewer
+recolouring by another attribute there needs no new `id` and no refetch.)
 
 **Planning and fetching**
 
@@ -382,7 +422,7 @@ when the layer initializes, because they decide how the fetcher reads; give the 
 | `budget` | `60000` | Rows expected *on screen* (not rows fetched) before the plan stops climbing to a finer LOD level |
 | `maxRanges` | `32` | Cap on the Hilbert ranges derived from the viewport |
 | `debounceMs` | `200` | Delay between a viewport/prop change and the next fetch, so a pan gesture does not re-plan every frame |
-| `simplify` | `1` | Screen-pixel tolerance for geometry thinning, or `false` for none. On an artifact built with `--vertex-err` each row group is thinned to the Douglas–Peucker vertex set at the current zoom; a silent no-op without the column. It only ever drops **vertices** — the LOD ladder decides which features are drawn, so a ring the tolerance would flatten collapses to a minimal 4-vertex quad rather than vanishing, and zooming out makes the picture cheaper, never emptier. A render-side prop: changing it rebuilds the Arrow batches from the decode cache, with no refetch and no new layer `id` |
+| `simplify` | `1` | Screen-pixel tolerance for geometry thinning, or `false` for none. On an artifact built with `--vertex-err` each row group is thinned to the Douglas–Peucker vertex set at the current zoom ([docs/BLG_TREE.md](docs/BLG_TREE.md) for the structure behind the byte and the threshold rule); a silent no-op without the column, and on the plain path, where no manifest declares the quantisation. It only ever drops **vertices** — the LOD ladder decides which features are drawn, so a ring the tolerance would flatten collapses to a minimal 4-vertex quad rather than vanishing, and zooming out makes the picture cheaper, never emptier. A render-side prop: changing it rebuilds the Arrow batches from the decode cache, with no refetch and no new layer `id` |
 | `columns` | `null` | Passthrough attribute columns to carry through to every batch, e.g. `["class", "height"]` |
 | `concurrency` | `8` | Range reads in flight, for the default fetcher. Sized for HTTP/1.1's ~6 connections per origin; try 16–32 behind an HTTP/2 CDN |
 | `cacheBytes` | 192 MiB | Decode-cache budget, for the default fetcher. Bounded by bytes, not entries, because row-group sizes vary by two orders of magnitude |
@@ -515,7 +555,12 @@ taken against are public:
 A `.parquet` with no manifest beside it is governed by the page's `missing manifest`
 toggle under the URL box (`error` by default, `plain` to download the file whole);
 `?missingManifest=plain` presets it, and the HUD's "offsets from" row then reads
-`plain (whole file, <size>)`.
+`plain (whole file, <size>)`. On that path the **simplify** control is greyed out with a
+note saying it needs a cogp manifest (there is no `vertex_err` for it to threshold), the
+"footer read" row reads `n/a` (parquet-wasm reads the file's metadata inside the wasm
+module, where those bytes are not observable), "pinned to etag" reads `unpinned`, and
+"list columns" costs no request at all — the whole table is already there, so choosing a
+colour column recolours the map without refetching anything.
 
 In the console, `__cogpDiag()` dumps the live
 counters — plans issued, in-flight and peak in-flight reads, requests, `coalescedSpans`,

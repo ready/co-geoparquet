@@ -75,7 +75,6 @@ import { parquetMetadataAsync, parquetRead } from "hyparquet";
 import { deserializeTCompactProtocol } from "hyparquet/src/thrift.js";
 import { compressors } from "hyparquet-compressors";
 import { DEFAULT_CONCURRENCY, DEFAULT_RUN_BYTES, coalescedBuffer, createFetchStats, evictingCache, planSpansFromRanges, probeObject, rangeBuffer, spanBuffer, } from "./buffer.js";
-import { UnsupportedGeoParquetError } from "./layer-support.js";
 import { geometrySpan, requireField, vertexErrSpan } from "./manifest.js";
 /** The columns this package's pipeline can carry on the FOOTER path: `geometry`, which
  *  every artifact has, and `lod_level`, which is OPTIONAL -- cogp writes it only when built
@@ -245,41 +244,6 @@ export function depthFromParquet(metadata) {
     const col = geo.primary_column ?? "geometry";
     const encoding = geo.columns?.[col]?.encoding;
     return encoding === undefined ? undefined : GEOARROW_DEPTH[encoding.toLowerCase()];
-}
-/**
- * Which column carries the geometry of a PLAIN GeoParquet file, and how deeply it nests --
- * or a {@link UnsupportedGeoParquetError} saying why the file cannot be drawn.
- *
- * The plain path (`COGeoParquetLayer`'s `missingManifest: "plain"`) has no manifest to
- * consult, so the file's own `geo` metadata is the only thing that can answer either
- * question, and unlike {@link depthFromParquet} -- whose `undefined` means "the file does
- * not say, fall back to the configured `depth`" -- there is nothing to fall back TO here:
- * a plain file was not built for this reader and nobody configured anything about it. So
- * this throws instead of returning `undefined`, with the two cases separated because they
- * need different fixes:
- *
- *   - no readable `geo` metadata: the file may not be GeoParquet at all;
- *   - a `geo` encoding that is not one of the six GeoArrow ones -- in practice `wkb`, which
- *     is GeoParquet's own default and therefore what most files in the wild carry. These
- *     layers have no WKB support anywhere in their stack (see
- *     `layer-support.ts#assertRenderableEncoding` for the same finding on the manifest
- *     side), so this is a hard no rather than a slow path.
- *
- * The column NAME matters as much as the depth: `primary_column` is `"geometry"` by
- * GeoParquet convention and in every cogp artifact, but a plain file may call it anything,
- * and both the `parquetRead` column list and {@link rowsToFeatureBatch}'s attribute
- * splitting need the real name.
- */
-export function plainGeometry(metadata, parquetUrl) {
-    const geo = geoMetadata(metadata);
-    if (geo === null)
-        throw new UnsupportedGeoParquetError(parquetUrl, null);
-    const column = geo.primary_column ?? "geometry";
-    const encoding = geo.columns?.[column]?.encoding;
-    const depth = encoding === undefined ? undefined : GEOARROW_DEPTH[encoding.toLowerCase()];
-    if (depth === undefined)
-        throw new UnsupportedGeoParquetError(parquetUrl, encoding ?? null);
-    return { column, depth };
 }
 /** `[west, south, east, north]` the artifact covers, from its GeoParquet `geo` metadata --
  *  what frames a newly loaded artifact. `null` when the file carries no readable bbox, in
@@ -1068,12 +1032,7 @@ function rowGroupRows(metadata) {
  * those re-issues.
  */
 export function createHyparquetFetcher(options) {
-    const { parquetUrl, manifest, manifestUrl = null, plain = false, concurrency = DEFAULT_CONCURRENCY, cacheBytes = CACHE_BYTE_BUDGET, columns: attributeColumns = [], runBytes = DEFAULT_RUN_BYTES, depth: fallbackDepth, vertexErr: wantVertexErr = false, ifMatch = "auto", fetchImpl, } = options;
-    if (plain && manifest !== undefined) {
-        throw new Error("createHyparquetFetcher: `plain` reads a file with NO manifest, so supplying `manifest` " +
-            "as well is contradictory -- drop one. (`plain` is COGeoParquetLayer's " +
-            '`missingManifest: "plain"` path; a manifest means there is a plan to follow.)');
-    }
+    const { parquetUrl, manifest, manifestUrl = null, concurrency = DEFAULT_CONCURRENCY, cacheBytes = CACHE_BYTE_BUDGET, columns: attributeColumns = [], runBytes = DEFAULT_RUN_BYTES, depth: fallbackDepth, vertexErr: wantVertexErr = false, ifMatch = "auto", fetchImpl, } = options;
     const cache = createDecodeCache({ cacheBytes });
     /** Zeroed until the probe resolves; replaced (not mutated) so `etag` is correct from the
      *  first read onwards. `stats()` reads through this box. */
@@ -1132,44 +1091,6 @@ export function createHyparquetFetcher(options) {
     })());
     const opened = (async () => {
         const { byteLength, etag, base } = await probed;
-        // ---- plain GeoParquet: no manifest, so no plan and no choice about the footer -------
-        if (plain) {
-            source = "plain";
-            const metadata = await footer();
-            // Before any span is planned: a WKB (or non-geo) file cannot be drawn at all, and
-            // finding that out after downloading it would be the worst possible order.
-            const { column, depth } = plainGeometry(metadata, parquetUrl);
-            // Geometry plus whatever attributes the caller asked for -- and NOT `lod_level`, even
-            // where the file happens to have such a column: a plain file has no LOD ladder, so
-            // every row belongs to the one level this path reads (0), and reading a stray
-            // `lod_level` column would make `selectLevel` filter most of the file away.
-            // `vertex_err` is read by NAME here, since the footer is already in hand and says
-            // whether the file has such a column. A plain file has no manifest and therefore no
-            // declared quantisation, so a column that happens to be called `vertex_err` is taken
-            // at face value -- the same trust a plain read already extends to the file's `geo`
-            // metadata. Asking for it on a file without one is a no-op, not a `parquetRead` throw.
-            const verrColumn = wantVertexErr && parquetColumns(metadata)
-                .some((c) => c.name === VERTEX_ERR_COLUMN) ? VERTEX_ERR_COLUMN : null;
-            const readColumns = [...new Set([
-                    column, ...(verrColumn === null ? [] : [verrColumn]), ...attributeColumns
-                ])];
-            const file = coalescedBuffer(base, metadata, readColumns, { runBytes, signal: currentSignal, stats });
-            spans = file.spans;
-            return {
-                ready: {
-                    metadata, depth, bbox: bboxFromParquet(metadata), byteLength, etag,
-                    rowGroupRows: rowGroupRows(metadata), source: "plain",
-                    footerReason: "this file has no companion manifest, so it is being read as ordinary " +
-                        "GeoParquet: the footer is the only source of row-group offsets, and every row " +
-                        "group is read",
-                },
-                file,
-                geometry: null,
-                readColumns,
-                geometryColumn: column,
-                vertexErrColumn: verrColumn,
-            };
-        }
         // Three ways to end up on the footer path, and a caller deserves to know which.
         const planned = manifest === undefined
             ? {
@@ -1233,13 +1154,26 @@ export function createHyparquetFetcher(options) {
         // `lodLevel` from the row group's own layer. Any OTHER missing name is left in and
         // still throws: that is a caller asking for a column that does not exist.
         //
-        // `vertex_err` is treated the same way and for the same reason: an OPTIONAL column,
-        // read by name when the file declares one and silently skipped when it does not, so a
-        // caller that always asks for it (which the layer does) never turns an artifact without
-        // it into a failure. The footer is already in hand here, so the file itself answers
-        // "does it have one" -- no manifest header key needed.
+        // `vertex_err` is the MANIFEST's decision and only the manifest's, on this path exactly
+        // as on the footer-free one ({@link planManifestGeometry}): the header's `vertex_err`
+        // key is the only thing that says the values are `log2x8`-quantised deviations this
+        // reader may threshold. The footer is in hand here and it would be easy to ask the FILE
+        // instead -- which is what this used to do -- but a column that merely happens to be
+        // called `vertex_err` (another producer, a later cogp, a user's own pipeline) holds
+        // bytes on a scale nobody stated, and thresholding those against `qMinForZoom` drops
+        // real geometry at a tolerance nobody chose. It would also make the answer depend on
+        // which read path a caller happened to be on, for the same artifact. So: no manifest,
+        // no column; a 0.1 manifest or one without the key, no column; an unrecognised
+        // `encoding`, no column -- and never a failure, since un-thinned geometry is always a
+        // correct answer.
+        //
+        // The file's own schema is still consulted, but only to NARROW: a manifest that
+        // declares the column against a Parquet that does not have it would otherwise reach
+        // `parquetRead`, which validates requested names and throws. That pair is a
+        // self-contradictory artifact, and drawing it un-thinned beats refusing to draw it.
         const fileColumns = new Set(parquetColumns(metadata).map((c) => c.name));
-        const verrColumn = wantVertexErr && fileColumns.has(VERTEX_ERR_COLUMN)
+        const verrColumn = wantVertexErr && manifest !== undefined && readableVertexErr(manifest.header) &&
+            fileColumns.has(VERTEX_ERR_COLUMN)
             ? VERTEX_ERR_COLUMN : null;
         const wanted = [...new Set([
                 ...DEFAULT_COLUMNS, ...(verrColumn === null ? [] : [verrColumn]), ...attributeColumns

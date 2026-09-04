@@ -98,7 +98,7 @@ export interface LevelBatch {
  * keys its Arrow batches (and therefore its GPU uploads) off it hands deck.gl the same
  * `data` object again and is not charged for a re-upload.
  */
-export interface RowGroupBatch {
+export interface DrawableRowGroup {
     readonly level: number;
     readonly group: number;
     /** Rows this row group contributes AFTER `lod_level` filtering, i.e. `batch.numRows`. */
@@ -106,20 +106,35 @@ export interface RowGroupBatch {
     readonly batch: RecordBatch;
     /**
      * The DECODED, UNSIMPLIFIED columns `batch` was built from -- level-filtered, but before
-     * any `vertex_err` thinning.
+     * any `vertex_err` thinning -- or `null` where there are none to carry.
      *
      * Carried so a caller can rebuild `batch` at a different threshold without refetching or
      * re-decoding: geometry thinning is a pure function of this plus a `qMin`
      * (`geoarrow.ts`'s `simplifyBatch`), and `qMin` moves with the CAMERA while this moves
      * only with the file. `COGeoParquetLayer` keeps it for exactly that, and
      * {@link buildRowGroupBatch} is the function it rebuilds through.
+     *
+     * `null` on the PLAIN-GeoParquet path (`plain.ts`), and only there: that path's Arrow
+     * batch comes straight out of parquet-wasm rather than being built from decoded columns,
+     * and there is nothing to rebuild it AT -- a file with no manifest declares no
+     * `vertex_err` quantisation, so thinning is off and the threshold is fixed at 0 (see
+     * `COGeoParquetLayer`'s `simplify` prop). {@link RowGroupBatch} is the narrower type
+     * every manifest-backed path yields, where it is always present.
      */
-    readonly part: FeatureBatch;
+    readonly part: FeatureBatch | null;
     /** Vertices this row group DECODED, i.e. before thinning. */
     readonly verticesDecoded: number;
     /** Vertices `batch` actually carries -- equal to {@link verticesDecoded} whenever nothing
      *  was thinned (no `vertex_err` column, or a threshold nothing fell below). */
     readonly verticesDrawn: number;
+}
+/** A {@link DrawableRowGroup} that carries its decoded columns -- what every
+ *  manifest-backed read yields, and therefore what {@link streamViewPlan} and
+ *  {@link buildRowGroupBatch} produce. Separate from the wider type above so a consumer of
+ *  those two never has to null-check `part`, while the layer -- which also holds plain
+ *  mode's `part`-less batches in the same map -- has one type that covers both. */
+export interface RowGroupBatch extends DrawableRowGroup {
+    readonly part: FeatureBatch;
 }
 /** How much geometry thinning to apply when building a `RecordBatch`. */
 export interface SimplifyOptions {

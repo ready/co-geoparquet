@@ -105,6 +105,42 @@ test("familyForRecordBatch: a RecordBatch with no geometry field throws", () => 
   assert.throws(() => familyForRecordBatch(fakeNoGeometry), /no 'geometry' field/);
 });
 
+test("familyForRecordBatch: all SIX GeoArrow extension names map to a sublayer family", () => {
+  // The four this package's own writer produces are covered above, through real batches.
+  // These two are what a PLAIN GeoParquet can carry and cogp never writes: `multipoint`
+  // nests exactly as deeply as `linestring` and `multilinestring` as deeply as `polygon`,
+  // so depth alone cannot tell them apart -- and drawing a bag of points as a path is a
+  // wrong picture rather than an error. `@geoarrow/deck.gl-geoarrow` handles all six (its
+  // Scatterplot layer looks for POINT then MULTIPOINT, its Path layer LINESTRING then
+  // MULTILINESTRING, and so on), so the family is what decides which of its layers to
+  // build.
+  const tagged = (name: string) => ({
+    schema: { fields: [{ name: "geometry", metadata: new Map([["ARROW:extension:name", name]]) }] },
+  } as unknown as Parameters<typeof familyForRecordBatch>[0]);
+  assert.equal(familyForRecordBatch(tagged("geoarrow.point")), "Point");
+  assert.equal(familyForRecordBatch(tagged("geoarrow.multipoint")), "Point");
+  assert.equal(familyForRecordBatch(tagged("geoarrow.linestring")), "LineString");
+  assert.equal(familyForRecordBatch(tagged("geoarrow.multilinestring")), "LineString");
+  assert.equal(familyForRecordBatch(tagged("geoarrow.polygon")), "Polygon");
+  assert.equal(familyForRecordBatch(tagged("geoarrow.multipolygon")), "MultiPolygon");
+});
+
+test("familyForRecordBatch: the geometry column need not be CALLED 'geometry'", () => {
+  // A cogp artifact's always is, but a plain GeoParquet's `primary_column` can be anything
+  // (`geom`, `wkb_geometry`, `the_geom`), and the plain path keeps the file's own name --
+  // deck.gl's own auto-inference finds the column by extension name, so renaming it here
+  // purely to satisfy this function would be a rewrite for nothing.
+  const fake = {
+    schema: {
+      fields: [
+        { name: "lod_level", metadata: new Map() },
+        { name: "the_geom", metadata: new Map([["ARROW:extension:name", "geoarrow.polygon"]]) },
+      ],
+    },
+  } as unknown as Parameters<typeof familyForRecordBatch>[0];
+  assert.equal(familyForRecordBatch(fake), "Polygon");
+});
+
 test("familyForRecordBatch: a geometry field with no ARROW:extension:name metadata throws", () => {
   const fakeUntagged = {
     schema: { fields: [{ name: "geometry", metadata: new Map() }] },

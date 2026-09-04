@@ -264,6 +264,7 @@ async function readAll(name, options = {}) {
         parquetUrl: `https://host/${name}.parquet`,
         ...(manifest === undefined ? {} : { manifest }),
         ...(options.vertexErr === undefined ? {} : { vertexErr: options.vertexErr }),
+        ...(options.columns === undefined ? {} : { columns: options.columns }),
         fetchImpl: server.impl,
     });
     const ready = await fetcher.ready;
@@ -308,10 +309,18 @@ verrTest("every ring's first and last vertex is the 255 'never drop' sentinel", 
 });
 verrTest("the footer-free vertex_err values equal the footer path's, byte for byte", async () => {
     // The only assertion that really proves the synthesized subtree: the same bytes, decoded
-    // two ways, must produce identical arrays. `manifest: null` takes the footer path.
+    // two ways, must produce identical arrays.
+    //
+    // The footer path is reached here by asking for an attribute column -- only the footer
+    // says where an attribute's chunks are -- rather than by withholding the manifest, which
+    // is how this test used to do it. Withholding it no longer reads the column at all: the
+    // decision is the MANIFEST HEADER's alone (see the "manifest-driven only" tests below),
+    // so a read with no manifest has nothing to authorise it. `vertex_err` names itself as
+    // the attribute column purely because it is a column this fixture certainly has; it
+    // dedups into the geometry read rather than becoming an attribute (asserted separately).
     for (const { name } of VERR_ARTIFACTS) {
         const free = await readAll(name, { vertexErr: true });
-        const viaFooter = await readAll(name, { vertexErr: true, manifest: null });
+        const viaFooter = await readAll(name, { vertexErr: true, columns: ["vertex_err"] });
         assert.equal(free.stats().source, "manifest");
         assert.equal(viaFooter.stats().source, "footer");
         assert.equal(free.batches.length, viaFooter.batches.length, `${name}: row group count`);
@@ -356,6 +365,77 @@ verrTest("`ready` reports whether the column is actually being read", async () =
     assert.equal(absent.batches[0].vertexErr, undefined, "asking for an absent column is a no-op");
     assert.equal(absent.stats().source, "manifest", "and does not cost a footer read");
     assert.equal(absent.stats().footerBytes, 0);
+});
+// ---- manifest-driven ONLY -------------------------------------------------------------
+//
+// Whether `vertex_err` is read is the MANIFEST HEADER's decision and nothing else's. The
+// Parquet schema is not a second opinion, and this is not a style preference:
+//
+//   * the header's `vertex_err` key is the only thing that names the QUANTISATION
+//     (`log2x8`), and a column of the same name written by anything else -- another
+//     producer, a later cogp, a user's own pipeline -- holds bytes whose scale this reader
+//     would be guessing at. Thresholding them against `qMinForZoom` drops real geometry at
+//     a tolerance nobody chose, which is a wrong PICTURE rather than an error;
+//   * "the file has a column called vertex_err" was the old footer-path test, and it made
+//     the answer depend on which of the two read paths a caller happened to be on -- a 0.1
+//     manifest read the column and a 0.2 one did not, or vice versa, for the same file.
+//
+// So: a 0.1 manifest, a manifest with no `vertex_err` key, an unrecognised encoding, or no
+// manifest at all -- none of them read the column, on either path, however the Parquet is
+// shaped.
+verrTest("the footer path does NOT read vertex_err when there is no manifest to declare it", async () => {
+    // `manifest: null` is a read with no manifest at all (the footer path's original reason
+    // for existing). The file certainly has the column -- the footer-free read above decodes
+    // it -- and it is still not read.
+    for (const { name } of VERR_ARTIFACTS) {
+        const noManifest = await readAll(name, { vertexErr: true, manifest: null });
+        assert.equal(noManifest.stats().source, "footer", `${name}: on the footer path`);
+        for (const [i, batch] of noManifest.batches.entries()) {
+            assert.equal(batch.vertexErr, undefined, `${name}: rg ${i} carries no vertexErr without a manifest that declares it`);
+            assert.ok(batch.x.length > 0, `${name}: rg ${i} still decodes its geometry`);
+        }
+    }
+});
+verrTest("a manifest with no vertex_err header key never reads the column, on either path", async () => {
+    // The 0.1 case, and the "another producer's manifest" case, synthesized from a real one
+    // by dropping the header key: the Parquet is byte-identical and still has the column.
+    const full = readManifestFile("polygons_verr");
+    const { vertex_err: _dropped, ...header } = full.header;
+    const stripped = { ...full, header };
+    assert.equal(stripped.header.vertex_err, undefined);
+    const free = await readAll("polygons_verr", { vertexErr: true, manifest: stripped });
+    assert.equal(free.stats().source, "manifest");
+    for (const batch of free.batches)
+        assert.equal(batch.vertexErr, undefined);
+    const viaFooter = await readAll("polygons_verr", {
+        vertexErr: true, manifest: stripped, columns: ["vertex_err"],
+    });
+    assert.equal(viaFooter.stats().source, "footer");
+    for (const batch of viaFooter.batches)
+        assert.equal(batch.vertexErr, undefined);
+});
+verrTest("an unrecognised vertex_err encoding is not read on the footer path either", async () => {
+    // The footer-path twin of the `planManifestGeometry` test above: FORMAT.md's "a reader
+    // that does not recognise the `encoding` string must not interpret the column" is a
+    // property of the ARTIFACT, so it cannot hold on one read path and not the other.
+    const full = readManifestFile("polygons_verr");
+    const header = { ...full.header, vertex_err: { encoding: "log2x16", units: "grid" } };
+    const viaFooter = await readAll("polygons_verr", {
+        vertexErr: true, manifest: { ...full, header }, columns: ["vertex_err"],
+    });
+    assert.equal(viaFooter.stats().source, "footer");
+    for (const batch of viaFooter.batches)
+        assert.equal(batch.vertexErr, undefined);
+});
+verrTest("a manifest that DOES declare it reads the column on the footer path", async () => {
+    // The positive control for the three refusals above -- without it they would all pass on
+    // a reader that had simply stopped reading the column.
+    const viaFooter = await readAll("polygons_verr", { vertexErr: true, columns: ["vertex_err"] });
+    assert.equal(viaFooter.stats().source, "footer");
+    for (const batch of viaFooter.batches) {
+        assert.ok(batch.vertexErr !== undefined);
+        assert.equal(batch.vertexErr.length, batch.x.length);
+    }
 });
 // ---- thinning a real artifact ---------------------------------------------------------
 verrTest("simplifyBatch over a real artifact: vertices fall as the tolerance rises, rings stay closed", async () => {
@@ -421,7 +501,7 @@ verrTest("the widened span skips lod_level, which sits AHEAD of vertex_err in th
 });
 verrTest("an artifact with both optional columns decodes both, footer-free and via the footer", async () => {
     const free = await readAll("polygons_verr_lod", { vertexErr: true });
-    const viaFooter = await readAll("polygons_verr_lod", { vertexErr: true, manifest: null });
+    const viaFooter = await readAll("polygons_verr_lod", { vertexErr: true, columns: ["vertex_err"] });
     assert.equal(free.stats().source, "manifest");
     assert.equal(free.stats().footerBytes, 0);
     assert.equal(viaFooter.stats().source, "footer");

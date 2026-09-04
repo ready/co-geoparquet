@@ -388,6 +388,12 @@ planned against the undilated box: a point has no extent to stick out by.
 two ways in the manifest: the header key `vertex_err`, and the extra per-row-group array
 `byte_length_verr` in `header.fields`. Both are absent when the column is.
 
+The structure the column is a flattening of — van Oosterom's BLG-tree, why an
+ancestor-capped Douglas–Peucker deviation is the one number a reader can threshold, and what
+the alternatives (a per-zoom vertex pyramid, a stored simplified geometry per level) would
+have cost instead — is written up in [BLG_TREE.md](BLG_TREE.md); this section specifies the
+bytes.
+
 A point artifact never carries it: a point *is* its own geometry, so there is no chord it
 could deviate from. Asking for it on a point input is a warning and a no-op, not an error.
 A **MultiPoint** input is refused outright rather than warned about — it has the same Arrow
@@ -479,6 +485,29 @@ it costs does not grow with optional columns.
 
 #### Reader recipe
 
+**The manifest is what licenses reading this column — nothing else.** A reader must decide
+whether to read `vertex_err` from the header key alone (and its `encoding`, and the
+per-row-group `byte_length_verr` that locates the bytes), never from the Parquet schema. Two
+reasons, and the second is the one that bites:
+
+- the header is the only place the QUANTISATION is stated. A column merely *named*
+  `vertex_err` — written by another producer, a later cogp with a different encoding, or a
+  user's own pipeline — holds values on a scale nobody declared, and thresholding those
+  against the recipe below drops real geometry at a tolerance nobody chose. That is a wrong
+  picture, not an error, so it is not self-correcting. A reader that does not recognise the
+  `encoding` string must not interpret the column;
+- a reader that asked the file instead would give the same artifact different answers
+  depending on which read path it happened to take — a 0.1 manifest (footer path) reading the
+  column and a 0.2 one (footer-free) not, or the reverse.
+
+So: no manifest, no read. A manifest without the key, or with an unrecognised `encoding`,
+also no read. Never a failure, in any of those cases — un-thinned geometry is always a
+correct answer, and the column's absence is a documented no-op. This is why a **plain
+GeoParquet** file (one with no companion manifest at all) is read with no simplification
+whatever its columns are called; `packages/render/src/plain.ts` is the reference
+implementation of that path, and the repository README documents what it means for the
+layer's `simplify` prop.
+
 To thin geometry to a tolerance of `t` grid units, keep every vertex whose code is at
 least the code for `t`:
 
@@ -514,8 +543,8 @@ on that artifact's Parquet (14,216,799 B → 15,687,876 B) and +9.1 % on its man
 `viewer/data/lines.parquet` and 0.43 B/vertex on `viewer/data/polygons.parquet`, where
 successive vertices' codes correlate. Building footprints are the worst case: almost every
 vertex is either a 255 endpoint or a distinct large corner value, so there is little for
-zstd to find. Nothing in the current read path uses the column yet, which together with
-that cost is why it is opt-in.
+zstd to find. That cost is why it is opt-in: an artifact that will never be read with
+simplification on should not pay 10 % of its Parquet for a column nobody thresholds.
 
 Turning it on changes nothing else about the artifact: same rows in the same order, the
 same row-group boundaries, and the same manifest apart from the byte offsets the extra
