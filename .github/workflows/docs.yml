@@ -54,12 +54,19 @@ jobs:
       - name: Install docs dependencies
         run: npm ci
 
+      # Runs before the build: `steps.pages.outputs.base_path` feeds DOCS_BASE below.
+      - id: pages
+        uses: actions/configure-pages@v5
+
       - name: Build docs
         env:
-          # A project Pages site is served from https://<owner>.github.io/<repo>/, so every
-          # asset URL needs that prefix baked in. Set DOCS_BASE to "/" instead when
-          # deploying to a custom domain or a user/org Pages site.
-          DOCS_BASE: /cogp/
+          # The base path is NOT a constant: a public project site is served from
+          # https://<owner>.github.io/<repo>/, but a private-repo Pages site gets its own
+          # https://<random>.pages.github.io/ subdomain and is served from "/", and a custom
+          # domain is "/" too. actions/configure-pages knows which one this repository has
+          # (`base_path` is "/<repo>" or ""), so ask it rather than guessing; config.mts
+          # normalises the trailing slash.
+          DOCS_BASE: ${{ steps.pages.outputs.base_path }}/
           # The bundled 47 MB Texas artifact is NOT staged: GitHub Pages gzips
           # application/octet-stream, which was measured on this exact file (47,558,256 B
           # served as 46,661,322 B), and a gzipped Parquet makes every byte offset in the
@@ -72,8 +79,6 @@ jobs:
       # cost of being wrong later is a silently broken site.
       - name: Disable Jekyll
         run: touch docs/.vitepress/dist/.nojekyll
-
-      - uses: actions/configure-pages@v5
 
       - uses: actions/upload-pages-artifact@v3
         with:
