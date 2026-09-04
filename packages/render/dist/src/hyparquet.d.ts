@@ -42,6 +42,12 @@ export interface RowsToBatchOptions {
      *  every row of the row group is at this level by construction, so filling it from here
      *  is not a fallback but the same answer the column would have given. */
     readonly level?: number;
+    /** Which of `columns` carries the geometry; defaults to `"geometry"`, which is what cogp
+     *  writes and what GeoParquet's `primary_column` defaults to. Configurable for the plain
+     *  path, where the file was not written by cogp and its `geo` metadata may name any column
+     *  it likes -- every OTHER requested column still becomes an attribute, so the name has to
+     *  be known rather than assumed. */
+    readonly geometryColumn?: string;
 }
 /**
  * Turn one `parquetRead` result into the {@link FeatureBatch} shape `geoarrow.ts` builds
@@ -67,7 +73,7 @@ export interface RowsToBatchOptions {
  * caller's attribute columns. Hence {@link RowsToBatchOptions} rather than a fixed
  * destructure -- every column past the two known ones is carried through as an attribute.
  */
-export declare function rowsToFeatureBatch(rows: readonly unknown[][], depth: GeometryDepth, { columns, level }?: RowsToBatchOptions): FeatureBatch;
+export declare function rowsToFeatureBatch(rows: readonly unknown[][], depth: GeometryDepth, { columns, level, geometryColumn }?: RowsToBatchOptions): FeatureBatch;
 /** The footer's key/value metadata, as far as the `geo` readers below are concerned --
  *  satisfied by hyparquet's `FileMetaData`. */
 export interface GeoCarryingMetadata {
@@ -92,6 +98,34 @@ export declare function geoMetadata(metadata: GeoCarryingMetadata): GeoMetadata 
  *  metadata; `undefined` when the file does not say (or says something unrecognised, e.g.
  *  `wkb`, which these layers cannot render anyway). */
 export declare function depthFromParquet(metadata: GeoCarryingMetadata): GeometryDepth | undefined;
+/**
+ * Which column carries the geometry of a PLAIN GeoParquet file, and how deeply it nests --
+ * or a {@link UnsupportedGeoParquetError} saying why the file cannot be drawn.
+ *
+ * The plain path (`COGeoParquetLayer`'s `missingManifest: "plain"`) has no manifest to
+ * consult, so the file's own `geo` metadata is the only thing that can answer either
+ * question, and unlike {@link depthFromParquet} -- whose `undefined` means "the file does
+ * not say, fall back to the configured `depth`" -- there is nothing to fall back TO here:
+ * a plain file was not built for this reader and nobody configured anything about it. So
+ * this throws instead of returning `undefined`, with the two cases separated because they
+ * need different fixes:
+ *
+ *   - no readable `geo` metadata: the file may not be GeoParquet at all;
+ *   - a `geo` encoding that is not one of the six GeoArrow ones -- in practice `wkb`, which
+ *     is GeoParquet's own default and therefore what most files in the wild carry. These
+ *     layers have no WKB support anywhere in their stack (see
+ *     `layer-support.ts#assertRenderableEncoding` for the same finding on the manifest
+ *     side), so this is a hard no rather than a slow path.
+ *
+ * The column NAME matters as much as the depth: `primary_column` is `"geometry"` by
+ * GeoParquet convention and in every cogp artifact, but a plain file may call it anything,
+ * and both the `parquetRead` column list and {@link rowsToFeatureBatch}'s attribute
+ * splitting need the real name.
+ */
+export declare function plainGeometry(metadata: GeoCarryingMetadata, parquetUrl: string): {
+    readonly column: string;
+    readonly depth: GeometryDepth;
+};
 /** `[west, south, east, north]` the artifact covers, from its GeoParquet `geo` metadata --
  *  what frames a newly loaded artifact. `null` when the file carries no readable bbox, in
  *  which case a caller should keep the camera where it is rather than guess. */
@@ -293,6 +327,11 @@ export interface HyparquetReady {
     /** The object version every range read is pinned to, or `null` if the host exposes no
      *  `ETag` and reads therefore proceed unpinned. */
     readonly etag: string | null;
+    /** Rows in each of the file's row groups, in file order -- read off whichever
+     *  `FileMetaData` this path produced, so it is the manifest's row-group tiling on the
+     *  footer-free path and the footer's own on the other two. What the plain path needs to
+     *  describe a manifest-less file (`layer-support.ts`'s `plainManifest`). */
+    readonly rowGroupRows: readonly number[];
     /** Where the byte offsets came from. `"manifest"` means no footer was read at all. */
     readonly source: GeometrySource;
     /** Why the footer was read, or `null` when it was not. Worth surfacing rather than
@@ -319,6 +358,29 @@ export interface HyparquetFetcherOptions {
      * footer path runs exactly as it always has -- `ready.footerReason` says which and why.
      */
     readonly manifest?: Manifest;
+    /** Where {@link manifest} was fetched from, for {@link HyparquetStats.manifestUrl}. Purely
+     *  informational -- nothing is read from it -- and worth carrying because with a
+     *  `parquetUrl` the manifest is FOUND rather than named (`layer-support.ts`'s
+     *  `companionManifestUrl`), so a HUD otherwise cannot say which one it got. */
+    readonly manifestUrl?: string;
+    /**
+     * Read this file as ORDINARY GeoParquet: no manifest, no LOD ladder, no viewport
+     * planning -- every row group, whole file.
+     *
+     * The escape hatch for a `.parquet` a user has in hand that nobody built an artifact for
+     * (`COGeoParquetLayer`'s `missingManifest: "plain"`, which is the only intended caller).
+     * The footer is REQUIRED here and read up front: with no manifest it is the only source
+     * of row-group offsets, row counts and the `geo` metadata that says how the geometry is
+     * encoded -- so this is the one path where `stats().footerBytes` is unavoidably non-zero
+     * and `stats().source` is `"plain"`.
+     *
+     * Mutually exclusive with {@link manifest}: a manifest means there is a plan, which is
+     * the opposite of what this asks for. Passing both throws rather than picking one.
+     *
+     * A 2 GB file WILL be downloaded in its entirety. This exists so a plain GeoParquet shows
+     * up at all rather than failing, not as a substitute for building an artifact.
+     */
+    readonly plain?: boolean;
     /** Range reads in flight at once. See `buffer.ts`'s module docstring for why the default
      *  is 8 and why 16-32 is right behind an HTTP/2 CDN. */
     readonly concurrency?: number;

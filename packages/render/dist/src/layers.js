@@ -45,6 +45,26 @@
  * the page's import map must be able to resolve THAT module's own bare `hyparquet` /
  * `hyparquet-compressors` specifiers -- see `viewer/index.html` for a worked example.
  *
+ * ## Naming the artifact, and what happens when it isn't one
+ *
+ * Three props can name what to draw, and exactly one of them must: `manifestUrl`,
+ * `manifest`, or -- new, and the one a user who was simply handed a link actually has --
+ * `parquetUrl`. Given only a Parquet URL, the layer looks for the companion manifest beside
+ * it (`la-segments.parquet` -> `la-segments.gpqm`, the pair `cogp build` writes) with a
+ * one-byte Range GET. Found, the read proceeds exactly as if that URL had been passed as
+ * `manifestUrl`.
+ *
+ * Not found, `missingManifest` decides between the only two honest answers. `"error"` (the
+ * default) raises `MissingManifestError` through `onError`, naming what was probed and how
+ * to build one. `"plain"` reads the file as ordinary GeoParquet -- whole file, every row
+ * group, footer-derived offsets, no LOD ladder and no viewport planning -- which is how a
+ * plain `.parquet` shows up at all rather than failing, and which for a large file means
+ * downloading all of it. See the `missingManifest` prop's own docstring for the trade-off
+ * in full; the machinery below the plan (coalesced spans, concurrency, decode cache,
+ * abort, ETag pin, one sublayer per row group) is identical on both paths, which is the
+ * whole reason plain mode is a synthetic manifest + a constant plan
+ * (`layer-support.ts`'s `plainManifest`/`plainPlan`) rather than a second reader.
+ *
  * ## Choosing the sublayer
  *
  * `renderLayers` picks from a built-in family -> class table (Scatterplot / Path /
@@ -86,7 +106,7 @@ import { GeoArrowPathLayer, GeoArrowPolygonLayer, GeoArrowScatterplotLayer } fro
 import { readManifest } from "./io.js";
 import { planView } from "./query.js";
 import { streamViewPlan } from "./view-plan.js";
-import { assertRenderableEncoding, familyForRecordBatch, planKeys, resolveManifestSource, resolveParquetUrl, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
+import { assertRenderableEncoding, familyForRecordBatch, planKeys, planParquetSource, plainManifest, plainPlan, resolveManifestSource, resolveParquetUrl, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
 const defaultProps = {
     manifestUrl: { type: "object", value: null, optional: true },
     manifest: { type: "object", value: null, optional: true },
@@ -96,6 +116,7 @@ const defaultProps = {
     // default here has to be "unset" so the underlying module's own default applies rather
     // than being duplicated in this file.
     parquetUrl: { type: "object", value: null, optional: true },
+    missingManifest: "error",
     concurrency: { type: "object", value: null, optional: true },
     cacheBytes: { type: "object", value: null, optional: true },
     columns: { type: "object", value: null, optional: true, compare: true },
@@ -141,7 +162,8 @@ export class COGeoParquetLayer extends CompositeLayer {
         // Runs ONCE per live layer, not once per constructed object -- see `state`'s docstring.
         this.state = {
             manifest: null, rowGroups: new Map(), fetchRowGroup: null, ownedFetcher: null,
-            plannedGroups: 0, generation: 0, abort: null, timer: undefined, cancelFlush: undefined,
+            plannedGroups: 0, plainPlan: null, plainLoaded: false,
+            generation: 0, abort: null, timer: undefined, cancelFlush: undefined,
         };
         void this._open();
     }
@@ -227,20 +249,98 @@ export class COGeoParquetLayer extends CompositeLayer {
     async _open() {
         try {
             const source = resolveManifestSource(this.props);
+            // A `parquetUrl` alone names no manifest, so one has to be FOUND (or its absence
+            // acted on) before there is anything to open -- see {@link _openParquet}.
+            if (source.kind === "parquet") {
+                await this._openParquet(source.parquetUrl);
+                return;
+            }
+            const manifestUrl = source.kind === "url" ? source.url : null;
             const manifest = source.kind === "inline" ? source.manifest : await readManifest(source.url);
-            // Fail loudly on an artifact these layers cannot render at all (WKB, or the legacy
-            // pre-`encoding` quantized layout) rather than silently rendering nothing -- see
-            // `layer-support.ts`'s `assertRenderableEncoding` docstring. Checked here so it
-            // covers both `manifestUrl`- and inline-`manifest`-supplied sources.
-            assertRenderableEncoding(manifest.header);
-            this.state.fetchRowGroup =
-                this._live.props.fetchRowGroup ?? await this._openDefaultFetcher(manifest);
-            this.setState({ manifest });
-            this._scheduleLoad();
+            await this._openManifest(manifest, manifestUrl);
         }
         catch (e) {
             this._fail(e);
         }
+    }
+    /**
+     * Accept a manifest -- however it was obtained -- and settle how row groups will be read.
+     *
+     * Shared by all three sources (`manifestUrl`, inline `manifest`, and the companion
+     * manifest found beside a `parquetUrl`), which is the point: the checks below are
+     * properties of the ARTIFACT, not of how the caller named it, and an artifact these
+     * layers cannot render must fail the same way whichever prop pointed at it.
+     *
+     * `manifestUrl` is passed through purely so the fetcher can report it as
+     * `stats().manifestUrl`; on the `parquetUrl` path it is the URL the probe found, which
+     * nothing else would be able to name.
+     */
+    async _openManifest(manifest, manifestUrl) {
+        // Fail loudly on an artifact these layers cannot render at all (WKB, or the legacy
+        // pre-`encoding` quantized layout) rather than silently rendering nothing -- see
+        // `layer-support.ts`'s `assertRenderableEncoding` docstring.
+        assertRenderableEncoding(manifest.header);
+        this.state.fetchRowGroup =
+            this._live.props.fetchRowGroup ?? await this._openDefaultFetcher(manifest, manifestUrl);
+        this.setState({ manifest });
+        this._scheduleLoad();
+    }
+    /**
+     * The `parquetUrl`-alone path: look for the manifest beside the file, and either open it
+     * or act on its absence (`missingManifest`).
+     *
+     * The decision itself lives in `layer-support.ts`'s `planParquetSource` -- probed URL,
+     * which statuses count as absent, `MissingManifestError` vs the plain path -- because
+     * this module cannot be imported under plain Node and therefore cannot be tested (see
+     * the module docstring). What is left here is the wiring.
+     *
+     * Note which URL wins: `resolveParquetUrl` prefers the caller's `parquetUrl` over the
+     * manifest's own `parquet` header field, deliberately and silently. The manifest was
+     * found BY that URL, so the caller's is the one that is known to exist, and a mirrored or
+     * signed URL should not have to match a name baked into the manifest.
+     */
+    async _openParquet(parquetUrl) {
+        const props = this._live.props;
+        const planned = await planParquetSource(parquetUrl, { missingManifest: props.missingManifest });
+        if (planned.kind === "manifest") {
+            await this._openManifest(await readManifest(planned.manifestUrl), planned.manifestUrl);
+            return;
+        }
+        await this._openPlain(parquetUrl);
+    }
+    /**
+     * Read a manifest-less Parquet as ordinary GeoParquet: whole file, every row group, one
+     * sublayer each.
+     *
+     * Everything below the plan is unchanged -- the same hyparquet fetcher, coalesced spans,
+     * concurrency gate, decode cache, abort and ETag pin -- and so is the streaming, because
+     * the synthetic manifest and plan (`layer-support.ts`'s `plainManifest`/`plainPlan`,
+     * built from the footer's own row-group row counts) hand `streamViewPlan` exactly the
+     * shape it already consumes. What is missing is a plan in any real sense, which is why
+     * `onPlan` is not called: there is nothing a viewport could have decided.
+     *
+     * The `console.warn` is not decoration. A caller who passed `missingManifest: "plain"`
+     * asked for this in the abstract; the warning is where the actual size of what is about
+     * to be downloaded appears, once, with the file it applies to -- the difference between
+     * "no manifest, reading it plain" and "no manifest, reading all 2.1 GB of it".
+     */
+    async _openPlain(parquetUrl) {
+        // The layer builds this fetcher even when the caller supplied their own
+        // `fetchRowGroup`: a plain file's row-group layout is only in its footer, and a
+        // caller-supplied fetcher has no way to report it. Their function still does the actual
+        // reading (below) -- this one contributes the footer facts and nothing else.
+        const fetcher = await this._openPlainFetcher(parquetUrl);
+        const ready = await fetcher.ready;
+        console.warn(`COGeoParquetLayer: no cogp manifest beside ${parquetUrl}, so it is being read as plain ` +
+            `GeoParquet -- the WHOLE file (${(ready.byteLength / 1e6).toFixed(2)} MB, ` +
+            `${ready.rowGroupRows.length} row groups) will be downloaded, with no LOD ladder and no ` +
+            "viewport planning. Build an artifact with `cogp build <input> <output>` to read only " +
+            "what is on screen.");
+        const manifest = plainManifest(ready.rowGroupRows);
+        this.state.plainPlan = plainPlan(manifest);
+        this.state.fetchRowGroup = this._live.props.fetchRowGroup ?? fetcher.fetchRowGroup;
+        this.setState({ manifest });
+        this._scheduleLoad();
     }
     /**
      * Build the default hyparquet-backed fetcher over the manifest's companion Parquet.
@@ -251,12 +351,13 @@ export class COGeoParquetLayer extends CompositeLayer {
      * own `fetchRowGroup` specifically so they would not need them (see the module
      * docstring). Being dynamic is what lets them be OPTIONAL peer dependencies.
      */
-    async _openDefaultFetcher(manifest) {
+    async _openDefaultFetcher(manifest, manifestUrl) {
         const props = this._live.props;
         const parquetUrl = resolveParquetUrl(manifest, props);
         const { createHyparquetFetcher } = await import("./hyparquet.js");
         const fetcher = createHyparquetFetcher({
             parquetUrl,
+            ...(manifestUrl === null ? {} : { manifestUrl }),
             // The manifest is handed over, not just its `parquet` field: with manifest layout
             // 0.2 it carries every byte range the read needs, so the fetcher never fetches the
             // Parquet footer at all (see `hyparquet.ts`'s "Footer-free geometry reads").
@@ -271,10 +372,38 @@ export class COGeoParquetLayer extends CompositeLayer {
         this._live.props.onFetcher?.(fetcher);
         return fetcher.fetchRowGroup;
     }
+    /**
+     * {@link _openDefaultFetcher}'s plain-GeoParquet twin: the same hyparquet fetcher over the
+     * same buffer stack, opened with `plain: true` and no manifest at all.
+     *
+     * Returned as the FETCHER rather than just its `fetchRowGroup`, unlike the default path,
+     * because `_openPlain` needs its `ready` -- the row-group row counts the synthetic
+     * manifest is built from, and the byte length the warning quotes. Reported through
+     * `onFetcher` and owned (and therefore disposed) by this layer exactly as the default one
+     * is.
+     */
+    async _openPlainFetcher(parquetUrl) {
+        const props = this._live.props;
+        const { createHyparquetFetcher } = await import("./hyparquet.js");
+        const fetcher = createHyparquetFetcher({
+            parquetUrl,
+            plain: true,
+            ...(props.concurrency === null ? {} : { concurrency: props.concurrency }),
+            ...(props.cacheBytes === null ? {} : { cacheBytes: props.cacheBytes }),
+            ...(props.columns === null || props.columns.length === 0 ? {} : { columns: props.columns }),
+        });
+        this.state.ownedFetcher = fetcher;
+        this._live.props.onFetcher?.(fetcher);
+        return fetcher;
+    }
     _scheduleLoad() {
         // `_open` sets both together and re-schedules once it has; until then there is nothing
         // to plan against and nothing to read with.
         if (!this.state.manifest || this.state.fetchRowGroup === null)
+            return;
+        // A completed plain read is final: the plan is the whole file, so no view change can
+        // select anything it has not already got (see `state.plainLoaded`).
+        if (this.state.plainLoaded)
             return;
         if (this.state.timer !== undefined)
             clearTimeout(this.state.timer);
@@ -350,9 +479,20 @@ export class COGeoParquetLayer extends CompositeLayer {
         // `props` is read off the LIVE layer, not `this`: a debounced load can outlive the
         // object that scheduled it (see {@link _live}).
         const props = this._live.props;
-        const bbox = viewportBoundsToBbox(this.context.viewport.getBounds());
-        const plan = planView(manifest, bbox, props.budget, { maxRanges: props.maxRanges });
-        props.onPlan?.({ bbox, plan, manifest });
+        // On the plain path the plan is a constant -- level 0, every row group -- and there is
+        // no `onPlan`: nothing about the viewport went into it, so reporting it as a plan would
+        // be reporting a decision nobody made (and would hand a viewer a synthetic manifest to
+        // draw a Hilbert overlay from, which would be a fiction).
+        const plain = this.state.plainPlan;
+        let plan;
+        if (plain !== null) {
+            plan = plain;
+        }
+        else {
+            const bbox = viewportBoundsToBbox(this.context.viewport.getBounds());
+            plan = planView(manifest, bbox, props.budget, { maxRanges: props.maxRanges });
+            props.onPlan?.({ bbox, plan, manifest });
+        }
         const rowGroups = this.state.rowGroups;
         if (plan.level < 0) {
             rowGroups.clear();
@@ -414,6 +554,10 @@ export class COGeoParquetLayer extends CompositeLayer {
         // Draw the final frame's arrivals now rather than one frame later, so `onLodLoad` never
         // reports a view as loaded while part of it is still waiting on a scheduled flush.
         this._flush();
+        // Set only on COMPLETION, so a plain read cancelled or failed part-way is still retried
+        // by the next view change rather than left permanently half-drawn.
+        if (plain !== null)
+            this.state.plainLoaded = true;
         props.onLodLoad?.({
             level: plan.level,
             // Summed over ENTRIES, which after the prune above are exactly this plan's row

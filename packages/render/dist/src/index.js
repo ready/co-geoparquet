@@ -15,7 +15,7 @@ export { readManifest } from "./io.js";
 // that reads a cloud object over HTTP ranges. `ObjectChangedError` in particular belongs
 // here: an app that shows "the dataset changed, reload" has to be able to name the error,
 // and doing so must not cost it a hyparquet dependency.
-export { DEFAULT_CONCURRENCY, DEFAULT_RUN_BYTES, DEFAULT_WHOLE_FILE_BYTES, ObjectChangedError, coalescedBuffer, createFetchStats, evictingCache, isAbort, limiter, planSpans, planSpansFromRanges, probeObject, rangeBuffer, spanBuffer, } from "./buffer.js";
+export { DEFAULT_CONCURRENCY, DEFAULT_RUN_BYTES, DEFAULT_WHOLE_FILE_BYTES, ObjectChangedError, coalescedBuffer, createFetchStats, evictingCache, isAbort, limiter, planSpans, planSpansFromRanges, probeExists, probeObject, rangeBuffer, spanBuffer, } from "./buffer.js";
 // `hyparquet.ts` is deliberately NOT re-exported here: it is the ONE module in this
 // package with a Parquet-reading dependency, and the whole point of its separate
 // `@cogp/render/hyparquet` export path is that importing anything from "@cogp/render"
@@ -43,4 +43,11 @@ export { ForeignAbortError, PlanAbortedError, isPlanAborted } from "./view-plan.
 // construct a `COGeoParquetLayer`. Import it directly from "./layers.js" instead, in a
 // bundler context (exactly how a real deck.gl app already consumes deck.gl's own layers).
 export { resolveParquetUrl } from "./layer-support.js";
+// Accepting a bare `.parquet` URL: the companion-manifest convention, the probe that
+// applies it, and the two failures a consuming app has to be able to NAME rather than just
+// print. `MissingManifestError` in particular belongs in this barrel for the same reason
+// `ObjectChangedError` does: an app that offers "build a manifest, or read the whole file"
+// has to identify the error to offer it, and identifying it must not cost a
+// `@geoarrow/deck.gl-geoarrow` dependency (which importing `layers.ts` would).
+export { MissingManifestError, UnsupportedGeoParquetError, companionManifestUrl, planParquetSource, plainManifest, plainPlan, } from "./layer-support.js";
 //# sourceMappingURL=index.js.map

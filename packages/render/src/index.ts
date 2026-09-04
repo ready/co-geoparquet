@@ -45,6 +45,7 @@ export {
   limiter,
   planSpans,
   planSpansFromRanges,
+  probeExists,
   probeObject,
   rangeBuffer,
   spanBuffer,
@@ -62,6 +63,7 @@ export type {
   FooterMetadata,
   IfMatchMode,
   ObjectPin,
+  ObjectPresence,
   RangeBufferOptions,
   RowGroupFooter,
   SignalSource,
@@ -101,10 +103,27 @@ export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
 // construct a `COGeoParquetLayer`. Import it directly from "./layers.js" instead, in a
 // bundler context (exactly how a real deck.gl app already consumes deck.gl's own layers).
 export { resolveParquetUrl } from "./layer-support.js";
+// Accepting a bare `.parquet` URL: the companion-manifest convention, the probe that
+// applies it, and the two failures a consuming app has to be able to NAME rather than just
+// print. `MissingManifestError` in particular belongs in this barrel for the same reason
+// `ObjectChangedError` does: an app that offers "build a manifest, or read the whole file"
+// has to identify the error to offer it, and identifying it must not cost a
+// `@geoarrow/deck.gl-geoarrow` dependency (which importing `layers.ts` would).
+export {
+  MissingManifestError,
+  UnsupportedGeoParquetError,
+  companionManifestUrl,
+  planParquetSource,
+  plainManifest,
+  plainPlan,
+} from "./layer-support.js";
 export type {
   COGeoParquetColumn,
   COGeoParquetFetchStats,
   COGeoParquetFetcher,
   COGeoParquetLoadStats,
   GeometrySource,
+  ManifestSource,
+  MissingManifestMode,
+  ParquetSourcePlan,
 } from "./layer-support.js";

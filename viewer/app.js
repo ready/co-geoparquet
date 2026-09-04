@@ -123,6 +123,10 @@ const fmtB = (b) => (b > 1e6 ? (b / 1e6).toFixed(2) + " MB" : (b / 1e3).toFixed(
 // Datasets shipped with the repo, so the published viewer needs no external storage and
 // no bucket name is baked into a public page. Anything larger is loaded by URL at runtime
 // (see `loadRemote` below) rather than being hardcoded here.
+//
+// A URL-loaded entry carries EITHER `manifest` (a `.gpqm`) or `parquet` (the file itself,
+// whose manifest the layer looks for beside it -- see `cogpLayer`). The shipped entries are
+// always the former: they are artifacts, and their manifests ship with them.
 const DATASETS = {
   tx: {
     label: "Texas — 5M points (47.5 MB)",
@@ -367,6 +371,17 @@ const state = {
   // is a deck.gl TileLayer whose cache this app does not own, and a crash log showing heap
   // growth with `none` selected would rule it out.
   basemap: new URLSearchParams(location.search).get("basemap") || "vector",
+  /**
+   * What to do when a pasted `.parquet` URL has no manifest beside it -- the layer's
+   * `missingManifest` prop. `"error"` by default, and deliberately so: `"plain"` downloads
+   * the entire file, which for the artifacts this format exists to serve is gigabytes, and
+   * a mistyped URL must not silently start that.
+   *
+   * `?missingManifest=plain` presets it, the same way `?basemap=` presets the basemap, so a
+   * link can point at a plain GeoParquet and have it actually render for the recipient.
+   */
+  missingManifest:
+    new URLSearchParams(location.search).get("missingManifest") === "plain" ? "plain" : "error",
   /**
    * The default hyparquet fetcher `COGeoParquetLayer` built for itself, handed over by
    * `onFetcher`. The only source for the artifact's bbox/byte length (`ready`) and for the
@@ -654,8 +669,11 @@ let sublayerFactory = buildSublayerFactory();
  * datasets is what tears the old one down -- and its `finalizeState` is what disposes the
  * fetcher, cancelling in-flight reads and dropping the decode cache.
  *
- * `manifestUrl` is the only input: the companion Parquet, the geometry nesting depth and
- * the geometry family are all read from the artifact itself.
+ * One URL is the only input, and it can be either kind. `manifestUrl` names the manifest
+ * directly; `parquetUrl` names the Parquet and lets the layer look for the manifest beside
+ * it (and, per `missingManifest`, either fail or read the file as plain GeoParquet). Either
+ * way the companion Parquet, the geometry nesting depth and the geometry family are all
+ * read from the artifact itself.
  */
 function cogpLayer() {
   const ds = DATASETS[state.datasetId];
@@ -667,8 +685,17 @@ function cogpLayer() {
       // geometry plus attribute chunks located from the footer -- and the layer settles
       // that once, when it initializes. A new id is how deck.gl is told to start over, and
       // it is the same thing a dataset switch does.
-      id: `cogp-${state.datasetId}-${state.colorColumn ?? "geometry"}`,
-      manifestUrl: ds.manifest,
+      //
+      // `missingManifest` joins the id for a `.parquet` dataset for exactly the same
+      // reason: the layer probes for the manifest once, when it initializes, so flipping the
+      // toggle has to re-open the layer or it would change nothing. It is left OUT of the id
+      // for a `.gpqm` dataset, where the prop is never consulted and including it would
+      // throw away a loaded artifact on an irrelevant click.
+      id: `cogp-${state.datasetId}-${state.colorColumn ?? "geometry"}` +
+        (ds.parquet ? `-${state.missingManifest}` : ""),
+      ...(ds.parquet
+        ? { parquetUrl: ds.parquet, missingManifest: state.missingManifest }
+        : { manifestUrl: ds.manifest }),
       ...(state.colorColumn ? { columns: [state.colorColumn] } : {}),
       budget: state.budget,
       // The viewer's own 180ms feel, rather than the layer's more conservative 200ms
@@ -754,10 +781,25 @@ function onFetcher(fetcher) {
     $("pin").textContent = etag ? etag.replace(/^"|"$/g, "").slice(0, 18) : "unpinned";
     $("pin").className = etag ? "v hi" : "v warn";
     // The headline number of manifest layout 0.2: `manifest` means the Parquet footer was
-    // never fetched, and `footerReason` names what a 0.1 artifact is missing.
-    $("src").textContent = source;
+    // never fetched, and `footerReason` names what a 0.1 artifact is missing. `plain` is a
+    // different statement entirely -- there is no manifest, so the whole file is being read
+    // -- and it says so rather than showing a bare word that looks like a third layout.
+    $("src").textContent = source === "plain"
+      ? `plain (whole file, ${fmtB(byteLength)})`
+      : source;
     $("src").className = source === "manifest" ? "v hi" : "v warn";
     $("src").title = footerReason ?? "every byte offset came from the manifest";
+    // Only now is it known that there was no manifest, so only now can the dataset button
+    // say so (see `loadRemote`).
+    const ds = DATASETS[state.datasetId];
+    if (source === "plain" && ds && ds.basename && !ds.plain) {
+      ds.plain = true;
+      ds.label = `URL: ${ds.basename} (plain GeoParquet)`;
+      renderDatasetButtons();
+    }
+    // A plain load produces no `onPlan` (there is no plan), so the "load" button's own
+    // re-enable has to happen here -- this is the first signal that the URL opened at all.
+    finishRemoteUi();
     // Framed once per dataset: see `state.fitted`.
     if (state.fitted !== state.datasetId) {
       state.fitted = state.datasetId;
@@ -858,8 +900,17 @@ function renderAttrLegend() {
     `<span><i style="background:rgb(${NO_VALUE_COLOR.join(",")})"></i> null</span>`;
 }
 
+/** The layer's `onError`, plus the one failure worth rewording: `MissingManifestError`
+ *  means nothing is broken -- the file simply is not an artifact -- and both ways forward
+ *  are things the user can do, so the HUD says them instead of printing the (much longer)
+ *  library message. Everything else is shown as-is; the console keeps the full object
+ *  either way. */
 function showError(e) {
-  $("err").textContent = String((e && e.message) || e);
+  const missing = e && e.name === "MissingManifestError";
+  $("err").textContent = missing
+    ? "no manifest beside this file — build one with `cogp build`, or switch to plain mode " +
+      "to download the whole file"
+    : String((e && e.message) || e);
   console.error(e);
   finishRemoteUi();
 }
@@ -1090,14 +1141,30 @@ function finishRemoteUi() {
   go.disabled = false;
 }
 
+/** True for a URL whose path ends in a Parquet extension -- the same set
+ *  `layer-support.ts#companionManifestUrl` recognises, since that is what the layer will
+ *  apply to it. Query string and fragment are stripped first so a signed URL still
+ *  classifies. */
+function isParquetUrl(url) {
+  const path = url.split("#")[0].split("?")[0].toLowerCase();
+  return path.endsWith(".parquet") || path.endsWith(".parq") || path.endsWith(".pq");
+}
+
 /**
- * Load an artifact from an arbitrary URL typed into the HUD.
+ * Load an artifact from an arbitrary URL typed into the HUD -- a `.gpqm` manifest, or the
+ * `.parquet` itself.
  *
- * Only the MANIFEST url is asked for, and unlike before this function does not even read
- * it: `COGeoParquetLayer` fetches and decodes the manifest, resolves the companion Parquet
- * from its own `parquet` header field relative to the manifest's URL, and infers the
- * GeoArrow nesting depth from the Parquet's `geo` metadata. A pasted artifact could be
- * points, lines, polygons or multipolygons and nothing here has to be told which.
+ * This function does not read either one: `COGeoParquetLayer` does. Given a manifest URL it
+ * fetches and decodes the manifest and resolves the companion Parquet from its own
+ * `parquet` header field; given a Parquet URL it probes for the manifest BESIDE the file
+ * (same name, `.gpqm`) and, if there is none, either fails with `MissingManifestError` or
+ * reads the file as plain GeoParquet -- whichever `state.missingManifest` says. Either way
+ * the GeoArrow nesting depth comes from the file's own `geo` metadata, so a pasted URL could
+ * be points, lines, polygons or multipolygons and nothing here has to be told which.
+ *
+ * The button label cannot say "plain" yet, because at paste time nobody knows whether the
+ * manifest is there -- that is what the probe is for. `onFetcher`'s `ready` handler relabels
+ * it once the layer reports `source: "plain"`.
  *
  * The host must serve HTTP Range requests and allow the `Range` header via CORS. Those
  * failures surface as opaque network errors in the browser, so the note in index.html says
@@ -1108,7 +1175,7 @@ function loadRemote(rawUrl) {
   $("err").textContent = "";
   if (!url) return;
   if (!/^https?:\/\//i.test(url)) {
-    $("err").textContent = "enter an http(s) URL to a .gpqm manifest";
+    $("err").textContent = "enter an http(s) URL to a .gpqm manifest or a .parquet file";
     return;
   }
 
@@ -1116,11 +1183,13 @@ function loadRemote(rawUrl) {
   go.textContent = "loading…";
   go.disabled = true;
 
-  // Labelled with the manifest basename -- the thing that was actually pasted. Labelling
-  // it with the companion Parquet name meant loading `tx.gpqm` produced a button reading
+  // Labelled with the basename of what was actually pasted. Labelling a manifest load with
+  // the companion Parquet name meant loading `tx.gpqm` produced a button reading
   // "tx.parquet", sitting next to the shipped "Texas" button, which read as two datasets.
   const shown = decodeURIComponent(url.split("/").pop().split("?")[0]) || url;
-  DATASETS[REMOTE_ID] = { label: `URL: ${shown}`, manifest: url, remote: true };
+  DATASETS[REMOTE_ID] = isParquetUrl(url)
+    ? { label: `URL: ${shown}`, parquet: url, basename: shown, remote: true }
+    : { label: `URL: ${shown}`, manifest: url, basename: shown, remote: true };
   renderDatasetButtons();
   loadDataset(REMOTE_ID);
 }
@@ -1178,6 +1247,38 @@ for (const b of document.querySelectorAll("#basemaps button")) {
   };
 }
 
+/** The `missing manifest` toggle. Only consulted for a `.parquet` dataset, and changing it
+ *  re-opens the layer (its id carries the mode -- see `cogpLayer`), which is the whole point:
+ *  the probe and the decision happen once, when the layer initializes. */
+function markMissingButtons() {
+  for (const b of document.querySelectorAll("#missing button")) {
+    b.classList.toggle("sel", b.dataset.mm === state.missingManifest);
+  }
+}
+for (const b of document.querySelectorAll("#missing button")) {
+  b.onclick = () => {
+    if (b.dataset.mm === state.missingManifest) return;
+    state.missingManifest = b.dataset.mm;
+    markMissingButtons();
+    // Switching modes after a MissingManifestError means retrying the load, so the stale
+    // message must go -- and the HUD numbers a failed load left behind with it.
+    $("err").textContent = "";
+    const ds = DATASETS[state.datasetId];
+    if (ds && ds.parquet) {
+      // The "(plain GeoParquet)" suffix was earned by a load that has just been abandoned;
+      // it is re-earned by the next one if the manifest is still absent.
+      if (ds.plain) {
+        ds.plain = false;
+        ds.label = `URL: ${ds.basename}`;
+        renderDatasetButtons();
+      }
+      loadDataset(state.datasetId);
+    } else {
+      repaint();
+    }
+  };
+}
+
 function markHilbertButtons() {
   for (const b of document.querySelectorAll("#hilbert button")) {
     b.classList.toggle("sel", b.dataset.h === state.hilbert);
@@ -1215,6 +1316,7 @@ $("rgin").oninput = (e) => {
 renderDatasetButtons();
 markBudgetButtons();
 markBasemapButtons();
+markMissingButtons();
 markHilbertButtons();
 showChain();
 $("attrLoad").onclick = () => { void loadAttributeColumns(); };

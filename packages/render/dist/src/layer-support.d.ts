@@ -17,7 +17,7 @@
  * path and needs exactly the same set arithmetic to decide what stays on screen.
  */
 import type { RecordBatch } from "apache-arrow";
-import type { FetchStats } from "./buffer.js";
+import type { FetchLike, FetchStats } from "./buffer.js";
 import type { Manifest, ManifestHeader } from "./manifest.js";
 import type { GeometryFamily } from "./geoarrow.js";
 import type { Bbox, ViewPlan } from "./query.js";
@@ -47,6 +47,10 @@ export interface COGeoParquetFetcher {
         readonly byteLength: number;
         /** The object version reads are pinned to, or `null` if the host exposes no `ETag`. */
         readonly etag: string | null;
+        /** Rows in each of the Parquet's row groups, in file order. What
+         *  {@link plainManifest} needs to describe a manifest-less file, and empty only for a
+         *  file with no row groups. */
+        readonly rowGroupRows: readonly number[];
         /** Where the byte offsets came from; `"manifest"` means no footer was read. */
         readonly source: GeometrySource;
         /** Why the footer was read, or `null` when it was not -- for a 0.1 artifact this names
@@ -64,8 +68,14 @@ export interface COGeoParquetFetcher {
  *  manifest supplied them and the Parquet footer was never read, `"footer"` when it was.
  *  Surfaced rather than internal because the difference is 10.40 MB on a real artifact
  *  (ca-buildings' Parquet footer), and a HUD claiming a footer-free read should be able to
- *  prove it. */
-export type GeometrySource = "manifest" | "footer";
+ *  prove it.
+ *
+ *  `"plain"` is the third case and not a variety of `"footer"`, even though it reads one:
+ *  there is no manifest at all, so there is no LOD ladder and no viewport planning either
+ *  -- every row group of the file is read (see `COGeoParquetLayer`'s `missingManifest`
+ *  prop). A HUD showing `"footer"` for it would be telling the user their artifact could be
+ *  rebuilt into a footer-free one, when what they actually have is not an artifact. */
+export type GeometrySource = "manifest" | "footer" | "plain";
 /** One top-level column of the companion Parquet, as {@link COGeoParquetFetcher.schema}
  *  reports it -- what a column picker lists. */
 export interface COGeoParquetColumn {
@@ -94,6 +104,12 @@ export interface COGeoParquetFetchStats extends FetchStats {
     readonly coalescedSpans: number;
     /** Where those offsets came from. See {@link GeometrySource}. */
     readonly source: GeometrySource;
+    /** The manifest URL this read is backed by, or `null` when there is none -- an inline
+     *  manifest, or a plain GeoParquet read (`source: "plain"`). Recorded because with a
+     *  `parquetUrl` the manifest is FOUND rather than named (see {@link companionManifestUrl}),
+     *  so "which manifest am I actually reading?" is a question a HUD cannot otherwise
+     *  answer. */
+    readonly manifestUrl: string | null;
     /** Bytes the Parquet footer read asked for -- 0 on the footer-free path. The one number
      *  that shows manifest layout 0.2 doing its job. */
     readonly footerBytes: number;
@@ -111,26 +127,196 @@ export interface COGeoParquetLoadStats {
     /** Total row groups fetched across every loaded level. */
     readonly rowGroups: number;
 }
-/** Where `COGeoParquetLayer` should get its manifest from: either a URL it fetches
- *  itself (via `io.ts`'s `readManifest`), or one the caller already has in hand --
- *  useful for tests, SSR, or sharing a single fetch across multiple layers. */
+/**
+ * Where `COGeoParquetLayer` should get its manifest from -- one of three answers, in
+ * decreasing order of how much the caller already knows:
+ *
+ *   - `"url"`: a manifest URL it fetches itself (via `io.ts`'s `readManifest`);
+ *   - `"inline"`: one the caller already has in hand (tests, SSR, or sharing a single
+ *     fetch across multiple layers);
+ *   - `"parquet"`: NO manifest was named at all, only the Parquet -- so the layer looks for
+ *     the companion manifest BESIDE it ({@link companionManifestUrl}) and, if there is
+ *     none, either fails or reads the file as plain GeoParquet
+ *     ({@link planParquetSource}).
+ */
 export type ManifestSource = {
     readonly kind: "url";
     readonly url: string;
 } | {
     readonly kind: "inline";
     readonly manifest: Manifest;
+} | {
+    readonly kind: "parquet";
+    readonly parquetUrl: string;
 };
 /**
- * Validate and normalize `COGeoParquetLayer`'s `manifestUrl` / `manifest` props: exactly
- * one of the two must be supplied. Split out as its own pure function so this validation
- * -- easy to get subtly wrong, e.g. silently preferring one prop when both are set -- is
- * unit-testable without constructing the layer itself.
+ * Validate and normalize `COGeoParquetLayer`'s `manifestUrl` / `manifest` / `parquetUrl`
+ * props: exactly one of the three names the artifact. Split out as its own pure function so
+ * this validation -- easy to get subtly wrong, e.g. silently preferring one prop when both
+ * are set -- is unit-testable without constructing the layer itself.
+ *
+ * `parquetUrl` carries TWO meanings, distinguished by whether a manifest source is also
+ * present, and both are deliberate:
+ *
+ *   - ALONE, it is the artifact-naming prop this function returns as `kind: "parquet"`: the
+ *     caller has a `.parquet` URL and nothing else, which is the ordinary situation for
+ *     anyone who did not build a cogp artifact.
+ *   - BESIDE `manifestUrl` or `manifest`, it keeps the older meaning it has always had --
+ *     the companion-Parquet OVERRIDE (see {@link resolveParquetUrl}): the manifest is the
+ *     source, and this says where its companion file actually lives (a mirror, a signed
+ *     URL, or an inline manifest with no base URL to resolve against). It is not a second
+ *     source, so it is not a conflict.
+ *
+ * `manifestUrl` and `manifest` together IS a conflict -- two manifests, no rule for
+ * choosing -- and so is naming nothing at all.
  */
 export declare function resolveManifestSource(props: {
     readonly manifestUrl?: string | null | undefined;
     readonly manifest?: Manifest | null | undefined;
+    readonly parquetUrl?: string | null | undefined;
 }): ManifestSource;
+/**
+ * The manifest that WOULD sit beside a Parquet file: the same URL with its final
+ * `.parquet` (or `.parq` / `.pq`, case-insensitively) replaced by `.gpqm`.
+ *
+ * This is a convention, not a format rule, and it is the convention `cogp build <input>
+ * <output>` itself establishes: it writes `<output>.gpqm` next to `<output>.parquet`, and
+ * every artifact pair in this repo and in the S3 bucket follows it. Which is what makes a
+ * bare `.parquet` URL a usable input at all -- a caller who was handed one link can be
+ * pointed at the artifact without also being told the manifest's name.
+ *
+ * Deliberately STRING arithmetic rather than `new URL`, on three counts:
+ *
+ *   - a relative URL stays relative (`./data/x.parquet` -> `./data/x.gpqm`); the viewer
+ *     serves its shipped datasets that way, and absolutizing against a placeholder base
+ *     the way `resolveParquetUrl` has to would produce a URL the page cannot fetch;
+ *   - a query string and fragment are split off first and reattached untouched, so a
+ *     signed URL's `?X-Amz-...=...parquet` is neither searched for the extension nor lost;
+ *   - nothing is re-encoded, so the probed URL is byte-for-byte the one the caller gave
+ *     apart from the extension -- which matters on a host where `%20` and `+` are not
+ *     interchangeable.
+ *
+ * A URL whose path ends in none of the recognised extensions gets `.gpqm` APPENDED rather
+ * than rejected: an object key with no suffix at all is unusual but legal, the probe is
+ * what actually settles whether the companion exists, and refusing here would make such a
+ * file unloadable even in `"plain"` mode, where no manifest is wanted anyway.
+ */
+export declare function companionManifestUrl(parquetUrl: string): string;
+/**
+ * There is no manifest beside the Parquet file the caller named, and they did not ask for
+ * the plain-GeoParquet fallback.
+ *
+ * Its own error type, and exported, because it is the ONE failure of this path a consuming
+ * app should present differently from a network error: nothing is broken, the file simply
+ * is not a cogp artifact, and the two ways forward are both actions the user can take --
+ * build a manifest, or accept a whole-file download. An app that cannot name the error
+ * cannot offer either.
+ *
+ * The message says which URL was probed, because a wrong-looking probe (a signed URL whose
+ * query was carried over, an object key with a double extension) is otherwise invisible.
+ */
+export declare class MissingManifestError extends Error {
+    readonly name = "MissingManifestError";
+    /** The Parquet the caller named. */
+    readonly parquetUrl: string;
+    /** The companion manifest URL that was probed and found absent. */
+    readonly manifestUrl: string;
+    constructor(parquetUrl: string, probedManifestUrl: string);
+}
+/**
+ * The Parquet file is GeoParquet these layers cannot draw -- raised on the plain path,
+ * where there is no manifest whose header could have been checked instead (which is what
+ * {@link assertRenderableEncoding} does for an artifact).
+ *
+ * Same substance as that guard, different evidence: the file's own GeoParquet `geo`
+ * metadata rather than a manifest header. `@geoarrow/deck.gl-geoarrow` recognises exactly
+ * six `geoarrow.*` extension types and has no WKB support at all, so a `geo` metadata
+ * saying `wkb` -- which is the DEFAULT GeoParquet encoding, and therefore the common case
+ * for a file nobody built for this reader -- describes bytes that cannot be rendered.
+ * Failing loudly beats fetching the whole file and drawing nothing.
+ *
+ * `encoding` is `null` when the file carries no readable `geo` metadata at all: not a
+ * variety of the above but a distinct problem (it may not be GeoParquet in any sense), and
+ * it gets its own message.
+ */
+export declare class UnsupportedGeoParquetError extends Error {
+    readonly name = "UnsupportedGeoParquetError";
+    /** The Parquet that cannot be rendered. */
+    readonly parquetUrl: string;
+    /** The GeoParquet geometry encoding the file declared, or `null` if it declared none. */
+    readonly encoding: string | null;
+    constructor(parquetUrl: string, encoding: string | null);
+}
+/** What to do when a `parquetUrl` has no manifest beside it: fail with a
+ *  {@link MissingManifestError} (the default -- a manifest-less read is a very different,
+ *  much more expensive thing than the caller probably meant to ask for), or read the file
+ *  as ordinary GeoParquet. */
+export type MissingManifestMode = "error" | "plain";
+/** How a `parquetUrl` will be read: through the manifest found beside it, or as plain
+ *  GeoParquet because there is none. `status` is what the probe was answered with (`null`
+ *  when the request got no answer at all), kept for a HUD or a log -- a 403 and a 404 lead
+ *  to the same place but do not mean the same thing. */
+export type ParquetSourcePlan = {
+    readonly kind: "manifest" | "plain";
+    readonly parquetUrl: string;
+    readonly manifestUrl: string;
+    readonly status: number | null;
+};
+/**
+ * Look for the manifest beside a Parquet file and decide how it will be read -- the whole
+ * of `COGeoParquetLayer`'s `parquetUrl` + `missingManifest` behaviour, as one function the
+ * layer calls.
+ *
+ * It lives here rather than inline in `layers.ts#_open` for the reason that module's
+ * docstring gives: `layers.ts` cannot be imported under plain Node at all, so logic left
+ * inside it is logic that cannot be tested. This is the piece with real decisions in it --
+ * which URL gets probed, which statuses count as "absent", and which of the two very
+ * different outcomes a missing manifest produces -- so it is the piece worth having tests
+ * for.
+ *
+ * `"error"` is the default deliberately. The plain path is not a graceful degradation of
+ * the manifest path; it downloads the entire file (see `COGeoParquetLayer`'s
+ * `missingManifest` docstring), which for the artifacts this project exists to serve is
+ * gigabytes. Silently doing that because a URL was mistyped -- `.parquet` against a bucket
+ * whose manifest is one directory up, say -- would be the worst possible default.
+ */
+export declare function planParquetSource(parquetUrl: string, { missingManifest, fetchImpl, signal }?: {
+    readonly missingManifest?: MissingManifestMode;
+    readonly fetchImpl?: FetchLike | undefined;
+    readonly signal?: AbortSignal | undefined;
+}): Promise<ParquetSourcePlan>;
+/**
+ * The one-layer {@link Manifest} that describes a plain GeoParquet file: its row groups, in
+ * file order, and nothing else.
+ *
+ * Plain mode reads through exactly the same machinery the manifest path does --
+ * `view-plan.ts`'s `streamViewPlan`, one `RowGroupBatch` per row group, one deck.gl
+ * sublayer per batch, the same concurrency gate and decode cache -- and that machinery is
+ * driven by a manifest layer's `row_start`/`row_count` fields. Synthesizing those two
+ * arrays from the Parquet footer's own per-row-group row counts is what lets the plain path
+ * be a different SOURCE of the same numbers rather than a second streaming implementation.
+ *
+ * What it deliberately does not pretend to have: LOD layers (there is one "level", 0, and
+ * it is the whole file) and Hilbert indices (`hilbertStart` is zero-filled, and nothing on
+ * this path reads it -- `query.ts`'s `planView` is never called, since
+ * {@link plainPlan} selects every row group unconditionally). A viewer that draws the
+ * Hilbert overlay from a manifest must therefore not be handed this one; `COGeoParquetLayer`
+ * does not call `onPlan` in plain mode for exactly that reason.
+ */
+export declare function plainManifest(rowCounts: readonly number[]): Manifest;
+/**
+ * The `ViewPlan` that reads a whole file: level 0, every row group, no Hilbert ranges.
+ *
+ * Not a plan in the sense `query.ts#planView` means -- nothing was decided, because with no
+ * manifest there is nothing to decide FROM. It exists so the plain path can hand
+ * `streamViewPlan` the shape it expects, and so the row-group set arithmetic downstream
+ * (`planKeys`/`retainKeys`, the per-row-group sublayers) is the same code on both paths.
+ *
+ * A file with no row groups yields `level: -1` and picks nothing, matching what `planView`
+ * returns for a manifest with no layers -- which is the value `COGeoParquetLayer`'s `_load`
+ * already treats as "draw nothing".
+ */
+export declare function plainPlan(manifest: Manifest): ViewPlan;
 /**
  * Where the companion Parquet file is, for a `COGeoParquetLayer` that was given no
  * `fetchRowGroup` of its own and therefore has to build the default one (see

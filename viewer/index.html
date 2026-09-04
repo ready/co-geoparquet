@@ -90,13 +90,25 @@
     <span class="lbl">load by URL</span>
   </div>
   <div class="row">
-    <input id="remoteUrl" type="url" spellcheck="false" placeholder="https://host/path/artifact.gpqm" />
+    <input id="remoteUrl" type="url" spellcheck="false" placeholder="https://host/path/artifact.gpqm or .parquet" />
     <button id="remoteGo">load</button>
   </div>
+  <!-- Only consulted for a `.parquet` URL, which is why it sits under the box rather than
+       beside the dataset buttons: with a `.gpqm` there is nothing missing to decide about. -->
+  <div class="row" id="missing">
+    <span class="lbl">missing manifest</span>
+    <button data-mm="error">error</button>
+    <button data-mm="plain">plain (whole file)</button>
+  </div>
   <div id="remoteNote">
-    Paste any <code>.gpqm</code> manifest URL. The companion Parquet is resolved from the
-    manifest's own <code>parquet</code> field, relative to the manifest. The host must serve
-    HTTP Range requests and allow the <code>Range</code> header via CORS.
+    Paste a <code>.gpqm</code> manifest URL, or the <code>.parquet</code> itself — the
+    manifest is then looked for beside it (same name, <code>.gpqm</code>). With a
+    <code>.gpqm</code> the companion Parquet is resolved from the manifest's own
+    <code>parquet</code> field, relative to the manifest. If a <code>.parquet</code> has no
+    manifest beside it, <b>error</b> says so and stops; <b>plain</b> reads it as ordinary
+    GeoParquet, which means <b>downloading the whole file</b> — no LOD, no viewport
+    planning. The host must serve HTTP Range requests and allow the <code>Range</code>
+    header via CORS.
   </div>
   <div id="layerNote"></div>
   <div class="row" id="layers"></div>

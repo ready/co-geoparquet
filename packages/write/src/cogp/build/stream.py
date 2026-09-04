@@ -90,22 +90,30 @@ def _chunk_lonlat(chunk):
     """A chunk's output coordinates, and the columns to drop once they are consumed.
 
     Prefers the source lon/lat the pipeline carries through (`__cogp_lon`/`__cogp_lat`,
-    aliased to `lon`/`lat` by the sort query) over de-quantizing the int32 grid, so the
-    streaming path writes the same bytes as the in-memory one -- which now writes source
-    coordinates. The de-quantize branch remains for a pre-quantized input that has no
-    exact columns to offer.
+    aliased to the hidden `_lon`/`_lat` by the sort query) over de-quantizing the int32
+    grid, so the streaming path writes the same bytes as the in-memory one -- which now
+    writes source coordinates. The de-quantize branch remains for a pre-quantized input
+    that has no exact columns to offer.
+
+    The grid and source coordinates ride through under the reserved `_x`/`_y`/`_lon`/`_lat`
+    names -- not the bare `x`/`y`/`lon`/`lat` this used before -- because those bare names
+    are exactly the kind of passthrough attribute a real input carries (the README's DuckDB
+    lon/lat recipe keeps both), and aliasing onto a name already present in `s.*` gives the
+    projection two fields of that name (`KeyError: 'Field "lon" exists 2 times in schema'`,
+    or the `x`/`y` equivalent). See tests/test_stream_lonlat_passthrough.py.
     """
     names = chunk.column_names
-    if "lon" in names and "lat" in names:
-        return chunk.column("lon").to_numpy(), chunk.column("lat").to_numpy(), \
-            ["x", "y", "lon", "lat"]
-    return (*xy_to_lonlat(chunk.column("x").to_numpy(), chunk.column("y").to_numpy()),
-            ["x", "y"])
+    if "_lon" in names and "_lat" in names:
+        return chunk.column("_lon").to_numpy(), chunk.column("_lat").to_numpy(), \
+            ["_x", "_y", "_lon", "_lat"]
+    return (*xy_to_lonlat(chunk.column("_x").to_numpy(), chunk.column("_y").to_numpy()),
+            ["_x", "_y"])
 
 
 def _to_wkb_table(chunk, bbox):
-    """Convert a chunk's quantized int32 `x`/`y` columns to a flat binary WKB
-    `geometry` column, dropping `x`/`y` - the same de-quantize-then-`ga.as_wkb`
+    """Convert a chunk's hidden `_x`/`_y` (quantized int32, aliased from the
+    sort query - see `build_streaming`) columns to a flat binary WKB
+    `geometry` column, dropping them - the same de-quantize-then-`ga.as_wkb`
     conversion `build/feature.py` does for points, applied per row group here
     instead of once over the whole table.
     """
@@ -120,8 +128,9 @@ def _to_wkb_table(chunk, bbox):
 
 
 def _to_geoarrow_table(chunk, bbox):
-    """Convert a chunk's quantized int32 `x`/`y` columns to a GeoArrow-native
-    `geometry` column - `struct<x: double, y: double>` - dropping `x`/`y`.
+    """Convert a chunk's hidden `_x`/`_y` (quantized int32, aliased from the
+    sort query - see `build_streaming`) columns to a GeoArrow-native
+    `geometry` column - `struct<x: double, y: double>` - dropping them.
 
     The same de-quantize-then-struct conversion `build/feature.py` does for
     points (GeoParquet 1.1 mandates float64 coordinates), applied per row
@@ -173,24 +182,33 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     src = str(ingested_path).replace("'", "''")
     sd = side.replace("'", "''")
     # `ingested_path` carries the reserved __cogp_x/__cogp_y/__cogp_hilbert names
-    # (see pipeline.py); alias them straight back to the plain `x`/`y` names here
-    # so the per-chunk `_to_geoarrow_table`/`_to_wkb_table` conversion below - the
+    # (see pipeline.py); alias them to the hidden `_x`/`_y` here so the per-chunk
+    # `_to_geoarrow_table`/`_to_wkb_table` conversion below - the
     # same de-quantize-then-convert dance `build/feature.py` does once over the
     # whole table - can find them, rather than leaking the reserved ones into the
     # artifact this function writes. Both output branches consume and then drop
-    # `x`/`y`; neither publishes the quantized grid any more.
+    # them; neither publishes the quantized grid any more.
+    #
+    # Aliased to the hidden `_x`/`_y` (not bare `x`/`y`), following the same convention as
+    # the sort's own hidden columns (`_h`, `_lv`, `_pos` below): `x`/`y` are extremely common
+    # passthrough attribute names (as are `lon`/`lat`, below), and a source column already
+    # named `x` would otherwise collide with this alias - `s.* EXCLUDE (...)` only strips the
+    # reserved `__cogp_*` names, so a user's own `x` rides through in `s.*` untouched and
+    # would end up duplicated. See tests/test_stream_lonlat_passthrough.py (this bug, for
+    # `lon`/`lat`/`x`/`y`) and tests/test_column_collision.py (the in-memory path's guard).
     #
     # NULL_LEVEL rows sort last, which puts null geometry in a tail the manifest ignores.
     #
     # The exact source coordinates ride through the sort alongside the grid values when the
     # ingested file carries them, so the per-chunk converter can emit them verbatim. They are
-    # EXCLUDEd from `s.*` and re-aliased, exactly as x/y are, so they never reach the output
-    # as stray attribute columns.
+    # EXCLUDEd from `s.*` and re-aliased to the hidden `_lon`/`_lat`, exactly as x/y are
+    # aliased to `_x`/`_y`, so they never reach the output as stray attribute columns and
+    # never collide with a passthrough column of that name either.
     _has_exact = {"__cogp_lon", "__cogp_lat"}.issubset(
         set(pq.ParquetFile(ingested_path).schema_arrow.names))
     _excl = ("__cogp_x, __cogp_y, __cogp_hilbert, __cogp_lon, __cogp_lat"
              if _has_exact else "__cogp_x, __cogp_y, __cogp_hilbert")
-    _lonlat = ("\n               s.__cogp_lon AS lon, s.__cogp_lat AS lat,"
+    _lonlat = ("\n               s.__cogp_lon AS _lon, s.__cogp_lat AS _lat,"
                if _has_exact else "")
 
     # Trailing `_pos` tie-break: plain `ORDER BY (lod_level, hilbert)` gives no
@@ -207,7 +225,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     # exercises this (task 18).
     reader = con.execute(f"""
         SELECT s.* EXCLUDE ({_excl}, _pos),
-               s.__cogp_x AS x, s.__cogp_y AS y,{_lonlat}
+               s.__cogp_x AS _x, s.__cogp_y AS _y,{_lonlat}
                l.lod_level AS _lv, s.__cogp_hilbert AS _h
         FROM (SELECT row_number() OVER () - 1 AS _pos, * FROM read_parquet('{src}')) s
         POSITIONAL JOIN read_parquet('{sd}') l

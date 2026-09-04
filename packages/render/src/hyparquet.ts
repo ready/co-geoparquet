@@ -104,6 +104,7 @@ import type {
   IfMatchMode,
   Span,
 } from "./buffer.js";
+import { UnsupportedGeoParquetError } from "./layer-support.js";
 import type { COGeoParquetColumn, COGeoParquetFetchStats, GeometrySource } from "./layer-support.js";
 import { geometrySpan, requireField } from "./manifest.js";
 import type { Manifest, ParquetSchemaElement } from "./manifest.js";
@@ -155,6 +156,12 @@ export interface RowsToBatchOptions {
    *  every row of the row group is at this level by construction, so filling it from here
    *  is not a fallback but the same answer the column would have given. */
   readonly level?: number;
+  /** Which of `columns` carries the geometry; defaults to `"geometry"`, which is what cogp
+   *  writes and what GeoParquet's `primary_column` defaults to. Configurable for the plain
+   *  path, where the file was not written by cogp and its `geo` metadata may name any column
+   *  it likes -- every OTHER requested column still becomes an attribute, so the name has to
+   *  be known rather than assumed. */
+  readonly geometryColumn?: string;
 }
 
 /**
@@ -184,13 +191,13 @@ export interface RowsToBatchOptions {
 export function rowsToFeatureBatch(
   rows: readonly unknown[][],
   depth: GeometryDepth,
-  { columns = DEFAULT_COLUMNS, level = 0 }: RowsToBatchOptions = {},
+  { columns = DEFAULT_COLUMNS, level = 0, geometryColumn = "geometry" }: RowsToBatchOptions = {},
 ): FeatureBatch {
-  const geometryAt = columns.indexOf("geometry");
+  const geometryAt = columns.indexOf(geometryColumn);
   if (geometryAt < 0) {
     throw new Error(
-      `hyparquet: a read whose columns are [${columns.join(", ")}] carries no "geometry" ` +
-        "column, so there is nothing to build a FeatureBatch from",
+      `hyparquet: a read whose columns are [${columns.join(", ")}] carries no ` +
+        `${JSON.stringify(geometryColumn)} column, so there is nothing to build a FeatureBatch from`,
     );
   }
   const lodLevelAt = columns.indexOf("lod_level");
@@ -293,6 +300,43 @@ export function depthFromParquet(metadata: GeoCarryingMetadata): GeometryDepth |
   const col = geo.primary_column ?? "geometry";
   const encoding = geo.columns?.[col]?.encoding;
   return encoding === undefined ? undefined : GEOARROW_DEPTH[encoding.toLowerCase()];
+}
+
+/**
+ * Which column carries the geometry of a PLAIN GeoParquet file, and how deeply it nests --
+ * or a {@link UnsupportedGeoParquetError} saying why the file cannot be drawn.
+ *
+ * The plain path (`COGeoParquetLayer`'s `missingManifest: "plain"`) has no manifest to
+ * consult, so the file's own `geo` metadata is the only thing that can answer either
+ * question, and unlike {@link depthFromParquet} -- whose `undefined` means "the file does
+ * not say, fall back to the configured `depth`" -- there is nothing to fall back TO here:
+ * a plain file was not built for this reader and nobody configured anything about it. So
+ * this throws instead of returning `undefined`, with the two cases separated because they
+ * need different fixes:
+ *
+ *   - no readable `geo` metadata: the file may not be GeoParquet at all;
+ *   - a `geo` encoding that is not one of the six GeoArrow ones -- in practice `wkb`, which
+ *     is GeoParquet's own default and therefore what most files in the wild carry. These
+ *     layers have no WKB support anywhere in their stack (see
+ *     `layer-support.ts#assertRenderableEncoding` for the same finding on the manifest
+ *     side), so this is a hard no rather than a slow path.
+ *
+ * The column NAME matters as much as the depth: `primary_column` is `"geometry"` by
+ * GeoParquet convention and in every cogp artifact, but a plain file may call it anything,
+ * and both the `parquetRead` column list and {@link rowsToFeatureBatch}'s attribute
+ * splitting need the real name.
+ */
+export function plainGeometry(
+  metadata: GeoCarryingMetadata,
+  parquetUrl: string,
+): { readonly column: string; readonly depth: GeometryDepth } {
+  const geo = geoMetadata(metadata);
+  if (geo === null) throw new UnsupportedGeoParquetError(parquetUrl, null);
+  const column = geo.primary_column ?? "geometry";
+  const encoding = geo.columns?.[column]?.encoding;
+  const depth = encoding === undefined ? undefined : GEOARROW_DEPTH[encoding.toLowerCase()];
+  if (depth === undefined) throw new UnsupportedGeoParquetError(parquetUrl, encoding ?? null);
+  return { column, depth };
 }
 
 /** `[west, south, east, north]` the artifact covers, from its GeoParquet `geo` metadata --
@@ -1021,12 +1065,24 @@ export interface HyparquetReady {
   /** The object version every range read is pinned to, or `null` if the host exposes no
    *  `ETag` and reads therefore proceed unpinned. */
   readonly etag: string | null;
+  /** Rows in each of the file's row groups, in file order -- read off whichever
+   *  `FileMetaData` this path produced, so it is the manifest's row-group tiling on the
+   *  footer-free path and the footer's own on the other two. What the plain path needs to
+   *  describe a manifest-less file (`layer-support.ts`'s `plainManifest`). */
+  readonly rowGroupRows: readonly number[];
   /** Where the byte offsets came from. `"manifest"` means no footer was read at all. */
   readonly source: GeometrySource;
   /** Why the footer was read, or `null` when it was not. Worth surfacing rather than
    *  hiding: for a 0.1 artifact it names the missing header key, i.e. exactly what a
    *  rebuild would fix. */
   readonly footerReason: string | null;
+}
+
+/** Rows in each row group, in file order, from whichever `FileMetaData` a read path
+ *  produced -- a real footer's or one synthesized from a manifest. `num_rows` is an int64
+ *  thrift field, so it can arrive as a BigInt; normalised here rather than at every use. */
+function rowGroupRows(metadata: FileMetaData): number[] {
+  return (metadata.row_groups ?? []).map((group) => Number(group.num_rows));
 }
 
 /** {@link FetchStats} plus what this module's own two caches are doing (see
@@ -1049,6 +1105,29 @@ export interface HyparquetFetcherOptions {
    * footer path runs exactly as it always has -- `ready.footerReason` says which and why.
    */
   readonly manifest?: Manifest;
+  /** Where {@link manifest} was fetched from, for {@link HyparquetStats.manifestUrl}. Purely
+   *  informational -- nothing is read from it -- and worth carrying because with a
+   *  `parquetUrl` the manifest is FOUND rather than named (`layer-support.ts`'s
+   *  `companionManifestUrl`), so a HUD otherwise cannot say which one it got. */
+  readonly manifestUrl?: string;
+  /**
+   * Read this file as ORDINARY GeoParquet: no manifest, no LOD ladder, no viewport
+   * planning -- every row group, whole file.
+   *
+   * The escape hatch for a `.parquet` a user has in hand that nobody built an artifact for
+   * (`COGeoParquetLayer`'s `missingManifest: "plain"`, which is the only intended caller).
+   * The footer is REQUIRED here and read up front: with no manifest it is the only source
+   * of row-group offsets, row counts and the `geo` metadata that says how the geometry is
+   * encoded -- so this is the one path where `stats().footerBytes` is unavoidably non-zero
+   * and `stats().source` is `"plain"`.
+   *
+   * Mutually exclusive with {@link manifest}: a manifest means there is a plan, which is
+   * the opposite of what this asks for. Passing both throws rather than picking one.
+   *
+   * A 2 GB file WILL be downloaded in its entirety. This exists so a plain GeoParquet shows
+   * up at all rather than failing, not as a substitute for building an artifact.
+   */
+  readonly plain?: boolean;
   /** Range reads in flight at once. See `buffer.ts`'s module docstring for why the default
    *  is 8 and why 16-32 is right behind an HTTP/2 CDN. */
   readonly concurrency?: number;
@@ -1154,10 +1233,18 @@ export interface HyparquetFetcher {
  */
 export function createHyparquetFetcher(options: HyparquetFetcherOptions): HyparquetFetcher {
   const {
-    parquetUrl, manifest, concurrency = DEFAULT_CONCURRENCY, cacheBytes = CACHE_BYTE_BUDGET,
+    parquetUrl, manifest, manifestUrl = null, plain = false,
+    concurrency = DEFAULT_CONCURRENCY, cacheBytes = CACHE_BYTE_BUDGET,
     columns: attributeColumns = [], runBytes = DEFAULT_RUN_BYTES, depth: fallbackDepth,
     ifMatch = "auto", fetchImpl,
   } = options;
+  if (plain && manifest !== undefined) {
+    throw new Error(
+      "createHyparquetFetcher: `plain` reads a file with NO manifest, so supplying `manifest` " +
+        "as well is contradictory -- drop one. (`plain` is COGeoParquetLayer's " +
+        '`missingManifest: "plain"` path; a manifest means there is a plan to follow.)',
+    );
+  }
 
   const cache = createDecodeCache({ cacheBytes });
   /** Zeroed until the probe resolves; replaced (not mutated) so `etag` is correct from the
@@ -1225,8 +1312,40 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
     file: HyparquetAsyncBuffer;
     geometry: ManifestGeometryPlan | null;
     readColumns: readonly string[];
+    geometryColumn: string;
   }> => {
     const { byteLength, etag, base } = await probed;
+
+    // ---- plain GeoParquet: no manifest, so no plan and no choice about the footer -------
+    if (plain) {
+      source = "plain";
+      const metadata = await footer();
+      // Before any span is planned: a WKB (or non-geo) file cannot be drawn at all, and
+      // finding that out after downloading it would be the worst possible order.
+      const { column, depth } = plainGeometry(metadata, parquetUrl);
+      // Geometry plus whatever attributes the caller asked for -- and NOT `lod_level`, even
+      // where the file happens to have such a column: a plain file has no LOD ladder, so
+      // every row belongs to the one level this path reads (0), and reading a stray
+      // `lod_level` column would make `selectLevel` filter most of the file away.
+      const readColumns = [...new Set([column, ...attributeColumns])];
+      const file = coalescedBuffer(base, metadata, readColumns,
+        { runBytes, signal: currentSignal, stats });
+      spans = file.spans;
+      return {
+        ready: {
+          metadata, depth, bbox: bboxFromParquet(metadata), byteLength, etag,
+          rowGroupRows: rowGroupRows(metadata), source: "plain",
+          footerReason:
+            "this file has no companion manifest, so it is being read as ordinary " +
+            "GeoParquet: the footer is the only source of row-group offsets, and every row " +
+            "group is read",
+        },
+        file,
+        geometry: null,
+        readColumns,
+        geometryColumn: column,
+      };
+    }
 
     // Three ways to end up on the footer path, and a caller deserves to know which.
     const planned: ManifestGeometryResult = manifest === undefined
@@ -1263,11 +1382,13 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
       return {
         ready: {
           metadata: plan.metadata, depth: derived, bbox: plan.bbox,
-          byteLength, etag, source: "manifest", footerReason: null,
+          byteLength, etag, rowGroupRows: rowGroupRows(plan.metadata),
+          source: "manifest", footerReason: null,
         },
         file,
         geometry: plan,
         readColumns: [plan.geometryColumn],
+        geometryColumn: plan.geometryColumn,
       };
     }
 
@@ -1307,11 +1428,13 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
     return {
       ready: {
         metadata, depth: derived, bbox: bboxFromParquet(metadata),
-        byteLength, etag, source: "footer", footerReason: planned.reason,
+        byteLength, etag, rowGroupRows: rowGroupRows(metadata),
+        source: "footer", footerReason: planned.reason,
       },
       file,
       geometry: null,
       readColumns,
+      geometryColumn: "geometry",
     };
   })();
   // A `ready` nobody awaits (e.g. a layer torn down before its first plan) must not become
@@ -1320,7 +1443,7 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
   opened.catch(() => { /* reported to whoever awaits `ready` or calls `fetchRowGroup` */ });
 
   const fetchRowGroup: RowGroupFetcher = async ({ level, start, end, signal }) => {
-    const { ready, file, geometry, readColumns } = await opened;
+    const { ready, file, geometry, readColumns, geometryColumn } = await opened;
     // Latched before any read is issued, so the reads this call triggers are cancellable by
     // the plan that asked for them.
     if (signal !== undefined) planSignal = signal;
@@ -1356,7 +1479,7 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
       // nothing for this row group, which is worse than failing.
       throw new Error(`hyparquet returned no rows for level ${level} rows [${start}, ${end})`);
     }
-    const batch = rowsToFeatureBatch(rows, ready.depth, { columns: readColumns, level });
+    const batch = rowsToFeatureBatch(rows, ready.depth, { columns: readColumns, level, geometryColumn });
     cache.put(key, batch);
     return batch;
   };
@@ -1372,6 +1495,7 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
       cacheEvicted: cache.evicted,
       coalescedSpans: spans.length,
       source,
+      manifestUrl,
       footerBytes,
     }),
     dispose() {

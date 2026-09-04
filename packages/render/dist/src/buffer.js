@@ -561,6 +561,54 @@ export async function probeObject(url, { fetchImpl = defaultFetch, signal } = {}
     }
     return { byteLength: len, etag: h.headers.get("etag") };
 }
+/**
+ * Does this object exist? -- the same one-byte Range GET {@link probeObject} opens with,
+ * reduced to a yes/no and, crucially, NOT throwing when the answer is no.
+ *
+ * Separate from `probeObject` because the two questions have opposite failure semantics.
+ * `probeObject` is asked about a file the caller is committed to reading, so anything short
+ * of a usable size is an error. This is asked about a file that may legitimately not be
+ * there -- the companion `.gpqm` beside a plain GeoParquet (see `layer-support.ts`'s
+ * `planParquetSource`) -- where "absent" is a normal answer that selects a different code
+ * path, and turning it into an exception would mean distinguishing "no manifest" from "the
+ * network is down" by parsing error messages.
+ *
+ * `Range: bytes=0-0` rather than HEAD for the same reason `probeObject` prefers it: a
+ * one-byte GET is the request this format's hosts are known to serve correctly, and a HEAD
+ * is not always allowed by a bucket's CORS policy even where GET is. A 200 counts as
+ * present too (a server free to ignore `Range`), and 403/404/410 as absent -- an
+ * S3 bucket without public `ListBucket` answers 403, not 404, for an object that does not
+ * exist, so treating only 404 as absent would misreport every missing manifest on such a
+ * host as a hard failure. Anything else (405, 5xx, a thrown request) is not an answer about
+ * existence, so HEAD is asked as well before giving up.
+ *
+ * An abort propagates, exactly as in `probeObject`: the caller cancelled, which is neither
+ * "present" nor "absent".
+ */
+export async function probeExists(url, { fetchImpl = defaultFetch, signal } = {}) {
+    try {
+        const r = await fetchImpl(url, { headers: { Range: "bytes=0-0" }, signal });
+        if (r.status === 206 || r.status === 200)
+            return { present: true, status: r.status };
+        if (r.status === 403 || r.status === 404 || r.status === 410) {
+            return { present: false, status: r.status };
+        }
+    }
+    catch (e) {
+        if (isAbort(e))
+            throw e;
+        /* not an answer about existence -- fall through to HEAD */
+    }
+    try {
+        const h = await fetchImpl(url, { method: "HEAD", signal });
+        return { present: h.ok, status: h.status };
+    }
+    catch (e) {
+        if (isAbort(e))
+            throw e;
+        return { present: false, status: null };
+    }
+}
 // ---- the range-reading buffer ---------------------------------------------------------
 /**
  * The artifact changed on the server while this session was reading it.
