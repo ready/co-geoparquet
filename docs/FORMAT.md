@@ -365,11 +365,17 @@ per-row-group bounding box instead would cost +72% on the manifest against this 
 +17% — the four-vs-one array trade recorded in `manifest/format.py` — and the cheaper half
 of that trade only works if the reader does its part.
 
-**A reader that plans a viewport against a layer declaring `max_extent` MUST derive that
-layer's Hilbert ranges from the query box dilated by the layer's maximum `max_extent`**
-(clamping the dilated box to the grid's `[0, 2^31 - 1]` on each axis), not from the query
-box itself, and MUST use those dilated ranges for any per-row-group coverage arithmetic it
-does. Skipping the dilation silently drops every feature whose centroid falls outside the
+**A reader that plans a viewport against a layer declaring `max_extent` MUST test each
+row group against the query box dilated by at least that row group's own `max_extent`**
+(clamping the dilated box to the grid's `[0, 2^31 - 1]` on each axis), not against the
+query box itself. Dilating the whole layer by its maximum `max_extent` satisfies this but
+over-fetches badly on line artifacts, where one kilometre-scale feature then drags every
+row group near the viewport into every plan; `@cogp/render` dilates per row group,
+rounding each extent up to a power of two so a plan needs only a handful of distinct
+Hilbert decompositions. Any on-screen row estimate a reader budgets with should come from
+the UNDILATED query box: a row group reached only by the dilation contributes at most the
+few features that cross in from outside, and charging it its dilated coverage instead
+stalls the LOD climb at street zoom. Skipping the dilation silently drops every feature whose centroid falls outside the
 viewport but whose geometry crosses into it — which is most large features at the edge of
 the screen. Dilating by the full extent over-fetches slightly (the centre is the bbox
 centre, so half the extent is the exact bound); over-fetch is the intended price of the

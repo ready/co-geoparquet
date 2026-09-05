@@ -74,13 +74,49 @@ test("planView: ViewPlan.ranges stays the UNDILATED viewport decomposition", () 
     const plan = planView(manifestWithRowGroup(OUTSIDE_SPAN, REACHING_EXTENT), BBOX, 500_000, OPTS);
     assert.deepEqual(plan.ranges, undilated);
 });
-test("planView: a dilated layer's estimatedRows counts rows the dilated ranges cover", () => {
-    // coveredFraction must be measured against the same (dilated) ranges the row group was
-    // selected by — measured against the undilated ranges it would be 0, and the budget
-    // would treat every dilated row group as free.
+test("planView: a row group reached only by dilation is fetched but charged no on-screen rows", () => {
+    // The budget is "rows expected ON SCREEN" (docs/FORMAT.md). A row group the undilated
+    // ranges miss entirely contributes at most the few features that reach in from outside,
+    // so it is planned (plannedRows) without being charged (estimatedRows). Charging it the
+    // dilated coverage instead was what kept line artifacts on L0 at every zoom: at street
+    // zoom the dilation dwarfs the viewport and the charge dwarfs the budget.
     const plan = planView(manifestWithRowGroup(OUTSIDE_SPAN, REACHING_EXTENT), BBOX, 500_000, OPTS);
-    assert.ok(plan.estimatedRows > 0, "expected a non-zero on-screen estimate");
-    assert.ok(plan.estimatedRows <= 100, "estimate cannot exceed the row group's row_count");
+    assert.equal(plan.plannedRows, 100);
+    assert.equal(plan.estimatedRows, 0);
+});
+/** A 1-layer manifest with TWO row groups on consecutive curve spans: `OUTSIDE_SPAN` and
+ *  the cell that follows it, each with its own `max_extent`. */
+function manifestWithTwoRowGroups(extentA, extentB) {
+    const [a0, a1] = OUTSIDE_SPAN;
+    const b1 = a1 + (a1 - a0);
+    const layer = {
+        rowGroupCount: 2,
+        hilbertStart: BigInt64Array.from([a0, a1, b1]),
+        fields: new Map([
+            ["row_count", numberField([100, 100])],
+            ["max_extent", numberField([extentA, extentB])],
+        ]),
+    };
+    return {
+        magic: "GPQM3",
+        header: { kind: "geometry", fields: ["row_count", "max_extent"] },
+        layers: [layer],
+    };
+}
+test("planView: each row group is dilated by its OWN max_extent, not the layer's maximum", () => {
+    // Row group 0 sits two cells outside the viewport with max_extent 0: none of its
+    // features can reach the screen. Row group 1 carries an extent that would reach it.
+    // Dilating the whole layer by the maximum would select row group 0 on the strength of a
+    // neighbour's long features -- the over-fetch that made a single 200 km LineString in
+    // California's finest level drag 425 row groups into every street-zoom plan.
+    const plan = planView(manifestWithTwoRowGroups(0, REACHING_EXTENT), BBOX, 500_000, OPTS);
+    const groups = plan.picked[0]?.groups ?? [];
+    assert.ok(!groups.includes(0), `row group 0 must not be selected, got ${JSON.stringify(groups)}`);
+});
+test("planView: a row group's own max_extent still reaches it when a neighbour's is 0", () => {
+    const plan = planView(manifestWithTwoRowGroups(REACHING_EXTENT, 0), BBOX, 500_000, OPTS);
+    const groups = plan.picked[0]?.groups ?? [];
+    assert.ok(groups.includes(0), `row group 0 must be selected, got ${JSON.stringify(groups)}`);
 });
 test("planView: a layer with no max_extent field is planned undilated (points)", () => {
     const layer = {
