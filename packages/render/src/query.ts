@@ -97,7 +97,7 @@ export interface ViewPlan {
   readonly picked: readonly PlannedLevel[];
   /**
    * The viewport's own Hilbert decomposition — **undilated**, i.e. not the ranges a
-   * `max_extent` layer was actually planned with (see {@link dilationFor}). This is the
+   * `max_extent` layer was actually planned with (see {@link dilationBucket}). This is the
    * viewport's footprint on the curve, which is what `viewer/hilbert-overlay.js` draws;
    * the dilation is a fetch-side correction and would misrepresent it.
    */
@@ -111,9 +111,10 @@ export interface ViewPlan {
 export type Bbox = readonly [west: number, south: number, east: number, north: number];
 
 /**
- * Grid units to dilate the query box by before deriving `layer`'s Hilbert ranges, or 0 for
- * a layer carrying no `max_extent` — every point artifact, where a feature has no extent
- * to stick out by.
+ * Grid units to dilate the query box by before testing whether row group `i` of `layer`
+ * is in view: that row group's own `max_extent`, rounded UP to a power of two, or 0 for a
+ * layer carrying no `max_extent` — every point artifact, where a feature has no extent to
+ * stick out by.
  *
  * `max_extent` is a row group's largest feature extent in order-31 grid units, and a
  * feature is indexed by the CENTRE of its bbox (`build/vertex.py`'s `_feature_stats`:
@@ -127,22 +128,28 @@ export type Bbox = readonly [west: number, south: number, east: number, north: n
  * storing the index box... at the price of slight over-fetch",
  * `cogp/manifest/format.py`). The writer also caps how bad that gets: any feature wider
  * than `oversize_span` (2^31 / 64) is forced down to level 0.
+ *
+ * Why PER ROW GROUP and not the layer-wide maximum this used to take: one long feature
+ * then dilated every query against the whole level by its extent. Measured on the 0.2
+ * artifacts, LA road segments' L3 holds a ~47 km LineString and California's L4 a ~200 km
+ * one, so at zoom 16 (a 128k-unit viewport) California's L4 was planned against a
+ * 28M-unit box — 425 row groups, 463k rows charged — and the plan stopped one level short
+ * at EVERY zoom; LA never left L0. Dilating each row group by its own bound confines a long
+ * feature's reach to the row groups that actually hold one. The same measurement with
+ * per-row-group dilation: 12 row groups for California's L4 at zoom 14 instead of 425.
+ *
+ * Rounding up to a power of two keeps the number of distinct Hilbert decompositions per
+ * plan small (at most ~31 per layer, ~10 in practice) instead of one per row group; the
+ * over-dilation it costs is under 2x on a bound that is already deliberately loose.
  */
-function dilationFor(layer: ManifestLayer): number {
+function dilationBucket(layer: ManifestLayer, i: number): number {
   const field = layer.fields.get("max_extent");
   if (!field) return 0;
-  let max = 0;
-  if (field.representation === "bigint") {
-    for (const v of field.values) {
-      const n = Number(v);
-      if (n > max) max = n;
-    }
-  } else {
-    for (const v of field.values) {
-      if (v > max) max = v;
-    }
-  }
-  return Math.min(Math.max(0, max), SCALE);
+  // Non-null: callers only pass i in [0, layer.rowGroupCount), and every field array has
+  // rowGroupCount entries.
+  const raw = field.representation === "bigint" ? Number(field.values[i]!) : field.values[i]!;
+  if (!(raw > 0)) return 0;
+  return Math.min(2 ** Math.ceil(Math.log2(raw)), SCALE);
 }
 
 /**
@@ -191,19 +198,43 @@ export function planView(
   for (let L = 0; L < manifest.layers.length; L++) {
     // Non-null: L is bounded by manifest.layers.length in the loop condition.
     const layer = manifest.layers[L]!;
-    // A geometry layer is selected — and budgeted — against the DILATED ranges: a row
-    // group reached only by the dilation still has to be fetched, and charging it the
-    // covered fraction of the undilated box would score it as free.
-    const layerRanges = rangesDilatedBy(dilationFor(layer));
-    const idx = rowGroupsForRanges(layer, layerRanges);
+    // A geometry row group is SELECTED against the ranges of the query box dilated by its
+    // own `max_extent` (see `dilationBucket`) — a row group reached only by the dilation
+    // still has to be fetched, or the features that cross in from outside never arrive —
+    // but it is BUDGETED against the undilated ranges: the budget is rows expected on
+    // screen, and a row group the viewport's own footprint barely touches puts few rows
+    // there however far its longest feature reaches. Charging the dilated coverage
+    // instead was what kept line artifacts on L0 at every zoom (see `dilationBucket`).
     const rowCount = requireField(layer, "row_count", "number");
+    let idx: number[];
+    if (!layer.fields.has("max_extent")) {
+      // Points: nothing to dilate by, so this is one binary-search pass over the layer —
+      // the 12,546-row-group Overture manifest plans in the same ~0.05 ms it always did.
+      idx = rowGroupsForRanges(layer, ranges);
+    } else {
+      const byBucket = new Map<number, number[]>();
+      for (let i = 0; i < layer.rowGroupCount; i++) {
+        const d = dilationBucket(layer, i);
+        const members = byBucket.get(d);
+        if (members === undefined) byBucket.set(d, [i]);
+        else members.push(i);
+      }
+      idx = [];
+      for (const [d, members] of byBucket) {
+        const hit = new Set(rowGroupsForRanges(layer, rangesDilatedBy(d)));
+        for (const i of members) {
+          if (hit.has(i)) idx.push(i);
+        }
+      }
+      idx.sort((p, q) => p - q);
+    }
     let est = 0;
     let rows = 0;
     for (const i of idx) {
-      // Non-null: idx entries come from rowGroupsForRanges, always in [0, rowGroupCount).
+      // Non-null: idx entries are in [0, rowGroupCount), the length of every field array.
       const count = rowCount[i]!;
       rows += count;
-      est += count * coveredFraction(layer, i, layerRanges);
+      est += count * coveredFraction(layer, i, ranges);
     }
     // Budget against rows expected ON SCREEN, not rows fetched.
     if (cumEst + est > budget && L > 0) break;
