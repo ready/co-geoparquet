@@ -86,9 +86,9 @@ import { COGeoParquetLayer } from "../packages/render/dist/src/layers.js";
 // string literals (unlike dynamic `import()`), hence the query string is spelled out in
 // full on each line rather than built from a shared constant -- keep these in sync with
 // index.html's import map by hand if a version ever changes.
-import { Deck, WebMercatorViewport } from "https://esm.sh/@deck.gl/core@9.3.2?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0";
-import { BitmapLayer, PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "https://esm.sh/@deck.gl/layers@9.3.2?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0";
-import { TileLayer, MVTLayer } from "https://esm.sh/@deck.gl/geo-layers@9.3.2?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0";
+import { Deck, WebMercatorViewport } from "https://esm.sh/@deck.gl/core@9.4.0?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0";
+import { BitmapLayer, PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "https://esm.sh/@deck.gl/layers@9.4.0?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0";
+import { TileLayer, MVTLayer } from "https://esm.sh/@deck.gl/geo-layers@9.4.0?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0";
 import {
   GeoArrowScatterplotLayer,
   GeoArrowPathLayer,
@@ -97,7 +97,7 @@ import {
   GeoArrowHeatmapLayer,
   GeoArrowColumnLayer,
   GeoArrowPointCloudLayer,
-} from "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.1?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0";
+} from "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0";
 
 // Two more independently-deletable, decoupled panels, ported from the reference viewer's
 // `manifest-inspector.js` / `hilbert-overlay.js` (see those files' own docstrings for what
@@ -394,15 +394,17 @@ const state = {
   basemap: new URLSearchParams(location.search).get("basemap") || "vector",
   /**
    * What to do when a pasted `.parquet` URL has no manifest beside it -- the layer's
-   * `missingManifest` prop. `"error"` by default, and deliberately so: `"plain"` downloads
-   * the entire file, which for the artifacts this format exists to serve is gigabytes, and
-   * a mistyped URL must not silently start that.
+   * `missingManifest` prop. `"plain"` by default, matching the layer: a bare `.parquet` link
+   * renders through the GeoArrow layers rather than failing. The cost is that `"plain"`
+   * downloads the entire file, which for the artifacts this format exists to serve is
+   * gigabytes; the layer warns with the real size, and the HUD's "offsets from" row says
+   * `plain (whole file, <size>)`.
    *
-   * `?missingManifest=plain` presets it, the same way `?basemap=` presets the basemap, so a
-   * link can point at a plain GeoParquet and have it actually render for the recipient.
+   * `?missingManifest=error` presets the strict mode, the same way `?basemap=` presets the
+   * basemap, so a link can refuse a whole-file download on a mistyped URL.
    */
   missingManifest:
-    new URLSearchParams(location.search).get("missingManifest") === "plain" ? "plain" : "error",
+    new URLSearchParams(location.search).get("missingManifest") === "error" ? "error" : "plain",
   /**
    * The default hyparquet fetcher `COGeoParquetLayer` built for itself, handed over by
    * `onFetcher`. The only source for the artifact's bbox/byte length (`ready`) and for the
@@ -782,6 +784,7 @@ function onPlan({ bbox, plan, manifest }) {
   inspector.observe({ bbox, plan, manifest });
   // Only now is the manifest in hand, so only now can the note say whether this artifact
   // has a `vertex_err` column at all.
+  renderSimplifies();
   renderSimplifyNote();
   finishRemoteUi();
 }
@@ -1094,8 +1097,9 @@ function updateVertices() {
   // from the CAMERA (`qMinForZoom(zoom, pixels)`), not from the data, so it moves on every
   // zoom while the decoded count does not.
   const on = state.simplify !== false && state.simplify > 0;
-  $("qmin").textContent = on ? String(state.qMin) : "off";
-  $("qmin").className = on ? "v" : "v dim";
+  const applies = simplifyApplies() !== false;
+  $("qmin").textContent = !applies ? "n/a" : on ? String(state.qMin) : "off";
+  $("qmin").className = on && applies ? "v" : "v dim";
   renderSimplifyNote();
 }
 
@@ -1407,22 +1411,36 @@ function markBudgetButtons() {
 const simplifyOf = (attr) => (attr === "false" ? false : Number(attr));
 
 /**
- * Mark the selected tolerance, and DISABLE the whole control on a plain GeoParquet.
+ * Whether the simplify control can do anything for what is loaded: `false` on a plain
+ * GeoParquet (no manifest, so no declared `vertex_err` quantisation) and on an artifact
+ * whose manifest declares no `vertex_err` column -- the six S3 presets today. In both cases
+ * the layer draws every decoded vertex whatever the buttons say, so the control is greyed
+ * rather than left looking broken. `null` while nothing is loaded yet.
+ */
+function simplifyApplies() {
+  if (state.source === "plain") return false;
+  return hasVertexErr();
+}
+
+/**
+ * Mark the selected tolerance, and DISABLE the whole control when it cannot apply.
  *
  * Disabled rather than hidden, and with `#simplifyNote` saying why (the same reason a
  * nested attribute column is greyed rather than dropped): the control is a real feature of
- * this format, and a user who pasted a plain `.parquet` link should be told what building
- * an artifact would buy them, not left to wonder where the buttons went. Greyed is also the
- * honest state -- the layer pins its threshold at 0 there, so clicking would change
- * nothing.
+ * this format, and a user who pasted a plain `.parquet` link -- or loaded an artifact built
+ * without `--vertex-err` -- should be told what a rebuild would buy them, not left to wonder
+ * where the buttons went or why clicking them changes nothing. Greyed is also the honest
+ * state -- the layer pins its threshold at 0 there, so clicking would change nothing. A
+ * dataset with no manifest decoded yet (`null`) stays enabled, so the selection made before
+ * the load survives it.
  */
 function renderSimplifies() {
-  const plain = state.source === "plain";
+  const off = simplifyApplies() === false;
   for (const b of document.querySelectorAll("#simplifies button")) {
-    b.classList.toggle("sel", !plain && simplifyOf(b.dataset.s) === state.simplify);
-    b.classList.toggle("dim", plain);
-    b.disabled = plain;
-    b.title = plain ? "needs a cogp manifest — see the note below" : "";
+    b.classList.toggle("sel", !off && simplifyOf(b.dataset.s) === state.simplify);
+    b.classList.toggle("dim", off);
+    b.disabled = off;
+    b.title = off ? "needs a cogp manifest with vertex_err — see the note below" : "";
   }
 }
 /** Kept as the old name for the boot sequence and the click handler, which only ever want
@@ -1430,7 +1448,7 @@ function renderSimplifies() {
 const markSimplifyButtons = renderSimplifies;
 for (const b of document.querySelectorAll("#simplifies button")) {
   b.onclick = () => {
-    if (state.source === "plain") return;
+    if (simplifyApplies() === false) return;
     const px = simplifyOf(b.dataset.s);
     if (px === state.simplify) return;
     state.simplify = px;
