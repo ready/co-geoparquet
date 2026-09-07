@@ -28,14 +28,16 @@ const texasAvailable = computed(() => theme.value.viewerDataAvailable !== false)
 
 const S3 = "https://463002504035-maptiler-engine.s3.amazonaws.com/cogp";
 
-/** The six public artifacts every number in MEASUREMENTS.md is taken against, the same
- *  LA road segments rebuilt with `--vertex-err` (the one preset where the simplify control
- *  does anything), plus the bundled local one. Row counts are from docs/MEASUREMENTS.md §1. */
+/** The six public artifacts every number in MEASUREMENTS.md is taken against, the LA
+ *  buildings and LA road segments rebuilt with `--vertex-err` (the two presets where the
+ *  simplify control does anything), plus the bundled local one. Row counts are from
+ *  docs/MEASUREMENTS.md §1. */
 const presets = [
   { id: "ca-buildings", label: "CA buildings", detail: "16.1M MultiPolygon", url: `${S3}/ca-buildings.gpqm` },
   { id: "ca-segments", label: "CA road segments", detail: "5.2M LineString", url: `${S3}/ca-segments.gpqm` },
   { id: "ca-fabric", label: "CA fabric", detail: "10.1M points", url: `${S3}/ca-fabric.gpqm` },
   { id: "la-buildings", label: "LA buildings", detail: "3.0M MultiPolygon", url: `${S3}/la-buildings.gpqm` },
+  { id: "la-buildings-verr", label: "LA buildings + vertex_err", detail: "3.0M MultiPolygon, simplify", url: `${S3}/la-buildings-verr.gpqm` },
   { id: "la-segments", label: "LA road segments", detail: "682k LineString", url: `${S3}/la-segments.gpqm` },
   { id: "la-segments-verr", label: "LA road segments + vertex_err", detail: "682k LineString, simplify", url: `${S3}/la-segments-verr.gpqm` },
   { id: "overture-us", label: "Overture US places", detail: "125.4M points", url: `${S3}/overture-us.gpqm` },
