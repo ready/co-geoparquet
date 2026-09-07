@@ -86,9 +86,9 @@ import { COGeoParquetLayer } from "../packages/render/dist/src/layers.js";
 // string literals (unlike dynamic `import()`), hence the query string is spelled out in
 // full on each line rather than built from a shared constant -- keep these in sync with
 // index.html's import map by hand if a version ever changes.
-import { Deck, WebMercatorViewport } from "https://esm.sh/@deck.gl/core@9.3.2?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0";
-import { BitmapLayer, PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "https://esm.sh/@deck.gl/layers@9.3.2?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0";
-import { TileLayer, MVTLayer } from "https://esm.sh/@deck.gl/geo-layers@9.3.2?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0";
+import { Deck, WebMercatorViewport } from "https://esm.sh/@deck.gl/core@9.4.0?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0";
+import { BitmapLayer, PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "https://esm.sh/@deck.gl/layers@9.4.0?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0";
+import { TileLayer, MVTLayer } from "https://esm.sh/@deck.gl/geo-layers@9.4.0?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0";
 import {
   GeoArrowScatterplotLayer,
   GeoArrowPathLayer,
@@ -97,7 +97,7 @@ import {
   GeoArrowHeatmapLayer,
   GeoArrowColumnLayer,
   GeoArrowPointCloudLayer,
-} from "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.1?deps=@deck.gl/core@9.3.2,@deck.gl/layers@9.3.2,@deck.gl/geo-layers@9.3.2,@deck.gl/aggregation-layers@9.3.2,apache-arrow@17.0.0";
+} from "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0";
 
 // Two more independently-deletable, decoupled panels, ported from the reference viewer's
 // `manifest-inspector.js` / `hilbert-overlay.js` (see those files' own docstrings for what
@@ -394,15 +394,17 @@ const state = {
   basemap: new URLSearchParams(location.search).get("basemap") || "vector",
   /**
    * What to do when a pasted `.parquet` URL has no manifest beside it -- the layer's
-   * `missingManifest` prop. `"error"` by default, and deliberately so: `"plain"` downloads
-   * the entire file, which for the artifacts this format exists to serve is gigabytes, and
-   * a mistyped URL must not silently start that.
+   * `missingManifest` prop. `"plain"` by default, matching the layer: a bare `.parquet` link
+   * renders through the GeoArrow layers rather than failing. The cost is that `"plain"`
+   * downloads the entire file, which for the artifacts this format exists to serve is
+   * gigabytes; the layer warns with the real size, and the HUD's "offsets from" row says
+   * `plain (whole file, <size>)`.
    *
-   * `?missingManifest=plain` presets it, the same way `?basemap=` presets the basemap, so a
-   * link can point at a plain GeoParquet and have it actually render for the recipient.
+   * `?missingManifest=error` presets the strict mode, the same way `?basemap=` presets the
+   * basemap, so a link can refuse a whole-file download on a mistyped URL.
    */
   missingManifest:
-    new URLSearchParams(location.search).get("missingManifest") === "plain" ? "plain" : "error",
+    new URLSearchParams(location.search).get("missingManifest") === "error" ? "error" : "plain",
   /**
    * The default hyparquet fetcher `COGeoParquetLayer` built for itself, handed over by
    * `onFetcher`. The only source for the artifact's bbox/byte length (`ready`) and for the
