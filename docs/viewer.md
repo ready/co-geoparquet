@@ -62,6 +62,11 @@ against. They are public, CORS-enabled and Range-enabled, so they load from anyw
 | LA road segments | LineString | 682,066 | 68.40 MB | 5.6 KB |
 | Overture US places | points | 125,449,230 | 2,926.53 MB | 128.4 KB |
 
+A seventh preset, **LA road segments + vertex_err**, is the same 682,066 lines rebuilt with
+`cogp build --vertex-err` (73.27 MB Parquet, 6.0 KB manifest). It is the one preset where the
+**simplify** control does anything: the other six were built without the column, so the
+control is greyed out on them. It is not part of the Measurements numbers.
+
 **Texas (bundled)** is different: 5M Overture points that ship *with the repo*, in
 `viewer/data/tx.parquet`, so the viewer works with no external storage. It is loaded by a
 same-origin relative path rather than a `?url=` parameter, and it needs two things this
