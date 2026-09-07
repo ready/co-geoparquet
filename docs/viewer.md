@@ -112,7 +112,9 @@ manifest beside it is governed by the page's **missing manifest** toggle under t
 [`?missingManifest=error`](/guide/plain-geoparquet) presets the strict mode, and on the plain
 path the HUD's "offsets
 from" row then reads `plain (whole file, <size>)`. On that path the **simplify** control is
-greyed out with a note saying it needs a cogp manifest, the "footer read" row reads `n/a`
+greyed out with a note saying it needs a cogp manifest (it is greyed the same way on an
+artifact built without `--vertex-err`, and the HUD's threshold row reads `n/a`), the
+"footer read" row reads `n/a`
 (parquet-wasm reads the file's metadata inside the wasm module), and the pin row reads
 `unpinned`. `?basemap=none|raster|vector` presets the basemap.
 

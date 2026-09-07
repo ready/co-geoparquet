@@ -557,7 +557,9 @@ toggle under the URL box (`plain` by default, which downloads the file whole; `e
 refuse instead); `?missingManifest=error` presets the strict mode, and on the plain path the
 HUD's "offsets from" row reads
 `plain (whole file, <size>)`. On that path the **simplify** control is greyed out with a
-note saying it needs a cogp manifest (there is no `vertex_err` for it to threshold), the
+note saying it needs a cogp manifest (there is no `vertex_err` for it to threshold; an
+artifact built without `--vertex-err` greys it the same way, and the HUD's threshold row
+reads `n/a`), the
 "footer read" row reads `n/a` (parquet-wasm reads the file's metadata inside the wasm
 module, where those bytes are not observable), "pinned to etag" reads `unpinned`, and
 "list columns" costs no request at all — the whole table is already there, so choosing a
