@@ -113,9 +113,9 @@ export class MissingManifestError extends Error {
     constructor(parquetUrl, probedManifestUrl) {
         super(`COGeoParquetLayer: no cogp manifest beside ${parquetUrl} -- probed ${probedManifestUrl} ` +
             "and it is not there. Build one with `cogp build <input> <output>` (which writes the " +
-            "`.gpqm` next to the `.parquet`), or pass `missingManifest: \"plain\"` to read this file " +
-            "as ordinary GeoParquet -- which has no LOD ladder and no viewport planning, so it " +
-            "downloads the file WHOLE.");
+            "`.gpqm` next to the `.parquet`), or drop `missingManifest: \"error\"` to read this file " +
+            "as plain GeoParquet (the default) -- which has no LOD ladder and no viewport " +
+            "planning, so it downloads the file WHOLE.");
         this.parquetUrl = parquetUrl;
         this.manifestUrl = probedManifestUrl;
     }
@@ -173,13 +173,15 @@ export class UnsupportedGeoParquetError extends Error {
  * different outcomes a missing manifest produces -- so it is the piece worth having tests
  * for.
  *
- * `"error"` is the default deliberately. The plain path is not a graceful degradation of
- * the manifest path; it downloads the entire file (see `COGeoParquetLayer`'s
- * `missingManifest` docstring), which for the artifacts this project exists to serve is
- * gigabytes. Silently doing that because a URL was mistyped -- `.parquet` against a bucket
- * whose manifest is one directory up, say -- would be the worst possible default.
+ * `"plain"` is the default: a bare `.parquet` link is drawn through the same GeoArrow
+ * layers as an artifact, the way every other GeoArrow tool would draw it, rather than
+ * failing. The plain path is NOT a graceful degradation of the manifest path -- it
+ * downloads the entire file (see `COGeoParquetLayer`'s `missingManifest` docstring), which
+ * for the artifacts this project exists to serve is gigabytes -- so the layer `console.warn`s
+ * the real size once, and a caller who would rather refuse than start that download passes
+ * `"error"`.
  */
-export async function planParquetSource(parquetUrl, { missingManifest = "error", fetchImpl, signal } = {}) {
+export async function planParquetSource(parquetUrl, { missingManifest = "plain", fetchImpl, signal } = {}) {
     const manifestUrl = companionManifestUrl(parquetUrl);
     const { present, status } = await probeExists(manifestUrl, {
         ...(fetchImpl === undefined ? {} : { fetchImpl }),

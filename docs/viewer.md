@@ -108,8 +108,9 @@ pasting anything:
 
 Point it at the `.parquet` and the page finds the manifest beside it. A `.parquet` with no
 manifest beside it is governed by the page's **missing manifest** toggle under the URL box
-(`error` by default, `plain` to download the file whole);
-[`?missingManifest=plain`](/guide/plain-geoparquet) presets it, and the HUD's "offsets
+(`plain` by default, which downloads the file whole; `error` to refuse instead);
+[`?missingManifest=error`](/guide/plain-geoparquet) presets the strict mode, and on the plain
+path the HUD's "offsets
 from" row then reads `plain (whole file, <size>)`. On that path the **simplify** control is
 greyed out with a note saying it needs a cogp manifest, the "footer read" row reads `n/a`
 (parquet-wasm reads the file's metadata inside the wasm module), and the pin row reads

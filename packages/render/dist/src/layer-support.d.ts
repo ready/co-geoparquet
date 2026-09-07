@@ -300,11 +300,13 @@ export type ParquetSourcePlan = {
  * different outcomes a missing manifest produces -- so it is the piece worth having tests
  * for.
  *
- * `"error"` is the default deliberately. The plain path is not a graceful degradation of
- * the manifest path; it downloads the entire file (see `COGeoParquetLayer`'s
- * `missingManifest` docstring), which for the artifacts this project exists to serve is
- * gigabytes. Silently doing that because a URL was mistyped -- `.parquet` against a bucket
- * whose manifest is one directory up, say -- would be the worst possible default.
+ * `"plain"` is the default: a bare `.parquet` link is drawn through the same GeoArrow
+ * layers as an artifact, the way every other GeoArrow tool would draw it, rather than
+ * failing. The plain path is NOT a graceful degradation of the manifest path -- it
+ * downloads the entire file (see `COGeoParquetLayer`'s `missingManifest` docstring), which
+ * for the artifacts this project exists to serve is gigabytes -- so the layer `console.warn`s
+ * the real size once, and a caller who would rather refuse than start that download passes
+ * `"error"`.
  */
 export declare function planParquetSource(parquetUrl: string, { missingManifest, fetchImpl, signal }?: {
     readonly missingManifest?: MissingManifestMode;

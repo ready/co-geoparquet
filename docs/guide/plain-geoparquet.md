@@ -10,7 +10,7 @@ say which you meant.
 new COGeoParquetLayer({
   id: "someone-elses-file",
   parquetUrl: "https://…/buildings.parquet",
-  missingManifest: "plain",     // default is "error"
+  missingManifest: "plain",     // the default; "error" refuses instead
 })
 ```
 
@@ -33,11 +33,13 @@ given alone means "go find the manifest beside this file". See
 
 | Value | Behaviour |
 |---|---|
-| `"error"` *(default)* | A [`MissingManifestError`](/guide/errors#missingmanifesterror) is reported through `onError` and the layer stays empty. The error carries `parquetUrl` and the `manifestUrl` that was probed, and its message names both plus the `cogp build` that would create one |
-| `"plain"` | The file is read as ordinary GeoParquet, whole |
+| `"error"` | A [`MissingManifestError`](/guide/errors#missingmanifesterror) is reported through `onError` and the layer stays empty. The error carries `parquetUrl` and the `manifestUrl` that was probed, and its message names both plus the `cogp build` that would create one |
+| `"plain"` *(default)* | The file is read as ordinary GeoParquet, whole |
 
-`"error"` is the default deliberately: silently downloading a 2 GB file because a sidecar
-was missing is not a behaviour anyone wants by accident.
+`"plain"` is the default so a bare `.parquet` link renders through the GeoArrow layers the
+way any other GeoArrow tool would draw it. The layer `console.warn`s the file's real size
+before the download starts; pass `"error"` when silently downloading a 2 GB file because a
+sidecar was missing is not a behaviour you want by accident.
 
 ## It is not this package's read stack
 
@@ -172,7 +174,7 @@ bag of points as a path.
 | Situation | Do this |
 |---|---|
 | A file you control, of any size | [Build an artifact](/guide/creating-artifacts). Two files, one command |
-| Someone else's small file, once | `parquetUrl` + `missingManifest: "plain"` |
+| Someone else's small file, once | `parquetUrl` alone — the default `missingManifest: "plain"` reads it whole |
 | Someone else's large file | Build an artifact from it. The plain path will work and will download the whole thing |
 | A `.parquet` URL that *might* have a manifest | `parquetUrl` alone. The probe costs one range request and finds it if it is there |
 
