@@ -285,7 +285,7 @@ path actually uses:
 | Optional peer | Needed for | Not needed when |
 |---|---|---|
 | `hyparquet` + `hyparquet-compressors` | the default fetcher (`./hyparquet`) that reads a cogp artifact | you pass your own `fetchRowGroup` |
-| `parquet-wasm` 0.6 | `missingManifest: "plain"` — reading a `.parquet` with **no** manifest beside it (`./plain`) | you only ever open real artifacts (the default `missingManifest: "error"`) |
+| `parquet-wasm` 0.6 | `missingManifest: "plain"` — reading a `.parquet` with **no** manifest beside it (`./plain`) | you only ever open real artifacts and pass `missingManifest: "error"` |
 
 `parquet-wasm` carries a 5.5 MB wasm binary, which is exactly why it is optional and
 dynamically imported: nothing on the manifest path touches it, and a page that never loads a
@@ -353,7 +353,7 @@ is drawn at 181 ms against 321 ms for the last (§3).
 | `manifestUrl` | `string` | Fetched and gzip-decoded once when the layer initializes |
 | `manifest` | `Manifest` | A manifest you already have in hand — for tests, SSR, or sharing one fetch across several layers |
 | `parquetUrl` | `string` | **Alone:** names the artifact by its Parquet file, and the manifest is looked for beside it. **Alongside a manifest:** the companion-Parquet override — normally unnecessary, but required when the manifest is passed inline, or when the Parquet lives somewhere the manifest does not name (a mirror, a signed URL) |
-| `missingManifest` | `"error" \| "plain"` | What to do when a `.parquet` URL has no manifest beside it. Default `"error"` |
+| `missingManifest` | `"error" \| "plain"` | What to do when a `.parquet` URL has no manifest beside it. Default `"plain"` |
 | `fetchRowGroup` | `RowGroupFetcher` | Bring your own Parquet reader — see below |
 
 Exactly one of `manifestUrl` / `manifest` / `parquetUrl` identifies the artifact: passing
@@ -367,9 +367,9 @@ GET (`.parq` / `.pq` are recognised too, case-insensitively; a query string is c
 untouched). If that manifest is there it is used, the read is the ordinary LOD-planned one,
 and the manifest's own `parquet` field is ignored in favour of the URL you gave — so a
 mirrored or signed Parquet URL needs no manifest edit; `onFetcher`'s `stats().manifestUrl`
-records which manifest was found. If it is missing, `missingManifest` decides — `"error"`
-(the default) reports a `MissingManifestError` through `onError` and leaves the layer empty,
-and `"plain"` reads the file as ordinary GeoParquet.
+records which manifest was found. If it is missing, `missingManifest` decides — `"plain"`
+(the default) reads the file as ordinary GeoParquet, and `"error"` reports a
+`MissingManifestError` through `onError` and leaves the layer empty.
 
 **`missingManifest: "plain"`** does not run the manifest path with the manifest taken away;
 it runs the route every other GeoArrow tool uses — **parquet-wasm → Arrow record batches →
@@ -518,10 +518,10 @@ cancelled reads are *not* reported; they are expected. Two cases are worth namin
   ranges already read belong to the previous version and retrying cannot help. The app
   should say "artifact changed, reload". It is exported from the main barrel
   (`@cogp/render`) precisely so naming it costs no hyparquet dependency.
-- **`MissingManifestError`** — a `.parquet` URL with no `.gpqm` beside it, under the default
+- **`MissingManifestError`** — a `.parquet` URL with no `.gpqm` beside it, under
   `missingManifest: "error"`. It carries `parquetUrl` and the `manifestUrl` that was probed,
-  and its message names both plus the `cogp build` that would create one. Set
-  `missingManifest: "plain"` to render the file whole instead. Exported from the main barrel,
+  and its message names both plus the `cogp build` that would create one. The default,
+  `missingManifest: "plain"`, renders the file whole instead. Exported from the main barrel,
   for the same reason `ObjectChangedError` is: an app that offers the user those two ways
   forward has to be able to name the error, and naming it must not cost a
   `@geoarrow/deck.gl-geoarrow` dependency.
@@ -553,10 +553,13 @@ taken against are public:
     ?url=https://463002504035-maptiler-engine.s3.amazonaws.com/cogp/la-segments.parquet
 
 A `.parquet` with no manifest beside it is governed by the page's `missing manifest`
-toggle under the URL box (`error` by default, `plain` to download the file whole);
-`?missingManifest=plain` presets it, and the HUD's "offsets from" row then reads
+toggle under the URL box (`plain` by default, which downloads the file whole; `error` to
+refuse instead); `?missingManifest=error` presets the strict mode, and on the plain path the
+HUD's "offsets from" row reads
 `plain (whole file, <size>)`. On that path the **simplify** control is greyed out with a
-note saying it needs a cogp manifest (there is no `vertex_err` for it to threshold), the
+note saying it needs a cogp manifest (there is no `vertex_err` for it to threshold; an
+artifact built without `--vertex-err` greys it the same way, and the HUD's threshold row
+reads `n/a`), the
 "footer read" row reads `n/a` (parquet-wasm reads the file's metadata inside the wasm
 module, where those bytes are not observable), "pinned to etag" reads `unpinned`, and
 "list columns" costs no request at all — the whole table is already there, so choosing a

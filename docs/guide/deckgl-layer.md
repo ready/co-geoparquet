@@ -105,7 +105,7 @@ one, the first row group is drawn at 181 ms against 321 ms for the last (§3).
 | `manifestUrl` | `string` | Fetched and gzip-decoded once when the layer initializes |
 | `manifest` | `Manifest` | A manifest you already have in hand — for tests, SSR, or sharing one fetch across several layers |
 | `parquetUrl` | `string` | **Alone:** names the artifact by its Parquet file, and the manifest is looked for beside it. **Alongside a manifest:** the companion-Parquet override — normally unnecessary, but required when the manifest is passed inline, or when the Parquet lives somewhere the manifest does not name (a mirror, a signed URL) |
-| `missingManifest` | `"error" \| "plain"` | What to do when a `.parquet` URL has no manifest beside it. Default `"error"` — see [Plain GeoParquet](/guide/plain-geoparquet) |
+| `missingManifest` | `"error" \| "plain"` | What to do when a `.parquet` URL has no manifest beside it. Default `"plain"` — see [Plain GeoParquet](/guide/plain-geoparquet) |
 | `fetchRowGroup` | `RowGroupFetcher` | [Bring your own Parquet reader](/guide/byo-reader) |
 
 Exactly one of `manifestUrl` / `manifest` / `parquetUrl` identifies the artifact: passing

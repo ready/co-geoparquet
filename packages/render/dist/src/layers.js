@@ -54,11 +54,12 @@
  * one-byte Range GET. Found, the read proceeds exactly as if that URL had been passed as
  * `manifestUrl`.
  *
- * Not found, `missingManifest` decides between the only two honest answers. `"error"` (the
- * default) raises `MissingManifestError` through `onError`, naming what was probed and how
- * to build one. `"plain"` reads the file as ordinary GeoParquet -- whole file, every row
- * group, no LOD ladder and no viewport planning -- which is how a plain `.parquet` shows up
- * at all rather than failing, and which for a large file means downloading all of it.
+ * Not found, `missingManifest` decides between the only two honest answers. `"plain"` (the
+ * default) reads the file as ordinary GeoParquet -- whole file, every row group, no LOD
+ * ladder and no viewport planning -- which is how a plain `.parquet` shows up at all rather
+ * than failing, and which for a large file means downloading all of it (the layer warns
+ * with the real size). `"error"` raises `MissingManifestError` through `onError` instead,
+ * naming what was probed and how to build one.
  *
  * That path does NOT go through this package's read stack: a manifest-less file has nothing
  * to plan byte ranges from, so it is read on the route every other GeoArrow tool uses --
@@ -82,7 +83,7 @@
  *
  * Two independent reasons, same as documented on the previous `layerForDepth`:
  *
- * 1. `@geoarrow/deck.gl-geoarrow@0.4.1`'s published ESM build has a real bug: its
+ * 1. `@geoarrow/deck.gl-geoarrow`'s published ESM build (0.4.1, still present in 0.4.2) has a real bug: its
  *    `dist/layers/a5-layer.js` (transitively pulled in by importing anything from the
  *    package's barrel `dist/index.js`, since that barrel re-exports every layer
  *    including `GeoArrowA5Layer`, and the package has no other export path -- see its
@@ -121,7 +122,7 @@ const defaultProps = {
     // default here has to be "unset" so the underlying module's own default applies rather
     // than being duplicated in this file.
     parquetUrl: { type: "object", value: null, optional: true },
-    missingManifest: "error",
+    missingManifest: "plain",
     concurrency: { type: "object", value: null, optional: true },
     cacheBytes: { type: "object", value: null, optional: true },
     columns: { type: "object", value: null, optional: true, compare: true },

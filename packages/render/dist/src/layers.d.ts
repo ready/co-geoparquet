@@ -54,11 +54,12 @@
  * one-byte Range GET. Found, the read proceeds exactly as if that URL had been passed as
  * `manifestUrl`.
  *
- * Not found, `missingManifest` decides between the only two honest answers. `"error"` (the
- * default) raises `MissingManifestError` through `onError`, naming what was probed and how
- * to build one. `"plain"` reads the file as ordinary GeoParquet -- whole file, every row
- * group, no LOD ladder and no viewport planning -- which is how a plain `.parquet` shows up
- * at all rather than failing, and which for a large file means downloading all of it.
+ * Not found, `missingManifest` decides between the only two honest answers. `"plain"` (the
+ * default) reads the file as ordinary GeoParquet -- whole file, every row group, no LOD
+ * ladder and no viewport planning -- which is how a plain `.parquet` shows up at all rather
+ * than failing, and which for a large file means downloading all of it (the layer warns
+ * with the real size). `"error"` raises `MissingManifestError` through `onError` instead,
+ * naming what was probed and how to build one.
  *
  * That path does NOT go through this package's read stack: a manifest-less file has nothing
  * to plan byte ranges from, so it is read on the route every other GeoArrow tool uses --
@@ -82,7 +83,7 @@
  *
  * Two independent reasons, same as documented on the previous `layerForDepth`:
  *
- * 1. `@geoarrow/deck.gl-geoarrow@0.4.1`'s published ESM build has a real bug: its
+ * 1. `@geoarrow/deck.gl-geoarrow`'s published ESM build (0.4.1, still present in 0.4.2) has a real bug: its
  *    `dist/layers/a5-layer.js` (transitively pulled in by importing anything from the
  *    package's barrel `dist/index.js`, since that barrel re-exports every layer
  *    including `GeoArrowA5Layer`, and the package has no other export path -- see its
@@ -182,12 +183,13 @@ type _COGeoParquetLayerProps = {
     parquetUrl?: string | null;
     /**
      * What to do when `parquetUrl` was given alone and there is no manifest beside the file.
-     * Default `"error"`.
+     * Default `"plain"`.
      *
      * `"error"`: fail with a `MissingManifestError` (routed through `onError`, leaving the
-     * layer empty), naming the URL that was probed and how to build a manifest.
+     * layer empty), naming the URL that was probed and how to build a manifest. For a caller
+     * who would rather refuse than start a whole-file download on a mistyped URL.
      *
-     * `"plain"`: read the file as ORDINARY GeoParquet -- the whole thing, on the standard
+     * `"plain"` (the default): read the file as ORDINARY GeoParquet -- the whole thing, on the standard
      * GeoArrow route (**parquet-wasm** -> Arrow record batches -> these same per-row-group
      * GeoArrow sublayers; see `plain.ts`, whose `parquet-wasm` peer dependency is optional and
      * dynamically imported only here). One read per row group, `{offset, limit}`-selected so
@@ -219,7 +221,7 @@ type _COGeoParquetLayerProps = {
      * failing -- which is what a user who was handed a `.parquet` link needs -- and is not a
      * substitute for building an artifact. For anything that does not comfortably fit in a
      * browser tab, `cogp build <input> <output>` is the answer, and the layer says so in the
-     * `"error"` case's message.
+     * `"error"` case's message and in the whole-file warning.
      *
      * A file whose geometry these layers cannot draw fails either way: no GeoParquet `geo`
      * metadata, or WKB geometry, throws `UnsupportedGeoParquetError` (they render

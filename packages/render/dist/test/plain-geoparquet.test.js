@@ -133,9 +133,9 @@ test("planParquetSource: a 200 (a server that ignores Range) also means present"
     const plan = await planParquetSource("https://host/a/x.parquet", { fetchImpl: impl });
     assert.equal(plan.kind, "manifest");
 });
-test("planParquetSource: a 404 in the default 'error' mode throws MissingManifestError", async () => {
+test("planParquetSource: a 404 with missingManifest 'error' throws MissingManifestError", async () => {
     const { impl } = fakeFetch(404);
-    await assert.rejects(() => planParquetSource("https://host/a/x.parquet", { fetchImpl: impl }), (err) => {
+    await assert.rejects(() => planParquetSource("https://host/a/x.parquet", { fetchImpl: impl, missingManifest: "error" }), (err) => {
         assert.ok(err instanceof MissingManifestError);
         assert.equal(err.name, "MissingManifestError");
         assert.equal(err.parquetUrl, "https://host/a/x.parquet");
@@ -149,9 +149,16 @@ test("planParquetSource: a 404 in the default 'error' mode throws MissingManifes
 });
 test("planParquetSource: a 403 is treated the same as a 404 (absent, not a failure)", async () => {
     const { impl } = fakeFetch(403);
-    await assert.rejects(() => planParquetSource("https://host/a/x.parquet", { fetchImpl: impl }), MissingManifestError);
+    await assert.rejects(() => planParquetSource("https://host/a/x.parquet", { fetchImpl: impl, missingManifest: "error" }), MissingManifestError);
     const { impl: impl2 } = fakeFetch(403);
     assert.equal((await planParquetSource("https://host/a/x.parquet", { fetchImpl: impl2, missingManifest: "plain" })).kind, "plain");
+});
+test("planParquetSource: with no missingManifest given, a missing manifest resolves to the plain path", async () => {
+    // The default is "plain": a user handed a bare `.parquet` link sees it drawn through the
+    // GeoArrow layers, whole-file warning and all, rather than an error. "error" is opt-in.
+    const { impl } = fakeFetch(404);
+    const plan = await planParquetSource("https://host/a/x.parquet", { fetchImpl: impl });
+    assert.equal(plan.kind, "plain");
 });
 test("planParquetSource: a 404 in 'plain' mode resolves to the plain path instead", async () => {
     const { impl } = fakeFetch(404);

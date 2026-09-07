@@ -62,11 +62,12 @@ mix of versions, silently. That is one more reason to build an artifact.
 
 ### `MissingManifestError`
 
-A `.parquet` URL with no `.gpqm` beside it, under the default `missingManifest: "error"`.
+A `.parquet` URL with no `.gpqm` beside it, when `missingManifest: "error"` was passed (the
+default, `"plain"`, renders the file whole instead of raising this).
 
 It carries `parquetUrl` and the `manifestUrl` that was probed, and its message names both
 plus the `cogp build` that would create one. The two ways forward are
-`missingManifest: "plain"` to [render the file whole](/guide/plain-geoparquet), or
+dropping `missingManifest: "error"` to [render the file whole](/guide/plain-geoparquet), or
 [building an artifact](/guide/creating-artifacts).
 
 ### `UnsupportedGeoParquetError`

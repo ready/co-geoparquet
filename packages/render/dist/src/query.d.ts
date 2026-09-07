@@ -30,7 +30,7 @@ export interface ViewPlan {
     readonly picked: readonly PlannedLevel[];
     /**
      * The viewport's own Hilbert decomposition — **undilated**, i.e. not the ranges a
-     * `max_extent` layer was actually planned with (see {@link dilationFor}). This is the
+     * `max_extent` layer was actually planned with (see {@link dilationBucket}). This is the
      * viewport's footprint on the curve, which is what `viewer/hilbert-overlay.js` draws;
      * the dilation is a fetch-side correction and would misrepresent it.
      */
