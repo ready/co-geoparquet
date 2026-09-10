@@ -193,18 +193,28 @@ export async function stageViewer(outDir: string) {
   const distOut = path.join(outDir, "packages", "layers", "dist", "src");
   await fs.mkdir(distOut, { recursive: true });
   const distSrc = path.join(REPO_ROOT, "packages", "layers", "dist", "src");
+  // `dist/` is gitignored, so a fresh checkout has none until the layer is built. Both "no
+  // directory" and "a directory with nothing in it" mean the same thing to a reader and get
+  // the same instruction, rather than an ENOENT from inside the copy loop.
+  const needsBuild = (why: string): Error =>
+    new Error(
+      `co-geoparquet docs: ${distSrc} ${why} — run \`npm install && npm run build\` in ` +
+        `packages/layers before \`npm run docs:build\`, or the embedded viewer ships broken.`,
+    );
+  let names: string[];
+  try {
+    names = await fs.readdir(distSrc);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+    throw needsBuild("does not exist");
+  }
   let copied = 0;
-  for (const name of await fs.readdir(distSrc)) {
+  for (const name of names) {
     if (!RENDER_DIST_KEEP(name)) continue;
     await fs.copyFile(path.join(distSrc, name), path.join(distOut, name));
     copied++;
   }
-  if (copied === 0) {
-    throw new Error(
-      `co-geoparquet docs: ${distSrc} holds no compiled modules — run \`npm run build\` in ` +
-        `packages/layers before \`npm run docs:build\`, or the embedded viewer ships broken.`,
-    );
-  }
+  if (copied === 0) throw needsBuild("holds no compiled modules");
 
   // The TypeScript the staged source maps point at, at the path they point at.
   const srcOut = path.join(outDir, "packages", "layers", "src");
