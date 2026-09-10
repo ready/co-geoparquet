@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""Build a 10-point cogp artifact and print exactly what landed on disk.
+"""Build a 10-point co-geoparquet artifact and print exactly what landed on disk.
 
 Ten points is small enough to read every row, and enough to show the three things
 that matter: the pyramid layout, the manifest that indexes it, and the fact that
@@ -19,10 +19,10 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-import cogp
-from cogp.core.hilbert import xy_to_hilbert
-from cogp.core.quantize import lonlat_to_xy
-from cogp.manifest.format import read_manifest
+import co_geoparquet
+from co_geoparquet.core.hilbert import xy_to_hilbert
+from co_geoparquet.core.quantize import lonlat_to_xy
+from co_geoparquet.manifest.format import read_manifest
 
 # Six around downtown LA, four around SF, deliberately NOT in Hilbert order.
 PTS = [
@@ -48,7 +48,7 @@ def write_source(path):
 
 
 def main():
-    out = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/cogp-ten-points")
+    out = Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/co-geoparquet-ten-points")
     out.mkdir(parents=True, exist_ok=True)
     src, parquet, manifest = out / "src.parquet", out / "out.parquet", out / "out.gpqm"
 
@@ -57,7 +57,7 @@ def main():
     # so it needs the level in the file. It is opt-in (a normal build leaves it out -- the
     # manifest's layer index is the level, and no reader reads the column; see
     # docs/FORMAT.md "Output encoding").
-    r = cogp.build(str(src), str(parquet), str(manifest),
+    r = co_geoparquet.build(str(src), str(parquet), str(manifest),
                    targets=TARGETS, row_group_size=ROW_GROUP_SIZE, lod_column=True)
     print(f"built {r.rows} rows, {r.levels} levels, "
           f"{r.parquet_bytes} parquet bytes, {r.manifest_bytes} manifest bytes\n")

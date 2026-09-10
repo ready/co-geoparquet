@@ -15,10 +15,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.build.vertex import _flatten_with_counts
-from cogp.build.vertex_stream import build_geometry_streaming
-from cogp.manifest.format import read_manifest
-from cogp.pipeline import VertexConfig, VertexPipeline
+from co_geoparquet.build.vertex import _flatten_with_counts
+from co_geoparquet.build.vertex_stream import build_geometry_streaming
+from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
 BUILDINGS_LA = "/Users/majid/src/geoparquet-tiling/data/buildings_la.parquet"
 
@@ -269,7 +269,7 @@ class TestWiring:
         assert pq.read_table(result.parquet).num_rows == 250
 
     def test_cogp_build_streaming_routes_line_polygon_input(self, tmp_path):
-        import cogp
+        import co_geoparquet
         src = _uneven_dataset(tmp_path, n=180, seed=6, name="cb.parquet")
         raw = pq.read_table(src)
         meta = {"version": "1.1.0", "primary_column": "geometry",
@@ -279,5 +279,5 @@ class TestWiring:
         p = tmp_path / "cb_geo.parquet"
         pq.write_table(geo_t, p)
 
-        result = cogp.build(str(p), str(tmp_path / "c.parquet"), streaming=True)
+        result = co_geoparquet.build(str(p), str(tmp_path / "c.parquet"), streaming=True)
         assert pq.read_table(result.parquet).num_rows == 180

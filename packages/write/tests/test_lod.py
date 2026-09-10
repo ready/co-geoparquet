@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from cogp.lod.density import assign_lod_levels
+from co_geoparquet.lod.density import assign_lod_levels
 
 
 @pytest.fixture
@@ -78,7 +78,7 @@ def test_higher_alpha_gives_the_dense_region_a_bigger_share(clustered):
 
 
 def test_derive_targets_grows_by_the_ratio():
-    from cogp.lod.density import derive_targets
+    from co_geoparquet.lod.density import derive_targets
     t = derive_targets(20_000_000, screen_budget=125_000, ratio=4)
     assert t == [125_000, 500_000, 2_000_000, 8_000_000]
     assert all(t[i + 1] == t[i] * 4 for i in range(len(t) - 1))
@@ -86,7 +86,7 @@ def test_derive_targets_grows_by_the_ratio():
 
 def test_the_top_level_always_reaches_the_dataset():
     """Every feature must appear by the final level, whatever the size."""
-    from cogp.lod.density import derive_targets
+    from co_geoparquet.lod.density import derive_targets
     for n in (200_000, 1_000_000, 19_677_188, 125_449_230, 2_545_162_734):
         t = derive_targets(n, screen_budget=125_000)
         assert t[-1] < n, "last target must leave a remainder for the final level"
@@ -94,19 +94,19 @@ def test_the_top_level_always_reaches_the_dataset():
 
 
 def test_a_small_dataset_needs_no_ladder():
-    from cogp.lod.density import derive_targets
+    from co_geoparquet.lod.density import derive_targets
     assert derive_targets(50_000, screen_budget=125_000) == []
 
 
 def test_screen_budget_sets_level_zero():
     """Level 0 is sized by what you can draw, not by the data."""
-    from cogp.lod.density import derive_targets
+    from co_geoparquet.lod.density import derive_targets
     for budget in (20_000, 125_000, 500_000):
         assert derive_targets(20_000_000, screen_budget=budget)[0] == budget
 
 
 def test_a_bigger_budget_means_fewer_levels():
-    from cogp.lod.density import derive_targets
+    from co_geoparquet.lod.density import derive_targets
     small = derive_targets(20_000_000, screen_budget=20_000)
     big = derive_targets(20_000_000, screen_budget=500_000)
     assert len(small) > len(big)
@@ -115,7 +115,7 @@ def test_a_bigger_budget_means_fewer_levels():
 def test_derive_targets_matches_the_hand_picked_point_ladder():
     """The shipped points artifact was built with hand-chosen targets; the derivation
     must reproduce them, or one of the two is wrong."""
-    from cogp.lod.density import LAYER_TARGETS, derive_targets
+    from co_geoparquet.lod.density import LAYER_TARGETS, derive_targets
     assert derive_targets(10_065_186, screen_budget=125_000) == LAYER_TARGETS
 
 
@@ -128,7 +128,7 @@ def test_level_assignment_is_order_invariant():
     bytes-per-point figures.
     """
     import numpy as np
-    from cogp.lod.density import assign_lod_levels
+    from co_geoparquet.lod.density import assign_lod_levels
 
     rng = np.random.default_rng(7)
     n = 50_000
@@ -145,7 +145,7 @@ def test_level_assignment_is_order_invariant():
 
 def test_stable_uniform_is_uniform_and_content_keyed():
     import numpy as np
-    from cogp.lod.density import _stable_uniform
+    from co_geoparquet.lod.density import _stable_uniform
 
     rng = np.random.default_rng(3)
     x = rng.integers(0, 1 << 31, 200_000, dtype=np.int64)

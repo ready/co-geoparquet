@@ -8,7 +8,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.io.sources import areas_from_wkb, connect
+from co_geoparquet.io.sources import areas_from_wkb, connect
 
 
 def _square_wkb(size):
@@ -46,14 +46,14 @@ def test_areas_preserve_row_order(polygons):
 def test_areas_from_wkb_array_preserves_row_order(polygons):
     """Order must survive: a misaligned area array gives every feature another
     feature's area, producing a wrong LOD ladder with no test failing."""
-    from cogp.io.sources import areas_from_wkb_array
+    from co_geoparquet.io.sources import areas_from_wkb_array
     wkb = np.asarray(pq.read_table(polygons).column("wkb").to_pylist(), dtype=object)
     assert np.allclose(areas_from_wkb_array(wkb), [1.0, 4.0, 9.0])
 
 
 def test_areas_from_wkb_array_matches_the_path_based_version(polygons):
     """The two entry points must agree; they differ only in how DuckDB is fed."""
-    from cogp.io.sources import areas_from_wkb_array
+    from co_geoparquet.io.sources import areas_from_wkb_array
     wkb = np.asarray(pq.read_table(polygons).column("wkb").to_pylist(), dtype=object)
     assert np.allclose(areas_from_wkb_array(wkb), areas_from_wkb(polygons))
 

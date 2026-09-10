@@ -1,16 +1,16 @@
 # How a read works, on ten points
 
-A worked example of what cogp stores and how a viewport turns into byte ranges.
+A worked example of what co-geoparquet stores and how a viewport turns into byte ranges.
 Every number below is real output from `examples/ten-points/`, not an illustration —
 reproduce it with:
 
 ```sh
-python examples/ten-points/build_demo.py /tmp/cogp-ten-points
-node   examples/ten-points/plan_demo.mjs /tmp/cogp-ten-points/out.gpqm
+python examples/ten-points/build_demo.py /tmp/co-geoparquet-ten-points
+node   examples/ten-points/plan_demo.mjs /tmp/co-geoparquet-ten-points/out.gpqm
 ```
 
-`plan_demo.mjs` needs `@cogp/render` resolvable and built (`npm run build` in
-`packages/render`). It calls the shipped planner, not a reimplementation of it.
+`plan_demo.mjs` needs `@ready/co-geoparquet-layers` resolvable and built (`npm run build` in
+`packages/layers`). It calls the shipped planner, not a reimplementation of it.
 
 ## The input
 
@@ -173,12 +173,12 @@ now carries (`parquet_schema`, `codec`, `geometry_types`, `bbox`) plus the per-r
 buildings artifact the footer it no longer fetches is 10.40 MB.
 
 One range per row group, whatever the encoding. A GeoArrow artifact keeps x and y in
-separate Parquet leaves and a WKB artifact has one, but cogp writes the GeoArrow pair
+separate Parquet leaves and a WKB artifact has one, but co-geoparquet writes the GeoArrow pair
 adjacently, so the fetch was always their union — which is why 0.2 records the union
 and nothing else. (Splitting the two leaves back apart is the *reader's* problem, and it
 solves it without extra bytes: Parquet page headers are self-describing, so it walks
 `num_values` worth of pages from the start of the range to find where `x` ends. See
-`packages/render/src/hyparquet.ts`'s `splitGeometrySpan`.)
+`packages/layers/src/hyparquet.ts`'s `splitGeometrySpan`.)
 
 Layout 0.1 wrote the two leaves as separate `byte_offset_x`/`byte_length_x` and
 `byte_offset_y`/`byte_length_y` fields; `geometrySpan` reads either layout, so a 0.1
@@ -268,7 +268,7 @@ points file selects 51 row groups at the 500,000-row budget §4 uses, so that is
 calls; 13 at the viewer's default 5,000, which stops at level 0. Merging *adjacent* groups into row
 runs to save HTTP requests used to happen here and no longer does: a run's row bounds
 shift with the viewport, which makes them useless as a decode-cache key, and the
-requests are already coalesced a layer lower down — `packages/render/src/buffer.ts`
+requests are already coalesced a layer lower down — `packages/layers/src/buffer.ts`
 plans one byte range per row group, either from the manifest's own geometry ranges
 (`planSpansFromRanges`, the layout-0.2 path) or from the Parquet footer (`planSpans`,
 for a 0.1 artifact, or for any read that also wants attribute columns).
@@ -324,5 +324,5 @@ that once per session; a view that only draws never pays it at all.
 - `docs/MEASUREMENTS.md` — every number quoted here, on the real artifacts, and how to
   re-run it.
 - `docs/DESIGN.md` — why the pyramid, and the layout alternatives measured.
-- `packages/render/src/query.ts` — `planView`, `coveredFraction`, `rowGroupsForRanges`.
-- `packages/render/src/hyparquet.ts` — `planManifestGeometry`, `splitGeometrySpan`.
+- `packages/layers/src/query.ts` — `planView`, `coveredFraction`, `rowGroupsForRanges`.
+- `packages/layers/src/hyparquet.ts` — `planManifestGeometry`, `splitGeometrySpan`.

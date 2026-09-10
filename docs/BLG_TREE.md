@@ -1,14 +1,14 @@
-# The BLG-tree, and how cogp uses it
+# The BLG-tree, and how co-geoparquet uses it
 
-`cogp build --vertex-err` stores, next to every line or polygon, one byte per vertex saying how
+`co-geoparquet build --vertex-err` stores, next to every line or polygon, one byte per vertex saying how
 much that vertex matters. A reader can then draw any feature at any tolerance with a flat
 filter — no re-simplification, no second copy of the geometry. The structure behind that byte is
 the **BLG-tree** (Binary Line Generalization tree, van Oosterom 1990): Douglas–Peucker turned
 into something you store instead of something you run.
 
-This page explains the structure on a ten-vertex line, then the exact encoding cogp writes and
+This page explains the structure on a ten-vertex line, then the exact encoding co-geoparquet writes and
 the exact rule the reader applies. The numbers in the figures were produced by
-`cogp.core.simplify.vertex_errors` on the coordinates shown, not drawn by hand.
+`co_geoparquet.core.simplify.vertex_errors` on the coordinates shown, not drawn by hand.
 
 ## 1. Douglas–Peucker as a stored structure
 
@@ -67,7 +67,7 @@ Arrow batch: the saving is triangles and decode work, **not bytes on the wire**.
 original position. The coarse line is now a *prefix*: the first four slots are the `≥ 40` line,
 the first eight the `≥ 30` line. A reader fetches only the prefix it needs and sorts by `pos`.
 Bytes now scale with detail — but the vertex list is no longer in drawing order, so the column is
-no longer GeoArrow and no other tool can draw it. This is what `cogp.lod.vertex`'s `chunk()` /
+no longer GeoArrow and no other tool can draw it. This is what `co_geoparquet.lod.vertex`'s `chunk()` /
 `reconstruct()` did before the pipeline went one-row-per-feature; it is kept as a tested module,
 not used.
 
@@ -77,7 +77,7 @@ not used.
 travel as the `m` ("measure") dimension — `geoarrow.linestring().with_dimensions("XYM")` — and
 round-trip as `LINESTRING M (…)`. It costs 8 bytes per vertex instead of 1 (coordinates are
 float64), needs a finite sentinel for ∞, and `@geoarrow/deck.gl-geoarrow` would hand the third
-field to deck.gl as elevation unless the reader strips it. cogp uses the parallel column.
+field to deck.gl as elevation unless the reader strips it. co-geoparquet uses the parallel column.
 
 | at tolerance 40 | err column | importance order |
 |---|---|---|
@@ -86,13 +86,13 @@ field to deck.gl as elevation unless the reader strips it. cogp uses the paralle
 | reader work per feature | mask `err ≥ t` | range-read a prefix, sort by `pos` |
 | what the manifest needs | one chunk length | per-feature prefix offsets per level |
 
-## 3. What cogp writes and reads
+## 3. What co-geoparquet writes and reads
 
-**Writer** (`cogp build --vertex-err`, `VertexConfig.vertex_err=True`; lines and polygons; off by
+**Writer** (`co-geoparquet build --vertex-err`, `VertexConfig.vertex_err=True`; lines and polygons; off by
 default — an artifact built without the flag is byte-identical to one built before the flag
 existed):
 
-- `cogp.core.simplify.vertex_errors(xs, ys)` per ring or part, on **quantised grid
+- `co_geoparquet.core.simplify.vertex_errors(xs, ys)` per ring or part, on **quantised grid
   coordinates** (`core.quantize.lonlat_to_xy`, the order-31 grid, ≈18.7 mm per unit), so one
   tolerance means the same thing everywhere on Earth. `vertex_errors_ranges` runs it over every
   ring of every feature; measured at ≈950,000 vertices/s, bit-identical to the reference.
@@ -111,7 +111,7 @@ existed):
   `vertex_err: {"encoding": "log2x8", "units": "grid"}`. `num_values` already equals the vertex
   count. Full wire contract in [FORMAT.md](FORMAT.md).
 
-**Reader** (`@cogp/render`, `COGeoParquetLayer` prop `simplify: number | false`, default `1`):
+**Reader** (`@ready/co-geoparquet-layers`, `COGeoParquetLayer` prop `simplify: number | false`, default `1`):
 
 - Whether the column exists is decided by the manifest header alone. When present it is fetched
   inside the row group's widened range `[byte_offset_geom − byte_length_verr,
@@ -146,7 +146,7 @@ downloading 25 vertices per warehouse, the fix that keeps the main file plain Ge
 **overview companion**: the coarse levels re-emitted at a BLG tolerance chosen for their zoom
 range, as an ordinary second Parquet referenced from the manifest — the same `vertex_errors()`
 would cut it. Importance-ordered storage (§2) achieves the byte saving inside one file but
-forfeits GeoArrow compatibility, which is why cogp does not do it.
+forfeits GeoArrow compatibility, which is why co-geoparquet does not do it.
 
 ## References
 

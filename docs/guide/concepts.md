@@ -98,10 +98,10 @@ container is written with `MTIME = 0` and no `FNAME`, so a manifest's bytes are 
 function of its content — two builds of the same input produce the same manifest, byte for
 byte.
 
-Read one with `cogp inspect`:
+Read one with `co-geoparquet inspect`:
 
 ```sh
-.venv/bin/cogp inspect out.gpqm --rows 2
+.venv/bin/co-geoparquet inspect out.gpqm --rows 2
 ```
 
 The full normative description, including where 0.1 differs, is

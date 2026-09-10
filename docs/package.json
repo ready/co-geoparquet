@@ -1,0 +1,15 @@
+{
+  "name": "co-geoparquet-docs",
+  "private": true,
+  "version": "0.0.0",
+  "description": "Documentation site for co-geoparquet (VitePress). The shipped packages live under ../packages/; this manifest exists only to build the site.",
+  "scripts": {
+    "docs:dev": "vitepress dev .",
+    "docs:build": "vitepress build .",
+    "docs:preview": "vitepress preview ."
+  },
+  "devDependencies": {
+    "vitepress": "1.6.4"
+  },
+  "license": "MIT"
+}

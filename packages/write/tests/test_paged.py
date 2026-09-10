@@ -1,8 +1,8 @@
 import gzip
 import numpy as np
 import pytest
-from cogp.manifest.format import Layer, Manifest, read_manifest, row_groups_for_ranges, write_manifest
-from cogp.manifest.paged import (DEFAULT_PAGE_SIZE, pages_for_ranges, read_root, root_size,
+from co_geoparquet.manifest.format import Layer, Manifest, read_manifest, row_groups_for_ranges, write_manifest
+from co_geoparquet.manifest.paged import (DEFAULT_PAGE_SIZE, pages_for_ranges, read_root, root_size,
                        unpack_page, write_paged)
 
 

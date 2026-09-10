@@ -7,7 +7,7 @@ shipped: one `max_extent` array per layer, with the reader dilating its query bo
 """
 import numpy as np
 import pytest
-from cogp.manifest.format import (Layer, Manifest, _DILATED_FIELDS_02, _FIELDS_02,
+from co_geoparquet.manifest.format import (Layer, Manifest, _DILATED_FIELDS_02, _FIELDS_02,
                                   dilate_bbox, read_manifest, write_manifest)
 
 

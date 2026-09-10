@@ -29,7 +29,7 @@ an app to do anything with.
 
 ## Three named errors
 
-All three are exported from the **main barrel** (`@cogp/render`), and that placement is
+All three are exported from the **main barrel** (`@ready/co-geoparquet-layers`), and that placement is
 deliberate: an app that offers the user a way forward has to be able to *name* the error to
 offer it, and naming it must not cost a `@geoarrow/deck.gl-geoarrow` dependency — which
 importing `layers.js` would.
@@ -39,7 +39,7 @@ import {
   ObjectChangedError,
   MissingManifestError,
   UnsupportedGeoParquetError,
-} from "@cogp/render";
+} from "@ready/co-geoparquet-layers";
 ```
 
 ### `ObjectChangedError`
@@ -62,12 +62,13 @@ mix of versions, silently. That is one more reason to build an artifact.
 
 ### `MissingManifestError`
 
-A `.parquet` URL with no `.gpqm` beside it, when `missingManifest: "error"` was passed (the
-default, `"plain"`, renders the file whole instead of raising this).
+A `.parquet` URL with no `.gpqm` beside it, under the default `missingManifest: "error"`
+(`"plain"` renders the file whole instead of raising this).
 
-It carries `parquetUrl` and the `manifestUrl` that was probed, and its message names both
-plus the `cogp build` that would create one. The two ways forward are
-dropping `missingManifest: "error"` to [render the file whole](/guide/plain-geoparquet), or
+It carries `parquetUrl`, the `manifestUrl` that was probed, and the HTTP `status` the probe
+answered with (`403` gets its own wording, since on most hosts that is a permissions or CORS
+problem rather than a missing file). The two ways forward are passing
+`missingManifest: "plain"` to [render the file whole](/guide/plain-geoparquet), or
 [building an artifact](/guide/creating-artifacts).
 
 ### `UnsupportedGeoParquetError`
@@ -81,11 +82,11 @@ problem, since the file may not be GeoParquet in any sense, and it gets its own 
 
 Raised on the plain path **before anything is fetched**, so a large unrenderable file costs
 a metadata read rather than a download. All six GeoArrow encodings are accepted there,
-including `multipoint` and `multilinestring`, which a cogp artifact never carries. The fix
+including `multipoint` and `multilinestring`, which a co-geoparquet artifact never carries. The fix
 in both cases:
 
 ```sh
-.venv/bin/cogp build input.parquet output.parquet --encoding geoarrow
+.venv/bin/co-geoparquet build input.parquet output.parquet --encoding geoarrow
 ```
 
 ## What is not an error

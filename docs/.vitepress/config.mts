@@ -2,7 +2,7 @@ import { defineConfig } from "vitepress";
 import { stageViewer, viewerDevServer } from "./stage-viewer.mts";
 
 // Where the site will be served from. `/` for a custom domain or a user/org Pages site,
-// `/cogp/` for a project Pages site (https://ready.github.io/cogp/). It has to be known at
+// `/co-geoparquet/` for a project Pages site (https://ready.github.io/co-geoparquet/). It has to be known at
 // BUILD time — VitePress bakes it into every asset URL — so it is an env var the deploy
 // workflow sets, not something detected at runtime.
 // Normalised to exactly one leading and one trailing slash, because the deploy workflow
@@ -32,7 +32,7 @@ const viewerDataAvailable =
 export default defineConfig({
   base,
   srcDir: ".",
-  title: "cogp",
+  title: "co-geoparquet",
   description:
     "Cloud-optimized GeoParquet: a Hilbert-ordered Parquet file plus a small binary " +
     "manifest, read straight from object storage over HTTP Range requests.",
@@ -49,7 +49,7 @@ export default defineConfig({
   // The repo's markdown sources live directly in `docs/` and are served as pages
   // (`/FORMAT.html` etc.); these are the working files, not copies, so the spec a reader
   // sees on the site is the one the tests are written against.
-  srcExclude: ["**/node_modules/**"],
+  srcExclude: ["**/node_modules/**", "superpowers/**"],
 
   head: [
     // The docs are deployed to GitHub Pages, which runs Jekyll over the branch unless told
@@ -62,9 +62,9 @@ export default defineConfig({
   themeConfig: {
     // Nav mirrors docs.protomaps.com's: the guide, the thing you can click, the source.
     nav: [
-      { text: "Guide", link: "/guide/what-is-cogp", activeMatch: "^/(guide|FORMAT|MEASUREMENTS|WALKTHROUGH|DESIGN|BLG_TREE|reference)" },
+      { text: "Guide", link: "/guide/what-is-co-geoparquet", activeMatch: "^/(guide|FORMAT|MEASUREMENTS|WALKTHROUGH|DESIGN|BLG_TREE|reference)" },
       { text: "Viewer", link: "/viewer" },
-      { text: "GitHub", link: "https://github.com/ready/cogp" },
+      { text: "GitHub", link: "https://github.com/ready/co-geoparquet" },
     ],
 
     // One sidebar for the whole site: it is small enough to hold in view, and a reader
@@ -77,8 +77,9 @@ export default defineConfig({
       {
         text: "Introduction",
         items: [
-          { text: "What is cogp?", link: "/guide/what-is-cogp" },
+          { text: "What is co-geoparquet?", link: "/guide/what-is-co-geoparquet" },
           { text: "Getting started", link: "/guide/getting-started" },
+          { text: "Installing", link: "/guide/installing" },
           { text: "How a read works", link: "/WALKTHROUGH" },
         ],
       },
@@ -122,10 +123,10 @@ export default defineConfig({
     // bucket with no search service behind them.
     search: { provider: "local" },
 
-    socialLinks: [{ icon: "github", link: "https://github.com/ready/cogp" }],
+    socialLinks: [{ icon: "github", link: "https://github.com/ready/co-geoparquet" }],
 
     editLink: {
-      pattern: "https://github.com/ready/cogp/edit/master/docs/:path",
+      pattern: "https://github.com/ready/co-geoparquet/edit/master/docs/:path",
       text: "Edit this page on GitHub",
     },
 

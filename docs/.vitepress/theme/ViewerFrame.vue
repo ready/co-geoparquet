@@ -3,7 +3,7 @@
 //
 // `viewer/index.html` is served from this same origin (staged into the built site by
 // `.vitepress/stage-viewer.mts`), so the page works deployed and not only locally, and the
-// viewer's own relative import of `../packages/render/dist/src/layers.js` resolves with no
+// viewer's own relative import of `../packages/layers/dist/src/layers.js` resolves with no
 // edit to the viewer.
 
 import { computed, ref } from "vue";
@@ -87,7 +87,7 @@ function choose(id: string) {
     <iframe
       class="viewer-frame"
       :src="src"
-      title="cogp demo viewer"
+      title="co-geoparquet demo viewer"
       allow="fullscreen"
       referrerpolicy="no-referrer"
     />

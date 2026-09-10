@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from cogp.lod.feature import (BYTES_PER_VERTEX, levels_by_area, levels_by_area_bytes,
+from co_geoparquet.lod.feature import (BYTES_PER_VERTEX, levels_by_area, levels_by_area_bytes,
                               levels_by_bytes, levels_by_class, levels_by_class_bytes,
                               rank_by_area, rank_by_class)
 

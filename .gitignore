@@ -1,6 +1,12 @@
 __pycache__/
 *.pyc
 *.egg-info/
+# `python -m build` output for the Python package; the release workflow uploads it.
+packages/write/dist/
+packages/write/build/
+# `tsc` output for the Node package. The docs workflow and the publish job both build it from
+# source; locally, run `npm run build` in packages/layers before the viewer or the docs.
+packages/layers/dist/
 .pytest_cache/
 .venv/
 node_modules/

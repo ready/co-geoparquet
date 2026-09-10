@@ -1,6 +1,6 @@
-"""cogp's decoder must reproduce the fixtures exactly.
+"""co-geoparquet's decoder must reproduce the fixtures exactly.
 
-The same files are asserted by packages/render's JS suite, which is what stops
+The same files are asserted by packages/layers's JS suite, which is what stops
 the two implementations of GPQM3 drifting apart.
 
 Every fixture in `conformance/fixtures` is checked, whatever its field set:
@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from cogp.manifest.format import read_manifest
+from co_geoparquet.manifest.format import read_manifest
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / "conformance" / "fixtures"

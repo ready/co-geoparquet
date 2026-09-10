@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from shapely import LineString, MultiPolygon, Point, Polygon, to_wkb
 
-from cogp.io.prepare import _coords_and_counts, geometry_depth
+from co_geoparquet.io.prepare import _coords_and_counts, geometry_depth
 
 
 def _wkb(geoms):

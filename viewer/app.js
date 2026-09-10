@@ -1,5 +1,5 @@
 /**
- * Demo viewer for @cogp/render: loads a cloud-optimized GeoParquet artifact (manifest +
+ * Demo viewer for @ready/co-geoparquet-layers: loads a cloud-optimized GeoParquet artifact (manifest +
  * companion Parquet) and draws it with `COGeoParquetLayer` -- switching between deck.gl
  * layer types that make sense for whatever geometry family the loaded artifact actually
  * turns out to be (derived from the data, not hardcoded per dataset).
@@ -39,8 +39,8 @@
  *
  * ## Where things come from
  *
- * - `@cogp/render` itself: consumed by RELATIVE PATH from its compiled output
- *   (`../packages/render/dist/src/*.js`), no npm publish, per this demo's brief. Note the
+ * - `@ready/co-geoparquet-layers` itself: consumed by RELATIVE PATH from its compiled output
+ *   (`../packages/layers/dist/src/*.js`), no npm publish, per this demo's brief. Note the
  *   actual build output lives at `dist/src/*.js`, not `dist/*.js` as package.json's
  *   `main`/`types` claim (tsconfig.json's `rootDir: "."` + `include: ["src/**", "test/**"]`
  *   makes tsc preserve the `src/` subfolder under `outDir: "dist"`) -- a pre-existing
@@ -62,13 +62,13 @@
  *   `Deck` instance constructs and a `GeoArrowScatterplotLayer` renders real data with this
  *   exact set). This matters beyond just avoiding a thrown error: the browser's module
  *   cache treats two `import`s of the identical resolved URL as one singleton module, so
- *   `@cogp/render`'s own `apache-arrow`-built `RecordBatch` (via the import map in
+ *   `@ready/co-geoparquet-layers`'s own `apache-arrow`-built `RecordBatch` (via the import map in
  *   index.html) and `@geoarrow/geoarrow-js`'s internal `instanceof Struct`/`instanceof
  *   List` runtime type checks need to share the same class identities -- a version mismatch
  *   here would fail silently (no thrown error, just geometry nobody recognizes) rather than
  *   loudly. The import map maps the same specifiers to the same URLs, so the copies
  *   `layers.js` and this file each import are one module, not two.
- * - Parquet reading: `hyparquet` + `hyparquet-compressors` (cogp writes zstd-compressed
+ * - Parquet reading: `hyparquet` + `hyparquet-compressors` (co-geoparquet writes zstd-compressed
  *   Parquet), from jsdelivr's `/+esm`. This file no longer imports them -- the package's
  *   `dist/src/hyparquet.js` does, and `COGeoParquetLayer` reaches that module through a
  *   dynamic `import("./hyparquet.js")` only when no `fetchRowGroup` prop was supplied. That
@@ -78,7 +78,7 @@
  *   `@geoarrow/deck.gl-geoarrow` -- the four bare specifiers the compiled
  *   `dist/src/*.js` actually contain at runtime.
  */
-import { COGeoParquetLayer } from "../packages/render/dist/src/layers.js";
+import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
 
 // Every package below that can appear more than once in the dependency graph (deck.gl's
 // own family, plus apache-arrow) is pinned to the SAME set via esm.sh's `?deps=` query
@@ -151,7 +151,7 @@ const REMOTE_ID = "remote";
 // Arc / Trips / Geohash (also shipped by @geoarrow/deck.gl-geoarrow) are deliberately
 // NOT offered for any family here: Arc needs source+target position columns, Trips needs
 // per-vertex timestamps, and Geohash needs a geohash-string column -- none of which
-// cogp's manifest/Parquet schema produces (docs/FORMAT.md "Output encoding": `geometry` +
+// co-geoparquet's manifest/Parquet schema produces (docs/FORMAT.md "Output encoding": `geometry` +
 // `lod_level` only). Offering them would mean fabricating data to feed them, not
 // "deriving what's sensible from the data actually loaded".
 //
@@ -216,7 +216,7 @@ const NO_VALUE_COLOR = [110, 118, 132];
  * column the layer was asked to carry.
  *
  * Attribute columns arrive as extra fields on the row group's `RecordBatch` -- that is what
- * `@cogp/render`'s `columns` prop buys (`geoarrow.ts#buildRecordBatch` builds one Arrow
+ * `@ready/co-geoparquet-layers`'s `columns` prop buys (`geoarrow.ts#buildRecordBatch` builds one Arrow
  * field per requested column) -- so an accessor is a plain `getChild(name).get(index)`,
  * exactly like the `lod_level` one this file has always had. Numeric columns ramp over the
  * domain observed so far; string columns take a hashed palette entry.
@@ -394,8 +394,8 @@ const state = {
   basemap: new URLSearchParams(location.search).get("basemap") || "vector",
   /**
    * What to do when a pasted `.parquet` URL has no manifest beside it -- the layer's
-   * `missingManifest` prop. `"plain"` by default, matching the layer: a bare `.parquet` link
-   * renders through the GeoArrow layers rather than failing. The cost is that `"plain"`
+   * `missingManifest` prop. This demo defaults to `"plain"` (the layer itself defaults to
+   * `"error"`): a pasted `.parquet` link renders through the GeoArrow layers rather than failing. The cost is that `"plain"`
    * downloads the entire file, which for the artifacts this format exists to serve is
    * gigabytes; the layer warns with the real size, and the HUD's "offsets from" row says
    * `plain (whole file, <size>)`.
@@ -735,7 +735,7 @@ function cogpLayer() {
       // file to show data it already holds. `state.source` only becomes `"plain"` after the
       // first `ready`, by which point `loadDataset` has already reset `colorColumn` to
       // null, so this pins the component at its initial value rather than changing it.
-      id: `cogp-${state.datasetId}-${state.source === "plain" ? "geometry" : state.colorColumn ?? "geometry"}` +
+      id: `co-geoparquet-${state.datasetId}-${state.source === "plain" ? "geometry" : state.colorColumn ?? "geometry"}` +
         (ds.parquet ? `-${state.missingManifest}` : ""),
       ...(ds.parquet
         ? { parquetUrl: ds.parquet, missingManifest: state.missingManifest }
@@ -988,7 +988,7 @@ function renderAttrLegend() {
 function showError(e) {
   const missing = e && e.name === "MissingManifestError";
   $("err").textContent = missing
-    ? "no manifest beside this file — build one with `cogp build`, or switch to plain mode " +
+    ? "no manifest beside this file — build one with `co-geoparquet build`, or switch to plain mode " +
       "to download the whole file"
     : String((e && e.message) || e);
   console.error(e);
@@ -1125,10 +1125,10 @@ function renderSimplifyNote() {
   if (!el) return;
   if (state.source === "plain") {
     el.innerHTML =
-      "Simplify <b>needs a cogp manifest</b>. This file has none, so nothing declares a " +
+      "Simplify <b>needs a co-geoparquet manifest</b>. This file has none, so nothing declares a " +
       "<code>vertex_err</code> quantisation for the reader to threshold against — every " +
       "decoded vertex is drawn, whatever this is set to. Build an artifact with " +
-      "<code>cogp build &lt;input&gt; &lt;output&gt; --vertex-err</code> to thin geometry " +
+      "<code>co-geoparquet build &lt;input&gt; &lt;output&gt; --vertex-err</code> to thin geometry " +
       "by zoom.";
     return;
   }
@@ -1136,7 +1136,7 @@ function renderSimplifyNote() {
   if (has === false) {
     el.innerHTML =
       "This artifact carries no <code>vertex_err</code> column, so simplify is a no-op — " +
-      "every decoded vertex is drawn. Rebuild it with <code>cogp build --vertex-err</code> " +
+      "every decoded vertex is drawn. Rebuild it with <code>co-geoparquet build --vertex-err</code> " +
       "to thin geometry by zoom.";
     return;
   }
@@ -1231,7 +1231,7 @@ function updateHud({ level, features }) {
  * Synchronous, and shorter than it used to be by everything it no longer does: no manifest
  * fetch (`COGeoParquetLayer` reads it), no byte-length probe, no footer read, no buffer
  * stack construction, no depth derivation, no cache resets. Giving the layer a new `id`
- * (`cogp-${datasetId}`) is what makes deck.gl finalize the previous one, which disposes its
+ * (`co-geoparquet-${datasetId}`) is what makes deck.gl finalize the previous one, which disposes its
  * fetcher -- cancelling in-flight reads and dropping the decode cache -- and initialize a
  * fresh one that opens the new artifact.
  */
@@ -1264,7 +1264,7 @@ function loadDataset(id) {
   // The incoming artifact's columns are its own; so is whether its manifest can be read
   // footer-free. Colouring falls back to the LOD level, which every batch carries whether
   // or not the artifact has a `lod_level` COLUMN (it is opt-in in the writer now):
-  // `@cogp/render` fills it from the manifest layer the row group came from, and
+  // `@ready/co-geoparquet-layers` fills it from the manifest layer the row group came from, and
   // `buildRecordBatch` puts it on the RecordBatch either way.
   state.schemaColumns = null;
   state.colorColumn = null;
@@ -1440,7 +1440,7 @@ function renderSimplifies() {
     b.classList.toggle("sel", !off && simplifyOf(b.dataset.s) === state.simplify);
     b.classList.toggle("dim", off);
     b.disabled = off;
-    b.title = off ? "needs a cogp manifest with vertex_err — see the note below" : "";
+    b.title = off ? "needs a co-geoparquet manifest with vertex_err — see the note below" : "";
   }
 }
 /** Kept as the old name for the boot sequence and the click handler, which only ever want
@@ -1559,11 +1559,11 @@ showChain();
 $("attrLoad").onclick = () => { void loadAttributeColumns(); };
 renderAttrButtons();
 $("note").textContent =
-  "Parquet reads: @cogp/render/hyparquet, via HTTP Range requests pinned to the object's ETag. " +
+  "Parquet reads: @ready/co-geoparquet-layers/hyparquet, via HTTP Range requests pinned to the object's ETag. " +
   "With a manifest layout 0.2 artifact the Parquet footer is never read -- every byte range " +
   "comes from the manifest (see 'offsets from' above). Colors are by lod_level (this format's " +
   "own field) unless a passthrough attribute column is chosen; carrying one needs the footer. " +
-  "A .parquet with NO manifest beside it is read instead by @cogp/render/plain (parquet-wasm) " +
+  "A .parquet with NO manifest beside it is read instead by @ready/co-geoparquet-layers/plain (parquet-wasm) " +
   "-- the whole file, every column, no LOD ladder, no simplify and no ETag pin.";
 
 // ---- diagnostics ---------------------------------------------------------------------
@@ -1641,7 +1641,7 @@ window.__cogpDiag = () => {
     lastError: document.getElementById("err")?.textContent.trim() || null,
   };
 };
-console.info("cogp: call __cogpDiag() in the console for fetch/abort/heap counters");
+console.info("co-geoparquet: call __cogpDiag() in the console for fetch/abort/heap counters");
 
 // A programmatic zoom, for reproducing view-change bugs without a real pointer.
 // Synthetic WheelEvents do not reach deck.gl's controller and Playwright's trusted wheel
@@ -1692,7 +1692,7 @@ if (new URLSearchParams(location.search).has("log")) {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden") send("hidden");
   });
-  console.info("cogp: ?log=1 active - streaming diagnostics to the dev server");
+  console.info("co-geoparquet: ?log=1 active - streaming diagnostics to the dev server");
 }
 
 // ---- remote-URL loader wiring ------------------------------------------------------
