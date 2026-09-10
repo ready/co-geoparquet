@@ -68,7 +68,7 @@ C7 and C8 are what make `~/co-geoparquet` a real repo rather than a directory th
   packages/
     write/                       Python — builds artifacts
       pyproject.toml
-      src/co-geoparquet/
+      src/co_geoparquet/
         __init__.py
         core/       hilbert  quantize  ranges  simplify     pure math, no I/O
         lod/        density (was lod)  feature (was flod)  vertex (was vchunk)
@@ -252,7 +252,7 @@ identically. This is preventive, not corrective.
 ### Shape
 
 ```python
-# packages/write/src/co-geoparquet/io/writer.py
+# packages/write/src/co_geoparquet/io/writer.py
 NULL_LEVEL     = 255
 GEOM_ENCODING  = {"x": "DELTA_BINARY_PACKED", "y": "DELTA_BINARY_PACKED"}
 WRITE_OPTS     = dict(compression="zstd", use_dictionary=False,

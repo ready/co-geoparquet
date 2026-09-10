@@ -645,7 +645,7 @@ range was out of scope here.
 ## Command line
 
 Installing `packages/write` (`pip install -e "packages/write[dev]"`) installs a `co-geoparquet`
-console script (`packages/write/src/co-geoparquet/cli.py`, wired via `[project.scripts]` in
+console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.scripts]` in
 `packages/write/pyproject.toml`). Every option below was read directly from `cli.py`'s
 `argparse` setup and confirmed by running `--help`; the worked example that follows was run
 for this documentation task, not transcribed from a description.

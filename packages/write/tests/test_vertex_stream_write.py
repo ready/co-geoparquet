@@ -8,6 +8,7 @@ non-streaming build of the same input produces (row/feature counts, `geo`
 metadata shape, manifest field set) -- these tests check the streaming path
 against that same contract, not a new one.
 """
+from pathlib import Path
 import json
 
 import numpy as np
@@ -20,7 +21,7 @@ from co_geoparquet.build.vertex_stream import build_geometry_streaming
 from co_geoparquet.manifest.format import read_manifest
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
-BUILDINGS_LA = "/Users/majid/src/geoparquet-tiling/data/buildings_la.parquet"
+BUILDINGS_LA = str(Path(__file__).parent / "data" / "buildings_la_sample.parquet")
 
 
 def _polygon_wkb(cx, cy, r, n):
