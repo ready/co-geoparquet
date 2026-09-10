@@ -22,7 +22,7 @@ Both are fixed by (1) renaming the internal columns to the reserved
 and (2) resolving the manifest's coordinate leaves by full dotted Parquet path
 (`resolve_leaf_index`), not by bare name.
 
-`lod_level` is the one remaining name cogp can want for itself, and only when
+`lod_level` is the one remaining name co-geoparquet can want for itself, and only when
 asked to (`lod_column=True`, off by default - see `pipeline.BuildConfig`). So it
 is not reserved the way `__cogp_*` is: with the column off a user's own
 `lod_level` is an ordinary passthrough attribute, and with it on the build
@@ -38,10 +38,10 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Point, to_wkb
 
-import cogp
-from cogp.core.quantize import lonlat_to_xy
-from cogp.io.geoparquet import read_geoparquet
-from cogp.pipeline import FeatureConfig, FeaturePipeline
+import co_geoparquet
+from co_geoparquet.core.quantize import lonlat_to_xy
+from co_geoparquet.io.geoparquet import read_geoparquet
+from co_geoparquet.pipeline import FeatureConfig, FeaturePipeline
 
 
 def _geoparquet_with_xyzabc(path, n=500, seed=0):
@@ -71,14 +71,14 @@ def test_input_with_x_y_attribute_columns_builds_successfully(tmp_path):
     (extremely common names) must not crash the build."""
     src = tmp_path / "src.parquet"
     _geoparquet_with_xyzabc(src, n=500)
-    result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm")
+    result = co_geoparquet.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm")
     assert result.rows == 500
 
 
 def test_output_columns_are_exactly_expected_with_no_internal_leakage(tmp_path):
     src = tmp_path / "src.parquet"
     _geoparquet_with_xyzabc(src, n=500)
-    result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm")
+    result = co_geoparquet.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm")
     names = set(pq.ParquetFile(result.parquet).schema_arrow.names)
     # No `lod_level`: it is opt-in, and this build did not ask for it.
     assert names == {"x", "y", "z", "a", "b", "c", "geometry"}
@@ -91,7 +91,7 @@ def test_passthrough_x_and_y_retain_their_original_values(tmp_path):
     src = tmp_path / "src.parquet"
     _geoparquet_with_xyzabc(src, n=500, seed=1)
     original = pq.read_table(src, columns=["x", "y"])
-    result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm")
+    result = co_geoparquet.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm")
 
     # Read the passthrough attrs and the nested geometry leaves separately:
     # `columns=` flattens dotted paths to bare names, so asking for both "x"
@@ -115,11 +115,11 @@ def test_passthrough_x_and_y_retain_their_original_values(tmp_path):
 def test_manifest_byte_ranges_still_point_at_the_real_geometry_leaf(tmp_path):
     """The quiet hazard: with a passthrough `x`/`y`, the manifest's byte ranges
     must address `geometry.x`/`geometry.y`, not the passthrough columns."""
-    from cogp.manifest.format import read_manifest
+    from co_geoparquet.manifest.format import read_manifest
 
     src = tmp_path / "src.parquet"
     _geoparquet_with_xyzabc(src, n=2_000, seed=2)
-    result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm",
+    result = co_geoparquet.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm",
                         row_group_size=200)
     m = read_manifest(str(result.manifest))
     md = pq.ParquetFile(result.parquet).metadata
@@ -162,7 +162,7 @@ def test_a_column_named_with_the_reserved_prefix_raises(tmp_path):
 
 def _geoparquet_with_lod_level(path, n=300, seed=4):
     """A GeoParquet point file whose attribute columns include one literally
-    named `lod_level` - the name cogp writes its own level under when asked."""
+    named `lod_level` - the name co-geoparquet writes its own level under when asked."""
     rng = np.random.default_rng(seed)
     lon = rng.uniform(-122.5, -117.9, n)
     lat = rng.uniform(32.6, 38.0, n)
@@ -178,12 +178,12 @@ def _geoparquet_with_lod_level(path, n=300, seed=4):
 
 
 def test_a_passthrough_column_named_lod_level_survives_the_default_build(tmp_path):
-    """`lod_level` is not reserved: with the column off (the default) cogp writes
+    """`lod_level` is not reserved: with the column off (the default) co-geoparquet writes
     nothing of its own under that name, so a user column keeps its type and its
-    values - here strings, which cogp's own uint8 level could never be."""
+    values - here strings, which co-geoparquet's own uint8 level could never be."""
     src = tmp_path / "lod.parquet"
     values = _geoparquet_with_lod_level(src, n=300)
-    result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm")
+    result = co_geoparquet.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm")
 
     t = pq.read_table(result.parquet)
     assert t.schema.names == ["lod_level", "geometry"]
@@ -199,4 +199,4 @@ def test_the_lod_column_opt_in_refuses_to_shadow_that_column(tmp_path):
     src = tmp_path / "lod.parquet"
     _geoparquet_with_lod_level(src, n=300)
     with pytest.raises(ValueError, match="lod_level"):
-        cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm", lod_column=True)
+        co_geoparquet.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm", lod_column=True)

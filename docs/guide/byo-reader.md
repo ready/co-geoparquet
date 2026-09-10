@@ -72,7 +72,7 @@ If you want the plan and not the drawing — a server-side prefetcher, a cost es
 test — the planner is exported from the barrel with no deck.gl dependency at all:
 
 ```js
-import { readManifest, planView } from "@cogp/render";
+import { readManifest, planView } from "@ready/co-geoparquet-layers";
 
 const manifest = await readManifest("https://…/ca-buildings.gpqm");
 // planView(manifest, bbox, budget = 500_000, hilbertRangesOptions = {})

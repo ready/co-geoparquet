@@ -12,7 +12,7 @@ true.
 ## Where this fits
 
 The manifest format is the contract between the two implementations —
-`packages/write` (Python) and `packages/render` (TypeScript) — and these fixtures are what
+`packages/write` (Python) and `packages/layers` (TypeScript) — and these fixtures are what
 keeps that contract from drifting. [FORMAT](/FORMAT) specifies it normatively; the
 fixtures are the same specification as bytes.
 
@@ -20,8 +20,8 @@ Run both suites:
 
 ```sh
 .venv/bin/python -m pytest packages/write            # 457 passed, 1 skipped
-cd packages/render && npm run build && npm test      # 243 tests
+cd packages/layers && npm run build && npm test      # 243 tests
 ```
 
-The fixtures live in [`conformance/`](https://github.com/ready/cogp/tree/master/conformance)
+The fixtures live in [`conformance/`](https://github.com/ready/co-geoparquet/tree/master/conformance)
 in the repo, alongside `generate.py`, which produces them.

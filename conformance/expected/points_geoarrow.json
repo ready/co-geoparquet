@@ -1,5 +1,5 @@
 {
-  "generated_by": "cogp 0.1.0 via conformance/generate.py",
+  "generated_by": "co-geoparquet 0.1.0 via conformance/generate.py",
   "fixture": "FeaturePipeline, in-memory, default encoding: manifest 0.2's one geometry span over the adjacent x/y leaves (_FIELDS_02), num_values == row_count",
   "header": {
     "version": "0.2",

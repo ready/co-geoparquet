@@ -1,5 +1,5 @@
 {
-  "generated_by": "cogp 0.1.0 via conformance/generate.py",
+  "generated_by": "co-geoparquet 0.1.0 via conformance/generate.py",
   "fixture": "encoding=wkb: the SAME field set (_FIELDS_02), its span covering the single binary geometry leaf",
   "header": {
     "version": "0.2",

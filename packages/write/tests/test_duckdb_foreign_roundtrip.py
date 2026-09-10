@@ -1,4 +1,4 @@
-"""Task 19: prove the output of `cogp.build()` is genuinely readable by a
+"""Task 19: prove the output of `co_geoparquet.build()` is genuinely readable by a
 foreign tool, not just self-consistent with our own manifest/schema checks.
 
 Every previous DuckDB-touching test either checked WKB output (already
@@ -41,8 +41,8 @@ import pytest
 from shapely import Point, Polygon, to_wkb
 from shapely import wkb as shapely_wkb
 
-import cogp
-from cogp.cli import main as cli_main
+import co_geoparquet
+from co_geoparquet.cli import main as cli_main
 
 #: Web Mercator quantization is documented (core/quantize.py) as 18.7 mm at
 #: the equator. This is the ceiling we assert against for POINT round-trips
@@ -123,7 +123,7 @@ def _assert_geo_metadata_well_formed(parquet_path, expect_primary="geometry"):
 
 
 # ---------------------------------------------------------------------------
-# 1. Points, WKB encoding: real GeoParquet in -> cogp.build -> DuckDB core
+# 1. Points, WKB encoding: real GeoParquet in -> co_geoparquet.build -> DuckDB core
 #    `spatial` reads it back. In-memory and streaming build paths.
 # ---------------------------------------------------------------------------
 
@@ -132,7 +132,7 @@ class TestPointRoundTripWKB:
     def built(self, request, tmp_path):
         src, truth = _write_point_geoparquet(tmp_path / "src.parquet")
         out = tmp_path / "out.parquet"
-        r = cogp.build(src, out, encoding="wkb", row_group_size=64,
+        r = co_geoparquet.build(src, out, encoding="wkb", row_group_size=64,
                       streaming=request.param)
         return r, truth
 
@@ -193,7 +193,7 @@ class TestPointRoundTripGeoArrow:
     def built(self, request, tmp_path):
         src, truth = _write_point_geoparquet(tmp_path / "src.parquet")
         out = tmp_path / "out.parquet"
-        r = cogp.build(src, out, encoding="geoarrow", row_group_size=64,
+        r = co_geoparquet.build(src, out, encoding="geoarrow", row_group_size=64,
                       streaming=request.param)
         return r, truth
 
@@ -233,7 +233,7 @@ class TestPointRoundTripGeoArrow:
 
 # ---------------------------------------------------------------------------
 # 3. Polygons, WKB encoding: the line/polygon grain, real GeoParquet in ->
-#    cogp.build -> DuckDB core `spatial` reads it back. In-memory and
+#    co_geoparquet.build -> DuckDB core `spatial` reads it back. In-memory and
 #    streaming (VertexPipeline) build paths.
 # ---------------------------------------------------------------------------
 
@@ -242,7 +242,7 @@ class TestPolygonRoundTripWKB:
     def built(self, request, tmp_path):
         src, first_vertex, cat_map = _write_polygon_geoparquet(tmp_path / "src.parquet")
         out = tmp_path / "out.parquet"
-        r = cogp.build(src, out, encoding="wkb", row_group_size=32,
+        r = co_geoparquet.build(src, out, encoding="wkb", row_group_size=32,
                       streaming=request.param)
         return r, first_vertex, cat_map
 
@@ -306,7 +306,7 @@ class TestPolygonRoundTripGeoArrow:
     def built(self, request, tmp_path):
         src, first_vertex, cat_map = _write_polygon_geoparquet(tmp_path / "src.parquet")
         out = tmp_path / "out.parquet"
-        r = cogp.build(src, out, encoding="geoarrow", row_group_size=32,
+        r = co_geoparquet.build(src, out, encoding="geoarrow", row_group_size=32,
                       streaming=request.param)
         return r, first_vertex, cat_map
 
@@ -374,7 +374,7 @@ class TestGeoArrowSemanticTypeViaDuckGeoArrow:
     def test_point_geoarrow_recognized_as_point_geometry(self, tmp_path):
         src, truth = _write_point_geoparquet(tmp_path / "src.parquet", n=60)
         out = tmp_path / "out.parquet"
-        r = cogp.build(src, out, encoding="geoarrow", row_group_size=32)
+        r = co_geoparquet.build(src, out, encoding="geoarrow", row_group_size=32)
 
         con = duckdb.connect()
         _load_duck_geoarrow(con)
@@ -389,7 +389,7 @@ class TestGeoArrowSemanticTypeViaDuckGeoArrow:
     def test_polygon_geoarrow_recognized_as_polygon_geometry(self, tmp_path):
         src, first_vertex, _cat_map = _write_polygon_geoparquet(tmp_path / "src.parquet", n=40)
         out = tmp_path / "out.parquet"
-        r = cogp.build(src, out, encoding="geoarrow", row_group_size=32)
+        r = co_geoparquet.build(src, out, encoding="geoarrow", row_group_size=32)
 
         con = duckdb.connect()
         _load_duck_geoarrow(con)
@@ -403,7 +403,7 @@ class TestGeoArrowSemanticTypeViaDuckGeoArrow:
 
 
 # ---------------------------------------------------------------------------
-# 6. The CLI entry point (`cogp build ...`), not only the Python API -
+# 6. The CLI entry point (`co-geoparquet build ...`), not only the Python API -
 #    invoked in-process via `cli.main(argv)`, per the task instructions.
 # ---------------------------------------------------------------------------
 

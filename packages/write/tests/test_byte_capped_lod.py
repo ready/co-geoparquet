@@ -23,12 +23,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.build.vertex import _flatten_with_counts, _geoarrow_geometry
-from cogp.build.vertex_stream import assign_levels
-from cogp.io.sidecar import feature_metadata
-from cogp.lod.feature import BYTES_PER_VERTEX, DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO
-from cogp.manifest.format import read_manifest
-from cogp.pipeline import VertexConfig, VertexPipeline
+from co_geoparquet.build.vertex import _flatten_with_counts, _geoarrow_geometry
+from co_geoparquet.build.vertex_stream import assign_levels
+from co_geoparquet.io.sidecar import feature_metadata
+from co_geoparquet.lod.feature import BYTES_PER_VERTEX, DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO
+from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
 _GEO_META = {"version": "1.1.0", "primary_column": "geometry",
              "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
@@ -227,8 +227,8 @@ def test_level_bytes_none_restores_the_count_ladder(
         tmp_path, polygons_with_known_vertex_counts):
     """Anyone who needs the old cut - e.g. unpunctured road classes - sets
     `level_bytes=None` and gets it back unchanged."""
-    from cogp.lod.feature import levels_by_area
-    from cogp.io.sources import areas_from_wkb
+    from co_geoparquet.lod.feature import levels_by_area
+    from co_geoparquet.io.sources import areas_from_wkb
 
     src, _npoints = polygons_with_known_vertex_counts
     lv = VertexPipeline(_cfg(tmp_path, level_bytes=None)).levels(src)
@@ -246,7 +246,7 @@ def test_defaults_are_two_mebibytes_and_ratio_four(tmp_path):
 def test_the_header_records_how_the_ladder_was_cut(
         tmp_path, polygons_with_known_vertex_counts, streaming):
     """`level_bytes`/`level_ratio` are the geometry pipeline's counterpart of the
-    point pipeline's `alpha`/`targets`: without them a reader (or `cogp inspect`)
+    point pipeline's `alpha`/`targets`: without them a reader (or `co-geoparquet inspect`)
     cannot tell how L0 was chosen."""
     src, _npoints = polygons_with_known_vertex_counts
     cfg = _cfg(tmp_path, level_bytes=4_096, level_ratio=2, streaming=streaming)
@@ -264,7 +264,7 @@ def test_the_header_says_null_level_bytes_for_the_count_ladder(
 
 
 def test_cli_exposes_the_budget(tmp_path, polygons_with_known_vertex_counts, capsys):
-    from cogp.cli import main
+    from co_geoparquet.cli import main
 
     src, _npoints = polygons_with_known_vertex_counts
     out = tmp_path / "cli.parquet"

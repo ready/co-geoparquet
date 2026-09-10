@@ -1,11 +1,11 @@
 #!/usr/bin/env python
-"""Regenerate the conformance fixtures that cogp itself produces.
+"""Regenerate the conformance fixtures that co-geoparquet itself produces.
 
     .venv/bin/python conformance/generate.py
 
 Writes, for every fixture named in `FIXTURES`:
 
-    conformance/fixtures/<name>.gpqm    the manifest, as cogp wrote it
+    conformance/fixtures/<name>.gpqm    the manifest, as co-geoparquet wrote it
     conformance/expected/<name>.json    its decoded header + per-layer arrays
 
 The companion Parquet of each build is deliberately NOT kept: it is an order of
@@ -15,7 +15,7 @@ every build runs in a temp directory and only the `.gpqm` is copied out. The man
 build uses `<name>.parquet` rather than a random temp name — the header has to stay
 stable across regenerations.
 
-`fixtures/small_points.gpqm` is NOT generated here. It predates cogp (see README) and is
+`fixtures/small_points.gpqm` is NOT generated here. It predates co-geoparquet (see README) and is
 kept exactly as it is; this script never touches it.
 
 Determinism: every input is numpy with a fixed seed, and point LOD assignment is keyed on
@@ -36,8 +36,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-import cogp
-from cogp.manifest.format import read_manifest
+import co_geoparquet
+from co_geoparquet.manifest.format import read_manifest
 
 ROOT = Path(__file__).resolve().parent
 FIXTURES_DIR = ROOT / "fixtures"
@@ -102,19 +102,19 @@ def _polygons_source(path):
 
 def _points_geoarrow(work, name):
     src = _points_source(work / "points_src.parquet")
-    return cogp.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
+    return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
                       row_group_size=POINT_ROW_GROUP)
 
 
 def _points_streaming(work, name):
     src = _points_source(work / "points_src.parquet")
-    return cogp.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
+    return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
                       row_group_size=POINT_ROW_GROUP, streaming=True)
 
 
 def _points_wkb(work, name):
     src = _points_source(work / "points_src.parquet")
-    return cogp.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
+    return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
                       row_group_size=POINT_ROW_GROUP, encoding="wkb")
 
 
@@ -129,13 +129,13 @@ def _points_lod_column(work, name):
     presence either way, breaks on exactly one of the two fixtures.
     """
     src = _points_source(work / "points_src.parquet")
-    return cogp.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
+    return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
                       row_group_size=POINT_ROW_GROUP, lod_column=True)
 
 
 def _polygon_geoarrow(work, name):
     src = _polygons_source(work / "polygons_src.parquet")
-    return cogp.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
+    return co_geoparquet.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
                       n_feature_levels=POLYGON_LEVELS,
                       level_bytes=POLYGON_LEVEL_BYTES)
 
@@ -154,7 +154,7 @@ def _polygon_vertex_err(work, name):
     hand against the two fixtures side by side.
     """
     src = _polygons_source(work / "polygons_src.parquet")
-    return cogp.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
+    return co_geoparquet.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
                       n_feature_levels=POLYGON_LEVELS,
                       level_bytes=POLYGON_LEVEL_BYTES, vertex_err=True)
 
@@ -204,7 +204,7 @@ def _expected_doc(manifest_path, name, description):
             entry[field] = getattr(layer, field).tolist()
         layers.append(entry)
     return {
-        "generated_by": f"cogp {cogp.__version__} via conformance/generate.py",
+        "generated_by": f"co-geoparquet {co_geoparquet.__version__} via conformance/generate.py",
         "fixture": description,
         "header": m.header,
         "layers": layers,
@@ -215,7 +215,7 @@ def generate(names=None):
     selected = list(FIXTURES) if not names else names
     for name in selected:
         builder, description = FIXTURES[name]
-        with tempfile.TemporaryDirectory(prefix=f"cogp-conformance-{name}-") as tmp:
+        with tempfile.TemporaryDirectory(prefix=f"co-geoparquet-conformance-{name}-") as tmp:
             work = Path(tmp)
             builder(work, name)
             manifest = work / f"{name}.gpqm"

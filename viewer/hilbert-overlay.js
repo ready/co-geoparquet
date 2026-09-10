@@ -2,7 +2,7 @@
  * HilbertOverlay — draws the Hilbert curve itself over the map.
  *
  * Ported from `geoparquet-tiling/viewer/hilbert-overlay.js` (frozen reference) to
- * `@cogp/render`'s exports. Self-contained, like `manifest-inspector.js`: it builds deck.gl
+ * `@ready/co-geoparquet-layers`'s exports. Self-contained, like `manifest-inspector.js`: it builds deck.gl
  * layers from the current bounds and returns them. Delete this file and its call site and
  * nothing else changes.
  *
@@ -11,7 +11,7 @@
  * UMD global to read (the demo loads `@deck.gl/layers` as a real ES module from esm.sh, see
  * `app.js`'s docstring for why), so the three layer classes are passed in explicitly as
  * `layers` instead — same shape otherwise, right down to `ORDER`/`xyToLonLat`/`lonlatToXY`
- * still coming from the same mercator module (`@cogp/render`'s `mercator.ts`, exported from
+ * still coming from the same mercator module (`@ready/co-geoparquet-layers`'s `mercator.ts`, exported from
  * its main barrel, unchanged from the frozen reference's `gpq.js`).
  *
  * The curve cannot be drawn at its true order. The index is order 31, i.e. 4^31 ≈ 4.6e18
@@ -27,7 +27,7 @@
  *   the ranges     the segments the current query actually selected, highlighted; this is
  *                  why a rectangle needs several ranges rather than one
  */
-import { ORDER, xyToLonLat, lonlatToXY } from "../packages/render/dist/src/index.js";
+import { ORDER, xyToLonLat, lonlatToXY } from "../packages/layers/dist/src/index.js";
 
 /** Forward Hilbert index at a small order (fits in a Number for order <= ~26). */
 function hilbertSmall(cx, cy, order) {

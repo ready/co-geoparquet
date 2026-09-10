@@ -14,7 +14,7 @@ era it was measured in, and is listed in [Older measurements](#older-measurement
 
 ## 1. The six artifacts
 
-Built with `cogp build --streaming` and otherwise stock defaults (`row_group_size` 10000;
+Built with `co-geoparquet build --streaming` and otherwise stock defaults (`row_group_size` 10000;
 for the geometry pipeline `target_bytes` 262144, `level_bytes` 2097152, `level_ratio` 4;
 for the point pipeline `alpha` 0.6 and the built-in `targets` ladder, except `overture-us`
 whose ladder carries two extra rungs). Rows, levels, bytes and seconds are from the build
@@ -190,22 +190,22 @@ bytes at 1 MB and 23x at 2 MB **for no reduction in requests at all** (2 either 
 
 ## Reproducing all of it
 
-Prerequisites: `pip install -e "packages/write[dev]"`, and `cd packages/render && npm
-install && npm run build` (the harnesses import `packages/render/dist`, i.e. the shipped
+Prerequisites: `pip install -e "packages/write[dev]"`, and `cd packages/layers && npm
+install && npm run build` (the harnesses import `packages/layers/dist`, i.e. the shipped
 code, not a copy of it).
 
 **Build an artifact** (what §1 and §2 record):
 
-    .venv/bin/cogp build INPUT.parquet OUTPUT.parquet --streaming
-    .venv/bin/cogp inspect OUTPUT.gpqm          # header keys, per-level row groups/rows
+    .venv/bin/co-geoparquet build INPUT.parquet OUTPUT.parquet --streaming
+    .venv/bin/co-geoparquet inspect OUTPUT.gpqm          # header keys, per-level row groups/rows
 
-`cogp build` prints rows, levels, Parquet bytes, manifest bytes and seconds; the six-row
+`co-geoparquet build` prints rows, levels, Parquet bytes, manifest bytes and seconds; the six-row
 build record for §1 is the JSON in the rebuild logs (one object per artifact, `label`,
 `seconds`, `rows`, `levels`, `parquet_bytes`, `manifest_bytes`, `level_bytes`, and a
 `layers` array of `{L, row_groups, rows, geom_MB}`).
 
 **Reader measurements** (§3–§8) run in Node against the published objects. Each harness
-imports `packages/render/dist/src/{manifest,query,hyparquet,buffer}.js` and needs only
+imports `packages/layers/dist/src/{manifest,query,hyparquet,buffer}.js` and needs only
 `hyparquet` + `hyparquet-compressors` installed, plus the six `.gpqm` files (fetch them
 next to the harness — they are 5–140 KB):
 
@@ -241,12 +241,12 @@ against something that no longer exists to measure. Each is labelled in place.
 
 | number | what it measured | where it is quoted |
 |---|---|---|
-| L0 = 20.2 MB (`ca-buildings`), 31.5 MB (`ca-segments`); 98 / 159 row groups | the count-based LOD ladder these artifacts had before `level_bytes` | `packages/write/src/cogp/lod/feature.py`, `packages/render/src/buffer.ts` |
-| 294 / 477 requests for a statewide L0 | the same artifacts read with `geometry` + `lod_level`, one request per column chunk | `packages/render/src/buffer.ts` |
-| 22.1 s / 31.5 MB, 42.4 s / 281.6 MB, 42.2 s / 1000.3 MB | three read-ahead strategies tried before span planning, on the 0.1 `ca-segments` artifact | `packages/render/src/buffer.ts#planSpans` |
-| 5.8 s median duration for a 66 KB chunk; 3042 MB heap of 4192 MB | a browser session against S3 over HTTP/1.1 | `packages/render/src/buffer.ts`, `viewer/app.js` |
-| 47,558,256 B reported as 46,661,322 B | GitHub Pages gzipping a Parquet, on the Texas artifact while it still carried `lod_level` | `packages/render/src/buffer.ts#probeObject` |
-| ~2,667 B/feature marginal, ~43 GB extrapolated; 1,461 → 870 → 638 B/feature | the in-memory build path's RSS, from the `geoparquet-tiling` research repo | `README.md`, `docs/FORMAT.md`, `packages/write/src/cogp/io/sidecar.py` |
+| L0 = 20.2 MB (`ca-buildings`), 31.5 MB (`ca-segments`); 98 / 159 row groups | the count-based LOD ladder these artifacts had before `level_bytes` | `packages/write/src/co-geoparquet/lod/feature.py`, `packages/layers/src/buffer.ts` |
+| 294 / 477 requests for a statewide L0 | the same artifacts read with `geometry` + `lod_level`, one request per column chunk | `packages/layers/src/buffer.ts` |
+| 22.1 s / 31.5 MB, 42.4 s / 281.6 MB, 42.2 s / 1000.3 MB | three read-ahead strategies tried before span planning, on the 0.1 `ca-segments` artifact | `packages/layers/src/buffer.ts#planSpans` |
+| 5.8 s median duration for a 66 KB chunk; 3042 MB heap of 4192 MB | a browser session against S3 over HTTP/1.1 | `packages/layers/src/buffer.ts`, `viewer/app.js` |
+| 47,558,256 B reported as 46,661,322 B | GitHub Pages gzipping a Parquet, on the Texas artifact while it still carried `lod_level` | `packages/layers/src/buffer.ts#probeObject` |
+| ~2,667 B/feature marginal, ~43 GB extrapolated; 1,461 → 870 → 638 B/feature | the in-memory build path's RSS, from the `geoparquet-tiling` research repo | `README.md`, `docs/FORMAT.md`, `packages/write/src/co-geoparquet/io/sidecar.py` |
 | 403.63 s / 44.21 GB vs 440.12 s / 36.38 GB | in-memory vs streaming on a 125M-row Overture build | `docs/FORMAT.md` Appendix A.2 |
 | 223.7 MB / 19,949 B / 2.22 MB per statewide trace vs layout B | the pyramid-major vs cell-major layout decision, in `geoparquet-tiling` | `docs/DESIGN.md` §5 |
-| 1.85 MB against a 256 KB budget (7.1x) | row-count-only row-group planning on LA buildings | `packages/write/src/cogp/build/vertex.py` |
+| 1.85 MB against a 256 KB budget (7.1x) | row-count-only row-group planning on LA buildings | `packages/write/src/co-geoparquet/build/vertex.py` |

@@ -9,17 +9,17 @@ one on screen without building anything.
 The repo is not on PyPI or npm yet, so both halves are installed from a checkout.
 
 ```sh
-git clone https://github.com/ready/cogp.git
-cd cogp
+git clone https://github.com/ready/co_geoparquet.git
+cd co-geoparquet
 python3.12 -m venv .venv
 .venv/bin/pip install -e "packages/write[dev]"
 ```
 
 Python 3.12+. The `[dev]` extra adds pytest and shapely, which only the tests need.
-Installing the package also installs a `cogp` command:
+Installing the package also installs a `co-geoparquet` command:
 
 ```sh
-.venv/bin/cogp build --help
+.venv/bin/co-geoparquet build --help
 .venv/bin/python -m pytest packages/write     # 457 passed, 1 skipped
 ```
 
@@ -30,13 +30,13 @@ The input must already be **GeoParquet in lon/lat degrees** (OGC:CRS84 / EPSG:43
 from something else, and for every flag.
 
 ```sh
-.venv/bin/cogp build input.parquet out.parquet    # -> out.parquet + out.gpqm
+.venv/bin/co-geoparquet build input.parquet out.parquet    # -> out.parquet + out.gpqm
 ```
 
 Two files come out: the Parquet, and the manifest beside it. Read the manifest back with
 
 ```sh
-.venv/bin/cogp inspect out.gpqm --rows 2
+.venv/bin/co-geoparquet inspect out.gpqm --rows 2
 ```
 
 which prints the header keys and, per LOD layer, each row group's Hilbert start, row range
@@ -45,23 +45,23 @@ and geometry byte span.
 ## Build the renderer
 
 ```sh
-cd packages/render
+cd packages/layers
 npm install
 npm run build     # tsc -p tsconfig.json -> dist/
 npm test          # node --test dist/test/*.test.js — 243 tests
 ```
 
-`npm run build` is not optional: the package ships `dist/`, and the layer is imported from
-it. Peer dependencies are **deck.gl 9.3** (`@deck.gl/core`, `@deck.gl/layers`,
-`@deck.gl/geo-layers`), **`@geoarrow/deck.gl-geoarrow` 0.4**, **`@geoarrow/geoarrow-js`
-0.3** and **`apache-arrow` 15+**; `hyparquet` and `hyparquet-compressors` are *optional*
+`npm run build` is not optional: `dist/` is gitignored, and the layer is imported from
+it. Peer dependencies are **`@deck.gl/core` 9.3**, **`@geoarrow/deck.gl-geoarrow` 0.4**
+(which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`) and
+**`apache-arrow` 15+**; `hyparquet` and `hyparquet-compressors` are *optional*
 peers, needed only if you use the built-in fetcher rather than
 [your own](/guide/byo-reader).
 
 ## Put it on screen
 
 ```js
-import { COGeoParquetLayer } from "./node_modules/@cogp/render/dist/src/layers.js";
+import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
 
 new COGeoParquetLayer({
   id: "buildings",
@@ -84,7 +84,9 @@ Every artifact the measurements are taken against is public and CORS-enabled, so
 fastest path to a picture is the demo viewer:
 
 - In the docs: **[Live viewer](/viewer)**, with all six as presets.
-- From a checkout, with the range-capable dev server the local artifact needs:
+- From a checkout, with the range-capable dev server the local artifact needs. The
+  viewer imports the compiled layer from `packages/layers/dist/`, so run the build above
+  first:
 
   ```sh
   node viewer/devserver.mjs
@@ -100,5 +102,5 @@ fastest path to a picture is the demo viewer:
 ## Next
 
 - [Concepts](/guide/concepts) — Hilbert order, the LOD ladder, the manifest.
-- [Creating artifacts](/guide/creating-artifacts) — every `cogp build` option.
+- [Creating artifacts](/guide/creating-artifacts) — every `co-geoparquet build` option.
 - [How a read works](/WALKTHROUGH) — the same path, traced over ten real points.

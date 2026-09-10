@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from cogp.core.simplify import vertex_errors
+from co_geoparquet.core.simplify import vertex_errors
 
 
 def _max_deviation(xs, ys, keep):

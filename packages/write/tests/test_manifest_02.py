@@ -20,9 +20,9 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Point, Polygon, to_wkb
 
-import cogp
-from cogp.io.footer import geometry_schema_elements, schema_elements
-from cogp.manifest.format import (_DILATED_FIELDS_02, _FIELDS_02, Layer, Manifest,
+import co_geoparquet
+from co_geoparquet.io.footer import geometry_schema_elements, schema_elements
+from co_geoparquet.manifest.format import (_DILATED_FIELDS_02, _FIELDS_02, Layer, Manifest,
                                   read_manifest, write_manifest)
 
 _WKB_META = {"version": "1.1.0", "primary_column": "geometry",
@@ -56,7 +56,7 @@ def _polygons_src(path, n=200, seed=20250904):
 def point_artifact(tmp_path):
     src = _points_src(tmp_path / "points_src.parquet")
     out = tmp_path / "points.parquet"
-    cogp.build(src, out, targets=(120, 260), row_group_size=64)
+    co_geoparquet.build(src, out, targets=(120, 260), row_group_size=64)
     return out, out.with_suffix(".gpqm")
 
 
@@ -64,7 +64,7 @@ def point_artifact(tmp_path):
 def point_wkb_artifact(tmp_path):
     src = _points_src(tmp_path / "points_src.parquet")
     out = tmp_path / "points_wkb.parquet"
-    cogp.build(src, out, targets=(120, 260), row_group_size=64, encoding="wkb")
+    co_geoparquet.build(src, out, targets=(120, 260), row_group_size=64, encoding="wkb")
     return out, out.with_suffix(".gpqm")
 
 
@@ -72,7 +72,7 @@ def point_wkb_artifact(tmp_path):
 def polygon_artifact(tmp_path):
     src = _polygons_src(tmp_path / "polys_src.parquet")
     out = tmp_path / "polys.parquet"
-    cogp.build(src, out, row_group_size=64, n_feature_levels=3, level_bytes=320)
+    co_geoparquet.build(src, out, row_group_size=64, n_feature_levels=3, level_bytes=320)
     return out, out.with_suffix(".gpqm")
 
 
@@ -207,7 +207,7 @@ def _walk_pages(blob, want_values):
     the test exercises the contract rather than restating the arithmetic that
     produced the manifest.
     """
-    from cogp.io.footer import _Reader
+    from co_geoparquet.io.footer import _Reader
 
     pos, seen, pages = 0, 0, 0
     while seen < want_values:
@@ -330,7 +330,7 @@ def test_parquet_schema_omits_the_files_other_columns(tmp_path):
     tests/test_lod_column_optin.py.)"""
     src = _points_src(tmp_path / "points_src.parquet")
     parquet = tmp_path / "points_lodcol.parquet"
-    cogp.build(src, parquet, targets=(120, 260), row_group_size=64, lod_column=True)
+    co_geoparquet.build(src, parquet, targets=(120, 260), row_group_size=64, lod_column=True)
     els = read_manifest(str(parquet.with_suffix(".gpqm"))).header["parquet_schema"]
     assert "lod_level" not in [e["name"] for e in els]
     assert "lod_level" in [e["name"] for e in schema_elements(parquet)]

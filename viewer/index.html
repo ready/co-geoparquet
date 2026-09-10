@@ -1,6 +1,6 @@
 <!doctype html>
 <meta charset="utf-8">
-<title>@cogp/render demo — GeoArrow deck.gl layers</title>
+<title>@ready/co-geoparquet-layers demo — GeoArrow deck.gl layers</title>
 <style>
   html, body { margin: 0; height: 100%; background: #121826; color: #e6e9ef;
                font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
@@ -81,7 +81,7 @@
 </style>
 <div id="map"><canvas id="deck-canvas" style="width:100%;height:100%;display:block"></canvas></div>
 <div id="hud">
-  <h1>@cogp/render demo</h1>
+  <h1>@ready/co-geoparquet-layers demo</h1>
   <div id="sub">GeoArrow deck.gl layers over a Hilbert-ordered cloud-optimized GeoParquet artifact</div>
 
   <div class="row" id="datasets">
@@ -173,7 +173,7 @@
 
   <h2>simplify</h2>
   <!-- Douglas-Peucker tolerance in SCREEN PIXELS. The artifact stores each vertex's own DP
-       deviation (`cogp build --vertex-err`), so thinning is a threshold on a column that is
+       deviation (`co-geoparquet build --vertex-err`), so thinning is a threshold on a column that is
        already fetched inside the geometry's byte range whenever the manifest advertises it --
        changing this rebuilds the Arrow batches from the decode cache, with no new request.
        It only ever drops VERTICES: the LOD ladder decides which features are drawn, so a
@@ -235,7 +235,7 @@
   </details>
 </div>
 
-<!-- The bare specifiers @cogp/render's compiled `dist/src/*.js` actually carries at
+<!-- The bare specifiers @ready/co-geoparquet-layers's compiled `dist/src/*.js` actually carries at
      runtime, and nothing else. Five of them:
 
        * `apache-arrow`      -- geoarrow.js / view-plan.js, for RecordBatch construction;
@@ -275,7 +275,7 @@
      statically, `?deps=` and all -- that is deliberate and load-bearing, not tidiness. The
      browser treats two imports of the same resolved URL as ONE module, so `layers.js`'s
      `CompositeLayer` and app.js's `Deck` come from the same @deck.gl/core instance, and the
-     `RecordBatch` @cogp/render builds is `instanceof` the classes
+     `RecordBatch` @ready/co-geoparquet-layers builds is `instanceof` the classes
      @geoarrow/geoarrow-js checks against. Different URLs here would load a second copy of
      each and fail SILENTLY -- geometry nobody recognizes, or luma.gl's "multiple versions
      detected". See app.js's module docstring. -->

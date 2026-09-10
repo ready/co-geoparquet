@@ -47,7 +47,7 @@ JSON object. `fields` is required and names the per-row-group arrays that follow
 `hilbert_start`, in order, which is how a new field is added without changing the magic.
 A reader must use `header.fields` rather than assuming a fixed set.
 
-Keys written by `cogp` 0.2:
+Keys written by `co-geoparquet` 0.2:
 
 | Key | Meaning | Written by |
 |---|---|---|
@@ -60,7 +60,7 @@ Keys written by `cogp` 0.2:
 | `encoding` | Geometry encoding of the companion Parquet: `"geoarrow"` (default) or `"wkb"` (see "Output encoding" below) | both |
 | `streaming` | `true` on an artifact built by a streaming path (`--streaming`); absent otherwise, never `false` | both, streaming only |
 | `lod_column` | `true` on an artifact whose companion Parquet carries the optional `lod_level` column (`lod_column=True` / `--lod-column`); absent otherwise, never `false` — same convention as `streaming`. Nothing in the read path needs it: the layer index is the level either way. It exists so a consumer can tell, without the footer, whether `WHERE lod_level <= 1` is available in a plain GeoParquet reader | both, `--lod-column` only |
-| `vertex_err` | Present only on an artifact whose companion Parquet carries the optional `vertex_err` column (`vertex_err=True` / `--vertex-err`); absent otherwise, never `false`. The value is an object describing the quantisation — `{"encoding": "log2x8", "units": "grid"}` is the only form written so far — so a reader can decode the column without knowing which cogp version wrote it. When present, `fields` also carries `byte_length_verr`. See "`vertex_err`" below | geometry only, `--vertex-err` only |
+| `vertex_err` | Present only on an artifact whose companion Parquet carries the optional `vertex_err` column (`vertex_err=True` / `--vertex-err`); absent otherwise, never `false`. The value is an object describing the quantisation — `{"encoding": "log2x8", "units": "grid"}` is the only form written so far — so a reader can decode the column without knowing which co-geoparquet version wrote it. When present, `fields` also carries `byte_length_verr`. See "`vertex_err`" below | geometry only, `--vertex-err` only |
 | `alpha`, `targets` | LOD assignment parameters (the point pipeline's density quota; the geometry pipeline ranks by feature area or class and cuts at `level_bytes` instead) | points only |
 | `renderable_rows` | Rows with valid geometry | points only |
 | `kind` | `"geometry"` on vertex-grain artifacts; absent on feature-grain | geometry only |
@@ -85,7 +85,7 @@ Added in 0.2, so a reader can decode geometry without the Parquet footer at all:
 |---|---|---|
 | `bbox` | `[west, south, east, north]` in lon/lat degrees, bounding the whole artifact's renderable rows. Previously only in the Parquet's `geo` file metadata, i.e. footer-only — so an initial fit-to-artifact needed a footer read for four numbers | both |
 | `geometry_types` | GeoParquet geometry family names present. Was geometry-only in 0.1; the point pipelines now write it too, always `["Point"]`, so a reader never has to special-case its absence | both |
-| `codec` | Parquet compression codec of the geometry column chunks, `"zstd"` for every artifact any `cogp` writer has produced. Recorded rather than assumed. Note the spelling: this is pyarrow's lowercase name, whereas Parquet's own thrift enum — and so `hyparquet`'s `CompressionCodec` — spells it `"ZSTD"` | both |
+| `codec` | Parquet compression codec of the geometry column chunks, `"zstd"` for every artifact any `co-geoparquet` writer has produced. Recorded rather than assumed. Note the spelling: this is pyarrow's lowercase name, whereas Parquet's own thrift enum — and so `hyparquet`'s `CompressionCodec` — spells it `"ZSTD"` | both |
 | `parquet_schema` | The geometry column's Parquet schema subtree (below) | both |
 
 `parquet_schema` is a JSON array of Parquet `SchemaElement` objects in depth-first order,
@@ -132,7 +132,7 @@ see "`vertex_err`" below.)
 in-memory counterpart's keys plus `streaming: true`.
 
 Readers MUST ignore unknown keys. `layout` and `cell_order` were written by the earlier
-`gpq` implementation and are absent from `cogp` output; nothing reads them.
+`gpq` implementation and are absent from `co-geoparquet` output; nothing reads them.
 
 ## Manifest 0.1 — the legacy layout
 
@@ -170,7 +170,10 @@ Reading a 0.1 manifest as 0.2:
 artifacts written before the `encoding` key existed have no `encoding` key at all, not a
 different value. A reader that finds no `encoding` key in the header MUST treat the
 Parquet's coordinate columns as the older quantized layout — `x: int32, y: int32` — rather
-than the `geometry: struct<x: double, y: double>` layout described below. The 0.1 x/y
+than the `geometry: struct<x: double, y: double>` layout described below, unless the header
+carries `parquet_schema`: that is the geometry column's own schema, so a reader MAY take a
+group element there as the GeoArrow layout and a `BYTE_ARRAY` leaf as WKB, whatever the
+reason the `encoding` key is missing. The 0.1 x/y
 byte-range pair still addresses the same conceptual x and y coordinate columns in either
 case, so only the decode of the fetched bytes changes, not the fetch mechanism.
 
@@ -189,7 +192,7 @@ one) rather than trusting the missing key.
 ## Output encoding
 
 Feature-grain artifacts (`FeaturePipeline`, one row per point feature) are written as
-real GeoParquet, in one of two encodings (`cogp.build(..., encoding=...)`,
+real GeoParquet, in one of two encodings (`co_geoparquet.build(..., encoding=...)`,
 `BuildConfig.encoding`, default `"geoarrow"`):
 
 - **`"geoarrow"`** (default) — `geometry: struct<x: double, y: double>`, a GeoArrow-native
@@ -205,10 +208,10 @@ Either way, the schema also carries:
 
 - any other columns from the input GeoParquet, carried through unchanged.
 - `lod_level: uint8` — the level of detail this row was assigned to — **only** when the
-  artifact was built with `lod_column=True` (`cogp build --lod-column`). It is off by
+  artifact was built with `lod_column=True` (`co-geoparquet build --lod-column`). It is off by
   default, and the manifest header records `lod_column: true` when it is on.
 - `vertex_err: list<uint8>` — per-vertex Douglas–Peucker importance — **only** on a
-  line/polygon artifact built with `vertex_err=True` (`cogp build --vertex-err`), never on
+  line/polygon artifact built with `vertex_err=True` (`co-geoparquet build --vertex-err`), never on
   a point one. Also off by default; the header records the `vertex_err` key when it is on.
   See "`vertex_err`" below.
 
@@ -230,7 +233,7 @@ built both ways, and pin exactly that difference.
 The file also carries GeoParquet 1.1 `geo` file metadata (`version: "1.1.0"`,
 `primary_column: "geometry"`, `columns.geometry.encoding: "point"` or `"WKB"`), which is
 what makes the output readable as GeoParquet by DuckDB, GDAL and geopandas — not just by
-`cogp`. There is no `crs` key in this metadata: per the GeoParquet spec an absent `crs`
+`co-geoparquet`. There is no `crs` key in this metadata: per the GeoParquet spec an absent `crs`
 defaults to OGC:CRS84, which matches what the pipeline actually produces.
 
 ### One geometry span, both encodings
@@ -262,7 +265,7 @@ its own fetch, and needs the footer (or its own arithmetic) to place it.
 
 A reader must therefore treat `lod_level` as **absent unless proven present**: on the
 footer-free path it is unreadable by construction, and on the footer path the file may
-simply not declare it. `packages/render` narrows its own read list per file
+simply not declare it. `packages/layers` narrows its own read list per file
 (`hyparquet.ts`'s `readableDefaultColumns`) and fills each batch's level from the layer the
 row group was found in — the same value the column would have carried.
 
@@ -299,7 +302,7 @@ of this document**, which said `VertexPipeline` only implemented `"geoarrow"` an
 `encoding="wkb"` and `FeatureConfig(streaming=True)` raised `NotImplementedError`. That is
 no longer true of any of the three (nor, per the code comments, was it ever true for the
 current one-row-per-feature `VertexPipeline` — see below): all were exercised directly
-while updating this document (`cogp build` on a small polygon fixture with
+while updating this document (`co-geoparquet build` on a small polygon fixture with
 `--encoding wkb`, with `--streaming`, and a point fixture with `--streaming --encoding
 wkb`), and all completed and produced valid `geo`-metadata GeoParquet with no error.
 
@@ -310,11 +313,11 @@ suite — see "Streaming" below).
 
 ## Point and vertex output
 
-`cogp` has two build pipelines, chosen by the input geometry's nesting depth. **As of the
+`co-geoparquet` has two build pipelines, chosen by the input geometry's nesting depth. **As of the
 current code, both write one row per feature and both produce valid GeoParquet** — this is
 a change from an earlier design (see below) that this document previously described as
 current; it is documented here from reading `build/vertex.py` directly and confirmed by
-running `cogp build` on point and polygon fixtures and inspecting the output.
+running `co-geoparquet build` on point and polygon fixtures and inspecting the output.
 
 - **`FeaturePipeline` (points, depth 0)** — one row per feature. Output is the
   `geometry: struct<x, y>` (geoarrow) or `geometry: binary` (wkb) + `geo` metadata layout
@@ -329,7 +332,7 @@ running `cogp build` on point and polygon fixtures and inspecting the output.
   available on this pipeline only). The `geo` file
   metadata's `columns.geometry.encoding` is the lowercase GeoParquet family name (e.g.
   `"polygon"`) for the geoarrow case, or `"WKB"` for the wkb case — verified directly:
-  building a small polygon fixture through `cogp build` produced
+  building a small polygon fixture through `co-geoparquet build` produced
   `{"encoding": "polygon", "geometry_types": ["Polygon"], ...}` in its `geo` metadata for
   the default encoding, and `{"encoding": "WKB", ...}` with `--encoding wkb`.
 
@@ -370,7 +373,7 @@ row group against the query box dilated by at least that row group's own `max_ex
 (clamping the dilated box to the grid's `[0, 2^31 - 1]` on each axis), not against the
 query box itself. Dilating the whole layer by its maximum `max_extent` satisfies this but
 over-fetches badly on line artifacts, where one kilometre-scale feature then drags every
-row group near the viewport into every plan; `@cogp/render` dilates per row group,
+row group near the viewport into every plan; `@ready/co-geoparquet-layers` dilates per row group,
 rounding each extent up to a power of two so a plan needs only a handful of distinct
 Hilbert decompositions. Any on-screen row estimate a reader budgets with should come from
 the UNDILATED query box: a row group reached only by the dilation contributes at most the
@@ -381,11 +384,11 @@ the screen. Dilating by the full extent over-fetches slightly (the centre is the
 centre, so half the extent is the exact bound); over-fetch is the intended price of the
 field, a miss is a rendering bug. Layers without the field — every point artifact — are
 planned against the undilated box: a point has no extent to stick out by.
-`packages/render/src/query.ts`'s `planView` is the reference implementation.
+`packages/layers/src/query.ts`'s `planView` is the reference implementation.
 
 ### `vertex_err`: per-vertex Douglas–Peucker importance
 
-**Optional, off by default, lines and polygons only.** `cogp build --vertex-err`
+**Optional, off by default, lines and polygons only.** `co-geoparquet build --vertex-err`
 (`vertex_err=True`) writes one extra Parquet column beside the geometry —
 
     vertex_err: list<element: uint8 not null>
@@ -497,7 +500,7 @@ per-row-group `byte_length_verr` that locates the bytes), never from the Parquet
 reasons, and the second is the one that bites:
 
 - the header is the only place the QUANTISATION is stated. A column merely *named*
-  `vertex_err` — written by another producer, a later cogp with a different encoding, or a
+  `vertex_err` — written by another producer, a later co-geoparquet with a different encoding, or a
   user's own pipeline — holds values on a scale nobody declared, and thresholding those
   against the recipe below drops real geometry at a tolerance nobody chose. That is a wrong
   picture, not an error, so it is not self-correcting. A reader that does not recognise the
@@ -510,7 +513,7 @@ So: no manifest, no read. A manifest without the key, or with an unrecognised `e
 also no read. Never a failure, in any of those cases — un-thinned geometry is always a
 correct answer, and the column's absence is a documented no-op. This is why a **plain
 GeoParquet** file (one with no companion manifest at all) is read with no simplification
-whatever its columns are called; `packages/render/src/plain.ts` is the reference
+whatever its columns are called; `packages/layers/src/plain.ts` is the reference
 implementation of that path, and the repository README documents what it means for the
 layer's `simplify` prop.
 
@@ -531,7 +534,7 @@ left it degenerate — at a zoom where a building footprint is a fraction of a p
 is just the two 255 endpoints of every ring, and a reader that dropped those rings would
 empty a whole-artifact view of geometry the ladder had chosen. Collapse such a ring to a
 minimal valid one instead (its highest-coded vertices plus its closing vertex) and leave the
-feature count alone. `packages/render/src/geoarrow.ts`'s `simplifyBatch` is the reference
+feature count alone. `packages/layers/src/geoarrow.ts`'s `simplifyBatch` is the reference
 implementation.
 
 From screen pixels at a given zoom (256 px tiles, order-31 grid):
@@ -561,7 +564,7 @@ difference.
 
 ## Streaming
 
-`cogp.build(src, out, streaming=True)` (`--streaming` on the CLI) is an alternative
+`co_geoparquet.build(src, out, streaming=True)` (`--streaming` on the CLI) is an alternative
 implementation strategy for the same build, not a different output format. **Its central
 guarantee: streaming and in-memory builds of the same input produce byte-identical Parquet
 and value-identical manifests.** This is enforced by the test suite
@@ -641,18 +644,18 @@ range was out of scope here.
 
 ## Command line
 
-Installing `packages/write` (`pip install -e "packages/write[dev]"`) installs a `cogp`
-console script (`packages/write/src/cogp/cli.py`, wired via `[project.scripts]` in
+Installing `packages/write` (`pip install -e "packages/write[dev]"`) installs a `co-geoparquet`
+console script (`packages/write/src/co-geoparquet/cli.py`, wired via `[project.scripts]` in
 `packages/write/pyproject.toml`). Every option below was read directly from `cli.py`'s
 `argparse` setup and confirmed by running `--help`; the worked example that follows was run
 for this documentation task, not transcribed from a description.
 
-    cogp build INPUT.parquet OUTPUT.parquet [options]
-    cogp inspect ARTIFACT.gpqm
+    co-geoparquet build INPUT.parquet OUTPUT.parquet [options]
+    co-geoparquet inspect ARTIFACT.gpqm
 
-`cogp build --help`:
+`co-geoparquet build --help`:
 
-    usage: cogp build [-h] [--manifest MANIFEST] [--encoding {geoarrow,wkb}]
+    usage: co-geoparquet build [-h] [--manifest MANIFEST] [--encoding {geoarrow,wkb}]
                       [--streaming] [--lod-column] [--vertex-err]
                       [--row-group-size N] [--threads N] [--memory-limit SIZE]
                       [--target-bytes N] [--selector {area,class}]
@@ -675,7 +678,7 @@ for this documentation task, not transcribed from a description.
                             holding it in memory
       --lod-column          also write the per-row lod_level column into the
                             output Parquet (default: off — the manifest's layer
-                            index is the level, so no cogp reader reads it; turn
+                            index is the level, so no co-geoparquet reader reads it; turn
                             it on for LOD filtering in a plain GeoParquet reader)
       --vertex-err          [lines/polygons] also write the per-vertex vertex_err
                             column - each vertex's Douglas-Peucker importance as a
@@ -715,9 +718,9 @@ for this documentation task, not transcribed from a description.
       --spill-dir DIR       [points, --streaming] directory for spill files
                             (default: system temp)
 
-`cogp inspect --help`:
+`co-geoparquet inspect --help`:
 
-    usage: cogp inspect [-h] [--rows N] manifest
+    usage: co-geoparquet inspect [-h] [--rows N] manifest
 
     positional arguments:
       manifest    path to a .gpqm manifest file
@@ -730,21 +733,21 @@ for this documentation task, not transcribed from a description.
 
 A small GeoParquet file was built for this task (5,000 synthetic points, numpy with a
 fixed seed, WKB geometry plus `geo` file metadata), confirmed to carry valid GeoParquet
-`geo` metadata before building. `cogp build` on it:
+`geo` metadata before building. `co-geoparquet build` on it:
 
-    $ cogp build cities.parquet cities.cogp.parquet
-    wrote cities.cogp.parquet
+    $ co-geoparquet build cities.parquet cities.co-geoparquet.parquet
+    wrote cities.co-geoparquet.parquet
       rows            5,000
       levels          1
       parquet bytes   62,049
       manifest bytes  474
       seconds         0.01
-    manifest: cities.cogp.gpqm
+    manifest: cities.co-geoparquet.gpqm
 
-`cogp inspect` on the resulting manifest:
+`co-geoparquet inspect` on the resulting manifest:
 
-    $ cogp inspect cities.cogp.gpqm
-    file          cities.cogp.gpqm
+    $ co-geoparquet inspect cities.co-geoparquet.gpqm
+    file          cities.co-geoparquet.gpqm
     format        GPQM3 (delta+varint)
     on disk       474 B gzipped
     layers        1
@@ -760,7 +763,7 @@ fixed seed, WKB geometry plus `geo` file metadata), confirmed to carry valid Geo
       targets            [125000, 500000, 2000000, 8000000]
       rows               5000
       renderable_rows    5000
-      parquet            cities.cogp.parquet
+      parquet            cities.co-geoparquet.parquet
       encoding           geoarrow
       bbox               [-122.49815375278214, 32.6008047744658, -117.90010609040282, 37.99936538423509]
       geometry_types     ['Point']
@@ -779,9 +782,9 @@ because each point contributes one coordinate. On a 0.1 manifest the same line s
 span derived from the x/y pair and no `values` column, and the layer is tagged
 `0.1 x/y pair`.
 
-Building the same input with `--streaming` (`cogp build cities.parquet cities.stream.parquet
+Building the same input with `--streaming` (`co-geoparquet build cities.parquet cities.stream.parquet
 --streaming --manifest cities.stream.gpqm`) produced a `cities.stream.parquet` that `cmp`
-showed byte-identical to `cities.cogp.parquet` above (62,049 bytes both), confirming the
+showed byte-identical to `cities.co-geoparquet.parquet` above (62,049 bytes both), confirming the
 byte-identical guarantee this document states above.
 
 ## Array encoding

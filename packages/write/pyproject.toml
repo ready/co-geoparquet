@@ -1,17 +1,17 @@
 [project]
-name = "cogp"
+name = "co-geoparquet"
 version = "0.1.0"
 description = "Cloud-optimized GeoParquet: build LOD-pyramid artifacts with a Hilbert-indexed manifest"
 requires-python = ">=3.12"
 license = "MIT"
-license-files = ["../../LICENSE"]
+license-files = ["LICENSE"]
 dependencies = ["numpy>=2.3", "pyarrow>=23", "duckdb>=1.1", "geoarrow-pyarrow>=0.2"]
 
 [project.optional-dependencies]
 dev = ["pytest>=9", "shapely>=2.1"]
 
 [project.scripts]
-cogp = "cogp.cli:main"
+co-geoparquet = "co_geoparquet.cli:main"
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -19,7 +19,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["cogp*"]
+include = ["co_geoparquet*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

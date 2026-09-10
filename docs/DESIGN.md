@@ -1,9 +1,9 @@
-# Design: `cogp` — a standalone polyglot repo for cloud-optimized GeoParquet
+# Design: `co-geoparquet` — a standalone polyglot repo for cloud-optimized GeoParquet
 
 Date: 2026-08-30
 Status: approved, not yet implemented
-Location: `~/cogp` (new repo, outside `~/src/geoparquet-tiling`)
-Supersedes: the earlier `gpq.pipeline` additive-layer design, and the `cogp/`-as-subdirectory
+Location: `~/co-geoparquet` (new repo, outside `~/src/geoparquet-tiling`)
+Supersedes: the earlier `gpq.pipeline` additive-layer design, and the `co-geoparquet/`-as-subdirectory
 revision of it.
 
 ## 1. Problem
@@ -26,21 +26,21 @@ strategies whose names give no hint they are related.
 
 ## 2. Strategy: a new standalone repo
 
-`cogp` is a **new git repository at `~/cogp`**, not a subdirectory of this one. It is seeded by
+`co-geoparquet` is a **new git repository at `~/co-geoparquet`**, not a subdirectory of this one. It is seeded by
 porting `gpq/`, and it contains two published packages plus the format contract that binds them.
 
 `~/src/geoparquet-tiling` keeps `gpq/`, `scripts/`, `viewer/`, `data/` and `docs/` exactly as
-they are. It becomes the **reference and research repo**; `~/cogp` becomes the **product**.
+they are. It becomes the **reference and research repo**; `~/co-geoparquet` becomes the **product**.
 
 This resolves "clean it up" against "do not break the measurements":
 
 - **`gpq/` is the reference oracle.** Its 17 test files keep passing, unmodified.
 - **`scripts/` keeps importing `gpq`.** Every number in `docs/RESULTS.md` stays reproducible.
-- **`cogp` is free to restructure**, because nothing depends on it yet.
+- **`co-geoparquet` is free to restructure**, because nothing depends on it yet.
 - **The port is provable.** `gpq`'s tests carry over with imports repointed; if they pass
   otherwise unchanged, behaviour was preserved.
 
-`gpq/` is deleted only if and when `cogp` fully replaces it. Not in scope here.
+`gpq/` is deleted only if and when `co-geoparquet` fully replaces it. Not in scope here.
 
 ## 3. Constraints
 
@@ -52,15 +52,15 @@ This resolves "clean it up" against "do not break the measurements":
 | C4 | Two pipelines, named by **row grain** | `Feature*` and `Vertex*`, not "point vs geometry" |
 | C5 | One dependency stack: **duckdb + geoarrow** | shapely is never a runtime import |
 | C6 | **Layout A only** | Layout removed from the parameter surface and the manifest |
-| C7 | **`cogp` imports nothing from `gpq`** | It must stand alone as its own repo |
-| C8 | Cross-repo checks live in `geoparquet-tiling` | So `~/cogp` never depends on the old repo |
+| C7 | **`co-geoparquet` imports nothing from `gpq`** | It must stand alone as its own repo |
+| C8 | Cross-repo checks live in `geoparquet-tiling` | So `~/co-geoparquet` never depends on the old repo |
 
-C7 and C8 are what make `~/cogp` a real repo rather than a directory that pretends to be one.
+C7 and C8 are what make `~/co-geoparquet` a real repo rather than a directory that pretends to be one.
 
 ## 4. Repository layout
 
 ```
-~/cogp/                          new git repo
+~/co-geoparquet/                          new git repo
   README.md   LICENSE   .gitignore
   docs/
     FORMAT.md                    the contract: GPQM3 + Parquet layout  (§7)
@@ -68,7 +68,7 @@ C7 and C8 are what make `~/cogp` a real repo rather than a directory that preten
   packages/
     write/                       Python — builds artifacts
       pyproject.toml
-      src/cogp/
+      src/co-geoparquet/
         __init__.py
         core/       hilbert  quantize  ranges  simplify     pure math, no I/O
         lod/        density (was lod)  feature (was flod)  vertex (was vchunk)
@@ -90,8 +90,8 @@ C7 and C8 are what make `~/cogp` a real repo rather than a directory that preten
 ```
 
 Packages are named by **role, not language** (`write` / `render`), so a future third
-implementation fits without renaming. Importable Python name stays `cogp`; the npm package is
-`@cogp/render`.
+implementation fits without renaming. Importable Python name stays `co-geoparquet`; the npm package is
+`@ready/co-geoparquet-layers`.
 
 Noted asymmetry: `render` also owns *reading and query planning*, not only drawing. That is
 precisely why §7 exists.
@@ -100,7 +100,7 @@ precisely why §7 exists.
 
 `gpq/` (frozen), `scripts/` (frozen), `data/`, `docs/RESULTS.md`, `docs/CONCEPTS.md`, and
 `viewer/` — which keeps the HTML demos, `hilbert-overlay.js`, `manifest-inspector.js`,
-`deckgl-shim.js` and `crosscheck.mjs`, and becomes a consumer of `@cogp/render`.
+`deckgl-shim.js` and `crosscheck.mjs`, and becomes a consumer of `@ready/co-geoparquet-layers`.
 
 ## 5. Layout A only
 
@@ -124,7 +124,7 @@ equivalent statewide first paint on today's rebuilt `ca-fabric` is 1.16 MB in 13
 (51 row groups, 4.51 MB, at the 500,000-row budget this trace used), and its manifest is
 10.9 KB. See `docs/MEASUREMENTS.md` §3 and §6.
 
-`cogp` drops entirely: the `layout` parameter, `_row_group_plan_b`, `_auto_cell_order`, and the
+`co-geoparquet` drops entirely: the `layout` parameter, `_row_group_plan_b`, `_auto_cell_order`, and the
 `cell_order` knob. B survives in frozen `gpq/` as the evidence for the verdict.
 
 ### Manifest header
@@ -176,7 +176,7 @@ C5 is therefore already the codebase's own choice. shapely survives only in
 the frozen `scripts/`.
 
 ```toml
-# ~/cogp/packages/write/pyproject.toml
+# ~/co-geoparquet/packages/write/pyproject.toml
 dependencies = ["numpy>=2.3", "pyarrow>=23", "duckdb>=1.1", "geoarrow-pyarrow>=0.2"]
 
 [project.optional-dependencies]
@@ -191,7 +191,7 @@ plus `.gitignore` gaining `*.egg-info/` and `.pytest_cache/`.
 ### Areas without shapely
 
 `flod.levels_by_area(areas, ...)` takes areas as input; the frozen scripts compute them with
-`shapely.area`. In `cogp` that source is DuckDB, verified against the installed duckdb 1.5.5:
+`shapely.area`. In `co-geoparquet` that source is DuckDB, verified against the installed duckdb 1.5.5:
 
 ```
 ST_Area(ST_GeomFromWKB(...))  ->  4.0     spatial extension loads cleanly
@@ -219,7 +219,7 @@ Two mitigations, both in scope:
    the `hilbert_start` sentinel rule. Prose, not code, so neither implementation is definitive.
 2. **`conformance/`** — golden `.gpqm` fixtures plus `expected/*.json` giving decoded layer
    arrays and `planView` outputs for a fixed set of viewports. Both `packages/write/tests/`
-   and `packages/render/test/` assert against the same files. This is `crosscheck.mjs`
+   and `packages/layers/test/` assert against the same files. This is `crosscheck.mjs`
    promoted from print-and-eyeball to an actual cross-language test.
 
 Fixtures are generated once from frozen `gpq/` output, so they encode today's verified
@@ -252,7 +252,7 @@ identically. This is preventive, not corrective.
 ### Shape
 
 ```python
-# packages/write/src/cogp/io/writer.py
+# packages/write/src/co-geoparquet/io/writer.py
 NULL_LEVEL     = 255
 GEOM_ENCODING  = {"x": "DELTA_BINARY_PACKED", "y": "DELTA_BINARY_PACKED"}
 WRITE_OPTS     = dict(compression="zstd", use_dictionary=False,
@@ -342,7 +342,7 @@ both source kinds, defaulting to `True` to preserve today's CSV behaviour. Both 
 reporting `raw_rows` and `distinct_rows` in `BuildResult.stages`.
 
 `ROAD_ORDER` (16 entries) and the tolerance ladder are currently copy-pasted verbatim between
-`scripts/build_ca_geometry.py` and `scripts/build_geometry_real.py`. In `cogp` they are defined
+`scripts/build_ca_geometry.py` and `scripts/build_geometry_real.py`. In `co-geoparquet` they are defined
 once as `VertexConfig` defaults. The frozen scripts keep their copies (C2).
 
 ### Layers
@@ -359,7 +359,7 @@ have to invent this layer anyway.
 
 ### Renames
 
-| `gpq/` | `cogp/` | Why |
+| `gpq/` | `co-geoparquet/` | Why |
 |---|---|---|
 | `lod.py` | `lod/density.py` | Quadtree density quota |
 | `flod.py` | `lod/feature.py` | Feature selection by area / class |
@@ -373,17 +373,17 @@ have to invent this layer anyway.
 | Phase | Where | Work | Verification |
 |---|---|---|---|
 | **0** | geoparquet-tiling | `pyproject.toml` deps; `.gitignore` gains `*.egg-info/`, `.pytest_cache/` | Clean-venv `pip install -e .`, then import every `gpq` module |
-| **1** | `~/cogp` | `git init`; repo skeleton, `pyproject.toml` + `package.json`, `docs/FORMAT.md` | `pip install -e packages/write` and `npm install` both succeed on an empty tree |
-| **2** | `~/cogp` | Port `gpq/` to `packages/write`; drop layout B; add `version: 0.1`; the §8 dedupe | The 17 test files, imports repointed and layout parametrisation removed, pass |
-| **3** | `~/cogp` | `conformance/` fixtures generated from frozen `gpq/`; both suites assert on them | Python and JS produce identical decoded arrays and `planView` results |
-| **4** | `~/cogp` | `pipeline.py` + tests | New tests pass |
+| **1** | `~/co-geoparquet` | `git init`; repo skeleton, `pyproject.toml` + `package.json`, `docs/FORMAT.md` | `pip install -e packages/write` and `npm install` both succeed on an empty tree |
+| **2** | `~/co-geoparquet` | Port `gpq/` to `packages/write`; drop layout B; add `version: 0.1`; the §8 dedupe | The 17 test files, imports repointed and layout parametrisation removed, pass |
+| **3** | `~/co-geoparquet` | `conformance/` fixtures generated from frozen `gpq/`; both suites assert on them | Python and JS produce identical decoded arrays and `planView` results |
+| **4** | `~/co-geoparquet` | `pipeline.py` + tests | New tests pass |
 | **5** | geoparquet-tiling | Differential check against frozen `gpq/` and `scripts/` | `FeaturePipeline` output byte-matches `scripts/run_pipeline.py`'s layout-A artifact; `VertexPipeline` matches `scripts/build_geometry_real.py`'s |
-| **6** | `~/cogp` | `packages/render` — port `gpq.js` and `co-geoparquet-layer.js` | `viewer/` runs against `@cogp/render` with no behaviour change |
-| **7** | `~/cogp` | `cli.py` | CLI produces artifacts identical to the Python API |
+| **6** | `~/co-geoparquet` | `packages/layers` — port `gpq.js` and `co-geoparquet-layer.js` | `viewer/` runs against `@ready/co-geoparquet-layers` with no behaviour change |
+| **7** | `~/co-geoparquet` | `cli.py` | CLI produces artifacts identical to the Python API |
 
-Phase 5 is load-bearing, and per C8 it runs **in `geoparquet-tiling`**, not in `~/cogp`: that
-repo installs `cogp` via `pip install -e ~/cogp/packages/write` alongside its own frozen `gpq`,
-and a comparison script imports both. `~/cogp` therefore never references the old repo, while
+Phase 5 is load-bearing, and per C8 it runs **in `geoparquet-tiling`**, not in `~/co-geoparquet`: that
+repo installs `co-geoparquet` via `pip install -e ~/co-geoparquet/packages/write` alongside its own frozen `gpq`,
+and a comparison script imports both. `~/co-geoparquet` therefore never references the old repo, while
 the old repo keeps the ability to prove the port. `scripts/rebuild_artifacts.py` already
 performs exactly this byte-comparison discipline and is the model.
 
@@ -410,7 +410,7 @@ Both are manifest-header-only; neither changes Parquet bytes:
   records a per-feature loop costing 16.5 us/feature; `quantize.py` is 25 `np.` calls in 25
   lines because it is pure array math. De-vectorising would make it slower.
 - `viewer/`'s HTML demos, `hilbert-overlay.js`, `manifest-inspector.js` and `deckgl-shim.js`
-  stay in `geoparquet-tiling` as a demo app consuming `@cogp/render`.
+  stay in `geoparquet-tiling` as a demo app consuming `@ready/co-geoparquet-layers`.
 - No npm or PyPI publication in this scope; both packages stay local installs.
 
 ## 12. Risks
@@ -421,8 +421,8 @@ Both are manifest-header-only; neither changes Parquet bytes:
 | DuckDB `spatial` extension unavailable in a target environment | Load lazily in `io/`, fail with a message naming the extension |
 | Port silently changes behaviour | Phase 2 test port, Phase 3 conformance, Phase 5 byte comparison — three independent checks |
 | `write` and `render` drift once on separate release cycles | §7: `FORMAT.md` as the normative contract, `conformance/` asserted by both suites |
-| Splitting the repo loses `gpq`'s history for ported files | `gpq/` is never deleted; `~/cogp` starts fresh by intent, and this spec records the provenance |
-| Two repos to keep in step during the port | Only Phase 5 spans both, and it depends on `cogp` solely through a normal editable install |
+| Splitting the repo loses `gpq`'s history for ported files | `gpq/` is never deleted; `~/co-geoparquet` starts fresh by intent, and this spec records the provenance |
+| Two repos to keep in step during the port | Only Phase 5 spans both, and it depends on `co-geoparquet` solely through a normal editable install |
 | The class layer accretes algorithms | Any diff adding an algorithm to `pipeline.py` is rejected; algorithms live in `build/` and `lod/` |
 
 ## 13. Open questions

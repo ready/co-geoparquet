@@ -1,8 +1,8 @@
 import numpy as np
 import pytest
 from shapely import LineString, Point, Polygon, get_coordinates, get_num_coordinates, from_wkb, to_wkb
-from cogp.io.prepare import features_from_wkb
-from cogp.core.quantize import lonlat_to_xy
+from co_geoparquet.io.prepare import features_from_wkb
+from co_geoparquet.core.quantize import lonlat_to_xy
 
 
 def _wkb(geoms):

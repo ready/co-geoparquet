@@ -29,9 +29,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.io.writer import NULL_LEVEL
-from cogp.manifest.format import read_manifest
-from cogp.pipeline import VertexConfig, VertexPipeline
+from co_geoparquet.io.writer import NULL_LEVEL
+from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
 
 def _polygon_wkb(rings):
