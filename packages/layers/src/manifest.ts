@@ -1,43 +1,36 @@
 /**
  * GPQM3 manifest decoder.
  *
- * Port of `viewer/gpq.js` (frozen reference, geoparquet-tiling repo) `readManifest`'s
- * decode half. Deliberately factored apart from fetching (see io.ts): `decodeManifest`
- * takes an already-decompressed ArrayBuffer and is synchronous and pure, so it can be unit
- * tested directly against fixture bytes without a network shim. `readManifest` in io.ts
- * layers the fetch + gzip decompression on top for real use.
+ * Deliberately factored apart from fetching (see io.ts): `decodeManifest` takes an
+ * already-decompressed ArrayBuffer and is synchronous and pure, so it can be unit tested
+ * directly against fixture bytes without a network shim. `readManifest` in io.ts layers the
+ * fetch + gzip decompression on top for real use.
  *
- * ## 64-bit fields: spec vs. reference implementation vs. this port
+ * ## 64-bit fields: what the wire declares vs. how this reader holds them
  *
  * docs/FORMAT.md's "Types" table declares `hilbert_start`, `row_start`, `byte_offset_x`,
  * `byte_offset_y`, `max_extent`, and `byte_offset_geom` as
  * int64 on the wire — i.e. capable of exceeding 2^53, where JS `number` starts losing
- * integer precision. `viewer/gpq.js`'s `decodeVarints(dv, pos, count, asBigInt)` is only
- * ever called with `asBigInt = true` for `hilbert_start`; every other field — including
- * the int64-width ones — is narrowed to a `Float64Array` with no bounds check, in both the
- * modern varint path and the legacy fixed-width path (`Number(dv.getBigInt64(...))`).
+ * integer precision. Only one of them needs a `bigint` in memory.
  *
- * TASK-8 followed the spec literally and kept every int64 field as `bigint`. Measured
- * against a real production manifest (`data/layout_A.gpqm`), that turned out to be
- * overcautious for all but one field: `hilbert_start` reaches 1,004,371,293,868,874,241 —
- * ~111x past 2^53, a genuine 62-bit curve index with no structural bound, so it must stay
- * `bigint`. Every other int64-declared field is structurally bounded by something other
- * than the wire width, and this port now narrows each to `number`:
+ * `hilbert_start` is a genuine 62-bit curve index with no structural bound — real values run
+ * two orders of magnitude past 2^53 — so it must stay `bigint`. Every other int64-declared
+ * field is structurally bounded by something other than the wire width, and this reader
+ * narrows each to `number`:
  *
- *   - `row_start` — bounded by total row count (max observed 10,060,000).
- *   - `byte_offset_x`, `byte_offset_y`, `byte_offset_geom` — bounded by Parquet file size
- *     (max observed 218,981,502); a byte offset would need a >9 PB file to reach 2^53.
+ *   - `row_start` — bounded by the artifact's total row count.
+ *   - `byte_offset_x`, `byte_offset_y`, `byte_offset_geom` — bounded by Parquet file size;
+ *     a byte offset would need a >9 PB file to reach 2^53.
  *   - `max_extent` — a quantized extent on the order-31 Hilbert grid (`mercator.ts`'s
  *     `SCALE = 2^31 - 1`, ~2.1e9), not a byte offset; nowhere near 2^53 either way.
  *   - `num_values` (0.2) — a Parquet leaf chunk's value count, bounded by `row_count`
  *     times the vertices per feature; int32 on the wire in the first place.
  *
- * This narrowing follows FORMAT.md's reader-guidance paragraph in "Types" (added alongside
- * this change) — but unlike `gpq.js`, it *checks*: `toSafeNumber` below throws rather than
- * silently rounding if a value ever does exceed `Number.MAX_SAFE_INTEGER`. The wire format
- * is unchanged (every field above is still int64 on disk, per the Types table); only how a
- * reader is allowed to hold the decoded value differs. See TASK-8 (initial bigint port)
- * and TASK-10 (this narrowing pass) reports for the full history.
+ * This narrowing follows FORMAT.md's reader-guidance paragraph in "Types" — and it *checks*:
+ * `toSafeNumber` below throws rather than silently rounding if a value ever does exceed
+ * `Number.MAX_SAFE_INTEGER`. The wire format is untouched (every field above is still int64
+ * on disk, per the Types table); only how a reader is allowed to hold the decoded value
+ * differs.
  */
 
 /**
@@ -47,8 +40,8 @@
  * `num_values`, `max_extent`) — never for `hilbert_start`, which has no such bound and must
  * stay `bigint`.
  *
- * Throwing here (rather than silently rounding, as `viewer/gpq.js` does) is the whole
- * point: narrowing is safe *because* these fields are bounded by row count or file size,
+ * Throwing here, rather than silently rounding, is the whole point: narrowing is safe
+ * *because* these fields are bounded by row count or file size,
  * not because JS numbers can hold any int64. If a manifest ever violates that bound, a
  * loud failure here is far preferable to a quietly-corrupted byte offset downstream.
  */
@@ -56,7 +49,7 @@ export function toSafeNumber(v: bigint, field: string): number {
   if (v > BigInt(Number.MAX_SAFE_INTEGER) || v < BigInt(Number.MIN_SAFE_INTEGER)) {
     throw new Error(
       `gpqm: field "${field}" value ${v} exceeds Number.MAX_SAFE_INTEGER (${Number.MAX_SAFE_INTEGER}); ` +
-        "this field is documented as structurally bounded (docs/FORMAT.md 'Types') but this " +
+        "the format documents this field as structurally bounded, but this " +
         "manifest violates that bound and cannot be safely narrowed to a JS number",
     );
   }
@@ -94,12 +87,11 @@ export type ManifestFieldArray =
 
 interface FieldSpec {
   readonly wire: string;
-  readonly camel: string;
   readonly wireWidth: WireWidth;
   readonly representation: FieldRepresentation;
 }
 
-// Every field named in docs/FORMAT.md's Types table, plus its camelCase JS name, its
+// Every field named in the format's Types table, plus its
 // GPQM1 fixed-width wire size, and the in-memory representation this reader chooses for
 // it. A field not in this table (future format extension) falls back to int64/bigint in
 // `fieldSpecFor` below — bigint never loses precision, so that's the safe default when
@@ -114,38 +106,33 @@ interface FieldSpec {
 // Parquet `num_values` of each geometry leaf chunk — see {@link geometrySpan}, which is how
 // a reader consumes either layout without branching, and `hyparquet.ts`, which needs
 // `num_values` to split the two GeoArrow leaves inside one range without the footer.
-// `bbox_xmin`/`bbox_ymin`/`bbox_xmax`/`bbox_ymax` were declared here and by `format.py`
-// and written by NOTHING, in any version; 0.2 drops them from both. A manifest that
-// declares one anyway still decodes, at `fieldSpecFor`'s safe bigint default.
+// `bbox_xmin`/`bbox_ymin`/`bbox_xmax`/`bbox_ymax` were declared by the format but written
+// by NOTHING, in any version; manifest layout 0.2 drops them. A manifest that declares one
+// anyway still decodes, at `fieldSpecFor`'s safe bigint default.
 const KNOWN_FIELDS: readonly FieldSpec[] = [
-  { wire: "row_start", camel: "rowStart", wireWidth: "int64", representation: "number" },
-  { wire: "byte_offset_x", camel: "byteOffsetX", wireWidth: "int64", representation: "number" },
-  { wire: "byte_length_x", camel: "byteLengthX", wireWidth: "int32", representation: "number" },
-  { wire: "byte_offset_y", camel: "byteOffsetY", wireWidth: "int64", representation: "number" },
-  { wire: "byte_length_y", camel: "byteLengthY", wireWidth: "int32", representation: "number" },
-  { wire: "row_count", camel: "rowCount", wireWidth: "int32", representation: "number" },
-  { wire: "byte_offset_geom", camel: "byteOffsetGeom", wireWidth: "int64", representation: "number" },
-  { wire: "byte_length_geom", camel: "byteLengthGeom", wireWidth: "int32", representation: "number" },
+  { wire: "row_start", wireWidth: "int64", representation: "number" },
+  { wire: "byte_offset_x", wireWidth: "int64", representation: "number" },
+  { wire: "byte_length_x", wireWidth: "int32", representation: "number" },
+  { wire: "byte_offset_y", wireWidth: "int64", representation: "number" },
+  { wire: "byte_length_y", wireWidth: "int32", representation: "number" },
+  { wire: "row_count", wireWidth: "int32", representation: "number" },
+  { wire: "byte_offset_geom", wireWidth: "int64", representation: "number" },
+  { wire: "byte_length_geom", wireWidth: "int32", representation: "number" },
   // Optional (written only with `vertex_err=True`): byte length of the `vertex_err` chunk that sits
   // immediately before the geometry span, so its offset is `byte_offset_geom - byte_length_verr`.
-  { wire: "byte_length_verr", camel: "byteLengthVerr", wireWidth: "int32", representation: "number" },
-  { wire: "num_values", camel: "numValues", wireWidth: "int32", representation: "number" },
-  { wire: "max_extent", camel: "maxExtent", wireWidth: "int64", representation: "number" },
+  { wire: "byte_length_verr", wireWidth: "int32", representation: "number" },
+  { wire: "num_values", wireWidth: "int32", representation: "number" },
+  { wire: "max_extent", wireWidth: "int64", representation: "number" },
 ];
 const FIELD_BY_WIRE = new Map(KNOWN_FIELDS.map((f) => [f.wire, f] as const));
 // Field set written by co-geoparquet 0.1 when a manifest's header omits `fields` entirely — only
 // legitimate for legacy (GPQM1) manifests; GPQM3 requires `header.fields` (FORMAT.md).
 const LEGACY_DEFAULT_FIELDS = KNOWN_FIELDS.slice(0, 6).map((f) => f.wire);
 
-function snakeToCamel(wire: string): string {
-  return wire.replace(/_([a-z0-9])/g, (_m, c: string) => c.toUpperCase());
-}
-
 function fieldSpecFor(wire: string): FieldSpec {
   return (
     FIELD_BY_WIRE.get(wire) ?? {
       wire,
-      camel: snakeToCamel(wire),
       wireWidth: "int64",
       representation: "bigint",
     }
@@ -178,8 +165,8 @@ export interface ParquetSchemaElement {
 /**
  * Manifest header. `fields` is the one key GPQM3 requires (FORMAT.md); everything else is
  * producer metadata a reader must tolerate and ignore if unrecognized — including keys not
- * yet named in the spec (`layout`, `cell_order` are pre-co-geoparquet leftovers docs/FORMAT.md
- * calls out by name) — hence the index signature rather than a closed set of keys.
+ * yet named in the spec, and the keys docs/FORMAT.md names explicitly as ignorable
+ * (`layout`, `cell_order`) — hence the index signature rather than a closed set of keys.
  *
  * The keys named below are the ones this reader actually reads; the four added by manifest
  * layout 0.2 (`bbox`, `geometry_types`, `codec`, `parquet_schema`) are exactly what lets it
@@ -218,8 +205,8 @@ export interface ManifestHeader {
    * `vertex_err: list<uint8>` column (`co-geoparquet build --vertex-err`); absent otherwise, and
    * never `false`. The value describes the QUANTISATION, so a reader can decode the column
    * without knowing which co-geoparquet version wrote it — `{"encoding": "log2x8", "units": "grid"}`
-   * is the only form written so far, and docs/FORMAT.md is explicit that a reader which
-   * does not recognise the `encoding` string must not interpret the column.
+   * is the only quantisation currently defined, and docs/FORMAT.md is explicit that a reader
+   * which does not recognise the `encoding` string must not interpret the column.
    *
    * When this is present, every layer's `fields` also carries `byte_length_verr` — see
    * {@link vertexErrSpan}.
@@ -257,8 +244,7 @@ export interface Manifest {
 }
 
 /** LEB128 of zigzagged first-order deltas, narrowed to bigint (exact for any int64 value). */
-function decodeVarintsBigInt(view: DataView, pos: number, count: number): BigInt64Array {
-  const out = new BigInt64Array(count);
+function decodeVarints(view: DataView, pos: number, count: number, sink: (i: number, value: bigint) => void): void {
   let acc = 0n;
   let p = pos;
   for (let i = 0; i < count; i++) {
@@ -272,8 +258,13 @@ function decodeVarintsBigInt(view: DataView, pos: number, count: number): BigInt
       shift += 7n;
     }
     acc += (v >> 1n) ^ -(v & 1n);
-    out[i] = acc;
+    sink(i, acc);
   }
+}
+
+function decodeVarintsBigInt(view: DataView, pos: number, count: number): BigInt64Array {
+  const out = new BigInt64Array(count);
+  decodeVarints(view, pos, count, (i, value) => { out[i] = value; });
   return out;
 }
 
@@ -285,21 +276,7 @@ function decodeVarintsBigInt(view: DataView, pos: number, count: number): BigInt
  */
 function decodeVarintsNumber(view: DataView, pos: number, count: number, field: string): Float64Array {
   const out = new Float64Array(count);
-  let acc = 0n;
-  let p = pos;
-  for (let i = 0; i < count; i++) {
-    let v = 0n;
-    let shift = 0n;
-    for (;;) {
-      const b = view.getUint8(p);
-      p += 1;
-      v |= BigInt(b & 0x7f) << shift;
-      if ((b & 0x80) === 0) break;
-      shift += 7n;
-    }
-    acc += (v >> 1n) ^ -(v & 1n);
-    out[i] = toSafeNumber(acc, field);
-  }
+  decodeVarints(view, pos, count, (i, value) => { out[i] = toSafeNumber(value, field); });
   return out;
 }
 
@@ -483,8 +460,8 @@ function optionalNumberAt(layer: ManifestLayer, wire: string, i: number): number
  * One function rather than two code paths because there was never more than one fetch. A
  * 0.1 GeoArrow manifest describes the geometry column as two leaf chunks and a 0.1 WKB
  * manifest as one, but co-geoparquet writes the GeoArrow `x` and `y` leaves ADJACENTLY inside every
- * row group, so a reader has always fetched `[byte_offset_x, byte_offset_y + byte_length_y)`
- * as a single range — the two-field layout described a range it never used separately.
+ * row group, so a reader fetches `[byte_offset_x, byte_offset_y + byte_length_y)` as a
+ * single range — the two-field layout describes a range no reader uses separately.
  * Manifest layout 0.2 therefore writes the single-range form
  * (`byte_offset_geom`/`byte_length_geom`) for both encodings, and this function returns the
  * same answer for all three shapes.
@@ -524,8 +501,7 @@ export function geometrySpan(layer: ManifestLayer, i: number): GeometrySpan {
  *
  * The manifest stores only a LENGTH, because the column is written immediately before
  * `geometry` and so its chunk ends exactly where the geometry span begins
- * (docs/FORMAT.md's "`vertex_err`", which the writer asserts per row group rather than
- * assuming). That adjacency is the whole point: one range
+ * (docs/FORMAT.md's "`vertex_err`"). That adjacency is the whole point: one range
  *
  *     [byte_offset_geom - byte_length_verr, byte_offset_geom + byte_length_geom)
  *

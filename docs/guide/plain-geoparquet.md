@@ -10,7 +10,7 @@ say which you meant.
 new COGeoParquetLayer({
   id: "someone-elses-file",
   parquetUrl: "https://…/buildings.parquet",
-  missingManifest: "plain",     // the default; "error" refuses instead
+  missingManifest: "plain",     // opt-in; the default, "error", refuses instead
 })
 ```
 
@@ -33,13 +33,20 @@ given alone means "go find the manifest beside this file". See
 
 | Value | Behaviour |
 |---|---|
-| `"error"` | A [`MissingManifestError`](/guide/errors#missingmanifesterror) is reported through `onError` and the layer stays empty. The error carries `parquetUrl` and the `manifestUrl` that was probed, and its message names both plus the `co-geoparquet build` that would create one |
-| `"plain"` *(default)* | The file is read as ordinary GeoParquet, whole |
+| `"error"` *(default)* | A [`MissingManifestError`](/guide/errors#missingmanifesterror) is reported through `onError` and the layer stays empty. The error carries `parquetUrl`, the `manifestUrl` that was probed, and the HTTP `status` the probe got, and its message names them plus the `co-geoparquet build` that would create one |
+| `"plain"` | The file is read as ordinary GeoParquet, whole |
 
-`"plain"` is the default so a bare `.parquet` link renders through the GeoArrow layers the
-way any other GeoArrow tool would draw it. The layer `console.warn`s the file's real size
-before the download starts; pass `"error"` when silently downloading a 2 GB file because a
-sidecar was missing is not a behaviour you want by accident.
+`"error"` is the default because the plain path downloads the entire file, and silently
+downloading a 2 GB file because a sidecar was missing is not a behaviour anyone wants by
+accident. Pass `"plain"` to have a bare `.parquet` link render through the GeoArrow layers
+the way any other GeoArrow tool would draw it; the layer `console.warn`s the file's real size
+before the download starts.
+
+Only a 404 or 410 from the probe means "no manifest". A 403 is ambiguous: on most hosts it
+is a permissions or CORS problem with a manifest that exists, while an S3 bucket without
+public ListBucket answers 403 for a missing object too. In `"error"` mode the error says
+which status it saw; in `"plain"` mode a 403 is treated as absent, since you have already
+accepted the whole-file read.
 
 ## It is not this package's read stack
 
@@ -174,7 +181,7 @@ bag of points as a path.
 | Situation | Do this |
 |---|---|
 | A file you control, of any size | [Build an artifact](/guide/creating-artifacts). Two files, one command |
-| Someone else's small file, once | `parquetUrl` alone — the default `missingManifest: "plain"` reads it whole |
+| Someone else's small file, once | `parquetUrl` alone with `missingManifest: "plain"`, which reads it whole |
 | Someone else's large file | Build an artifact from it. The plain path will work and will download the whole thing |
 | A `.parquet` URL that *might* have a manifest | `parquetUrl` alone. The probe costs one range request and finds it if it is there |
 

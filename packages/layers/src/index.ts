@@ -1,8 +1,7 @@
 /**
  * @ready/co-geoparquet-layers — manifest decoder and viewport query planner for GPQM3.
  *
- * TypeScript port of `viewer/gpq.js` (frozen reference, geoparquet-tiling repo). See
- * docs/FORMAT.md for the normative GPQM3 spec.
+ * See docs/FORMAT.md for the normative GPQM3 spec.
  */
 
 export const VERSION = "0.1.0" as const; // x-release-please-version
@@ -84,13 +83,13 @@ export type {
 // the one thing from that path an app has to be able to NAME, lives in `layer-support.ts`
 // and IS exported below.
 
-export { coveredFraction, rowGroupsForRanges, planView } from "./query.js";
+export { coveredFraction, rowGroupsForRanges, planView, DEFAULT_MAX_DILATION } from "./query.js";
 
 // Cancellation surface: a consumer driving `loadViewPlan` itself needs these to tell a
 // superseded plan apart from a real failure. `COGeoParquetLayer` handles it internally.
 export { ForeignAbortError, PlanAbortedError, isPlanAborted } from "./view-plan.js";
 export type { RowGroupFetcher, DrawableRowGroup, LevelBatch, RowGroupBatch, SimplifyOptions } from "./view-plan.js";
-export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
+export type { Bbox, PlannedLevel, PlanViewOptions, ViewPlan } from "./query.js";
 
 // `geoarrow.ts` and `view-plan.ts` are deliberately NOT re-exported from this barrel.
 // They carry this package's Arrow-building and viewport-plan-to-fetch plumbing, but that
@@ -98,8 +97,8 @@ export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
 // consumer never needs to think in terms of "geometry nesting depth" or build a
 // `RecordBatch` by hand, only to pass `manifestUrl`/`manifest` + `fetchRowGroup` to the
 // layer and let it pick the right sublayer from what the data actually contains. Their
-// tests import them directly (e.g. "../src/geoarrow.js"), same as `layers.ts` already did
-// before this change. `qMinForZoom`/`simplifyBatch`/`VERTEX_ERR_KEEP` stay behind that line
+// tests import them directly (e.g. "../src/geoarrow.js"), as does `layers.ts`.
+// `qMinForZoom`/`simplifyBatch`/`VERTEX_ERR_KEEP` stay behind that line
 // too: a `COGeoParquetLayer` consumer says `simplify: 1` and reads the threshold back off
 // `onLodLoad`'s `qMin`, and the only caller that needs the functions themselves is one
 // driving `loadViewPlan` by hand -- which is already importing `view-plan.js` by path.

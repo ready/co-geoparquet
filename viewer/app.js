@@ -394,8 +394,8 @@ const state = {
   basemap: new URLSearchParams(location.search).get("basemap") || "vector",
   /**
    * What to do when a pasted `.parquet` URL has no manifest beside it -- the layer's
-   * `missingManifest` prop. `"plain"` by default, matching the layer: a bare `.parquet` link
-   * renders through the GeoArrow layers rather than failing. The cost is that `"plain"`
+   * `missingManifest` prop. This demo defaults to `"plain"` (the layer itself defaults to
+   * `"error"`): a pasted `.parquet` link renders through the GeoArrow layers rather than failing. The cost is that `"plain"`
    * downloads the entire file, which for the artifacts this format exists to serve is
    * gigabytes; the layer warns with the real size, and the HUD's "offsets from" row says
    * `plain (whole file, <size>)`.

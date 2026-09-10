@@ -52,9 +52,9 @@ npm test          # node --test dist/test/*.test.js — 243 tests
 ```
 
 `npm run build` is not optional: `dist/` is gitignored, and the layer is imported from
-it. Peer dependencies are **deck.gl 9.3** (`@deck.gl/core`, `@deck.gl/layers`,
-`@deck.gl/geo-layers`), **`@geoarrow/deck.gl-geoarrow` 0.4**, **`@geoarrow/geoarrow-js`
-0.3** and **`apache-arrow` 15+**; `hyparquet` and `hyparquet-compressors` are *optional*
+it. Peer dependencies are **`@deck.gl/core` 9.3**, **`@geoarrow/deck.gl-geoarrow` 0.4**
+(which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`) and
+**`apache-arrow` 15+**; `hyparquet` and `hyparquet-compressors` are *optional*
 peers, needed only if you use the built-in fetcher rather than
 [your own](/guide/byo-reader).
 

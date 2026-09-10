@@ -13,16 +13,16 @@
  * docstring), but the logic it leans on for prop validation, sublayer selection and
  * row-group key arithmetic does not, and shouldn't go untested just because the layer class
  * around it can't run here. The key helpers (`rowGroupKey`/`planKeys`/`retainKeys`) are
- * shared with `viewer/app.js`, which drives its own render loop over the same streaming
- * path and needs exactly the same set arithmetic to decide what stays on screen.
+ * exported because an app driving its own render loop over the same streaming path needs
+ * exactly the same set arithmetic to decide what stays on screen.
  */
 import type { RecordBatch } from "apache-arrow";
 
 import { probeExists } from "./buffer.js";
 import type { FetchLike, FetchStats } from "./buffer.js";
 import type { Manifest, ManifestFieldArray, ManifestHeader } from "./manifest.js";
-import { EXTENSION_NAME_BY_DEPTH, FAMILY_BY_DEPTH } from "./geoarrow.js";
-import type { GeometryDepth, GeometryFamily } from "./geoarrow.js";
+import type { GeometryFamily } from "./geoarrow.js";
+import { geoArrowType } from "./geometry-types.js";
 import type { Bbox, ViewPlan } from "./query.js";
 import type { RowGroupFetcher } from "./view-plan.js";
 
@@ -86,14 +86,13 @@ export interface COGeoParquetFetcher extends COGeoParquetSource {
 
 /** Where a fetcher's byte offsets came from: `"manifest"` when a manifest layout 0.2
  *  manifest supplied them and the Parquet footer was never read, `"footer"` when it was.
- *  Surfaced rather than internal because the difference is 10.40 MB on a real artifact
- *  (ca-buildings' Parquet footer), and a HUD claiming a footer-free read should be able to
- *  prove it.
+ *  Surfaced rather than internal because a footer can be many megabytes on a
+ *  many-row-group file, and a UI claiming a footer-free read should be able to prove it.
  *
  *  `"plain"` is the third case and not a variety of `"footer"`: there is no manifest at
  *  all, so there is no LOD ladder and no viewport planning either -- every row group of the
  *  file is read, and by a different reader entirely (`plain.ts`, parquet-wasm straight to
- *  Arrow; see `COGeoParquetLayer`'s `missingManifest` prop). A HUD showing `"footer"` for it
+ *  Arrow; see `COGeoParquetLayer`'s `missingManifest` prop). A UI showing `"footer"` for it
  *  would be telling the user their artifact could be rebuilt into a footer-free one, when
  *  what they actually have is not an artifact. */
 export type GeometrySource = "manifest" | "footer" | "plain";
@@ -110,8 +109,8 @@ export interface COGeoParquetColumn {
   readonly nested: boolean;
 }
 
-/** Wire counters plus what the fetcher's two caches are doing -- a HUD's whole data
- *  source. Named here rather than in `hyparquet.ts` so `layers.ts` can type `onFetcher`
+/** Wire counters plus what the fetcher's two caches are doing -- the whole data source for
+ *  a stats overlay. Named here rather than in `hyparquet.ts` so `layers.ts` can type `onFetcher`
  *  without importing that module (see {@link COGeoParquetFetcher}); `hyparquet.ts`
  *  re-exports it as its own `HyparquetStats`. */
 export interface COGeoParquetFetchStats extends FetchStats {
@@ -130,7 +129,7 @@ export interface COGeoParquetFetchStats extends FetchStats {
   /** The manifest URL this read is backed by, or `null` when there is none -- an inline
    *  manifest, or a plain GeoParquet read (`source: "plain"`). Recorded because with a
    *  `parquetUrl` the manifest is FOUND rather than named (see {@link companionManifestUrl}),
-   *  so "which manifest am I actually reading?" is a question a HUD cannot otherwise
+   *  so "which manifest am I actually reading?" is a question an app cannot otherwise
    *  answer. */
   readonly manifestUrl: string | null;
   /** Bytes the Parquet footer read asked for -- 0 on the footer-free path. The one number
@@ -192,7 +191,7 @@ export type ManifestSource =
  *   - ALONE, it is the artifact-naming prop this function returns as `kind: "parquet"`: the
  *     caller has a `.parquet` URL and nothing else, which is the ordinary situation for
  *     anyone who did not build a co-geoparquet artifact.
- *   - BESIDE `manifestUrl` or `manifest`, it keeps the older meaning it has always had --
+ *   - BESIDE `manifestUrl` or `manifest`, it is instead
  *     the companion-Parquet OVERRIDE (see {@link resolveParquetUrl}): the manifest is the
  *     source, and this says where its companion file actually lives (a mirror, a signed
  *     URL, or an inline manifest with no base URL to resolve against). It is not a second
@@ -234,8 +233,8 @@ export function resolveManifestSource(props: {
 }
 
 /** Parquet file extensions {@link companionManifestUrl} recognises, matched
- *  case-insensitively. `.parquet` is what co-geoparquet writes and what every producer in this
- *  project's orbit writes; `.parq`/`.pq` exist in the wild (Dask and some Hive exports) and
+ *  case-insensitively. `.parquet` is what co-geoparquet writes and what nearly every
+ *  producer writes; `.parq`/`.pq` exist in the wild (Dask and some Hive exports) and
  *  cost one entry each to accept. */
 const PARQUET_EXTENSIONS: readonly string[] = [".parquet", ".parq", ".pq"];
 
@@ -248,16 +247,16 @@ const MANIFEST_EXTENSION = ".gpqm";
  * `.parquet` (or `.parq` / `.pq`, case-insensitively) replaced by `.gpqm`.
  *
  * This is a convention, not a format rule, and it is the convention `co-geoparquet build <input>
- * <output>` itself establishes: it writes `<output>.gpqm` next to `<output>.parquet`, and
- * every artifact pair in this repo and in the S3 bucket follows it. Which is what makes a
- * bare `.parquet` URL a usable input at all -- a caller who was handed one link can be
- * pointed at the artifact without also being told the manifest's name.
+ * <output>` itself establishes: it writes `<output>.gpqm` next to `<output>.parquet`. Which
+ * is what makes a bare `.parquet` URL a usable input at all -- a caller who was handed one
+ * link can be pointed at the artifact without also being told the manifest's name.
  *
  * Deliberately STRING arithmetic rather than `new URL`, on three counts:
  *
- *   - a relative URL stays relative (`./data/x.parquet` -> `./data/x.gpqm`); the viewer
- *     serves its shipped datasets that way, and absolutizing against a placeholder base
- *     the way `resolveParquetUrl` has to would produce a URL the page cannot fetch;
+ *   - a relative URL stays relative (`./data/x.parquet` -> `./data/x.gpqm`); a page that
+ *     serves its data from a relative path needs that, and absolutizing against a
+ *     placeholder base the way `resolveParquetUrl` has to would produce a URL it cannot
+ *     fetch;
  *   - a query string and fragment are split off first and reattached untouched, so a
  *     signed URL's `?X-Amz-...=...parquet` is neither searched for the extension nor lost;
  *   - nothing is re-encoded, so the probed URL is byte-for-byte the one the caller gave
@@ -304,16 +303,24 @@ export class MissingManifestError extends Error {
   readonly parquetUrl: string;
   /** The companion manifest URL that was probed and found absent. */
   readonly manifestUrl: string;
-  constructor(parquetUrl: string, probedManifestUrl: string) {
+  /** HTTP status the probe answered with, or `null` when no request got an answer. */
+  readonly status: number | null;
+  constructor(parquetUrl: string, probedManifestUrl: string, status: number | null = null) {
     super(
       `COGeoParquetLayer: no co-geoparquet manifest beside ${parquetUrl} -- probed ${probedManifestUrl} ` +
-        "and it is not there. Build one with `co-geoparquet build <input> <output>` (which writes the " +
-        "`.gpqm` next to the `.parquet`), or drop `missingManifest: \"error\"` to read this file " +
-        "as plain GeoParquet (the default) -- which has no LOD ladder and no viewport " +
-        "planning, so it downloads the file WHOLE.",
+        (status === 403
+          ? "and the server answered 403. On most hosts that is a permissions or CORS problem " +
+            "with the URL, not a missing file; an S3 bucket without public ListBucket answers 403 " +
+            "for a missing object too. "
+          : "and it is not there. ") +
+        "Build one with `co-geoparquet build <input> <output>` (which writes the `.gpqm` next to " +
+        "the `.parquet`), or pass `missingManifest: \"plain\"` to read this file as plain " +
+        "GeoParquet -- which has no LOD ladder and no viewport planning, so it downloads the " +
+        "file WHOLE.",
     );
     this.parquetUrl = parquetUrl;
     this.manifestUrl = probedManifestUrl;
+    this.status = status;
   }
 }
 
@@ -333,6 +340,12 @@ export class MissingManifestError extends Error {
  * variety of the above but a distinct problem (it may not be GeoParquet in any sense), and
  * it gets its own message.
  */
+/** Why WKB geometry cannot be drawn, in the words every refusal that meets one uses. */
+const WKB_UNSUPPORTED =
+  "@geoarrow/deck.gl-geoarrow has no WKB support at all -- it recognises only its six " +
+  "geoarrow.* extension types (point, linestring, polygon, multipoint, multilinestring, " +
+  "multipolygon). Convert the file with `co-geoparquet build <input> <output> --encoding geoarrow`.";
+
 export class UnsupportedGeoParquetError extends Error {
   override readonly name = "UnsupportedGeoParquetError";
   /** The Parquet that cannot be rendered. */
@@ -347,10 +360,7 @@ export class UnsupportedGeoParquetError extends Error {
           "GeoArrow-native geometry only (geoarrow.point .. geoarrow.multipolygon); convert the " +
           "file with `co-geoparquet build <input> <output> --encoding geoarrow`."
         : encoding.toLowerCase() === "wkb"
-          ? `COGeoParquetLayer: ${parquetUrl} declares GeoParquet encoding "wkb", and ` +
-            "@geoarrow/deck.gl-geoarrow has no WKB support at all -- it recognises only its six " +
-            "geoarrow.* extension types (point, linestring, polygon, multipoint, multilinestring, " +
-            "multipolygon). Convert the file with `co-geoparquet build <input> <output> --encoding geoarrow`."
+          ? `COGeoParquetLayer: ${parquetUrl} declares GeoParquet encoding "wkb", and ${WKB_UNSUPPORTED}`
           : `COGeoParquetLayer: ${parquetUrl} declares GeoParquet encoding ` +
             `${JSON.stringify(encoding)}, which is not one of the GeoArrow encodings these layers ` +
             "render (point, linestring, polygon, multipoint, multilinestring, multipolygon). " +
@@ -369,7 +379,7 @@ export type MissingManifestMode = "error" | "plain";
 
 /** How a `parquetUrl` will be read: through the manifest found beside it, or as plain
  *  GeoParquet because there is none. `status` is what the probe was answered with (`null`
- *  when the request got no answer at all), kept for a HUD or a log -- a 403 and a 404 lead
+ *  when the request got no answer at all), kept for a UI or a log -- a 403 and a 404 lead
  *  to the same place but do not mean the same thing. */
 export type ParquetSourcePlan = {
   readonly kind: "manifest" | "plain";
@@ -390,17 +400,21 @@ export type ParquetSourcePlan = {
  * different outcomes a missing manifest produces -- so it is the piece worth having tests
  * for.
  *
- * `"plain"` is the default: a bare `.parquet` link is drawn through the same GeoArrow
- * layers as an artifact, the way every other GeoArrow tool would draw it, rather than
- * failing. The plain path is NOT a graceful degradation of the manifest path -- it
- * downloads the entire file (see `COGeoParquetLayer`'s `missingManifest` docstring), which
- * for the artifacts this project exists to serve is gigabytes -- so the layer `console.warn`s
- * the real size once, and a caller who would rather refuse than start that download passes
- * `"error"`.
+ * `"error"` is the default. The plain path is NOT a graceful degradation of the manifest
+ * path -- it downloads the entire file (see `COGeoParquetLayer`'s `missingManifest`
+ * docstring), and the files this format exists for are large -- so a missing manifest is
+ * reported rather than silently turned into a whole-file download. A caller who wants a bare
+ * `.parquet` link drawn anyway opts in with `"plain"`, and the layer `console.warn`s the real
+ * size once before the download starts.
+ *
+ * Only a 404 or 410 says "absent" on its own. A 403 is ambiguous -- on most hosts it is a
+ * permissions or CORS failure on a manifest that exists, while an S3 bucket without public
+ * ListBucket answers 403 for a missing object -- so in `"error"` mode it is reported with
+ * that explanation, and only a caller who has opted into `"plain"` has it treated as absent.
  */
 export async function planParquetSource(
   parquetUrl: string,
-  { missingManifest = "plain", fetchImpl, signal }: {
+  { missingManifest = "error", fetchImpl, signal }: {
     readonly missingManifest?: MissingManifestMode;
     readonly fetchImpl?: FetchLike | undefined;
     readonly signal?: AbortSignal | undefined;
@@ -413,7 +427,7 @@ export async function planParquetSource(
   });
   if (present) return { kind: "manifest", parquetUrl, manifestUrl, status };
   if (missingManifest === "plain") return { kind: "plain", parquetUrl, manifestUrl, status };
-  throw new MissingManifestError(parquetUrl, manifestUrl);
+  throw new MissingManifestError(parquetUrl, manifestUrl, status);
 }
 
 /**
@@ -430,8 +444,8 @@ export async function planParquetSource(
  * What it deliberately does not pretend to have: LOD layers (there is one "level", 0, and
  * it is the whole file) and Hilbert indices (`hilbertStart` is zero-filled, and nothing on
  * this path reads it -- `query.ts`'s `planView` is never called, since
- * {@link plainPlan} selects every row group unconditionally). A viewer that draws the
- * Hilbert overlay from a manifest must therefore not be handed this one; `COGeoParquetLayer`
+ * {@link plainPlan} selects every row group unconditionally). An app that draws a Hilbert
+ * overlay from a manifest must therefore not be handed this one; `COGeoParquetLayer`
  * does not call `onPlan` in plain mode for exactly that reason.
  */
 export function plainManifest(rowCounts: readonly number[]): Manifest {
@@ -503,13 +517,12 @@ export function plainPlan(manifest: Manifest): ViewPlan {
 /**
  * Where the companion Parquet file is, for a `COGeoParquetLayer` that was given no
  * `fetchRowGroup` of its own and therefore has to build the default one (see
- * `layers.ts`'s `_openFetcher`).
+ * `layers.ts`'s `_openDefaultFetcher`).
  *
  * Only the MANIFEST url is normally supplied: the companion is read from the manifest's
  * own `parquet` header field and resolved relative to the manifest's URL -- which is
  * exactly what that field is for (docs/FORMAT.md), and means a correctly-built artifact
- * pair needs one input rather than two. The same rule `viewer/app.js#loadRemote` applied
- * by hand before this moved into the layer.
+ * pair needs one input rather than two.
  *
  * Split out as a pure function, and tested, because all three failure modes are ones a
  * consumer will actually hit and each needs a DIFFERENT fix:
@@ -546,15 +559,20 @@ export function resolveParquetUrl(
         "explicitly, or pass your own `fetchRowGroup`.",
     );
   }
-  // `document.baseURI` as the base for a RELATIVE manifest URL -- the shipped demo
-  // datasets are served as `./data/tx.gpqm`, which is not a valid absolute URL on its own.
-  // In a non-DOM context (SSR, `node --test`) there is no `baseURI`, so a relative manifest
-  // URL resolves against a placeholder and the caller gets an absolute URL they can still
-  // reason about, rather than a `TypeError` from `new URL`.
-  const base = typeof document !== "undefined" && document.baseURI
-    ? document.baseURI
-    : "file:///";
-  return new URL(companion, new URL(props.manifestUrl, base)).href;
+  // A relative `manifestUrl` (`./data/x.gpqm`) is resolved against the page, which is the
+  // only base that means anything; without a document there is nothing to resolve it
+  // against, and inventing one would hand back a URL no fetch can serve.
+  const base = typeof document !== "undefined" && document.baseURI ? document.baseURI : undefined;
+  let manifestUrl: URL;
+  try {
+    manifestUrl = new URL(props.manifestUrl, base);
+  } catch {
+    throw new Error(
+      `COGeoParquetLayer: manifestUrl ${JSON.stringify(props.manifestUrl)} is relative and there ` +
+        "is no document to resolve it against. Pass an absolute manifestUrl, or parquetUrl explicitly.",
+    );
+  }
+  return new URL(companion, manifestUrl).href;
 }
 
 /**
@@ -569,16 +587,15 @@ export function resolveParquetUrl(
  * `COGeoParquetLayer` would fetch real bytes, decode them, and silently render nothing,
  * with no indication why.
  *
- * A second, DISTINCT failure mode: a missing `encoding` key is not a third valid value --
- * per FORMAT.md's "Backward compatibility" note, it means the companion Parquet predates
- * the `encoding` key entirely and uses the older quantized `x: int32, y: int32` column
- * layout, not the `geometry: struct<x, y>` GeoArrow layout `encoding: "geoarrow"`
- * describes. That is equally unrenderable by these layers, but for a different reason
- * (wrong column layout entirely, not "right layout, unsupported encoding"), so it gets
- * its own message rather than being folded into the `"wkb"` case -- a caller fixing the
- * problem needs to know which one they hit. (A concurrent writer-side fix is making this
- * absent case rarer for freshly-built streaming point artifacts, but manifests written
- * before that fix, or by other producers, still exist and must still be caught here.)
+ * A second, DISTINCT failure mode: a missing `encoding` key. The format's backward
+ * compatibility rule says a header without it describes the older quantized
+ * `x: int32, y: int32` column layout, not the `geometry: struct<x, y>` GeoArrow layout --
+ * equally unrenderable, but for a different reason (wrong column layout entirely, not
+ * "right layout, unsupported encoding"), so it gets its own message. Before concluding
+ * that, the header's own `parquet_schema` is consulted when present: it is the geometry
+ * column's Parquet schema copied from the file, so a group element there (a struct or list)
+ * IS the GeoArrow layout and a `BYTE_ARRAY` leaf IS WKB, whichever way the `encoding` key
+ * went missing. Only a header that says neither is refused as legacy.
  *
  * Called from `layers.ts`'s `_openManifest`, for both `manifestUrl`- and
  * `manifest`-supplied sources (see `resolveManifestSource`) -- a caller who already has a
@@ -588,32 +605,41 @@ export function resolveParquetUrl(
  * and the accepting `"geoarrow"` case, are exercised directly under `node --test`.
  */
 export function assertRenderableEncoding(header: ManifestHeader): void {
-  const encoding = header.encoding;
+  const encoding = header.encoding ?? encodingFromParquetSchema(header);
   if (encoding === "geoarrow") return;
   if (encoding === undefined) {
     throw new Error(
-      "COGeoParquetLayer: this manifest's header has no `encoding` key, which means (per " +
-        "docs/FORMAT.md's 'Backward compatibility' note) the companion Parquet file predates " +
-        "that key and uses the legacy quantized `x: int32, y: int32` column layout -- not the " +
-        "`geometry: struct<x, y>` GeoArrow layout these layers read. Rebuild the artifact with " +
-        "a current `co-geoparquet build` (which always writes `encoding` for feature-grain output), e.g. " +
-        "`co-geoparquet build <input> <output> --encoding geoarrow`.",
+      "COGeoParquetLayer: this manifest's header has no `encoding` key and no `parquet_schema` " +
+        "to infer it from, which per the format's backward-compatibility rule means the " +
+        "companion Parquet file uses the legacy quantized `x: int32, y: int32` column layout -- " +
+        "not the `geometry: struct<x, y>` GeoArrow layout these layers read. Rebuild the " +
+        "artifact with a current writer, e.g. `co-geoparquet build <input> <output> --encoding geoarrow`.",
     );
   }
   if (encoding === "wkb") {
-    throw new Error(
-      'COGeoParquetLayer: this manifest declares encoding "wkb", but @geoarrow/deck.gl-geoarrow ' +
-        "recognises only its six geoarrow.* extension types (point, linestring, polygon, " +
-        "multipoint, multilinestring, multipolygon) -- it has no WKB support at all, so a " +
-        "WKB-encoded artifact cannot be rendered by these layers. Rebuild with GeoArrow encoding " +
-        "instead: `co-geoparquet build <input> <output> --encoding geoarrow`.",
-    );
+    throw new Error(`COGeoParquetLayer: this manifest declares encoding "wkb", and ${WKB_UNSUPPORTED}`);
   }
   throw new Error(
     `COGeoParquetLayer: this manifest declares unrecognized encoding ${JSON.stringify(encoding)} -- ` +
       'expected "geoarrow" (the only encoding these layers can render), or no `encoding` key at ' +
       "all (legacy quantized layout, also unrenderable -- see the no-`encoding` case).",
   );
+}
+
+/**
+ * What a header's `parquet_schema` says the geometry column's encoding is, for a header
+ * that carries no `encoding` key: element 0 is the file's root group and element 1 the
+ * geometry column itself, so a group there (it has children: `struct<x, y>` or a `list`
+ * nesting of one) is GeoArrow and a `BYTE_ARRAY` leaf is WKB. `undefined` when there is no
+ * `parquet_schema`, or it is not shaped like that -- the caller then falls back to the
+ * format's rule for a missing key.
+ */
+function encodingFromParquetSchema(header: ManifestHeader): "geoarrow" | "wkb" | undefined {
+  const column = header.parquet_schema?.[1];
+  if (column === undefined) return undefined;
+  if ((column.num_children ?? 0) > 0) return "geoarrow";
+  if (column.type === "BYTE_ARRAY") return "wkb";
+  return undefined;
 }
 
 /** Turn a deck.gl `Viewport.getBounds()` tuple (`[minX, minY, maxX, maxY]` in the
@@ -681,32 +707,6 @@ export function retainKeys<T>(held: Map<string, T>, keep: ReadonlySet<string>): 
   return dropped;
 }
 
-const DEPTHS: readonly GeometryDepth[] = [0, 1, 2, 3];
-
-/**
- * `ARROW:extension:name` -> `GeometryFamily`, for all SIX GeoArrow extension types.
- *
- * Four of them are the reverse of `geoarrow.ts`'s `EXTENSION_NAME_BY_DEPTH` /
- * `FAMILY_BY_DEPTH` composed together -- the four this package's own writer produces, keyed
- * by nesting depth. The other two, `geoarrow.multipoint` and `geoarrow.multilinestring`,
- * cannot be derived from a depth at all: multipoint nests exactly as deeply as linestring
- * and multilinestring exactly as deeply as polygon, so depth alone cannot tell them apart.
- * They reach this table from a PLAIN GeoParquet (`plain.ts`), where the extension name
- * comes from the file's own `geo` encoding rather than from a depth -- and getting it wrong
- * would draw a bag of points as a path, which is a wrong picture rather than an error.
- *
- * `@geoarrow/deck.gl-geoarrow` handles all six (its Scatterplot layer looks for POINT and
- * then MULTIPOINT, its Path layer LINESTRING and then MULTILINESTRING, its Polygon layers
- * POLYGON and then MULTIPOLYGON), so a `Multi*` name maps to the same family as its
- * singular -- the family names which of its layer classes to build, not what the geometry
- * literally is.
- */
-const FAMILY_BY_EXTENSION_NAME: ReadonlyMap<string, GeometryFamily> = new Map([
-  ...DEPTHS.map((depth) => [EXTENSION_NAME_BY_DEPTH[depth], FAMILY_BY_DEPTH[depth]] as const),
-  ["geoarrow.multipoint", "Point"] as const,
-  ["geoarrow.multilinestring", "LineString"] as const,
-]);
-
 /**
  * Determine which `GeometryFamily` a `RecordBatch` carries, by reading its geometry
  * field's `ARROW:extension:name` metadata -- the same tag
@@ -728,11 +728,11 @@ const FAMILY_BY_EXTENSION_NAME: ReadonlyMap<string, GeometryFamily> = new Map([
  */
 export function familyForRecordBatch(batch: RecordBatch): GeometryFamily {
   for (const field of batch.schema.fields) {
-    const tagged = field.metadata.get("ARROW:extension:name");
-    if (tagged !== undefined && FAMILY_BY_EXTENSION_NAME.has(tagged)) {
-      // Non-null: `has` was just checked.
-      return FAMILY_BY_EXTENSION_NAME.get(tagged)!;
-    }
+    // All six GeoArrow extension names, `Multi*` mapping to the same family as its singular:
+    // `@geoarrow/deck.gl-geoarrow`'s Scatterplot layer looks for POINT then MULTIPOINT, its
+    // Path layer LINESTRING then MULTILINESTRING, its Polygon layers POLYGON then MULTIPOLYGON.
+    const family = geoArrowType(field.metadata.get("ARROW:extension:name"))?.family;
+    if (family !== undefined) return family;
   }
   const field = batch.schema.fields.find((f) => f.name === "geometry");
   if (field === undefined) {

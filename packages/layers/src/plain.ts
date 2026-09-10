@@ -11,15 +11,13 @@
  *
  *     parquet-wasm -> Arrow record batches -> @geoarrow/deck.gl-geoarrow
  *
- * so that is what this module is, and it is ~250 lines rather than a second copy of the
- * read stack. The previous implementation reached the same screen by synthesizing a
- * manifest from the Parquet footer and pushing it through `hyparquet.ts`'s
- * `plain: true` mode; that shared plumbing it had no use for (span planning, the leaf page
- * walk, the `FeatureBatch` intermediate, a 192 MiB decode cache holding every row group of
- * a file that is already fully drawn) and cost the two things a plain file most obviously
- * should have had: all of its columns, and the standard route's speed. Measured on
- * `viewer/data/plain_big.parquet` (19.1 MB, 101 row groups, 2M points), whole file, same
- * local server: 1,684 ms and geometry-only, versus 249 ms and the whole table here.
+ * so that is what this module is, rather than a second copy of the read stack. Routing a
+ * manifest-less file through the manifest path instead -- by synthesizing a manifest from
+ * the Parquet footer and pushing it through `hyparquet.ts` -- would drag in plumbing it has
+ * no use for (span planning, the leaf page walk, the `FeatureBatch` intermediate, a large
+ * decode cache holding every row group of a file that is already fully drawn) and cost the
+ * two things a plain file most obviously should have: all of its columns, and the standard
+ * route's speed, which for a whole-file read is several times faster.
  *
  * ## What this path has, and what it does not
  *
@@ -31,8 +29,8 @@
  * What it DOES keep is progressive rendering, which is the whole reason it yields per row
  * group rather than handing back one table: one {@link DrawableRowGroup} per row group, in
  * ARRIVAL order, so the layer's existing per-row-group sublayer path draws the first row
- * group while the rest are still downloading (5 ms to first batch on `plain_big`, versus
- * 249 ms for the last).
+ * group -- within milliseconds of the read starting -- while the rest are still
+ * downloading.
  *
  * Three things a manifest-backed read has are structurally absent here, and each is
  * documented where a caller would look for it:
@@ -60,14 +58,13 @@
  * ## Why the reads are `{offset, limit}` and not `{rowGroups}`
  *
  * parquet-wasm's `ReaderOptions` advertises a `rowGroups` selector, and in 0.6.1 it is
- * silently IGNORED: `read({rowGroups: [1]})` on a 101-row-group file returns all 2,000,000
- * rows and downloads all 19.1 MB (verified against a request-logging server). Using it
- * would therefore have read the whole file once per row group. `offset`/`limit` ARE honoured
- * and arrow-rs prunes the row groups outside the selection, so a per-row-group
- * `{offset: rowStart, limit: rowCount}` reads exactly that row group: one range request
- * each, 1.00x the file in total, measured. `batchSize` is set to the row group's own row
- * count so each read yields exactly ONE record batch -- which is what a sublayer's `data`
- * prop wants, and what makes `(level, group)` name one Arrow object.
+ * silently IGNORED: `read({rowGroups: [n]})` returns every row of the file and downloads
+ * every byte of it. Using it would therefore have read the whole file once per row group.
+ * `offset`/`limit` ARE honoured and arrow-rs prunes the row groups outside the selection, so
+ * a per-row-group `{offset: rowStart, limit: rowCount}` reads exactly that row group: one
+ * range request each, and exactly one copy of the file in total. `batchSize` is set to the
+ * row group's own row count so each read yields exactly ONE record batch -- which is what a
+ * sublayer's `data` prop wants, and what makes `(level, group)` name one Arrow object.
  *
  * ## parquet-wasm is an OPTIONAL peer dependency
  *
@@ -76,7 +73,7 @@
  * `import("./plain.js")` in `layers.ts`, on the plain path alone. A consumer who never
  * points the layer at a manifest-less file never loads it, and therefore never needs the
  * 5.5 MB wasm binary installed. In a browser the specifier resolves through the page's
- * import map (see `viewer/index.html`); the ESM build needs its wasm instantiated once,
+ * import map; the ESM build needs its wasm instantiated once,
  * which {@link initWasm} does, while the Node build instantiates synchronously at import
  * and exposes no init function -- both are handled.
  */
@@ -90,39 +87,12 @@ import { createFetchStats } from "./buffer.js";
 import { UnsupportedGeoParquetError } from "./layer-support.js";
 import type { COGeoParquetColumn, COGeoParquetFetchStats, COGeoParquetSource } from "./layer-support.js";
 import type { GeometryDepth, GeometryFamily } from "./geoarrow.js";
+import { geoArrowType } from "./geometry-types.js";
 import type { Bbox } from "./query.js";
+import type { GeoMetadata } from "./geo.js";
+import { geoBbox, geoColumn, geoEncoding, parseGeo } from "./geo.js";
+import { arrivals } from "./arrivals.js";
 import type { DrawableRowGroup } from "./view-plan.js";
-
-/**
- * The six GeoArrow encodings a GeoParquet `geo` metadata block can name, and what each one
- * means to this renderer: how deeply the column nests, the `ARROW:extension:name` a
- * deck.gl-geoarrow layer looks for, and which sublayer family draws it.
- *
- * The extension name is taken from the ENCODING and not derived from the depth, which is
- * the one thing a depth-keyed table gets wrong: `multipoint` nests exactly as deeply as
- * `linestring` (depth 1) and `multilinestring` as deeply as `polygon` (depth 2), so a
- * depth-derived name would tag a bag of points `geoarrow.linestring` and draw it as a path.
- * A co-geoparquet artifact never carries either encoding -- `co-geoparquet build` writes point / linestring /
- * polygon / multipolygon -- which is why `geoarrow.ts`'s depth-keyed table is enough there
- * and not here.
- */
-const GEOARROW_ENCODINGS: ReadonlyMap<
-  string,
-  { readonly depth: GeometryDepth; readonly extensionName: string; readonly family: GeometryFamily }
-> = new Map([
-  ["point", { depth: 0, extensionName: "geoarrow.point", family: "Point" }],
-  ["linestring", { depth: 1, extensionName: "geoarrow.linestring", family: "LineString" }],
-  ["multipoint", { depth: 1, extensionName: "geoarrow.multipoint", family: "Point" }],
-  ["polygon", { depth: 2, extensionName: "geoarrow.polygon", family: "Polygon" }],
-  ["multilinestring", { depth: 2, extensionName: "geoarrow.multilinestring", family: "LineString" }],
-  ["multipolygon", { depth: 3, extensionName: "geoarrow.multipolygon", family: "MultiPolygon" }],
-] as const);
-
-/** The shape of a GeoParquet `geo` metadata block, as far as this module reads it. */
-export interface GeoMetadataBlock {
-  readonly primary_column?: string | undefined;
-  readonly columns?: Record<string, { readonly encoding?: string; readonly bbox?: unknown } | undefined> | undefined;
-}
 
 /** What the file's `geo` metadata says about its geometry column. */
 export interface PlainGeometry {
@@ -155,24 +125,15 @@ export interface PlainGeometry {
  * Called before a single row group is fetched, which is the point: finding out that a 2 GB
  * file cannot be drawn after downloading it would be the worst possible order.
  */
-export function plainGeometry(geo: GeoMetadataBlock | null, parquetUrl: string): PlainGeometry {
+export function plainGeometry(geo: GeoMetadata | null, parquetUrl: string): PlainGeometry {
   if (geo === null || typeof geo !== "object") throw new UnsupportedGeoParquetError(parquetUrl, null);
-  const column = geo.primary_column ?? "geometry";
-  const encoding = geo.columns?.[column]?.encoding;
-  const found = encoding === undefined ? undefined : GEOARROW_ENCODINGS.get(encoding.toLowerCase());
+  const column = geoColumn(geo);
+  const encoding = geoEncoding(geo);
+  const found = geoArrowType(encoding);
   if (found === undefined) throw new UnsupportedGeoParquetError(parquetUrl, encoding ?? null);
-  return { column, encoding: encoding!.toLowerCase(), ...found };
-}
-
-/** `[west, south, east, north]` the file covers, from its `geo` metadata -- what frames it
- *  on load. `null` when it carries no readable bbox, in which case the caller should keep
- *  the camera where it is rather than guess. */
-export function plainBbox(geo: GeoMetadataBlock | null, column: string): Bbox | null {
-  const bbox = geo?.columns?.[column]?.bbox;
-  if (!Array.isArray(bbox) || bbox.length !== 4 || !bbox.every((v) => Number.isFinite(v))) return null;
-  const [west, south, east, north] = bbox as number[];
-  // Non-null: length was just checked to be exactly 4.
-  return [west!, south!, east!, north!];
+  const { depth, extensionName, family } = found;
+  // Non-null: `geoArrowType` returned a row, so `encoding` named one.
+  return { column, encoding: encoding!.toLowerCase(), depth, extensionName, family };
 }
 
 /** What {@link PlainSource.ready} resolves to -- the {@link COGeoParquetSource} contract
@@ -349,15 +310,9 @@ export function openPlainParquet(options: PlainSourceOptions): PlainSource {
     }
     file = parquet;
     const metadata = parquet.metadata();
-    let geo: GeoMetadataBlock | null = null;
-    try {
-      const raw = metadata.fileMetadata().keyValueMetadata().get("geo");
-      geo = raw === undefined ? null : (JSON.parse(raw) as GeoMetadataBlock);
-    } catch {
-      // Absent, or present and unparseable: both are "this file does not say", which
-      // `plainGeometry` turns into the no-`geo` refusal.
-      geo = null;
-    }
+    // Absent, or present and unparseable, both parse to `null`: "this file does not say",
+    // which `plainGeometry` turns into the no-`geo` refusal.
+    const geo = parseGeo(metadata.fileMetadata().keyValueMetadata().get("geo"));
     // Before any row group is fetched -- a WKB or non-geo file cannot be drawn at all.
     const geometry = plainGeometry(geo, parquetUrl);
 
@@ -385,7 +340,7 @@ export function openPlainParquet(options: PlainSourceOptions): PlainSource {
     return {
       ready: {
         depth: geometry.depth,
-        bbox: plainBbox(geo, geometry.column),
+        bbox: geoBbox(geo, geometry.column),
         byteLength: pin.byteLength,
         etag: null,
         rowGroupRows,
@@ -491,58 +446,19 @@ export function openPlainParquet(options: PlainSourceOptions): PlainSource {
     }
     if (wanted.length === 0) return;
 
-    const queue: DrawableRowGroup[] = [];
-    let outstanding = wanted.length;
-    let failure: { readonly error: unknown } | undefined;
-    let wake: (() => void) | undefined;
-    const notify = (): void => {
-      const resume = wake;
-      wake = undefined;
-      resume?.();
-    };
-    const onAbort = (): void => { notify(); };
-    signal?.addEventListener("abort", onAbort);
-
-    try {
-      // Dispatched up front and handed out FIFO, exactly as `view-plan.ts`'s `streamParts`
-      // does and for the same reason: an async generator is pull-driven, so issuing the
-      // reads per pull would serialise a 101-row-group file behind the consumer's own
-      // render loop. `gate` is what bounds the concurrency instead.
-      for (const group of wanted) {
-        void gate(async () => {
-          // Checked at ISSUE time, not only at dispatch: the whole value of the gate is
-          // that a read whose plan has been superseded is never issued at all.
-          if (signal?.aborted || disposed) return null;
-          return readGroup(group, open, signal);
-        }).then((item) => {
-          if (item !== null) queue.push(item);
-        }, (error: unknown) => {
-          if (failure === undefined && !(signal?.aborted ?? false)) failure = { error };
-        }).finally(() => {
-          outstanding -= 1;
-          notify();
-        });
-      }
-
-      for (;;) {
-        // An abort ENDS the stream rather than throwing: unlike a manifest-backed plan
-        // there is nothing partial to distinguish from a failure -- the file is read once,
-        // and a cancelled read is simply one the layer will not draw.
-        if (signal?.aborted || disposed) return;
-        if (failure !== undefined) throw failure.error;
-        const next = queue.shift();
-        if (next !== undefined) {
-          yield next;
-          continue;
-        }
-        if (outstanding === 0) return;
-        await new Promise<void>((resolve) => { wake = resolve; });
-      }
-    } finally {
-      // Also runs when the consumer abandons the stream early (a `break`, or a layer that
-      // went away): the listener must not outlive the generator.
-      signal?.removeEventListener("abort", onAbort);
+    // An abort ENDS the stream rather than throwing: unlike a manifest-backed plan there is
+    // nothing partial to distinguish from a failure -- the file is read once, and a
+    // cancelled read is simply one the layer will not draw. `gate` bounds the concurrency.
+    const stream = arrivals<DrawableRowGroup>({ signal, stopped: () => disposed, onAbort: () => undefined });
+    for (const group of wanted) {
+      stream.track(gate(async () => {
+        // Checked at ISSUE time, not only at dispatch: the whole value of the gate is that a
+        // read whose plan has been superseded is never issued at all.
+        if (signal?.aborted || disposed) return null;
+        return readGroup(group, open, signal);
+      }));
     }
+    yield* stream.drain();
   }
 
   return {

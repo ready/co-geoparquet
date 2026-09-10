@@ -1,8 +1,7 @@
 /**
- * The seam between the manifest/query half of this package (`query.ts`'s `planView`,
- * already ported and tested) and its rendering half (`geoarrow.ts`'s Arrow adapter):
- * turn a `ViewPlan` into the per-level Arrow `RecordBatch`es a GeoArrow-consuming
- * deck.gl layer draws.
+ * The seam between the manifest/query half of this package (`query.ts`'s `planView`) and
+ * its rendering half (`geoarrow.ts`'s Arrow adapter): turn a `ViewPlan` into the per-level
+ * Arrow `RecordBatch`es a GeoArrow-consuming deck.gl layer draws.
  *
  * Fetching the actual row bytes is deliberately NOT this package's job: this package has
  * no Parquet-reading dependency (see the module docstring in `geoarrow.ts`). The caller
@@ -10,16 +9,15 @@
  * hyparquet, and reports back already-decoded columns as a {@link FeatureBatch}.
  *
  * That fetcher is called ONCE PER ROW GROUP, concurrently, never per coalesced run of
- * adjacent row groups. It used to be per run, to cut HTTP requests -- but a run's
- * `[start, end)` bounds move whenever the viewport does, so they make a hopeless
- * memoisation key: a pan that shifts one boundary invalidates the decode of every row
- * group in the run and re-runs it (nested-object assembly over ~1.6M vertices for a
- * statewide view) even though the bytes were already cached. Per-row-group bounds are
- * stable, so the caller's decode cache hits for every group the new view has in common
- * with the old one. Cutting HTTP requests is now the buffer layer's job, below this one
- * (`buffer.ts`'s `planSpans`/`coalescedBuffer` plan one range read per row group from the
- * Parquet footer), so coalescing here bought nothing on the wire and cost the cache its
- * hit rate.
+ * adjacent row groups. Coalescing here would cut HTTP requests, but a run's `[start, end)`
+ * bounds move whenever the viewport does, which makes them a hopeless memoisation key: a
+ * pan that shifts one boundary invalidates the decode of every row group in the run and
+ * re-runs it (nested-object assembly over every vertex in the run) even though the bytes
+ * were already cached. Per-row-group bounds are stable, so the caller's decode cache hits
+ * for every group the new view has in common with the old one. Cutting HTTP requests is the
+ * buffer layer's job, below this one (`buffer.ts`'s `planSpans`/`coalescedBuffer` plan one
+ * range read per row group from the Parquet footer), so coalescing here would buy nothing
+ * on the wire and cost the cache its hit rate.
  *
  * Two entry points sit on one fetch engine (`streamParts`): {@link streamViewPlan} yields
  * one Arrow batch PER ROW GROUP as each arrives, which is what lets a renderer draw the
@@ -34,6 +32,7 @@
 import type { Manifest, ManifestLayer } from "./manifest.js";
 import { requireField } from "./manifest.js";
 import { isAbort } from "./buffer.js";
+import { arrivals } from "./arrivals.js";
 import type { ViewPlan } from "./query.js";
 import type { FeatureBatch, GeometryDepth, VertexListKind } from "./geoarrow.js";
 import { buildRecordBatch, concatFeatureBatches, selectLevel, simplifyBatch } from "./geoarrow.js";
@@ -72,10 +71,10 @@ export class PlanAbortedError extends Error {
  * Not an abort, deliberately, even though it arrived as one: this plan was not cancelled,
  * so dropping it silently (which is what a caller does with an abort, and what
  * {@link isPlanAborted} exists to license) means the view is left partly drawn with nothing
- * in flight and nothing said. That is exactly what was observed against S3, where the memo
- * layers in `buffer.ts` hand a live plan an in-flight read belonging to one that has just
- * been superseded; they re-issue such a read once, and this is what a caller sees if that
- * did not happen or did not help. `cause` carries the original `AbortError`.
+ * in flight and nothing said. It arises when the memo layers in `buffer.ts` hand a live
+ * plan an in-flight read belonging to one that has just been superseded; they re-issue such
+ * a read once, and this is what a caller sees if that did not happen or did not help.
+ * `cause` carries the original `AbortError`.
  */
 export class ForeignAbortError extends Error {
   override readonly name = "ForeignAbortError";
@@ -94,9 +93,7 @@ export class ForeignAbortError extends Error {
  *  with, so a caller can test one thing instead of two. Deliberately FALSE for
  *  {@link ForeignAbortError}, which is a failure rather than this plan's cancellation. */
 export function isPlanAborted(e: unknown): boolean {
-  if (e instanceof PlanAbortedError) return true;
-  return typeof e === "object" && e !== null && "name" in e &&
-    (e as { name?: unknown }).name === "AbortError";
+  return e instanceof PlanAbortedError || isAbort(e);
 }
 
 /** One LOD level's contribution to a drawable view: the level index and the Arrow
@@ -184,6 +181,20 @@ export interface SimplifyOptions {
  * one `selectLevel`/`simplifyBatch` ordering mistake away from drawing a different picture
  * after a zoom than during one.
  */
+/** Thin `part` to `qMin`, then build its Arrow batch. Depth is inferred from the
+ *  UNSIMPLIFIED part: thinning never changes the nesting depth (it rebuilds every level and
+ *  drops none), but reading it off the input keeps the answer independent of whether
+ *  anything was thinned at all. */
+function thinAndBuild(
+  part: FeatureBatch,
+  depth: GeometryDepth | undefined,
+  qMin: number,
+  lists: VertexListKind | undefined,
+): { thinned: FeatureBatch; batch: RecordBatch } {
+  const thinned = simplifyBatch(part, qMin, lists);
+  return { thinned, batch: buildRecordBatch(depth ?? inferDepth(part.offsets.length), thinned) };
+}
+
 export function buildRowGroupBatch(
   level: number,
   group: number,
@@ -191,16 +202,12 @@ export function buildRowGroupBatch(
   depth: GeometryDepth | undefined,
   { qMin = 0, lists }: SimplifyOptions = {},
 ): RowGroupBatch {
-  const thinned = lists === undefined ? simplifyBatch(part, qMin) : simplifyBatch(part, qMin, lists);
-  // Depth is inferred from the UNSIMPLIFIED part: thinning never changes the nesting depth
-  // (it rebuilds every level and drops none), but reading it off the input keeps the answer
-  // independent of whether anything was thinned at all.
-  const partDepth = depth ?? inferDepth(part.offsets.length);
+  const { thinned, batch } = thinAndBuild(part, depth, qMin, lists);
   return {
     level,
     group,
     rows: thinned.lodLevel.length,
-    batch: buildRecordBatch(partDepth, thinned),
+    batch,
     part,
     verticesDecoded: part.x.length,
     verticesDrawn: thinned.x.length,
@@ -256,16 +263,15 @@ function inferDepth(offsetsLength: number): GeometryDepth {
  * 1. Every fetch is dispatched before the first item is yielded, so the generator's
  *    consumption rate never gates the network. An async generator is otherwise pull-driven
  *    -- a consumer that spends a frame drawing between items would, if fetches were issued
- *    per pull, serialise a statewide plan behind its own render loop: 8 row groups for a
- *    California buildings view at the viewer's default budget, up to 512 at its unlimited
- *    one.
+ *    per pull, serialise a wide plan (hundreds of row groups at a generous budget) behind
+ *    its own render loop.
  *    Bounding concurrency stays the buffer layer's job (`buffer.ts`'s
  *    `limiter`/`rangeBuffer`, default 8), exactly as {@link loadViewPlan}'s docstring
  *    already argued.
- * 2. Levels are dispatched TOGETHER, not level by level. `loadViewPlan` used to await each
- *    level's `Promise.all` in turn, which meant L1's reads queued behind all of L0's; for
- *    progressive rendering that is the difference between "the finest detail appears last"
- *    and "the finest detail appears after everything coarser has finished downloading".
+ * 2. Levels are dispatched TOGETHER, not level by level. Awaiting each level's
+ *    `Promise.all` in turn would queue L1's reads behind all of L0's; for progressive
+ *    rendering that is the difference between "the finest detail appears last" and "the
+ *    finest detail appears after everything coarser has finished downloading".
  *
  * Arrivals land in `queue` from the dispatch closures and are handed out FIFO, so the
  * yield order IS the arrival order. `wake` is how a waiting consumer learns of one; it is
@@ -280,103 +286,55 @@ async function* streamParts(
 ): AsyncGenerator<StreamedPart, void, void> {
   if (signal?.aborted) throw new PlanAbortedError();
 
-  const queue: StreamedPart[] = [];
-  let outstanding = 0;
-  /** The first NON-abort rejection seen, boxed so `undefined` stays "no failure yet". */
-  let failure: { readonly error: unknown } | undefined;
-  let wake: (() => void) | undefined;
-  const notify = (): void => {
-    const resume = wake;
-    wake = undefined;
-    resume?.();
-  };
-  const onAbort = (): void => { notify(); };
-  signal?.addEventListener("abort", onAbort);
+  const stream = arrivals<StreamedPart>({
+    signal,
+    onAbort: () => new PlanAbortedError(),
+    // An abort trumps whatever a cancelled read happened to reject with: a fetcher may
+    // surface a torn-off range read as some reader-internal failure rather than an
+    // `AbortError`, and the caller must still be able to drop a superseded plan silently
+    // (see `isPlanAborted`) -- which `arrivals` does by ignoring rejections after the abort.
+    //
+    // The converse also holds, and is the more dangerous half: a read that rejects AS an
+    // abort while this plan's signal is live was cancelled by something other than this
+    // plan (see {@link ForeignAbortError}), and passing it on as an abort is what let a
+    // superseded plan's cancellation kill the plan that replaced it, silently. It is a
+    // failure, and it is named as one.
+    mapError: (e) => (isAbort(e) ? new ForeignAbortError(e) : e),
+  });
 
-  // Set when the dispatch loop stopped early because the plan was superseded, so the
-  // consumer below ends as an abort rather than as a complete (but truncated) stream.
-  let abandoned = false;
-
-  try {
-    dispatch: for (const { level, groups } of plan.picked) {
-      if (groups.length === 0) continue;
-      // Non-null: level comes from plan.picked, built in query.ts from
-      // manifest.layers[level] directly, so it is always a valid index.
-      const layer = manifest.layers[level]!;
-      const { rowStart, rowCount } = rowFields(layer);
-      for (const group of groups) {
-        // Checked before each dispatch, not once up front: a plan is hundreds of reads and
-        // a view change lands while most of them are still unissued -- not issuing them is
-        // worth far more than cancelling them afterwards (see `loadViewPlan`'s docstring).
-        if (signal?.aborted) {
-          abandoned = true;
-          break dispatch;
-        }
-        // Non-null: callers pass row-group indices that are valid for this layer, i.e.
-        // within [0, rowStart.length) === [0, rowCount.length).
-        const start = rowStart[group]!;
-        const end = start + rowCount[group]!;
-        outstanding += 1;
-        void (async () => {
-          try {
-            const rows = await fetchRowGroup(
-              signal ? { level, start, end, signal } : { level, start, end });
-            queue.push({ level, group, part: selectLevel(rows, level) });
-          } catch (e) {
-            // An abort trumps whatever a cancelled read happened to reject with: a fetcher
-            // may surface a torn-off range read as some reader-internal failure rather than
-            // an `AbortError`, and the caller must still be able to drop a superseded plan
-            // silently (see `isPlanAborted`) instead of reporting it as a real error.
-            //
-            // The converse also holds, and is the more dangerous half: a read that rejects
-            // AS an abort while this plan's signal is live was cancelled by something other
-            // than this plan (see {@link ForeignAbortError}), and passing it on as an abort
-            // is what let a superseded plan's cancellation kill the plan that replaced it,
-            // silently. It is a failure, and it is named as one.
-            if (!signal?.aborted && failure === undefined) {
-              failure = { error: isAbort(e) ? new ForeignAbortError(e) : e };
-            }
-          } finally {
-            outstanding -= 1;
-            notify();
-          }
-        })();
-      }
+  dispatch: for (const { level, groups } of plan.picked) {
+    if (groups.length === 0) continue;
+    // Non-null: level comes from plan.picked, built in query.ts from
+    // manifest.layers[level] directly, so it is always a valid index.
+    const layer = manifest.layers[level]!;
+    const { rowStart, rowCount } = rowFields(layer);
+    for (const group of groups) {
+      // Checked before each dispatch, not once up front: a plan is hundreds of reads and a
+      // view change lands while most of them are still unissued -- not issuing them is worth
+      // far more than cancelling them afterwards (see `loadViewPlan`'s docstring). The drain
+      // below then ends as an abort, not as a complete (but truncated) stream.
+      if (signal?.aborted) break dispatch;
+      // Non-null: callers pass row-group indices that are valid for this layer, i.e.
+      // within [0, rowStart.length) === [0, rowCount.length).
+      const start = rowStart[group]!;
+      const end = start + rowCount[group]!;
+      stream.track(
+        fetchRowGroup(signal ? { level, start, end, signal } : { level, start, end })
+          .then((rows) => ({ level, group, part: selectLevel(rows, level) })),
+      );
     }
-
-    for (;;) {
-      if (signal?.aborted) throw new PlanAbortedError();
-      // Failure before drain: a real error is worth surfacing while the view is still
-      // loading rather than after an arbitrary number of arrivals have been drawn.
-      if (failure !== undefined) throw failure.error;
-      const next = queue.shift();
-      if (next !== undefined) {
-        yield next;
-        continue;
-      }
-      if (outstanding === 0) {
-        if (abandoned) throw new PlanAbortedError();
-        return;
-      }
-      await new Promise<void>((resolve) => { wake = resolve; });
-    }
-  } finally {
-    // Also runs when the consumer abandons the stream early (`break` out of a `for await`,
-    // or a layer that was removed): the in-flight reads are `signal`'s to cancel, but this
-    // listener must not outlive the generator.
-    signal?.removeEventListener("abort", onAbort);
   }
+  yield* stream.drain();
 }
 
 /**
  * Turn a `ViewPlan` into one drawable Arrow RecordBatch PER ROW GROUP, yielded in arrival
  * order, so a caller can draw each row group the moment it lands instead of waiting for
- * the whole plan -- 8 row groups / 1.70 MB for a statewide California buildings view at the
- * viewer's default 5,000-row budget, and 512 row groups / 103.90 MB at its unlimited one,
- * where waiting for the last one is several seconds of blank map.
+ * the whole plan -- a wide view at a generous budget is hundreds of row groups and tens or
+ * hundreds of megabytes, where waiting for the last one is several seconds of blank map.
  *
- * This is the streaming counterpart of {@link loadViewPlan}, which is now implemented on
- * top of it. An async generator rather than an `onRowGroup` callback because a caller's
+ * This is the streaming counterpart of {@link loadViewPlan}, which is implemented on top of
+ * it. An async generator rather than an `onRowGroup` callback because a caller's
  * error handling and its "is this plan still current?" check both want to live in ONE
  * place: `for await (const rg of streamViewPlan(...))` keeps the generation check and the
  * throttled state update in the consumer's own loop body, and abort/failure arrive at the
@@ -390,7 +348,7 @@ async function* streamParts(
  *
  * On abort the generator stops issuing fetches and throws {@link PlanAbortedError} at the
  * consumer's loop; a read that rejects after the abort is dropped rather than reported
- * (same rule `loadViewPlan` has always applied).
+ * (the same rule `loadViewPlan` applies).
  */
 export async function* streamViewPlan(
   manifest: Manifest,
@@ -415,15 +373,15 @@ export async function* streamViewPlan(
  *
  * The concurrency is not this module's to bound: whatever the fetcher reads over is
  * already gated by the buffer layer (`buffer.ts`'s `rangeBuffer`, 8 reads in flight by
- * default), while awaiting
- * each group in turn would serialise a statewide plan's row groups behind each other for no
- * gain -- 512 of them, one round trip each, for a buildings view at the unlimited budget. Concatenation follows `plan.picked[..].groups` -- ascending file order --
- * not completion order, so the result is the same whichever fetch resolves first.
+ * default), while awaiting each group in turn would serialise a wide plan's row groups
+ * behind each other for no gain -- hundreds of them, one round trip each. Concatenation
+ * follows `plan.picked[..].groups` -- ascending file order -- not completion order, so the
+ * result is the same whichever fetch resolves first.
  *
- * Implemented on {@link streamViewPlan}'s engine (`streamParts`), which changes one thing
- * about the fetching and nothing about the result: levels are now dispatched TOGETHER
- * rather than one `Promise.all` per level in turn, so L1's reads no longer queue behind
- * all of L0's. The reason to prefer the streaming path in a renderer is that nothing here
+ * Implemented on {@link streamViewPlan}'s engine (`streamParts`), which affects the
+ * fetching and not the result: levels are dispatched TOGETHER rather than one
+ * `Promise.all` per level in turn, so L1's reads do not queue behind all of L0's. The
+ * reason to prefer the streaming path in a renderer is that nothing here
  * can be drawn until the LAST row group of the whole plan has arrived -- this function
  * returns one batch per level, which does not exist until every group of that level does.
  * A caller that wants first pixels on the first arrival should consume the stream directly.
@@ -433,7 +391,7 @@ export async function* streamViewPlan(
  * `layers.ts`'s `COGeoParquetLayer`) pick a geometry family without knowing the depth
  * up front, keeping "depth" out of any public API. Passing it explicitly is still
  * supported for callers that already know it (and is exercised by this module's own
- * tests, which predate the inference and continue to pass an explicit depth).
+ * tests, which pass an explicit depth).
  */
 export async function loadViewPlan(
   manifest: Manifest,
@@ -469,14 +427,10 @@ export async function loadViewPlan(
       return part;
     });
     // `levelParts` is non-empty: `groups` was checked above, and there is one part per group.
-    const merged = concatFeatureBatches(levelParts);
-    const mergedDepth = depth ?? inferDepth(merged.offsets.length);
     // Thinning AFTER the concat, not per part: the two give the same vertex set (the
     // threshold is per-vertex and the concat only renumbers offsets), and doing it once
     // over the merged batch means one pass instead of one per row group.
-    const thinned = lists === undefined
-      ? simplifyBatch(merged, qMin) : simplifyBatch(merged, qMin, lists);
-    out.push({ level, batch: buildRecordBatch(mergedDepth, thinned) });
+    out.push({ level, batch: thinAndBuild(concatFeatureBatches(levelParts), depth, qMin, lists).batch });
   }
   return out;
 }

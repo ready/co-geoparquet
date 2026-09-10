@@ -193,23 +193,41 @@ test("planParquetSource: a 404 with missingManifest 'error' throws MissingManife
     });
 });
 
-test("planParquetSource: a 403 is treated the same as a 404 (absent, not a failure)", async () => {
+test("planParquetSource: a 403 in 'error' mode is reported as ambiguous, not as a missing file", async () => {
+  // On most hosts 403 is a permissions or CORS failure on a manifest that exists; only an
+  // S3 bucket without public ListBucket answers 403 for a missing object. The error says so
+  // and carries the status, so the caller can tell it from a plain 404.
   const { impl } = fakeFetch(403);
   await assert.rejects(
     () => planParquetSource("https://host/a/x.parquet", { fetchImpl: impl, missingManifest: "error" }),
-    MissingManifestError);
-  const { impl: impl2 } = fakeFetch(403);
-  assert.equal(
-    (await planParquetSource("https://host/a/x.parquet", { fetchImpl: impl2, missingManifest: "plain" })).kind,
-    "plain");
+    (err: unknown) => {
+      assert.ok(err instanceof MissingManifestError);
+      assert.equal(err.status, 403);
+      assert.match(err.message, /403/);
+      assert.match(err.message, /permissions or CORS/);
+      return true;
+    });
 });
 
-test("planParquetSource: with no missingManifest given, a missing manifest resolves to the plain path", async () => {
-  // The default is "plain": a user handed a bare `.parquet` link sees it drawn through the
-  // GeoArrow layers, whole-file warning and all, rather than an error. "error" is opt-in.
-  const { impl } = fakeFetch(404);
-  const plan = await planParquetSource("https://host/a/x.parquet", { fetchImpl: impl });
+test("planParquetSource: a 403 with an explicit 'plain' opt-in is treated as absent", async () => {
+  const { impl } = fakeFetch(403);
+  const plan = await planParquetSource("https://host/a/x.parquet", { fetchImpl: impl, missingManifest: "plain" });
   assert.equal(plan.kind, "plain");
+  assert.equal(plan.status, 403);
+});
+
+test("planParquetSource: with no missingManifest given, a missing manifest is an error", async () => {
+  // The default is "error": the plain path downloads the whole file, which is never what a
+  // caller who did not ask for it meant. "plain" is the opt-in.
+  const { impl } = fakeFetch(404);
+  await assert.rejects(
+    () => planParquetSource("https://host/a/x.parquet", { fetchImpl: impl }),
+    (err: unknown) => {
+      assert.ok(err instanceof MissingManifestError);
+      assert.equal(err.status, 404);
+      assert.doesNotMatch(err.message, /403/);
+      return true;
+    });
 });
 
 test("planParquetSource: a 404 in 'plain' mode resolves to the plain path instead", async () => {

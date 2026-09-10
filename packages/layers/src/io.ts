@@ -3,8 +3,8 @@
  *
  * Deliberately thin: all the format logic lives in manifest.ts, which is pure and
  * synchronous and can be unit tested directly against fixture bytes. This file's only job
- * is turning a URL into decompressed bytes, via the same `fetch` + `DecompressionStream`
- * pipeline `viewer/gpq.js`'s `readManifest` uses.
+ * is turning a URL into decompressed bytes, via a standard `fetch` + `DecompressionStream`
+ * pipeline.
  */
 
 import { decodeManifest, type Manifest } from "./manifest.js";

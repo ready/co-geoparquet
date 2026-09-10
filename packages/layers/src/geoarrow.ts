@@ -52,26 +52,11 @@ import { ORDER } from "./mercator.js";
 
 /** GeoArrow list-nesting depth of the `geometry` column: 0 = Point, 1 = LineString,
  *  2 = Polygon, 3 = MultiPolygon. Matches docs/FORMAT.md's "Output encoding". */
-export type GeometryDepth = 0 | 1 | 2 | 3;
+import type { GeometryDepth, VertexListKind } from "./geometry-types.js";
+import { EXTENSION_NAME_BY_DEPTH, geoArrowType } from "./geometry-types.js";
 
-export type GeometryFamily = "Point" | "LineString" | "Polygon" | "MultiPolygon";
-
-/** The GeoArrow extension name written to the `geometry` field's `ARROW:extension:name`
- *  metadata, keyed by nesting depth -- what `@geoarrow/deck.gl-geoarrow`'s layers key
- *  their auto-inference off (see its `utils/utils.ts: findGeometryColumnIndex`). */
-export const EXTENSION_NAME_BY_DEPTH: Readonly<Record<GeometryDepth, string>> = {
-  0: "geoarrow.point",
-  1: "geoarrow.linestring",
-  2: "geoarrow.polygon",
-  3: "geoarrow.multipolygon",
-};
-
-export const FAMILY_BY_DEPTH: Readonly<Record<GeometryDepth, GeometryFamily>> = {
-  0: "Point",
-  1: "LineString",
-  2: "Polygon",
-  3: "MultiPolygon",
-};
+export type { GeometryDepth, GeometryFamily, VertexListKind } from "./geometry-types.js";
+export { EXTENSION_NAME_BY_DEPTH, FAMILY_BY_DEPTH } from "./geometry-types.js";
 
 /**
  * Decoded columns for one batch of features, in the shape any Parquet reader hands back
@@ -236,13 +221,13 @@ function gatherAttributes(
  * depth 0-3. This is co-geoparquet's own semantics -- no GeoArrow-consuming layer knows what
  * `lod_level` means -- so it stays hand-written, unlike geometry parsing/drawing.
  *
- * Depth-generic on purpose: an earlier attempt at this project's geometry handling
- * special-cased nesting depths 1-2 and would have failed on every depth-3 MultiPolygon
- * (real LA building footprints). This walks `offsets` however deep it goes.
+ * Depth-generic on purpose: code that special-cases nesting depths 1-2 fails on every
+ * depth-3 MultiPolygon, which is what a building-footprint artifact typically is. This
+ * walks `offsets` however deep it goes.
  *
  * A batch every row of which is ALREADY at `level` is returned unchanged, which is not a
  * micro-optimization but the common case: a co-geoparquet row group never straddles LOD levels, so
- * for a well-formed artifact this filter has always been an identity that copied every
+ * for a well-formed artifact this filter is an identity that would otherwise copy every
  * coordinate to prove it. On the footer-free read path it is identity by construction --
  * `lod_level` is not read at all there, and each row's level IS the layer the row group was
  * found in -- so returning the same object is also what keeps that path from copying a
@@ -262,27 +247,9 @@ export function selectLevel(batch: FeatureBatch, level: number): FeatureBatch {
   }
   const attributes = gatherAttributes(batch.attributes, keep);
 
-  if (batch.offsets.length === 0) {
-    const x = new Float64Array(keep.length);
-    const y = new Float64Array(keep.length);
-    const lodLevel = new Uint8Array(keep.length);
-    const vertexErr = batch.vertexErr === undefined ? undefined : new Uint8Array(keep.length);
-    keep.forEach((srcIdx, i) => {
-      // Non-null: srcIdx is always a valid index into batch.x/y/lodLevel (same length).
-      x[i] = batch.x[srcIdx]!;
-      y[i] = batch.y[srcIdx]!;
-      lodLevel[i] = batch.lodLevel[srcIdx]!;
-      if (vertexErr !== undefined) vertexErr[i] = batch.vertexErr![srcIdx]!;
-    });
-    return {
-      lodLevel, x, y, offsets: [],
-      ...(attributes === undefined ? {} : { attributes }),
-      ...(vertexErr === undefined ? {} : { vertexErr }),
-    };
-  }
-
   // One unit range per kept FEATURE: `gatherRanges` walks the offsets chain from there, so
-  // the same indices that select attributes above select geometry here.
+  // the same indices that select attributes above select geometry here. At depth 0 the
+  // chain is empty and the ranges select vertices directly, which is the point case.
   const gathered = gatherRanges(
     batch.offsets, 0, keep.map((i) => [i, i + 1] as const), batch.x, batch.y, batch.vertexErr);
   return {
@@ -426,14 +393,6 @@ export function qMinForZoom(zoom: number, pixels: number): number {
   return Math.min(VERTEX_ERR_KEEP, Math.max(0, Math.round(8 * Math.log2(1 + tGrid))));
 }
 
-/** Whether an artifact's innermost vertex lists are closed RINGS (a Polygon's or
- *  MultiPolygon's) or open LINES (a LineString's, MultiLineString's or MultiPoint's).
- *
- *  It matters to {@link simplifyBatch} and nowhere else: the two want different minimum
- *  lengths, and nesting depth alone cannot tell them apart -- GeoArrow depth 2 is Polygon OR
- *  MultiLineString (see `hyparquet.ts`'s `DEPTH_BY_GEOMETRY_TYPE`, where both map to 2). */
-export type VertexListKind = "rings" | "lines";
-
 /**
  * Line/ring-ness from a manifest header's `geometry_types` ALONE, or `undefined` where that
  * key cannot answer: absent, empty, naming only types this reader does not recognise, or
@@ -452,12 +411,9 @@ export function vertexListKindFromTypes(
   let rings = false;
   let lines = false;
   for (const type of types) {
-    switch (type.toLowerCase()) {
-      case "polygon": case "multipolygon": rings = true; break;
-      case "linestring": case "multilinestring": case "point": case "multipoint":
-        lines = true; break;
-      default: break;
-    }
+    const lists = geoArrowType(type)?.lists;
+    if (lists === "rings") rings = true;
+    else if (lists === "lines") lines = true;
   }
   // Both kinds at once is ambiguous, and the tie goes to depth for the same reason the
   // absent case does: a ring floor on a line only over-keeps two vertices, while a line
@@ -467,9 +423,9 @@ export function vertexListKindFromTypes(
 }
 
 /** {@link vertexListKindFromTypes} with nesting `depth` as the fallback: depth 0-1 cannot be
- *  a closed ring (a Polygon is depth 2), and depth 2-3 is a Polygon in every artifact co-geoparquet
- *  has written. This is exactly what {@link simplifyBatch} applies internally, exported so a
- *  caller can see the answer it will get. */
+ *  a closed ring (a Polygon is depth 2), and depth 2-3 is a Polygon in every artifact the
+ *  reference writer produces. This is exactly what {@link simplifyBatch} applies
+ *  internally, exported so a caller can see the answer it will get. */
 export function vertexListKindFor(
   types: readonly string[] | undefined,
   depth: number,
@@ -497,10 +453,10 @@ export function vertexListKindFor(
  * each of them keeps.** Thinning must not overrule the ladder, and left to itself it would:
  * at a zoom where a 30 m building footprint is a twentieth of a pixel, Douglas-Peucker at a
  * one-pixel tolerance says every one of its vertices is redundant, thresholding leaves the
- * ring at first+last, and a "drop the degenerate ring" rule then empties the whole view --
- * measured, before this rule existed, as 0 of 131,119 vertices and 0 of 14,639 features at
- * the whole-artifact view of an LA buildings artifact. The ladder had chosen those features;
- * the tolerance is not entitled to un-choose them.
+ * ring at first+last, and a "drop the degenerate ring" rule then empties the view of every
+ * feature the ladder had chosen -- a blank map at exactly the zoom the ladder built a
+ * coarse level for. The ladder chose those features; the tolerance is not entitled to
+ * un-choose them.
  *
  * So no ring, no part and no feature is ever removed. Where thresholding leaves an innermost
  * list below a valid minimum, the list collapses to its most important vertices instead:
@@ -553,7 +509,7 @@ export function simplifyBatch(
   // The two "nothing to do" tests that need nothing but the arguments come FIRST, so a
   // caller that is not thinning at all (`simplify: false`, or any artifact without the
   // column) does not so much as read `offsets` -- which is what keeps this an exact
-  // pass-through on the path that has always existed.
+  // pass-through for an artifact that carries no `vertex_err` column.
   if (err === undefined || qMin <= 0) return batch;
   const depth = batch.offsets.length;
   if (depth === 0) return batch;
@@ -690,8 +646,8 @@ export function buildPolygonGeometry(
 
 /** MultiPolygon (depth 3): `list<parts: list<rings: list<vertices: struct<x,y>>>>`.
  *  `offsets[0]` is part offsets per feature (outer), `offsets[1]` ring offsets per part,
- *  `offsets[2]` vertex offsets per ring (inner) -- outermost-first. Depth 3 is the case
- *  that matters most: real LA building footprints are MultiPolygon. */
+ *  `offsets[2]` vertex offsets per ring (inner) -- outermost-first. Depth 3 is the deepest
+ *  nesting the format produces, and what a building-footprint artifact usually needs. */
 export function buildMultiPolygonGeometry(
   x: Float64Array,
   y: Float64Array,
