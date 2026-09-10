@@ -34,7 +34,7 @@ features:
   - title: Still an ordinary GeoParquet file
     details: >
       DuckDB, GDAL and geopandas open the Parquet unchanged — one row per feature, a
-      GeoParquet 1.1 geometry column, and no column co-geoparquet added. The manifest is a 5.6 KB
+      GeoParquet 1.1 geometry column, and no extra column added. The manifest is a 5.6 KB
       to 139.7 KB sidecar, and it is the only thing that is new.
     link: /FORMAT
   - title: No tile server, no request-time work
@@ -63,7 +63,7 @@ footer read.
 ```
 
 ```js
-import { COGeoParquetLayer } from "./node_modules/@ready/co-geoparquet-layers/dist/src/layers.js";
+import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
 
 new COGeoParquetLayer({ id: "mine", manifestUrl: "https://…/out.gpqm" })
 ```
