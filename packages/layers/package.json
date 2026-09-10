@@ -18,6 +18,10 @@
       "types": "./dist/src/index.d.ts",
       "import": "./dist/src/index.js"
     },
+    "./layers": {
+      "types": "./dist/src/layers.d.ts",
+      "import": "./dist/src/layers.js"
+    },
     "./hyparquet": {
       "types": "./dist/src/hyparquet.d.ts",
       "import": "./dist/src/hyparquet.js"

@@ -39,16 +39,16 @@ pulls in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolv
 plain Node — so re-exporting it from the barrel would break
 `import { decodeManifest } from "@ready/co-geoparquet-layers"` for consumers who never construct a layer.
 
-Until a `./layers` subpath is added, import the compiled module **by file path**, in a
-bundler or import-map context, exactly as you would one of deck.gl's own layers:
+It has its own subpath instead, `./layers`, so a consumer that draws imports from there
+and one that only decodes manifests never loads deck.gl:
 
 ```js
-import { COGeoParquetLayer } from "./node_modules/@ready/co-geoparquet-layers/dist/src/layers.js";
+import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
 ```
 
-A bare `@ready/co-geoparquet-layers/dist/src/layers.js` will not resolve — the `exports` map refuses
-undeclared subpaths (`ERR_PACKAGE_PATH_NOT_EXPORTED`) — so use a path, or a bundler alias.
-The [demo viewer](/viewer) does exactly this against the repo:
+A deep path such as `@ready/co-geoparquet-layers/dist/src/layers.js` will not resolve —
+the `exports` map refuses undeclared subpaths (`ERR_PACKAGE_PATH_NOT_EXPORTED`) — so use
+the subpath. The [demo viewer](/viewer) is served from the repo without an install, so it uses the relative path to the same file:
 
 ```js
 import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
@@ -194,7 +194,7 @@ to both.
 ## A fuller example
 
 ```js
-import { COGeoParquetLayer } from "./node_modules/@ready/co-geoparquet-layers/dist/src/layers.js";
+import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
 
 let fetcher = null;
 

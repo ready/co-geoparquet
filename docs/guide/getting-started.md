@@ -61,7 +61,7 @@ peers, needed only if you use the built-in fetcher rather than
 ## Put it on screen
 
 ```js
-import { COGeoParquetLayer } from "./node_modules/@ready/co-geoparquet-layers/dist/src/layers.js";
+import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
 
 new COGeoParquetLayer({
   id: "buildings",
