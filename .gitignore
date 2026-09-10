@@ -25,6 +25,27 @@ node_modules/
 # including CI, rather than against a file that only exists on one machine.
 !packages/write/tests/data/buildings_la_sample.parquet
 !viewer/data/tx.gpqm
+
+# The small artifacts the layers test suite reads directly. `lines`/`polygons` back the
+# footer-free byte-identity tests, the `*_verr` set backs the vertex-importance ones. Under
+# 600 KB together, and committed for the same reason the Python sample fixture is: a suite
+# that only passes on the machine that generated its inputs is a suite nobody can trust.
+!viewer/data/lines.parquet
+!viewer/data/lines.gpqm
+!viewer/data/polygons.parquet
+!viewer/data/polygons.gpqm
+!viewer/data/lines_verr.parquet
+!viewer/data/lines_verr.gpqm
+!viewer/data/polygons_verr.parquet
+!viewer/data/polygons_verr.gpqm
+!viewer/data/polygons_noverr.parquet
+!viewer/data/polygons_noverr.gpqm
+!viewer/data/polygons_verr_lod.parquet
+!viewer/data/polygons_verr_lod.gpqm
+!viewer/data/plain_demo.parquet
+!viewer/data/plain_big.parquet
+!viewer/data/plain_wkb.parquet
+!viewer/data/plain_nogeo.parquet
 *.log
 */superpowers/
 *.playwright-mcp/
