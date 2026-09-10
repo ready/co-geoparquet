@@ -1,6 +1,6 @@
 """Streaming build: bound peak memory by never materialising the sorted table.
 
-`cogp.build.feature.build` holds the whole table twice - `pq.read_table` plus the copy `take()`
+`co_geoparquet.build.feature.build` holds the whole table twice - `pq.read_table` plus the copy `take()`
 makes - so peak RSS is ~2x the table plus the permutation. Measured at 10.9 GB for a 10M-row
 California build (the geoparquet-tiling research repo's docs/RESULTS.md §15), and that is
 with 28 attribute columns; the same

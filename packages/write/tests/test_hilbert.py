@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from cogp.core.hilbert import ORDER, xy_to_hilbert
+from co_geoparquet.core.hilbert import ORDER, xy_to_hilbert
 
 
 @pytest.mark.parametrize("order", [1, 2, 3, 4, 5])

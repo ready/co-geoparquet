@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
-from cogp.core.simplify import vertex_errors
-from cogp.lod.vertex import chunk, reconstruct, vertex_levels
+from co_geoparquet.core.simplify import vertex_errors
+from co_geoparquet.lod.vertex import chunk, reconstruct, vertex_levels
 
 TOLS = [64.0, 16.0, 4.0, 1.0]
 

@@ -5,10 +5,10 @@
 // then break the moment the docs are deployed. But the viewer is deliberately build-free:
 // `viewer/app.js` reaches its layer by RELATIVE path,
 //
-//     import { COGeoParquetLayer } from "../packages/render/dist/src/layers.js";
+//     import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
 //
 // so the only staging that leaves that import untouched is to reproduce the repo's own
-// shape inside the built site: `/viewer/` and `/packages/render/dist/` as siblings. Doing
+// shape inside the built site: `/viewer/` and `/packages/layers/dist/` as siblings. Doing
 // it that way means the file the docs serve is byte-identical to the file `node
 // viewer/devserver.mjs` serves, so there is exactly one viewer to debug.
 //
@@ -44,8 +44,8 @@ export const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..");
  *  this — they are read cross-origin straight from the bucket. */
 const STAGE_VIEWER_DATA = process.env.DOCS_VIEWER_DATA === "1";
 
-/** The viewer's own files. `devserver.mjs`/`serve.mjs` are Node servers, not page assets,
- *  so they are not staged. */
+/** The viewer's own files. `devserver.mjs` is a Node server, not a page asset,
+ *  so it is not staged. */
 const VIEWER_FILES = [
   "index.html",
   "app.js",
@@ -53,7 +53,7 @@ const VIEWER_FILES = [
   "manifest-inspector.js",
 ];
 
-/** What of `packages/render/dist/src` the browser actually needs: the compiled modules and
+/** What of `packages/layers/dist/src` the browser actually needs: the compiled modules and
  *  their source maps (492 KB). The `.d.ts` files are for TypeScript consumers and would add
  *  284 KB the browser never reads. */
 const RENDER_DIST_KEEP = (name: string) => name.endsWith(".js") || name.endsWith(".js.map");
@@ -82,16 +82,16 @@ const MIME: Record<string, string> = {
 /** The prefixes we serve, and where each maps to on disk. Anything else is left to Vite. */
 const MOUNTS: ReadonlyArray<readonly [string, string]> = [
   ["/viewer/", path.join(REPO_ROOT, "viewer")],
-  ["/packages/render/dist/", path.join(REPO_ROOT, "packages", "render", "dist")],
+  ["/packages/layers/dist/", path.join(REPO_ROOT, "packages", "layers", "dist")],
   // The TypeScript the compiled source maps name, served raw (Vite would otherwise
   // transform it) so devtools can show the real source next to the running module.
-  ["/packages/render/src/", path.join(REPO_ROOT, "packages", "render", "src")],
+  ["/packages/layers/src/", path.join(REPO_ROOT, "packages", "layers", "src")],
 ];
 
 // ---- dev ------------------------------------------------------------------------------
 
 /**
- * Serve `viewer/` and `packages/render/dist/` from the repo, with `Range`.
+ * Serve `viewer/` and `packages/layers/dist/` from the repo, with `Range`.
  *
  * `vitepress dev`'s own static middleware only reaches inside the Vite root (`docs/`), and
  * these files are outside it on purpose, so the iframe would 404 without this. Range
@@ -101,7 +101,7 @@ const MOUNTS: ReadonlyArray<readonly [string, string]> = [
  */
 export function viewerDevServer(base: string): Plugin {
   return {
-    name: "cogp:viewer-dev-server",
+    name: "co-geoparquet:viewer-dev-server",
     // `configureServer` without a returned post-hook installs this middleware ahead of
     // Vite's own, which is what we want: Vite would answer `/viewer/...` with its SPA
     // fallback HTML (verified: 422 bytes of `text/html` for `tx.parquet`) rather than 404,
@@ -140,7 +140,7 @@ async function sendFile(file: string, req: IncomingMessage, res: ServerResponse)
     etag = `"${stat.mtimeMs.toString(36)}-${size.toString(36)}"`;
   } catch {
     res.statusCode = 404;
-    res.end(`cogp docs dev server: no such staged file: ${file}`);
+    res.end(`co-geoparquet docs dev server: no such staged file: ${file}`);
     return;
   }
 
@@ -182,7 +182,7 @@ async function sendFile(file: string, req: IncomingMessage, res: ServerResponse)
 // ---- build ----------------------------------------------------------------------------
 
 /** Copy the viewer and the compiled layer into the built site, preserving the repo's own
- *  relative layout so `../packages/render/dist/src/layers.js` resolves unchanged. */
+ *  relative layout so `../packages/layers/dist/src/layers.js` resolves unchanged. */
 export async function stageViewer(outDir: string) {
   const viewerOut = path.join(outDir, "viewer");
   await fs.mkdir(viewerOut, { recursive: true });
@@ -190,9 +190,9 @@ export async function stageViewer(outDir: string) {
     await fs.copyFile(path.join(REPO_ROOT, "viewer", name), path.join(viewerOut, name));
   }
 
-  const distOut = path.join(outDir, "packages", "render", "dist", "src");
+  const distOut = path.join(outDir, "packages", "layers", "dist", "src");
   await fs.mkdir(distOut, { recursive: true });
-  const distSrc = path.join(REPO_ROOT, "packages", "render", "dist", "src");
+  const distSrc = path.join(REPO_ROOT, "packages", "layers", "dist", "src");
   let copied = 0;
   for (const name of await fs.readdir(distSrc)) {
     if (!RENDER_DIST_KEEP(name)) continue;
@@ -201,15 +201,15 @@ export async function stageViewer(outDir: string) {
   }
   if (copied === 0) {
     throw new Error(
-      `cogp docs: ${distSrc} holds no compiled modules — run \`npm run build\` in ` +
-        `packages/render before \`npm run docs:build\`, or the embedded viewer ships broken.`,
+      `co-geoparquet docs: ${distSrc} holds no compiled modules — run \`npm run build\` in ` +
+        `packages/layers before \`npm run docs:build\`, or the embedded viewer ships broken.`,
     );
   }
 
   // The TypeScript the staged source maps point at, at the path they point at.
-  const srcOut = path.join(outDir, "packages", "render", "src");
+  const srcOut = path.join(outDir, "packages", "layers", "src");
   await fs.mkdir(srcOut, { recursive: true });
-  const srcDir = path.join(REPO_ROOT, "packages", "render", "src");
+  const srcDir = path.join(REPO_ROOT, "packages", "layers", "src");
   let sources = 0;
   for (const name of await fs.readdir(srcDir)) {
     if (!RENDER_SRC_KEEP(name)) continue;
@@ -231,7 +231,7 @@ export async function stageViewer(outDir: string) {
   }
 
   console.log(
-    `  cogp: staged viewer (${VIEWER_FILES.length} files) + ${copied} compiled modules + ` +
+    `  co-geoparquet: staged viewer (${VIEWER_FILES.length} files) + ${copied} compiled modules + ` +
       `${sources} sources; viewer/data/tx.*: ${data}`,
   );
 }

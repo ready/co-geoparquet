@@ -50,7 +50,7 @@
  * Three props can name what to draw, and exactly one of them must: `manifestUrl`,
  * `manifest`, or -- new, and the one a user who was simply handed a link actually has --
  * `parquetUrl`. Given only a Parquet URL, the layer looks for the companion manifest beside
- * it (`la-segments.parquet` -> `la-segments.gpqm`, the pair `cogp build` writes) with a
+ * it (`la-segments.parquet` -> `la-segments.gpqm`, the pair `co-geoparquet build` writes) with a
  * one-byte Range GET. Found, the read proceeds exactly as if that URL had been passed as
  * `manifestUrl`.
  *
@@ -94,7 +94,7 @@
  *    unnoticed. This file imports that package, so importing THIS file breaks under
  *    plain Node the same way importing the old `layerForDepth` did. That is why
  *    `index.ts`'s main barrel does not re-export `COGeoParquetLayer` either: a consumer
- *    imports it directly from `"@cogp/render/dist/layers.js"` (or the package's `layers`
+ *    imports it directly from `"@ready/co-geoparquet-layers/dist/layers.js"` (or the package's `layers`
  *    subpath, once bundled), in a bundler context -- exactly how a real deck.gl app
  *    already consumes deck.gl's own layers, none of which are re-exported through some
  *    unrelated barrel.
@@ -172,7 +172,7 @@ type _COGeoParquetLayerProps = {
    * **Alone**, it is how a caller points this layer at a file they were simply handed: no
    * manifest URL, no manifest. The layer then looks for the companion manifest BESIDE the
    * file -- the same URL with its final `.parquet` (or `.parq`/`.pq`, case-insensitively)
-   * replaced by `.gpqm`, which is the pair `cogp build` writes
+   * replaced by `.gpqm`, which is the pair `co-geoparquet build` writes
    * (`layer-support.ts`'s `companionManifestUrl`) -- with a one-byte Range GET. If it is
    * there, everything proceeds exactly as if `manifestUrl` had named it, and the manifest's
    * own `parquet` header field is ignored in favour of the URL the caller gave (so a
@@ -229,13 +229,13 @@ type _COGeoParquetLayerProps = {
    * the actual size). This mode exists so a plain GeoParquet shows up at all rather than
    * failing -- which is what a user who was handed a `.parquet` link needs -- and is not a
    * substitute for building an artifact. For anything that does not comfortably fit in a
-   * browser tab, `cogp build <input> <output>` is the answer, and the layer says so in the
+   * browser tab, `co-geoparquet build <input> <output>` is the answer, and the layer says so in the
    * `"error"` case's message and in the whole-file warning.
    *
    * A file whose geometry these layers cannot draw fails either way: no GeoParquet `geo`
    * metadata, or WKB geometry, throws `UnsupportedGeoParquetError` (they render
    * GeoArrow-native geometry only) BEFORE any row group is fetched. All six GeoArrow
-   * encodings are accepted here, `multipoint` and `multilinestring` included, which a cogp
+   * encodings are accepted here, `multipoint` and `multilinestring` included, which a co-geoparquet
    * artifact never carries.
    */
   missingManifest?: MissingManifestMode;
@@ -359,7 +359,7 @@ type _COGeoParquetLayerProps = {
    * an unresolvable companion Parquet, or a read failure mid-plan.
    *
    * The case worth handling specially is `ObjectChangedError` (from
-   * `@cogp/render/hyparquet`'s buffer layer): the artifact was overwritten on the server
+   * `@ready/co-geoparquet-layers/hyparquet`'s buffer layer): the artifact was overwritten on the server
    * while this session was reading it, so ranges already read are from the previous
    * version and no amount of retrying helps -- an app should tell the user to reload.
    * A superseded plan's cancelled reads are NOT reported here; they are expected.
@@ -906,11 +906,11 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     this._live.props.onFetcher?.(source);
     const ready = await source.ready;
     console.warn(
-      `COGeoParquetLayer: no cogp manifest beside ${parquetUrl}, so it is being read as plain ` +
+      `COGeoParquetLayer: no co-geoparquet manifest beside ${parquetUrl}, so it is being read as plain ` +
         `GeoParquet -- the WHOLE file (${(ready.byteLength / 1e6).toFixed(2)} MB, ` +
         `${ready.rowGroupRows.length} row groups) will be downloaded, with no LOD ladder, no ` +
         "viewport planning, no geometry simplification and no ETag pin. Build an artifact " +
-        "with `cogp build <input> <output>` to read only what is on screen.",
+        "with `co-geoparquet build <input> <output>` to read only what is on screen.",
     );
     const manifest = plainManifest(ready.rowGroupRows);
     this.state.plainPlan = plainPlan(manifest);

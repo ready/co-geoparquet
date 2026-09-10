@@ -14,8 +14,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.manifest.format import _DILATED_FIELDS_02, _FIELDS_02, read_manifest
-from cogp.pipeline import FeatureConfig, FeaturePipeline, VertexConfig, VertexPipeline
+from co_geoparquet.manifest.format import _DILATED_FIELDS_02, _FIELDS_02, read_manifest
+from co_geoparquet.pipeline import FeatureConfig, FeaturePipeline, VertexConfig, VertexPipeline
 
 #: Real LA building footprints (READ-ONLY - never written to).
 BUILDINGS_LA = "/Users/majid/src/geoparquet-tiling/data/buildings_la.parquet"

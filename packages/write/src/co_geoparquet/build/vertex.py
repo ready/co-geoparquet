@@ -586,7 +586,7 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         "kind": "geometry", "version": "0.2", "order": ORDER,
         "row_group_size": row_group_size, "target_bytes": target_bytes,
         # How the caller cut `levels` - the geometry pipeline's counterpart of the
-        # point pipeline's `alpha`/`targets`, so `cogp inspect` and a reader can see
+        # point pipeline's `alpha`/`targets`, so `co-geoparquet inspect` and a reader can see
         # why L0 holds what it holds. `level_bytes: null` means the count ladder.
         "level_bytes": level_bytes, "level_ratio": level_ratio,
         "rows": n_feat, "features": n_feat,

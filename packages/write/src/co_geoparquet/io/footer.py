@@ -166,7 +166,7 @@ def _logical_type(raw):
 
     The union is written as a struct with exactly one field set; hyparquet's
     `logicalType()` (src/metadata.js) maps each to a tagged object. Only the
-    variants that can appear on a cogp artifact's own columns are mapped;
+    variants that can appear on a co-geoparquet artifact's own columns are mapped;
     anything else raises rather than silently emitting a shape the reader would
     mis-decode.
     """
@@ -196,7 +196,7 @@ def _element(raw):
 
     Only the six keys manifest 0.2 declares are carried. `type_length`, `scale`
     and `precision` belong to FIXED_LEN_BYTE_ARRAY and DECIMAL columns, which no
-    cogp geometry column is; a file that set one would be a schema this format
+    co-geoparquet geometry column is; a file that set one would be a schema this format
     has never written, so it raises rather than dropping information a reader
     would then need. `field_id` IS dropped silently - pyarrow leaves it unset
     (`field_id=-1` in `str(schema)` means absent) and nothing decodes it.

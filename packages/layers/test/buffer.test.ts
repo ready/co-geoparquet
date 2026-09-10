@@ -40,7 +40,7 @@ import type { FetchLike, FooterMetadata } from "../src/buffer.js";
 
 // ---- fixtures ----------------------------------------------------------------------
 
-/** A footer shaped like the ones cogp writes: per row group, the three leaf chunks
+/** A footer shaped like the ones co-geoparquet writes: per row group, the three leaf chunks
  *  `lod_level`, `geometry.x`, `geometry.y` adjacent at the end, preceded by a passthrough
  *  attribute chunk that a `columns: ["geometry", "lod_level"]` read must NOT pull in.
  *  `at` is where each row group's chunks start; offsets are BigInt, as thrift decodes

@@ -1,15 +1,15 @@
 # Build the VitePress docs and deploy them to GitHub Pages.
 #
-# Two builds, in order, and the order is load bearing: `docs:build` stages
-# `packages/render/dist/` into the site so the embedded viewer can import the compiled
-# layer by relative path (see docs/.vitepress/stage-viewer.mts). `dist/` IS committed in
-# this repo, but a committed build is only as fresh as whoever last ran `tsc`, so the
-# TypeScript package is rebuilt FIRST and the site ships the layer that matches `src/`.
+# Two builds, in order, and the order is load bearing: `docs:build` (run from `docs/`, which
+# owns the VitePress manifest) stages
+# `packages/layers/dist/` into the site so the embedded viewer can import the compiled
+# layer by relative path (see docs/.vitepress/stage-viewer.mts). `dist/` is not committed,
+# so the TypeScript package is built FIRST and the site ships the layer that matches `src/`.
 name: docs
 
 on:
   # Every push to master, with no path filter: the docs quote `packages/write`'s CLI flags
-  # and `packages/render`'s props, so a change to either is a reason to rebuild.
+  # and `packages/layers`'s props, so a change to either is a reason to rebuild.
   push:
     branches: [master]
   workflow_dispatch:
@@ -40,19 +40,20 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          # Two lockfiles: the root one for VitePress, packages/render's for the layer.
+          # Two lockfiles: docs/ for VitePress, packages/layers for the layer.
           cache-dependency-path: |
-            package-lock.json
-            packages/render/package-lock.json
+            docs/package-lock.json
+            packages/layers/package-lock.json
 
-      # The compiled layer the staged viewer imports. `dist/` is committed, but rebuilding
-      # guarantees the deployed viewer runs the same code as `packages/render/src`.
-      - name: Build @cogp/render
+      # The compiled layer the staged viewer imports; `dist/` is gitignored, so this step is
+      # what produces it.
+      - name: Build @ready/co-geoparquet-layers
         run: npm ci && npm run build
-        working-directory: packages/render
+        working-directory: packages/layers
 
       - name: Install docs dependencies
         run: npm ci
+        working-directory: docs
 
       # Runs before the build: `steps.pages.outputs.base_path` feeds DOCS_BASE below.
       - id: pages
@@ -74,6 +75,7 @@ jobs:
           # to 1 only on a host that leaves the bytes alone.
           DOCS_VIEWER_DATA: "0"
         run: npm run docs:build
+        working-directory: docs
 
       # Jekyll would drop anything beginning with `_`. VitePress emits none today, but the
       # cost of being wrong later is a silently broken site.

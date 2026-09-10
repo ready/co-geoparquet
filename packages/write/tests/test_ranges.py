@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
-from cogp.core.hilbert import xy_to_hilbert
-from cogp.core.ranges import hilbert_ranges
+from co_geoparquet.core.hilbert import xy_to_hilbert
+from co_geoparquet.core.ranges import hilbert_ranges
 
 
 def _covered(d, ranges):

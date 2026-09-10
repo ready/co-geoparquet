@@ -32,7 +32,7 @@ import type { RowGroupFetcher } from "./view-plan.js";
  * the layer cannot do for it: frame the artifact (`ready.bbox`) and show what has crossed
  * the wire (`stats()`).
  *
- * Structurally the `HyparquetFetcher` that `@cogp/render/hyparquet` returns, minus its
+ * Structurally the `HyparquetFetcher` that `@ready/co-geoparquet-layers/hyparquet` returns, minus its
  * `fetchRowGroup`, and restated here WITHOUT hyparquet's own types so that `layers.d.ts`
  * stays type-checkable for a consumer who never installed hyparquet (it is an optional peer
  * dependency). `metadata` is therefore `unknown` here: a caller who actually wants the
@@ -44,7 +44,7 @@ import type { RowGroupFetcher } from "./view-plan.js";
  * one: a manifest-backed read goes through hyparquet's `RowGroupFetcher`
  * ({@link COGeoParquetFetcher} below), while a manifest-less one goes through parquet-wasm,
  * which produces Arrow record batches directly and has no `FeatureBatch` stage to expose
- * (`@cogp/render/plain`). Everything an app actually reads off the handle -- `ready`,
+ * (`@ready/co-geoparquet-layers/plain`). Everything an app actually reads off the handle -- `ready`,
  * `schema()`, `stats()` -- is common to both, so `onFetcher` is typed against the common
  * part.
  */
@@ -78,7 +78,7 @@ export interface COGeoParquetSource {
 }
 
 /** A {@link COGeoParquetSource} that also turns row ranges into decoded columns -- what
- *  `@cogp/render/hyparquet`'s `createHyparquetFetcher` returns, and what a caller passes to
+ *  `@ready/co-geoparquet-layers/hyparquet`'s `createHyparquetFetcher` returns, and what a caller passes to
  *  `COGeoParquetLayer`'s `fetchRowGroup` prop or to `streamViewPlan` directly. */
 export interface COGeoParquetFetcher extends COGeoParquetSource {
   readonly fetchRowGroup: RowGroupFetcher;
@@ -140,7 +140,7 @@ export interface COGeoParquetFetchStats extends FetchStats {
 
 /** Stats reported to `COGeoParquetLayer`'s `onLodLoad` prop after a view's row groups
  *  have all loaded. Kept here (rather than in `layers.ts`) so a consumer can type an
- *  `onLodLoad` callback via `@cogp/render`'s main barrel without importing `layers.ts` --
+ *  `onLodLoad` callback via `@ready/co-geoparquet-layers`'s main barrel without importing `layers.ts` --
  *  and therefore without pulling in `@geoarrow/deck.gl-geoarrow` -- since this is a
  *  type-only need, erased at compile time. */
 export interface COGeoParquetLoadStats {
@@ -191,7 +191,7 @@ export type ManifestSource =
  *
  *   - ALONE, it is the artifact-naming prop this function returns as `kind: "parquet"`: the
  *     caller has a `.parquet` URL and nothing else, which is the ordinary situation for
- *     anyone who did not build a cogp artifact.
+ *     anyone who did not build a co-geoparquet artifact.
  *   - BESIDE `manifestUrl` or `manifest`, it keeps the older meaning it has always had --
  *     the companion-Parquet OVERRIDE (see {@link resolveParquetUrl}): the manifest is the
  *     source, and this says where its companion file actually lives (a mirror, a signed
@@ -234,12 +234,12 @@ export function resolveManifestSource(props: {
 }
 
 /** Parquet file extensions {@link companionManifestUrl} recognises, matched
- *  case-insensitively. `.parquet` is what cogp writes and what every producer in this
+ *  case-insensitively. `.parquet` is what co-geoparquet writes and what every producer in this
  *  project's orbit writes; `.parq`/`.pq` exist in the wild (Dask and some Hive exports) and
  *  cost one entry each to accept. */
 const PARQUET_EXTENSIONS: readonly string[] = [".parquet", ".parq", ".pq"];
 
-/** Extension of a cogp manifest, per docs/FORMAT.md -- the file `cogp build` writes beside
+/** Extension of a co-geoparquet manifest, per docs/FORMAT.md -- the file `co-geoparquet build` writes beside
  *  the Parquet it produces. */
 const MANIFEST_EXTENSION = ".gpqm";
 
@@ -247,7 +247,7 @@ const MANIFEST_EXTENSION = ".gpqm";
  * The manifest that WOULD sit beside a Parquet file: the same URL with its final
  * `.parquet` (or `.parq` / `.pq`, case-insensitively) replaced by `.gpqm`.
  *
- * This is a convention, not a format rule, and it is the convention `cogp build <input>
+ * This is a convention, not a format rule, and it is the convention `co-geoparquet build <input>
  * <output>` itself establishes: it writes `<output>.gpqm` next to `<output>.parquet`, and
  * every artifact pair in this repo and in the S3 bucket follows it. Which is what makes a
  * bare `.parquet` URL a usable input at all -- a caller who was handed one link can be
@@ -291,7 +291,7 @@ export function companionManifestUrl(parquetUrl: string): string {
  *
  * Its own error type, and exported, because it is the ONE failure of this path a consuming
  * app should present differently from a network error: nothing is broken, the file simply
- * is not a cogp artifact, and the two ways forward are both actions the user can take --
+ * is not a co-geoparquet artifact, and the two ways forward are both actions the user can take --
  * build a manifest, or accept a whole-file download. An app that cannot name the error
  * cannot offer either.
  *
@@ -306,8 +306,8 @@ export class MissingManifestError extends Error {
   readonly manifestUrl: string;
   constructor(parquetUrl: string, probedManifestUrl: string) {
     super(
-      `COGeoParquetLayer: no cogp manifest beside ${parquetUrl} -- probed ${probedManifestUrl} ` +
-        "and it is not there. Build one with `cogp build <input> <output>` (which writes the " +
+      `COGeoParquetLayer: no co-geoparquet manifest beside ${parquetUrl} -- probed ${probedManifestUrl} ` +
+        "and it is not there. Build one with `co-geoparquet build <input> <output>` (which writes the " +
         "`.gpqm` next to the `.parquet`), or drop `missingManifest: \"error\"` to read this file " +
         "as plain GeoParquet (the default) -- which has no LOD ladder and no viewport " +
         "planning, so it downloads the file WHOLE.",
@@ -345,16 +345,16 @@ export class UnsupportedGeoParquetError extends Error {
         ? `COGeoParquetLayer: ${parquetUrl} carries no readable GeoParquet \`geo\` metadata, so ` +
           "nothing says how (or whether) its geometry column is encoded. These layers render " +
           "GeoArrow-native geometry only (geoarrow.point .. geoarrow.multipolygon); convert the " +
-          "file with `cogp build <input> <output> --encoding geoarrow`."
+          "file with `co-geoparquet build <input> <output> --encoding geoarrow`."
         : encoding.toLowerCase() === "wkb"
           ? `COGeoParquetLayer: ${parquetUrl} declares GeoParquet encoding "wkb", and ` +
             "@geoarrow/deck.gl-geoarrow has no WKB support at all -- it recognises only its six " +
             "geoarrow.* extension types (point, linestring, polygon, multipoint, multilinestring, " +
-            "multipolygon). Convert the file with `cogp build <input> <output> --encoding geoarrow`."
+            "multipolygon). Convert the file with `co-geoparquet build <input> <output> --encoding geoarrow`."
           : `COGeoParquetLayer: ${parquetUrl} declares GeoParquet encoding ` +
             `${JSON.stringify(encoding)}, which is not one of the GeoArrow encodings these layers ` +
             "render (point, linestring, polygon, multipoint, multilinestring, multipolygon). " +
-            "Convert the file with `cogp build <input> <output> --encoding geoarrow`.",
+            "Convert the file with `co-geoparquet build <input> <output> --encoding geoarrow`.",
     );
     this.parquetUrl = parquetUrl;
     this.encoding = encoding;
@@ -596,8 +596,8 @@ export function assertRenderableEncoding(header: ManifestHeader): void {
         "docs/FORMAT.md's 'Backward compatibility' note) the companion Parquet file predates " +
         "that key and uses the legacy quantized `x: int32, y: int32` column layout -- not the " +
         "`geometry: struct<x, y>` GeoArrow layout these layers read. Rebuild the artifact with " +
-        "a current `cogp build` (which always writes `encoding` for feature-grain output), e.g. " +
-        "`cogp build <input> <output> --encoding geoarrow`.",
+        "a current `co-geoparquet build` (which always writes `encoding` for feature-grain output), e.g. " +
+        "`co-geoparquet build <input> <output> --encoding geoarrow`.",
     );
   }
   if (encoding === "wkb") {
@@ -606,7 +606,7 @@ export function assertRenderableEncoding(header: ManifestHeader): void {
         "recognises only its six geoarrow.* extension types (point, linestring, polygon, " +
         "multipoint, multilinestring, multipolygon) -- it has no WKB support at all, so a " +
         "WKB-encoded artifact cannot be rendered by these layers. Rebuild with GeoArrow encoding " +
-        "instead: `cogp build <input> <output> --encoding geoarrow`.",
+        "instead: `co-geoparquet build <input> <output> --encoding geoarrow`.",
     );
   }
   throw new Error(
@@ -718,7 +718,7 @@ const FAMILY_BY_EXTENSION_NAME: ReadonlyMap<string, GeometryFamily> = new Map([
  * function reads it back out as the one thing an actual GeoArrow-consuming deck.gl layer
  * cares about: which sublayer class to construct.
  *
- * The extension TAG is what identifies the column, not the column's name. A cogp artifact's
+ * The extension TAG is what identifies the column, not the column's name. A co-geoparquet artifact's
  * geometry column is always called `geometry`, but a plain GeoParquet's `primary_column`
  * can be anything (`geom`, `the_geom`, `wkb_geometry`), and the plain path keeps the file's
  * own name -- deck.gl's auto-inference finds the column by extension name too, so renaming

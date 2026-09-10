@@ -18,8 +18,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-import cogp
-from cogp.core.quantize import lonlat_to_xy, xy_to_lonlat
+import co_geoparquet
+from co_geoparquet.core.quantize import lonlat_to_xy, xy_to_lonlat
 
 
 def _source(path, n=4000, seed=17):
@@ -61,7 +61,7 @@ def test_written_coordinates_are_bit_identical_to_the_source(tmp_path, streaming
     src = tmp_path / "src.parquet"
     lon, lat = _source(src)
     out = tmp_path / "out.parquet"
-    cogp.build(str(src), str(out), str(tmp_path / "out.gpqm"),
+    co_geoparquet.build(str(src), str(out), str(tmp_path / "out.gpqm"),
                streaming=streaming, encoding=encoding, row_group_size=512)
 
     if encoding == "wkb":
@@ -84,7 +84,7 @@ def test_bbox_bounds_the_written_coordinates(tmp_path):
     src = tmp_path / "src.parquet"
     lon, lat = _source(src)
     out = tmp_path / "out.parquet"
-    cogp.build(str(src), str(out), str(tmp_path / "out.gpqm"), row_group_size=512)
+    co_geoparquet.build(str(src), str(out), str(tmp_path / "out.gpqm"), row_group_size=512)
 
     geo = json.loads(pq.ParquetFile(out).schema_arrow.metadata[b"geo"])
     w, s, e, n = geo["columns"]["geometry"]["bbox"]
@@ -99,7 +99,7 @@ def test_a_prequantized_input_still_builds(tmp_path):
     `build()` is documented as callable with a pre-quantized x/y/hilbert file. Such a file
     cannot be bit-faithful -- the exact values are already gone -- but it must still work.
     """
-    from cogp.core.hilbert import xy_to_hilbert
+    from co_geoparquet.core.hilbert import xy_to_hilbert
     rng = np.random.default_rng(5)
     lon = rng.uniform(-122.5, -117.9, 500)
     lat = rng.uniform(32.6, 38.0, 500)
@@ -109,7 +109,7 @@ def test_a_prequantized_input_still_builds(tmp_path):
     ing = tmp_path / "ing.parquet"
     pq.write_table(t, ing)
 
-    from cogp.build.feature import build as feature_build
+    from co_geoparquet.build.feature import build as feature_build
     r = feature_build(str(ing), str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm"),
                       row_group_size=128)
     assert r["rows"] == 500

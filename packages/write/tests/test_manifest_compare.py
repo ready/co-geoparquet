@@ -1,4 +1,4 @@
-"""cogp.manifest.compare is the one canonical manifest equivalence check.
+"""co_geoparquet.manifest.compare is the one canonical manifest equivalence check.
 
 The point of these tests is that it must be BOTH forgiving of the gzip
 container's filename/clock fields and strict about content - a comparator that
@@ -10,15 +10,15 @@ import struct
 import numpy as np
 import pytest
 
-import cogp
-from cogp.manifest.compare import compare_manifests
-from cogp.manifest.format import read_manifest, write_manifest, Manifest
+import co_geoparquet
+from co_geoparquet.manifest.compare import compare_manifests
+from co_geoparquet.manifest.format import read_manifest, write_manifest, Manifest
 
 
 def _build(src, tmp_path, name, **kw):
     out = tmp_path / f"{name}.parquet"
     mf = tmp_path / f"{name}.gpqm"
-    cogp.build(str(src), str(out), str(mf), row_group_size=4096, **kw)
+    co_geoparquet.build(str(src), str(out), str(mf), row_group_size=4096, **kw)
     return mf
 
 
@@ -101,7 +101,7 @@ class TestDetectsRealDifferences:
 
 
 def test_cli_exit_code_reflects_equivalence(geoparquet_points, tmp_path, capsys):
-    from cogp.manifest.compare import main
+    from co_geoparquet.manifest.compare import main
     a = _build(geoparquet_points, tmp_path, "a")
     b = _build(geoparquet_points, tmp_path, "b")
     assert main([str(a), str(b)]) == 0
@@ -123,7 +123,7 @@ class TestRoundTripPreservesTheFieldSet:
     """
 
     def _dilated(self, tmp_path):
-        from cogp.manifest.format import _DILATED_FIELDS_02, Layer
+        from co_geoparquet.manifest.format import _DILATED_FIELDS_02, Layer
         n = 6
         layer = Layer(
             hilbert_start=np.arange(n + 1, dtype=np.int64) * 1000,
@@ -155,7 +155,7 @@ class TestRoundTripPreservesTheFieldSet:
 
     def test_explicit_fields_still_win(self, tmp_path):
         """Build call sites pass `fields` and must keep controlling the output."""
-        from cogp.manifest.format import _FIELDS_02
+        from co_geoparquet.manifest.format import _FIELDS_02
         src = self._dilated(tmp_path)
         out = tmp_path / "base.gpqm"
         write_manifest(read_manifest(src), out, fields=_FIELDS_02)

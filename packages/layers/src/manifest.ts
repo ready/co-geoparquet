@@ -133,7 +133,7 @@ const KNOWN_FIELDS: readonly FieldSpec[] = [
   { wire: "max_extent", camel: "maxExtent", wireWidth: "int64", representation: "number" },
 ];
 const FIELD_BY_WIRE = new Map(KNOWN_FIELDS.map((f) => [f.wire, f] as const));
-// Field set written by cogp 0.1 when a manifest's header omits `fields` entirely — only
+// Field set written by co-geoparquet 0.1 when a manifest's header omits `fields` entirely — only
 // legitimate for legacy (GPQM1) manifests; GPQM3 requires `header.fields` (FORMAT.md).
 const LEGACY_DEFAULT_FIELDS = KNOWN_FIELDS.slice(0, 6).map((f) => f.wire);
 
@@ -178,7 +178,7 @@ export interface ParquetSchemaElement {
 /**
  * Manifest header. `fields` is the one key GPQM3 requires (FORMAT.md); everything else is
  * producer metadata a reader must tolerate and ignore if unrecognized — including keys not
- * yet named in the spec (`layout`, `cell_order` are pre-cogp leftovers docs/FORMAT.md
+ * yet named in the spec (`layout`, `cell_order` are pre-co-geoparquet leftovers docs/FORMAT.md
  * calls out by name) — hence the index signature rather than a closed set of keys.
  *
  * The keys named below are the ones this reader actually reads; the four added by manifest
@@ -215,9 +215,9 @@ export interface ManifestHeader {
   readonly parquet_schema?: readonly ParquetSchemaElement[];
   /**
    * Present only on an artifact whose companion Parquet carries the optional
-   * `vertex_err: list<uint8>` column (`cogp build --vertex-err`); absent otherwise, and
+   * `vertex_err: list<uint8>` column (`co-geoparquet build --vertex-err`); absent otherwise, and
    * never `false`. The value describes the QUANTISATION, so a reader can decode the column
-   * without knowing which cogp version wrote it — `{"encoding": "log2x8", "units": "grid"}`
+   * without knowing which co-geoparquet version wrote it — `{"encoding": "log2x8", "units": "grid"}`
    * is the only form written so far, and docs/FORMAT.md is explicit that a reader which
    * does not recognise the `encoding` string must not interpret the column.
    *
@@ -482,7 +482,7 @@ function optionalNumberAt(layer: ManifestLayer, wire: string, i: number): number
  *
  * One function rather than two code paths because there was never more than one fetch. A
  * 0.1 GeoArrow manifest describes the geometry column as two leaf chunks and a 0.1 WKB
- * manifest as one, but cogp writes the GeoArrow `x` and `y` leaves ADJACENTLY inside every
+ * manifest as one, but co-geoparquet writes the GeoArrow `x` and `y` leaves ADJACENTLY inside every
  * row group, so a reader has always fetched `[byte_offset_x, byte_offset_y + byte_length_y)`
  * as a single range — the two-field layout described a range it never used separately.
  * Manifest layout 0.2 therefore writes the single-range form
@@ -520,7 +520,7 @@ export function geometrySpan(layer: ManifestLayer, i: number): GeometrySpan {
 /**
  * The `[start, end)` byte range of row group `i`'s `vertex_err` column chunk, or
  * `undefined` when this layer does not declare one -- which is the normal case: the column
- * is opt-in (`cogp build --vertex-err`) and most artifacts have none.
+ * is opt-in (`co-geoparquet build --vertex-err`) and most artifacts have none.
  *
  * The manifest stores only a LENGTH, because the column is written immediately before
  * `geometry` and so its chunk ends exactly where the geometry span begins

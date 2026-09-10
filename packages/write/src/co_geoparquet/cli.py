@@ -1,14 +1,14 @@
-"""Command-line interface for cogp.
+"""Command-line interface for co-geoparquet.
 
-    cogp build INPUT.parquet OUTPUT.parquet [options]
-    cogp inspect ARTIFACT.gpqm
+    co-geoparquet build INPUT.parquet OUTPUT.parquet [options]
+    co-geoparquet inspect ARTIFACT.gpqm
 
 Both subcommands are thin shells. `build` does argument parsing and reporting
 only; every option maps straight onto a `BuildConfig`/`FeatureConfig`/
 `VertexConfig` field (see `pipeline.py`) and is forwarded, unmodified, into
-`cogp.build()` — which already knows how to pick FeaturePipeline vs
+`co_geoparquet.build()` — which already knows how to pick FeaturePipeline vs
 VertexPipeline, validate the config, and run it. `inspect` reads a `.gpqm` via
-`cogp.manifest.format.read_manifest` and formats what is already there; it
+`co_geoparquet.manifest.format.read_manifest` and formats what is already there; it
 computes nothing new.
 
 Option coverage, against the dataclass fields in `pipeline.py`:
@@ -91,7 +91,7 @@ def _add_build_args(sub):
     sub.add_argument(
         "--lod-column", action="store_true", default=None, dest="lod_column",
         help="also write the per-row lod_level column into the output Parquet "
-             "(default: off — the manifest's layer index is the level, so no cogp "
+             "(default: off — the manifest's layer index is the level, so no co-geoparquet "
              "reader reads it; turn it on for LOD filtering in a plain GeoParquet "
              "reader)")
     sub.add_argument(
@@ -160,7 +160,7 @@ def _add_inspect_args(sub):
 
 def build_parser():
     parser = argparse.ArgumentParser(
-        prog="cogp",
+        prog="co-geoparquet",
         description="Build and inspect cloud-optimized GeoParquet artifacts.")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -176,7 +176,7 @@ def build_parser():
 
 
 def _build_kwargs(args):
-    """Only the options the user actually set, so `cogp.build()`'s own
+    """Only the options the user actually set, so `co_geoparquet.build()`'s own
     FeatureConfig/VertexConfig defaults apply to everything else — the CLI
     never hardcodes a default a dataclass already owns."""
     kw = {}
@@ -345,7 +345,7 @@ def main(argv=None):
         if args.command == "inspect":
             return _cmd_inspect(args)
     except _EXPECTED_ERRORS as exc:
-        print(f"cogp: error: {exc}", file=sys.stderr)
+        print(f"co-geoparquet: error: {exc}", file=sys.stderr)
         return 1
 
     parser.error(f"unknown command {args.command!r}")  # pragma: no cover - argparse guards this

@@ -33,7 +33,7 @@ given alone means "go find the manifest beside this file". See
 
 | Value | Behaviour |
 |---|---|
-| `"error"` | A [`MissingManifestError`](/guide/errors#missingmanifesterror) is reported through `onError` and the layer stays empty. The error carries `parquetUrl` and the `manifestUrl` that was probed, and its message names both plus the `cogp build` that would create one |
+| `"error"` | A [`MissingManifestError`](/guide/errors#missingmanifesterror) is reported through `onError` and the layer stays empty. The error carries `parquetUrl` and the `manifestUrl` that was probed, and its message names both plus the `co-geoparquet build` that would create one |
 | `"plain"` *(default)* | The file is read as ordinary GeoParquet, whole |
 
 `"plain"` is the default so a bare `.parquet` link renders through the GeoArrow layers the
@@ -49,7 +49,7 @@ other GeoArrow tool uses:
 
     parquet-wasm → Arrow record batches → the same per-row-group GeoArrow sublayers
 
-That is `@cogp/render/plain` (`openPlainParquet`, `packages/render/src/plain.ts`). What the
+That is `@ready/co-geoparquet-layers/plain` (`openPlainParquet`, `packages/layers/src/plain.ts`). What the
 two paths still share is the *shape* of what arrives — one drawable row group at a time, in
 arrival order — so the per-row-group sublayers, the `(level, group)` key arithmetic and the
 synthetic constant plan are the same code the planned path uses.
@@ -156,13 +156,13 @@ with their own messages:
 Both are fixed the same way, and the message says so:
 
 ```sh
-.venv/bin/cogp build input.parquet output.parquet --encoding geoarrow
+.venv/bin/co-geoparquet build input.parquet output.parquet --encoding geoarrow
 ```
 
 which also gets you a manifest, and with it the LOD ladder and the planned read.
 
 All **six** GeoArrow encodings are accepted, including `multipoint` and `multilinestring`,
-which a cogp artifact never carries. The file's own `geo` encoding string is what picks the
+which a co-geoparquet artifact never carries. The file's own `geo` encoding string is what picks the
 `ARROW:extension:name` the sublayers match on: parquet-wasm 0.6 returns the geometry column
 correctly *shaped* but with empty field metadata, so untagged it would draw nothing,
 silently. The name comes from the encoding rather than the nesting depth because
@@ -180,7 +180,7 @@ bag of points as a path.
 
 ::: info Newest part of the API
 `missingManifest`, and identifying an artifact by `parquetUrl` alone, are the newest part
-of this API. If your build of `packages/render` predates them, pass `manifestUrl` or
+of this API. If your build of `packages/layers` predates them, pass `manifestUrl` or
 `manifest` explicitly.
 :::
 

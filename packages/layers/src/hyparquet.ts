@@ -1,6 +1,6 @@
 /**
  * The default {@link RowGroupFetcher}, built on hyparquet -- reachable as
- * `@cogp/render/hyparquet`, deliberately NOT from the main `@cogp/render` entry point.
+ * `@ready/co-geoparquet-layers/hyparquet`, deliberately NOT from the main `@ready/co-geoparquet-layers` entry point.
  *
  * ## Why a separate export path
  *
@@ -18,8 +18,8 @@
  * `hyparquet-compressors` are OPTIONAL peer dependencies (see package.json's
  * `peerDependenciesMeta`), so:
  *
- *   - `import { ... } from "@cogp/render"` pulls in no Parquet reader, exactly as before;
- *   - `import { createHyparquetFetcher } from "@cogp/render/hyparquet"` needs them, and
+ *   - `import { ... } from "@ready/co-geoparquet-layers"` pulls in no Parquet reader, exactly as before;
+ *   - `import { createHyparquetFetcher } from "@ready/co-geoparquet-layers/hyparquet"` needs them, and
  *     npm tells the consumer so;
  *   - `layers.ts` reaches this module through a DYNAMIC `import("./hyparquet.js")`, only on
  *     the code path where a caller supplied no `fetchRowGroup` of their own -- a static
@@ -112,7 +112,7 @@ import type { Bbox } from "./query.js";
 import type { RowGroupFetcher } from "./view-plan.js";
 
 /** The columns this package's pipeline can carry on the FOOTER path: `geometry`, which
- *  every artifact has, and `lod_level`, which is OPTIONAL -- cogp writes it only when built
+ *  every artifact has, and `lod_level`, which is OPTIONAL -- co-geoparquet writes it only when built
  *  with `lod_column=True` / `--lod-column` (docs/FORMAT.md "Output encoding"). Attribute
  *  columns a caller asked for come after these.
  *
@@ -155,7 +155,7 @@ export interface RowsToBatchOptions {
    *  every row of the row group is at this level by construction, so filling it from here
    *  is not a fallback but the same answer the column would have given. */
   readonly level?: number;
-  /** Which of `columns` carries the geometry; defaults to `"geometry"`, which is what cogp
+  /** Which of `columns` carries the geometry; defaults to `"geometry"`, which is what co-geoparquet
    *  writes and what GeoParquet's `primary_column` defaults to. Configurable because the
    *  name is READ from the artifact's manifest (`parquet_schema`) rather than assumed --
    *  every OTHER requested column becomes an attribute, so a differently-named geometry
@@ -292,7 +292,7 @@ export function rowsToFeatureBatch(
  * business being told which, so it asks the file.
  *
  * `encoding` here is the GeoParquet geometry encoding (`point`, `linestring`, ...) that
- * cogp's writer emits in the Parquet file's `geo` key/value metadata, NOT the manifest's
+ * co-geoparquet's writer emits in the Parquet file's `geo` key/value metadata, NOT the manifest's
  * `encoding` header, which says `geoarrow` vs `wkb`. Two different fields, same name.
  */
 const GEOARROW_DEPTH: Readonly<Record<string, GeometryDepth>> = {
@@ -483,7 +483,7 @@ interface InterpretedSchema {
  * 0.2 describes the key as "the geometry column's Parquet schema subtree", and a producer
  * copying that subtree verbatim out of the footer reasonably keeps the root ahead of it --
  * pyarrow's footer has one, named `schema`, and it is element 0 of the file's schema list.
- * cogp's writer does exactly that. A producer that copies only the geometry column's own
+ * co-geoparquet's writer does exactly that. A producer that copies only the geometry column's own
  * subtree is equally within the description. Both are accepted, because guessing wrong is
  * not subtle: hyparquet's `getSchemaPath` starts at element 0 and follows `num_children`,
  * so reading a rooted list as rootless makes the root itself look like the geometry column
@@ -491,7 +491,7 @@ interface InterpretedSchema {
  *
  * The two readings are scored rather than sniffed by name alone: a list whose columns
  * include one called `geometry` (what GeoParquet's `primary_column` defaults to, and what
- * every cogp artifact uses) is the right reading; failing that, the reading that declares
+ * every co-geoparquet artifact uses) is the right reading; failing that, the reading that declares
  * exactly ONE column carrying leaves is preferred, since `parquet_schema` describes one
  * column; and a remaining tie goes to the rooted reading when element 0 is named `schema`,
  * Parquet's own convention for the root.
@@ -533,7 +533,7 @@ export const VERTEX_ERR_ENCODING = "log2x8";
  *
  * Two ways to say no, and they are not the same: an artifact built without the column has
  * no key at all (the common case, and a plain no-op), while an artifact written by a later
- * cogp with a different quantisation has a key naming an `encoding` string this build has
+ * co-geoparquet with a different quantisation has a key naming an `encoding` string this build has
  * never heard of -- and thresholding those values against a `log2x8` code would drop real
  * geometry at a scale nobody chose. Both answer `false`; only the second is worth a
  * reader's attention, and neither is worth failing over, since un-thinned geometry is
@@ -624,7 +624,7 @@ const PAGE_TYPES: readonly string[] = ["DATA_PAGE", "INDEX_PAGE", "DICTIONARY_PA
  * Parquet page headers inside it.
  *
  * A 0.2 manifest records the geometry column group as ONE range because that is the one
- * fetch a reader makes: cogp writes the GeoArrow `x` and `y` leaves adjacently, so
+ * fetch a reader makes: co-geoparquet writes the GeoArrow `x` and `y` leaves adjacently, so
  * `[byte_offset_geom, +byte_length_geom)` covers both. hyparquet, though, decodes two
  * columns and wants each one's `data_page_offset` and `total_compressed_size`.
  *
@@ -913,7 +913,7 @@ export function planManifestGeometry(
   }
   const verr = verrEverywhere && verrRowGroups > 0 ? verrSubtree : undefined;
   // The subtree goes at index 1, immediately after the root and ahead of the geometry
-  // column -- which is where it sits in the file, since cogp writes it as the column
+  // column -- which is where it sits in the file, since co-geoparquet writes it as the column
   // immediately before `geometry`. Leaf ORDER is what makes this matter: `splitGeometrySpan`
   // walks the leaves in file order, taking the remainder for the last, so `vertex_err` has
   // to be first in the list its own chunk starts.
@@ -1032,7 +1032,7 @@ export function planManifestGeometry(
   });
   const metadata: FileMetaData = {
     // Parquet format version of the file, not of the manifest. Never read on any decode
-    // path; 2 because that is what every writer cogp uses emits.
+    // path; 2 because that is what every writer co-geoparquet uses emits.
     version: 2,
     schema,
     num_rows: BigInt(expected),
@@ -1360,7 +1360,7 @@ export interface HyparquetFetcher {
 }
 
 /**
- * Build the default {@link RowGroupFetcher} for a cogp companion Parquet file.
+ * Build the default {@link RowGroupFetcher} for a co-geoparquet companion Parquet file.
  *
  * The whole stack, in the order it is layered (see `buffer.ts`'s module docstring for why
  * this order and not another):
@@ -1554,7 +1554,7 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
     // key is the only thing that says the values are `log2x8`-quantised deviations this
     // reader may threshold. The footer is in hand here and it would be easy to ask the FILE
     // instead -- which is what this used to do -- but a column that merely happens to be
-    // called `vertex_err` (another producer, a later cogp, a user's own pipeline) holds
+    // called `vertex_err` (another producer, a later co-geoparquet, a user's own pipeline) holds
     // bytes on a scale nobody stated, and thresholding those against `qMinForZoom` drops
     // real geometry at a tolerance nobody chose. It would also make the answer depend on
     // which read path a caller happened to be on, for the same artifact. So: no manifest,
@@ -1587,7 +1587,7 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
         `cannot determine the geometry nesting depth of ${parquetUrl}: it has no readable ` +
           "GeoParquet `geo` metadata (or declares an encoding these layers cannot render, " +
           "e.g. wkb) and no `depth` was configured. Pass `depth` if you know the artifact's " +
-          "shape, or rebuild it with `cogp build <input> <output> --encoding geoarrow`.",
+          "shape, or rebuild it with `co-geoparquet build <input> <output> --encoding geoarrow`.",
       );
     }
     return {

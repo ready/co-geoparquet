@@ -5,8 +5,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.manifest.format import read_manifest
-from cogp.pipeline import BuildResult, VertexConfig, VertexPipeline
+from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.pipeline import BuildResult, VertexConfig, VertexPipeline
 
 # Overture road classes. Defined HERE, in the test, because it is test data —
 # the library is format-agnostic and must not carry one provider's taxonomy.

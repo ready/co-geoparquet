@@ -27,7 +27,7 @@ import os
 import threading
 import time
 
-from cogp.build.vertex_stream import spilling_sort
+from co_geoparquet.build.vertex_stream import spilling_sort
 
 #: Real LA building footprints (READ-ONLY -- never written to).
 BUILDINGS_LA = "/Users/majid/src/geoparquet-tiling/data/buildings_la.parquet"

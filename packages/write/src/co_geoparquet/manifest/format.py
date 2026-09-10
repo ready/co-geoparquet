@@ -143,7 +143,7 @@ class Layer:
     # present only on an artifact built with `vertex_err=True`.
     byte_length_verr: np.ndarray = None
     # 0.1's GeoArrow x/y pair. Populated only when reading a 0.1 manifest, so
-    # `cogp inspect` can still show what such an artifact actually carries; no
+    # `co-geoparquet inspect` can still show what such an artifact actually carries; no
     # writer sets them. A 0.1 layer's 0.2-equivalent span is
     # [byte_offset_x, byte_offset_y + byte_length_y) - the reader derives it,
     # rather than this class inventing a byte_offset_geom the file never had.
@@ -322,7 +322,7 @@ def row_groups_for_extent(layer, x0, y0, x1, y1, hilbert_ranges_fn):
     """Row groups that may hold a feature intersecting the box, via query dilation.
 
     `hilbert_ranges_fn(x0, y0, x1, y1)` supplies the Hilbert ranges for the dilated box;
-    it is injected rather than imported to keep this module free of cogp.core.ranges.
+    it is injected rather than imported to keep this module free of co_geoparquet.core.ranges.
     """
     dx0, dy0, dx1, dy1 = dilate_bbox(layer, x0, y0, x1, y1)
     return row_groups_for_ranges(layer, hilbert_ranges_fn(dx0, dy0, dx1, dy1))

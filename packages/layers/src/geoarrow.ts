@@ -15,7 +15,7 @@
  *   1. Building the nested `apache-arrow` `Data`/`RecordBatch` of the correct shape from
  *      flat coordinate + offset arrays, at whichever depth docs/FORMAT.md's "Output
  *      encoding" describes (0 = Point, 1 = LineString, 2 = Polygon, 3 = MultiPolygon).
- *   2. Selecting which features belong at a given `lod_level` -- cogp's own semantics,
+ *   2. Selecting which features belong at a given `lod_level` -- co-geoparquet's own semantics,
  *      not something any GeoArrow layer has an opinion about.
  *
  * Both operate on {@link FeatureBatch}, the shape any Parquet reader (hyparquet,
@@ -233,7 +233,7 @@ function gatherAttributes(
 
 /**
  * Select only the features whose `lod_level` equals `level`, generically across nesting
- * depth 0-3. This is cogp's own semantics -- no GeoArrow-consuming layer knows what
+ * depth 0-3. This is co-geoparquet's own semantics -- no GeoArrow-consuming layer knows what
  * `lod_level` means -- so it stays hand-written, unlike geometry parsing/drawing.
  *
  * Depth-generic on purpose: an earlier attempt at this project's geometry handling
@@ -241,7 +241,7 @@ function gatherAttributes(
  * (real LA building footprints). This walks `offsets` however deep it goes.
  *
  * A batch every row of which is ALREADY at `level` is returned unchanged, which is not a
- * micro-optimization but the common case: a cogp row group never straddles LOD levels, so
+ * micro-optimization but the common case: a co-geoparquet row group never straddles LOD levels, so
  * for a well-formed artifact this filter has always been an identity that copied every
  * coordinate to prove it. On the footer-free read path it is identity by construction --
  * `lod_level` is not read at all there, and each row's level IS the layer the row group was
@@ -467,7 +467,7 @@ export function vertexListKindFromTypes(
 }
 
 /** {@link vertexListKindFromTypes} with nesting `depth` as the fallback: depth 0-1 cannot be
- *  a closed ring (a Polygon is depth 2), and depth 2-3 is a Polygon in every artifact cogp
+ *  a closed ring (a Polygon is depth 2), and depth 2-3 is a Polygon in every artifact co-geoparquet
  *  has written. This is exactly what {@link simplifyBatch} applies internally, exported so a
  *  caller can see the answer it will get. */
 export function vertexListKindFor(

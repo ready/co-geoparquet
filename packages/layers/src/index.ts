@@ -1,11 +1,11 @@
 /**
- * @cogp/render — manifest decoder and viewport query planner for GPQM3.
+ * @ready/co-geoparquet-layers — manifest decoder and viewport query planner for GPQM3.
  *
  * TypeScript port of `viewer/gpq.js` (frozen reference, geoparquet-tiling repo). See
  * docs/FORMAT.md for the normative GPQM3 spec.
  */
 
-export const VERSION = "0.1.0" as const;
+export const VERSION = "0.1.0" as const; // x-release-please-version
 
 export { SCALE, MAX_LAT, ORDER, lonlatToXY, xyToLonLat } from "./mercator.js";
 export type { GridXY, LonLat } from "./mercator.js";
@@ -72,11 +72,11 @@ export type {
 
 // `hyparquet.ts` is deliberately NOT re-exported here: it is one of the two modules in
 // this package with a Parquet-reading dependency, and the whole point of its separate
-// `@cogp/render/hyparquet` export path is that importing anything from "@cogp/render"
+// `@ready/co-geoparquet-layers/hyparquet` export path is that importing anything from "@ready/co-geoparquet-layers"
 // must not require `hyparquet`/`hyparquet-compressors` to be installed (they are optional
 // peer dependencies). See that module's own docstring.
 //
-// `plain.ts` (`@cogp/render/plain`) is out for the same reason and the other Parquet
+// `plain.ts` (`@ready/co-geoparquet-layers/plain`) is out for the same reason and the other Parquet
 // reader: it statically imports `parquet-wasm`, whose wasm binary is 5.5 MB, and it exists
 // only for a manifest-LESS file -- so a consumer who only ever opens real artifacts must
 // not be made to install it. `layers.ts` reaches it through a dynamic import on the plain
@@ -110,7 +110,7 @@ export type { Bbox, PlannedLevel, ViewPlan } from "./query.js";
 // "../utils/picking" with no `.js` extension -- invalid under plain Node ESM resolution
 // (works fine under a bundler's more lenient resolver, e.g. webpack/esbuild/vite, which is
 // presumably why it shipped). Re-exporting it here would make importing ANYTHING from
-// "@cogp/render" fail under plain `node --test`/ts-node, for consumers who never even
+// "@ready/co-geoparquet-layers" fail under plain `node --test`/ts-node, for consumers who never even
 // construct a `COGeoParquetLayer`. Import it directly from "./layers.js" instead, in a
 // bundler context (exactly how a real deck.gl app already consumes deck.gl's own layers).
 export { resolveParquetUrl } from "./layer-support.js";

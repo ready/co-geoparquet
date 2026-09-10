@@ -2,7 +2,7 @@
  * Accepting a PARQUET url: finding the manifest beside it, and what happens when there
  * isn't one.
  *
- * `COGeoParquetLayer` has always been given a manifest -- which is right for a cogp
+ * `COGeoParquetLayer` has always been given a manifest -- which is right for a co-geoparquet
  * artifact, and useless for the far more common thing a user has in hand: a plain
  * GeoParquet file. This exercises the whole seam that closes that gap, in the four pieces
  * it is made of:
@@ -60,8 +60,8 @@ const STUB_MANIFEST: Manifest = { magic: "GPQM3", header: { fields: [] }, layers
 
 test("companionManifestUrl: the final .parquet becomes .gpqm, path and host untouched", () => {
   assert.equal(
-    companionManifestUrl("https://host/cogp/la-segments.parquet"),
-    "https://host/cogp/la-segments.gpqm");
+    companionManifestUrl("https://host/co-geoparquet/la-segments.parquet"),
+    "https://host/co-geoparquet/la-segments.gpqm");
 });
 
 test("companionManifestUrl: the extension match is case-insensitive", () => {
@@ -187,7 +187,7 @@ test("planParquetSource: a 404 with missingManifest 'error' throws MissingManife
       assert.equal(err.manifestUrl, "https://host/a/x.gpqm");
       // The message must say what was probed and how to make one exist.
       assert.match(err.message, /https:\/\/host\/a\/x\.gpqm/);
-      assert.match(err.message, /cogp build/);
+      assert.match(err.message, /co-geoparquet build/);
       assert.match(err.message, /plain/);
       return true;
     });
@@ -280,7 +280,7 @@ test("plainPlan: a file with no row groups plans nothing (level -1), like planVi
 
 // ---- rowsToFeatureBatch with a geometry column that is not called "geometry" -----------
 //
-// The manifest's `parquet_schema` names the geometry column, and cogp always calls it
+// The manifest's `parquet_schema` names the geometry column, and co-geoparquet always calls it
 // `geometry` -- but the name is read from the artifact rather than assumed, and this is
 // the seam where a differently-named one would break.
 

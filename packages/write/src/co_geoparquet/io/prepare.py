@@ -84,7 +84,7 @@ def _coords_from_array(arr):
 
 
 def features_from_wkb(wkb, levels, ids=None, min_vertices=2):
-    """Decode WKB and return the feature dicts `cogp.build.vertex.build_geometry` expects."""
+    """Decode WKB and return the feature dicts `co_geoparquet.build.vertex.build_geometry` expects."""
     wkb = np.asarray(wkb, dtype=object)
     lon, lat, nv = _coords_and_counts(wkb)
     X, Y = lonlat_to_xy(lon, lat)

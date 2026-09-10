@@ -1,6 +1,6 @@
 """Paged manifest (GPQM2) - COPC's hierarchy-page idea applied to our linear index.
 
-The flat manifest (cogp.manifest.format) is one gzip blob: to plan any view the client must
+The flat manifest (co_geoparquet.manifest.format) is one gzip blob: to plan any view the client must
 download the directory for *every* row group in the dataset. At 10M points that is 10.9 KB
 (the ca-fabric manifest under layout 0.2; 14.7 KB under 0.1) and irrelevant. It grows
 linearly - 125M Overture points is 128.4 KB across 12,546 row groups - so at 1B points it

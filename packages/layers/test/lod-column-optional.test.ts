@@ -1,8 +1,8 @@
 /**
  * The `lod_level` column is OPTIONAL, and nothing in this reader may require it.
  *
- * cogp's writer used to append `lod_level: uint8` to every artifact. It no longer does
- * unless asked (`lod_column=True` / `cogp build --lod-column`), because manifest 0.2 made
+ * co-geoparquet's writer used to append `lod_level: uint8` to every artifact. It no longer does
+ * unless asked (`lod_column=True` / `co-geoparquet build --lod-column`), because manifest 0.2 made
  * the column unreadable-by-design for this reader: the geometry span excludes it, and the
  * LOD level of a row group IS the manifest layer it was found in. So the level a batch
  * carries comes from the layer index on the footer-free path already -- and now has to on

@@ -1,8 +1,8 @@
-# cogp — cloud-optimized GeoParquet
+# co-geoparquet — cloud-optimized GeoParquet
 
 Store each vertex once, fetch only the bytes a viewport needs.
 
-A cogp artifact is two files: a **GeoParquet file** whose rows are sorted along a Hilbert
+A co-geoparquet artifact is two files: a **GeoParquet file** whose rows are sorted along a Hilbert
 curve and grouped into LOD levels, and a small gzipped **manifest** (`.gpqm`) that records,
 per row group, the Hilbert range its rows cover and the byte range that holds their
 geometry. Because the manifest carries the byte offsets, a browser can turn a viewport
@@ -30,13 +30,13 @@ Build an artifact:
 
     python3.12 -m venv .venv
     .venv/bin/pip install -e "packages/write[dev]"
-    .venv/bin/cogp build input.parquet out.parquet    # -> out.parquet + out.gpqm
+    .venv/bin/co-geoparquet build input.parquet out.parquet    # -> out.parquet + out.gpqm
 
 Upload **both** files to a bucket that serves HTTP Range requests with CORS, then render
 them:
 
 ```js
-import { COGeoParquetLayer } from "./node_modules/@cogp/render/dist/src/layers.js";
+import { COGeoParquetLayer } from "./node_modules/@ready/co-geoparquet-layers/dist/src/layers.js";
 
 new COGeoParquetLayer({ id: "mine", manifestUrl: "https://…/out.gpqm" })
 ```
@@ -50,28 +50,30 @@ row groups, and picks its own deck.gl sublayer from the geometry it finds.
 
 ## Install
 
+Consuming a released version from another project? See [docs/guide/installing.md](docs/guide/installing.md). The commands below set up this repository for development.
+
     python3.12 -m venv .venv
     .venv/bin/pip install -e "packages/write[dev]"
     .venv/bin/python -m pytest packages/write     # 457 passed, 1 skipped
 
 Python 3.12+. The `[dev]` extra adds pytest and shapely, which only the tests need.
-Installing the package also installs a `cogp` command.
+Installing the package also installs a `co-geoparquet` command.
 
 ## Input requirements
 
 The input must already be **GeoParquet in lon/lat degrees** (OGC:CRS84 / EPSG:4326), with
-its geometry in either WKB or a GeoArrow encoding. `cogp` reads the file's `geo` metadata
+its geometry in either WKB or a GeoArrow encoding. `co-geoparquet` reads the file's `geo` metadata
 and rejects a declared CRS it cannot use:
 
-    cogp: error: input CRS {'id': {'authority': 'EPSG', 'code': 3857}} is not supported:
-    cogp assumes lon/lat degrees (OGC:CRS84 / EPSG:4326). Reproject before building,
+    co-geoparquet: error: input CRS {'id': {'authority': 'EPSG', 'code': 3857}} is not supported:
+    co-geoparquet assumes lon/lat degrees (OGC:CRS84 / EPSG:4326). Reproject before building,
     e.g. in DuckDB: ST_Transform(geom, 'EPSG:3857', 'EPSG:4326').
 
 Converting from another format is the caller's job. From DuckDB, with the `spatial`
 extension loaded:
 
 ```sql
--- from lon/lat columns to a GeoParquet file cogp can read:
+-- from lon/lat columns to a GeoParquet file co-geoparquet can read:
 COPY (SELECT * EXCLUDE (lon, lat), ST_Point(lon, lat) AS geometry FROM 'cities.csv')
   TO 'cities.parquet' (FORMAT parquet);
 
@@ -88,17 +90,17 @@ it.
 ## Building
 
 ```python
-import cogp
-cogp.build("cities.parquet", "cities.cogp.parquet")   # -> .parquet + .cogp.gpqm
-cogp.build("buildings.parquet", "out.parquet", streaming=True, row_group_size=5000)
+import co_geoparquet
+co_geoparquet.build("cities.parquet", "cities.co-geoparquet.parquet")   # -> .parquet + .co-geoparquet.gpqm
+co_geoparquet.build("buildings.parquet", "out.parquet", streaming=True, row_group_size=5000)
 ```
 
-`cogp.build(src, out_parquet, out_manifest=None, **options)` returns a `BuildResult`
+`co_geoparquet.build(src, out_parquet, out_manifest=None, **options)` returns a `BuildResult`
 (`rows`, `features`, `levels`, `parquet_bytes`, `manifest_bytes`, `seconds`). The manifest
 path defaults to the output path with its suffix replaced by `.gpqm`. Every keyword below
 is also a CLI flag:
 
-    cogp build INPUT.parquet OUTPUT.parquet [--manifest PATH] [options]
+    co-geoparquet build INPUT.parquet OUTPUT.parquet [--manifest PATH] [options]
 
 **Common**
 
@@ -165,13 +167,13 @@ readable by any GeoParquet reader. With `--encoding geoarrow` (the default) it d
 native GeoParquet 1.1 encoding (`"encoding": "point"` for points, the matching nested
 GeoArrow encoding for lines and polygons); with `--encoding wkb` the column is WKB, which
 is the safer choice for readers that predate GeoParquet 1.1. One row per feature in both
-cases. Your own columns are carried through unchanged, and **cogp adds no column of its
+cases. Your own columns are carried through unchanged, and **co-geoparquet adds no column of its
 own**: the LOD level a row was assigned lives in the manifest, since its layer index *is*
 the level and a row group never straddles one. Pass `--lod-column` if you want it written
 anyway, for LOD filtering in a plain GeoParquet reader:
 
 ```sql
-SELECT * FROM 'cities.cogp.parquet' WHERE lod_level <= 1
+SELECT * FROM 'cities.co-geoparquet.parquet' WHERE lod_level <= 1
 ```
 
 It costs ~0.16% of a point artifact's bytes (47,483,050 B without it, 47,558,256 B with,
@@ -189,9 +191,9 @@ BLG-tree rather than a per-zoom pyramid, is in
 [FORMAT.md](docs/FORMAT.md#vertex_err-per-vertex-douglaspeucker-importance).
 
 **The manifest** (`.gpqm`) is a gzipped sidecar, 5–140 KB for the artifacts here. Read it
-with `cogp inspect`:
+with `co-geoparquet inspect`:
 
-    .venv/bin/cogp inspect out.gpqm [--rows N]
+    .venv/bin/co-geoparquet inspect out.gpqm [--rows N]
 
 which prints the header keys and, per LOD layer, each row group's Hilbert start, row range,
 geometry byte span and value count (abridged here — a real run prints every header key and
@@ -264,17 +266,19 @@ strong guarantee. `if-none-match` is there for conditional revalidation by cache
 
 ## Install and import
 
-`packages/render` is a TypeScript package: a manifest decoder, a viewport-to-byte-range
+Consuming a released version from another project? See [docs/guide/installing.md](docs/guide/installing.md). The commands below set up this repository for development.
+
+`packages/layers` is a TypeScript package: a manifest decoder, a viewport-to-byte-range
 query planner, and a deck.gl layer integration (strict mode, 243 tests).
 
-    cd packages/render
+    cd packages/layers
     npm install
     npm run build     # tsc -p tsconfig.json -> dist/
     npm test          # node --test dist/test/*.test.js
 
 It is not on npm yet, so a consumer depends on the built directory —
-`"@cogp/render": "file:../cogp/packages/render"` in `package.json`, or a workspace entry.
-`npm run build` must have run: the package ships `dist/`, and the layer is imported from it.
+`"@ready/co-geoparquet-layers": "file:../co-geoparquet/packages/layers"` in `package.json`, or a workspace entry.
+`npm run build` must have run: `dist/` is gitignored, and the layer is imported from it.
 
 Peer dependencies: **deck.gl 9.3** (`@deck.gl/core`, `@deck.gl/layers`,
 `@deck.gl/geo-layers`), **`@geoarrow/deck.gl-geoarrow` 0.4**, **`@geoarrow/geoarrow-js`
@@ -284,7 +288,7 @@ path actually uses:
 
 | Optional peer | Needed for | Not needed when |
 |---|---|---|
-| `hyparquet` + `hyparquet-compressors` | the default fetcher (`./hyparquet`) that reads a cogp artifact | you pass your own `fetchRowGroup` |
+| `hyparquet` + `hyparquet-compressors` | the default fetcher (`./hyparquet`) that reads a co-geoparquet artifact | you pass your own `fetchRowGroup` |
 | `parquet-wasm` 0.6 | `missingManifest: "plain"` — reading a `.parquet` with **no** manifest beside it (`./plain`) | you only ever open real artifacts and pass `missingManifest: "error"` |
 
 `parquet-wasm` carries a 5.5 MB wasm binary, which is exactly why it is optional and
@@ -297,18 +301,18 @@ manifest-less file never fetches a byte of it.
 `COGeoParquetLayer` is in **none of them**, because importing it pulls
 in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolve under plain
 Node — so re-exporting it from the barrel would break `import { decodeManifest } from
-"@cogp/render"` for consumers who never construct a layer. Until a `./layers` subpath is
+"@ready/co-geoparquet-layers"` for consumers who never construct a layer. Until a `./layers` subpath is
 added, import the compiled module **by file path**, in a bundler or import-map context,
 exactly as you would one of deck.gl's own layers:
 
 ```js
-import { COGeoParquetLayer } from "./node_modules/@cogp/render/dist/src/layers.js";
+import { COGeoParquetLayer } from "./node_modules/@ready/co-geoparquet-layers/dist/src/layers.js";
 ```
 
-A bare `@cogp/render/dist/src/layers.js` will not resolve — the `exports` map refuses
+A bare `@ready/co-geoparquet-layers/dist/src/layers.js` will not resolve — the `exports` map refuses
 undeclared subpaths (`ERR_PACKAGE_PATH_NOT_EXPORTED`) — so use a path, or a bundler alias.
 The demo viewer does exactly this against the repo:
-`import { COGeoParquetLayer } from "../packages/render/dist/src/layers.js"`.
+`import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js"`.
 
 **Import-map note.** In a browser the layer's dynamic `import()` resolves as
 `./hyparquet.js`, a relative URL next to the compiled layer — so the page's import map must
@@ -373,7 +377,7 @@ records which manifest was found. If it is missing, `missingManifest` decides �
 
 **`missingManifest: "plain"`** does not run the manifest path with the manifest taken away;
 it runs the route every other GeoArrow tool uses — **parquet-wasm → Arrow record batches →
-the same per-row-group GeoArrow sublayers** (`@cogp/render/plain`, an optional peer
+the same per-row-group GeoArrow sublayers** (`@ready/co-geoparquet-layers/plain`, an optional peer
 dependency, dynamically imported only on this path). One read per row group, `{offset,
 limit}`-selected so the file is fetched exactly once end to end, each yielding one Arrow
 batch that is drawn as it arrives. `stats().source` reports `"plain"`.
@@ -403,10 +407,10 @@ What that buys, and what it costs:
 A file whose geometry these layers cannot draw (no GeoParquet `geo` metadata, or WKB —
 GeoParquet's own default encoding) raises `UnsupportedGeoParquetError` before any row group
 is fetched. All six GeoArrow encodings are accepted, including `multipoint` and
-`multilinestring`, which a cogp artifact never carries.
+`multilinestring`, which a co-geoparquet artifact never carries.
 
 `missingManifest`, and identifying an artifact by `parquetUrl` alone, are the newest part of
-this API — if your build of `packages/render` predates them, pass `manifestUrl` or `manifest`
+this API — if your build of `packages/layers` predates them, pass `manifestUrl` or `manifest`
 explicitly.
 
 `manifestUrl`, `manifest`, `parquetUrl`, `fetchRowGroup` and `columns` are all read **once**,
@@ -517,10 +521,10 @@ cancelled reads are *not* reported; they are expected. Two cases are worth namin
 - **`ObjectChangedError`** — the artifact was overwritten on the server mid-session, so
   ranges already read belong to the previous version and retrying cannot help. The app
   should say "artifact changed, reload". It is exported from the main barrel
-  (`@cogp/render`) precisely so naming it costs no hyparquet dependency.
+  (`@ready/co-geoparquet-layers`) precisely so naming it costs no hyparquet dependency.
 - **`MissingManifestError`** — a `.parquet` URL with no `.gpqm` beside it, under
   `missingManifest: "error"`. It carries `parquetUrl` and the `manifestUrl` that was probed,
-  and its message names both plus the `cogp build` that would create one. The default,
+  and its message names both plus the `co-geoparquet build` that would create one. The default,
   `missingManifest: "plain"`, renders the file whole instead. Exported from the main barrel,
   for the same reason `ObjectChangedError` is: an app that offers the user those two ways
   forward has to be able to name the error, and naming it must not cost a
@@ -536,9 +540,11 @@ to present.
 
 ## The demo viewer
 
-`viewer/` is a build-free demo page (plain ES modules, deck.gl and Arrow pulled from a CDN
-via an import map) that drives all of the above. Serve it:
+`viewer/` is a bundler-free demo page (plain ES modules, deck.gl and Arrow pulled from a CDN
+via an import map) that drives all of the above. It imports the compiled layer from
+`packages/layers/dist/`, which is gitignored, so build that first, then serve:
 
+    (cd packages/layers && npm install && npm run build)
     node viewer/devserver.mjs [port] [logfile]
     # then open http://127.0.0.1:5199/viewer/index.html
 
@@ -557,7 +563,7 @@ toggle under the URL box (`plain` by default, which downloads the file whole; `e
 refuse instead); `?missingManifest=error` presets the strict mode, and on the plain path the
 HUD's "offsets from" row reads
 `plain (whole file, <size>)`. On that path the **simplify** control is greyed out with a
-note saying it needs a cogp manifest (there is no `vertex_err` for it to threshold; an
+note saying it needs a co-geoparquet manifest (there is no `vertex_err` for it to threshold; an
 artifact built without `--vertex-err` greys it the same way, and the HUD's threshold row
 reads `n/a`), the
 "footer read" row reads `n/a` (parquet-wasm reads the file's metadata inside the wasm
@@ -578,7 +584,7 @@ cannot be carried.
 ## Performance
 
 Statewide LOD level 0 — everything a reader fetches before it can draw the whole extent —
-on three artifacts published to S3, read through `@cogp/render` with no Parquet footer read
+on three artifacts published to S3, read through `@ready/co-geoparquet-layers` with no Parquet footer read
 at all. Requests and bytes are exact; times are the median of four cold runs from a laptop
 over the public internet and vary by roughly ±30%.
 
@@ -625,9 +631,9 @@ fixtures, so adding one extends both with no test change.
 
 | Path | What is there |
 |---|---|
-| `packages/write` | Python. Builds artifacts from GeoParquet: Hilbert sort, LOD assignment, Parquet + GPQM3 manifest, the `cogp` CLI |
-| `packages/render` | TypeScript. Manifest decode, viewport query planning, the range-fetch stack, `COGeoParquetLayer` |
-| `viewer/` | Build-free demo page (import map, no bundler) and dev server (`devserver.mjs`) |
+| `packages/write` | Python. Builds artifacts from GeoParquet: Hilbert sort, LOD assignment, Parquet + GPQM3 manifest, the `co-geoparquet` CLI |
+| `packages/layers` | TypeScript. Manifest decode, viewport query planning, the range-fetch stack, `COGeoParquetLayer` |
+| `viewer/` | Bundler-free demo page (import map) and dev server (`devserver.mjs`); needs `packages/layers` built |
 | `conformance/` | Shared fixtures both implementations assert against |
 | `docs/` | [FORMAT](docs/FORMAT.md) (normative spec), [WALKTHROUGH](docs/WALKTHROUGH.md) (a read, step by step), [MEASUREMENTS](docs/MEASUREMENTS.md) (every number and its harness), [DESIGN](docs/DESIGN.md) |
 | `examples/ten-points/` | The smallest end-to-end artifact: `build_demo.py` builds it, `plan_demo.mjs` plans a view over it with the shipped planner |
@@ -635,10 +641,10 @@ fixtures, so adding one extends both with no test change.
 Tests:
 
     .venv/bin/python -m pytest packages/write            # 457 passed, 1 skipped
-    cd packages/render && npm run build && npm test      # 243 tests
+    cd packages/layers && npm run build && npm test      # 243 tests
 
 The manifest format is the contract between the two packages, and every layer prop is
-documented at its definition in `packages/render/src/layers.ts`, which stays the reference.
+documented at its definition in `packages/layers/src/layers.ts`, which stays the reference.
 
 ## History
 

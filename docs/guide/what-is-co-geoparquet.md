@@ -1,6 +1,6 @@
-# What is cogp?
+# What is co-geoparquet?
 
-A cogp artifact is two files:
+A co-geoparquet artifact is two files:
 
 1. a **GeoParquet file** whose rows are sorted along a Hilbert curve and grouped into
    level-of-detail (LOD) levels, and
@@ -22,11 +22,11 @@ geopandas can open. **The manifest is the only thing that is new.**
   viewport selects row groups; it does not assemble tiles.
 - **Not a new file format.** The output declares GeoParquet 1.1 metadata and a native
   GeoArrow encoding (or WKB, with `--encoding wkb`). Readers that have never heard of
-  cogp read it as what it is.
+  co-geoparquet read it as what it is.
 - **Not a server.** The read path is `GET` with a `Range` header. Any static host that
   serves ranges and the right CORS headers is a complete deployment — see
   [Cloud storage](/guide/cloud-storage).
-- **Not a new column in your data.** cogp adds no column of its own; the LOD level a row
+- **Not a new column in your data.** co-geoparquet adds no column of its own; the LOD level a row
   landed in *is* the manifest layer index it appears under. Two optional columns exist
   (`lod_level`, `vertex_err`) and both are off by default.
 
@@ -52,7 +52,7 @@ length and `ETag`. See [Measurements §1](/MEASUREMENTS) for all six, and
 ## What it costs to open one
 
 Statewide LOD level 0 — everything a reader fetches before it can draw the whole extent —
-read through `@cogp/render` with no Parquet footer read at all. Requests and bytes are
+read through `@ready/co-geoparquet-layers` with no Parquet footer read at all. Requests and bytes are
 exact; times are the median of four cold runs from a laptop over the public internet and
 vary by roughly ±30% ([Measurements §3](/MEASUREMENTS)).
 

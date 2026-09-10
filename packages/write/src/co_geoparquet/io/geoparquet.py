@@ -110,7 +110,7 @@ def _check_crs(table, col):
     if _crs_is_crs84(crs):
         return
     raise ValueError(
-        f"input CRS {crs!r} is not supported: cogp assumes lon/lat degrees "
+        f"input CRS {crs!r} is not supported: co-geoparquet assumes lon/lat degrees "
         "(OGC:CRS84 / EPSG:4326). Reproject before building, e.g. in DuckDB: "
         "ST_Transform(geom, 'EPSG:3857', 'EPSG:4326')."
     )

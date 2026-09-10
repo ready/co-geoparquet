@@ -1,12 +1,12 @@
 {
-  "name": "cogp-docs",
+  "name": "co-geoparquet-docs",
   "private": true,
   "version": "0.0.0",
-  "description": "Documentation site for cogp (VitePress). The shipped packages live under packages/; this root manifest exists only to build docs/.",
+  "description": "Documentation site for co-geoparquet (VitePress). The shipped packages live under ../packages/; this manifest exists only to build the site.",
   "scripts": {
-    "docs:dev": "vitepress dev docs",
-    "docs:build": "vitepress build docs",
-    "docs:preview": "vitepress preview docs"
+    "docs:dev": "vitepress dev .",
+    "docs:build": "vitepress build .",
+    "docs:preview": "vitepress preview ."
   },
   "devDependencies": {
     "vitepress": "1.6.4"

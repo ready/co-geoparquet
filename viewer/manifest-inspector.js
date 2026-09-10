@@ -2,7 +2,7 @@
  * ManifestInspector — shows what the manifest is asked, and what it answers.
  *
  * Ported from `geoparquet-tiling/viewer/manifest-inspector.js` (frozen reference) to
- * `@cogp/render`'s current manifest/query shapes. Deliberately self-contained and
+ * `@ready/co-geoparquet-layers`'s current manifest/query shapes. Deliberately self-contained and
  * side-effect free, same as the original: it observes through an `onPlan`-shaped callback
  * (`{ bbox, plan, manifest }` — exactly `COGeoParquetLayer`'s own `onPlan` prop shape,
  * `layers.ts`'s `COGeoParquetPlanInfo`) and owns its own DOM. Delete this file and the one
@@ -20,7 +20,7 @@
  * The original inspector's step 3 showed one number, `plan.rows` (every selected row
  * group's FULL `row_count`, summed) captioned "budget → level LN, R rows" — implying that
  * sum is literally what the budget was checked against. Reading the CURRENT
- * `packages/render/src/query.ts#planView` shows that stopped being true: it now accumulates
+ * `packages/layers/src/query.ts#planView` shows that stopped being true: it now accumulates
  * TWO different totals per candidate level — `plannedRows` (still the full row_count sum,
  * unchanged) and `estimatedRows` (`row_count * coveredFraction`, i.e. rows actually expected
  * ON SCREEN, since a row group's Hilbert span can extend far outside the query's ranges) —
@@ -32,7 +32,7 @@
  * actually the coverage-weighted estimate). This port shows both, labeled, so the panel
  * describes what `planView` does now rather than what the frozen reference's JS did.
  */
-import { geometrySpan, lonlatToXY, requireField } from "../packages/render/dist/src/index.js";
+import { geometrySpan, lonlatToXY, requireField } from "../packages/layers/dist/src/index.js";
 
 const fmt = (n) => n.toLocaleString();
 const short = (v) => {
@@ -190,7 +190,7 @@ export const INSPECTOR_CSS = `
  * the index is legible rather than magic. No network call is involved in any step except
  * the last one.
  *
- * Adapted from the original for `@cogp/render`'s field-map shape (`requireField` instead
+ * Adapted from the original for `@ready/co-geoparquet-layers`'s field-map shape (`requireField` instead
  * of a plain `layer.byteOffsetX` array) and its explicit int64/number split
  * (`hilbertStart` stays `bigint`; byte offsets/row_start/row_count are already narrowed to
  * `number` by `manifest.ts`, so no `Number(...)` call is needed for those here, unlike the

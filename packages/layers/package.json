@@ -1,7 +1,15 @@
 {
-  "name": "@cogp/render",
+  "name": "@ready/co-geoparquet-layers",
   "version": "0.1.0",
   "description": "Cloud-optimized GeoParquet: manifest decode, viewport query planning, deck.gl layer",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ready/co-geoparquet.git",
+    "directory": "packages/layers"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
+  },
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",

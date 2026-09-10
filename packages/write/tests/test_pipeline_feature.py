@@ -5,9 +5,9 @@ compare its output against calling build() directly.
 
 Input is GeoParquet (a `geometry` column plus `geo` file metadata), not the old
 pre-quantized `x`/`y`/`hilbert` shape: `FeaturePipeline.build()` now reads a
-GeoParquet path via `cogp.io.geoparquet.read_geoparquet` and does the
+GeoParquet path via `co_geoparquet.io.geoparquet.read_geoparquet` and does the
 quantize-and-Hilbert-index step itself (`build_from_source`), where it used to
-expect that step already done by `cogp.io.ingest`.
+expect that step already done by `co_geoparquet.io.ingest`.
 """
 import dataclasses
 import json
@@ -19,11 +19,11 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Point, to_wkb
 
-from cogp.build.feature import build
-from cogp.core.hilbert import xy_to_hilbert
-from cogp.core.quantize import lonlat_to_xy
-from cogp.manifest.format import read_manifest
-from cogp.pipeline import BuildResult, FeatureConfig, FeaturePipeline
+from co_geoparquet.build.feature import build
+from co_geoparquet.core.hilbert import xy_to_hilbert
+from co_geoparquet.core.quantize import lonlat_to_xy
+from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.pipeline import BuildResult, FeatureConfig, FeaturePipeline
 
 TARGETS = [1_000, 5_000, 20_000]
 
@@ -61,11 +61,11 @@ def ingested(tmp_path):
 def _ingested_equivalent(tmp_path, ingested_geoparquet):
     """Reproduce the old pre-quantized `x`/`y`/`hilbert` shape by hand.
 
-    Used only to give `cogp.build.feature.build()` — the low-level primitive,
+    Used only to give `co_geoparquet.build.feature.build()` — the low-level primitive,
     which still expects that shape — a direct point of comparison against
     `FeaturePipeline.build()`, which now does this quantize step internally.
     """
-    from cogp.io.geoparquet import read_geoparquet
+    from co_geoparquet.io.geoparquet import read_geoparquet
 
     source = read_geoparquet(ingested_geoparquet)
     lon = np.asarray(source.x, dtype=np.float64)
@@ -134,7 +134,7 @@ def test_pipeline_output_matches_calling_build_directly(tmp_path, ingested):
 
     `FeaturePipeline.build()` now does the quantize-and-Hilbert-index step itself
     (there is no separate `ingest` primitive any more), so the comparison point is
-    calling `cogp.build.feature.build()` directly on that same quantized shape,
+    calling `co_geoparquet.build.feature.build()` directly on that same quantized shape,
     reproduced by hand from the same GeoParquet source.
     """
     equiv = _ingested_equivalent(tmp_path, ingested)
@@ -184,7 +184,7 @@ def test_non_finite_coordinates_are_marked_unrenderable(tmp_path):
     src = tmp_path / "withnan.parquet"
     pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), src)
 
-    from cogp.io.geoparquet import read_geoparquet
+    from co_geoparquet.io.geoparquet import read_geoparquet
 
     cfg = _config(tmp_path)
     pipe = FeaturePipeline(cfg)
@@ -208,7 +208,7 @@ def test_a_successful_build_leaves_no_ingest_intermediate(tmp_path, ingested, st
 
     `build_from_source` stages a quantized copy of the input at
     `<out_parquet>.ingested.parquet` for the builder to read, and used never to
-    remove it — so every `cogp build` on a point input left a full second copy of
+    remove it — so every `co-geoparquet build` on a point input left a full second copy of
     its input beside the artifact (4.5 GB for the Overture US points build). Both
     point paths stage the same file, hence the parametrization.
     """
@@ -227,9 +227,9 @@ def test_a_failed_build_keeps_the_ingest_intermediate(tmp_path, ingested, monkey
 
     When the builder raises, the staged file is the one artifact of the run worth
     having: it is what the failing call read, so it can be handed straight back to
-    `cogp.build.feature.build()` to reproduce the failure without re-quantizing.
+    `co_geoparquet.build.feature.build()` to reproduce the failure without re-quantizing.
     """
-    from cogp.build import feature as _build_feature
+    from co_geoparquet.build import feature as _build_feature
 
     def boom(*a, **kw):
         raise RuntimeError("builder blew up")

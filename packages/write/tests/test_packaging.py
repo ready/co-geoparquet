@@ -1,13 +1,13 @@
 import tomllib
 from pathlib import Path
 
-import cogp
+import co_geoparquet
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_package_imports_and_declares_a_version():
-    assert cogp.__version__ == "0.1.0"
+    assert co_geoparquet.__version__ == "0.1.0"
 
 
 def test_runtime_deps_are_duckdb_and_geoarrow_only():

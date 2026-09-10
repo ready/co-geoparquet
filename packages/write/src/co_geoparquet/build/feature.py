@@ -96,7 +96,7 @@ def build(ingested_path, out_parquet, out_manifest,
     `encoding="geoarrow"` (default) writes a GeoArrow-native `geometry`
     struct<x: double, y: double> column. `encoding="wkb"` writes a single
     binary `geometry` column instead - both are valid GeoParquet 1.1, chosen
-    for whichever downstream reader needs it (see `cogp.build`'s docstring).
+    for whichever downstream reader needs it (see `co_geoparquet.build`'s docstring).
 
     `lod_column=False` (the default) leaves the per-row `lod_level` column OUT
     of the output: the manifest's layer index is the level and its geometry span

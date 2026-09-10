@@ -19,7 +19,7 @@
  * The artifacts come from `test/support/gen_verr.py` (see the module docstring in
  * `footer-free.test.ts` for why `viewer/data` is where the real-file tests look):
  *
- *     .venv/bin/python packages/render/test/support/gen_verr.py
+ *     .venv/bin/python packages/layers/test/support/gen_verr.py
  *
  * `polygons_verr` is 300 12-gons (depth 2) and `lines_verr` 300 24-vertex LineStrings
  * (depth 1) -- both shapes DP can actually thin, unlike the 5-vertex quads
@@ -131,7 +131,7 @@ const missing = FIXTURES.filter((name) =>
 const skip = missing.length === 0
   ? undefined
   : `needs viewer/data/{${missing.join(",")}}.{parquet,gpqm}, which are gitignored -- ` +
-    "build them with `.venv/bin/python packages/render/test/support/gen_verr.py`";
+    "build them with `.venv/bin/python packages/layers/test/support/gen_verr.py`";
 const verrTest = (name: string, fn: () => void | Promise<void>): void => {
   if (skip === undefined) test(name, fn);
   else test(name, { skip }, fn);
@@ -419,7 +419,7 @@ verrTest("`ready` reports whether the column is actually being read", async () =
 //
 //   * the header's `vertex_err` key is the only thing that names the QUANTISATION
 //     (`log2x8`), and a column of the same name written by anything else -- another
-//     producer, a later cogp, a user's own pipeline -- holds bytes whose scale this reader
+//     producer, a later co-geoparquet, a user's own pipeline -- holds bytes whose scale this reader
 //     would be guessing at. Thresholding them against `qMinForZoom` drops real geometry at
 //     a tolerance nobody chose, which is a wrong PICTURE rather than an error;
 //   * "the file has a column called vertex_err" was the old footer-path test, and it made

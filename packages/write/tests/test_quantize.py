@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from cogp.core.quantize import SCALE, MAX_LAT, lonlat_to_xy, xy_to_lonlat
+from co_geoparquet.core.quantize import SCALE, MAX_LAT, lonlat_to_xy, xy_to_lonlat
 
 
 def test_origin_maps_to_centre_of_grid():

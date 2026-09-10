@@ -10,9 +10,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from shapely import Polygon, to_wkb
 
-from cogp.build.vertex import build_geometry
-from cogp.core.quantize import lonlat_to_xy
-from cogp.manifest.format import read_manifest
+from co_geoparquet.build.vertex import build_geometry
+from co_geoparquet.core.quantize import lonlat_to_xy
+from co_geoparquet.manifest.format import read_manifest
 
 
 def _polygon(cx, cy, r, n=40):

@@ -81,7 +81,7 @@ const server = http.createServer((req, res) => {
 
     const type = MIME[path.extname(filePath)] ?? "application/octet-stream";
     // An ETag, and `If-Match` enforcement, so the local artifacts are read the way an S3
-    // one is -- including the version PIN. @cogp/render's `buffer.ts` pins every range read
+    // one is -- including the version PIN. @ready/co-geoparquet-layers's `buffer.ts` pins every range read
     // to the ETag its byte-length probe saw, and a host that sends none leaves the session
     // UNPINNED: an artifact rebuilt under the same path mid-session would then be read as a
     // mix of old cached ranges and new ones, silently. Without this the local viewer could

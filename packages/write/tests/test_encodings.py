@@ -20,13 +20,13 @@ import json
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.manifest.format import _FIELDS_02, read_manifest
-from cogp.pipeline import BuildConfig, FeatureConfig, VertexConfig
+from co_geoparquet.manifest.format import _FIELDS_02, read_manifest
+from co_geoparquet.pipeline import BuildConfig, FeatureConfig, VertexConfig
 
 
 def test_geoarrow_output_has_a_struct_geometry_column(tmp_path, geoparquet_points):
-    import cogp
-    r = cogp.build(geoparquet_points, tmp_path / "g.parquet")
+    import co_geoparquet
+    r = co_geoparquet.build(geoparquet_points, tmp_path / "g.parquet")
     s = pq.ParquetFile(r.parquet).schema_arrow
     assert "geometry" in s.names
     t = s.field("geometry").type
@@ -34,30 +34,30 @@ def test_geoarrow_output_has_a_struct_geometry_column(tmp_path, geoparquet_point
 
 
 def test_geoarrow_output_carries_geo_file_metadata(tmp_path, geoparquet_points):
-    import cogp
-    r = cogp.build(geoparquet_points, tmp_path / "g.parquet")
+    import co_geoparquet
+    r = co_geoparquet.build(geoparquet_points, tmp_path / "g.parquet")
     meta = pq.ParquetFile(r.parquet).metadata.metadata
     assert b"geo" in meta
     assert json.loads(meta[b"geo"])["primary_column"] == "geometry"
 
 
 def test_manifest_header_records_the_encoding(tmp_path, geoparquet_points):
-    import cogp
-    r = cogp.build(geoparquet_points, tmp_path / "g.parquet")
+    import co_geoparquet
+    r = co_geoparquet.build(geoparquet_points, tmp_path / "g.parquet")
     assert read_manifest(str(r.manifest)).header["encoding"] == "geoarrow"
 
 
 def test_wkb_output_has_a_binary_geometry_column(tmp_path, geoparquet_points):
-    import cogp
-    r = cogp.build(geoparquet_points, tmp_path / "w.parquet", encoding="wkb")
+    import co_geoparquet
+    r = co_geoparquet.build(geoparquet_points, tmp_path / "w.parquet", encoding="wkb")
     s = pq.ParquetFile(r.parquet).schema_arrow
     assert "geometry" in s.names
     assert str(s.field("geometry").type) in ("binary", "large_binary")
 
 
 def test_wkb_output_carries_geo_file_metadata_with_wkb_encoding(tmp_path, geoparquet_points):
-    import cogp
-    r = cogp.build(geoparquet_points, tmp_path / "w.parquet", encoding="wkb")
+    import co_geoparquet
+    r = co_geoparquet.build(geoparquet_points, tmp_path / "w.parquet", encoding="wkb")
     meta = pq.ParquetFile(r.parquet).metadata.metadata
     assert b"geo" in meta
     geo = json.loads(meta[b"geo"])
@@ -66,19 +66,19 @@ def test_wkb_output_carries_geo_file_metadata_with_wkb_encoding(tmp_path, geopar
 
 
 def test_invalid_encoding_raises_naming_the_accepted_values(tmp_path, geoparquet_points):
-    import cogp
+    import co_geoparquet
     with pytest.raises(ValueError, match="geoarrow.*wkb|wkb.*geoarrow"):
-        cogp.build(geoparquet_points, tmp_path / "z.parquet", encoding="shapefile")
+        co_geoparquet.build(geoparquet_points, tmp_path / "z.parquet", encoding="shapefile")
 
 
 def test_both_entry_points_default_to_the_same_encoding(tmp_path, geoparquet_points):
     """A previous version of this codebase had a knob (`layout`) that resolved
     differently depending on whether you called the top-level function or built
-    a config directly. `cogp.build()` forwards `encoding` straight into the
+    a config directly. `co_geoparquet.build()` forwards `encoding` straight into the
     config it constructs rather than re-deriving it, so there is only one
     default to drift - this pins that down."""
-    import cogp
-    r = cogp.build(geoparquet_points, tmp_path / "g.parquet")
+    import co_geoparquet
+    r = co_geoparquet.build(geoparquet_points, tmp_path / "g.parquet")
     assert read_manifest(str(r.manifest)).header["encoding"] == "geoarrow"
 
     cfg = FeatureConfig(out_parquet=tmp_path / "d.parquet", out_manifest=tmp_path / "d.gpqm")
@@ -95,9 +95,9 @@ def test_both_entry_points_default_to_the_same_encoding(tmp_path, geoparquet_poi
 
 def test_both_encodings_declare_the_one_02_field_set(tmp_path, geoparquet_points):
     """The point of 0.2: one span field set, whatever the encoding."""
-    import cogp
+    import co_geoparquet
     for enc in ("geoarrow", "wkb"):
-        r = cogp.build(geoparquet_points, tmp_path / f"{enc}.parquet", encoding=enc)
+        r = co_geoparquet.build(geoparquet_points, tmp_path / f"{enc}.parquet", encoding=enc)
         m = read_manifest(str(r.manifest))
         assert m.header["fields"] == [n for n, _ in _FIELDS_02], enc
         assert "byte_offset_x" not in m.header["fields"], enc
@@ -110,8 +110,8 @@ def test_both_encodings_declare_the_one_02_field_set(tmp_path, geoparquet_points
 def test_a_geoarrow_span_covers_both_coordinate_leaves(tmp_path, geoparquet_points):
     """GeoArrow's two leaves are written adjacently, which is why one span
     addresses both - and why 0.1's second pair was redundant."""
-    import cogp
-    r = cogp.build(geoparquet_points, tmp_path / "g.parquet", encoding="geoarrow",
+    import co_geoparquet
+    r = co_geoparquet.build(geoparquet_points, tmp_path / "g.parquet", encoding="geoarrow",
                    row_group_size=500)
     m = read_manifest(str(r.manifest))
     md = pq.ParquetFile(r.parquet).metadata
@@ -127,8 +127,8 @@ def test_a_geoarrow_span_covers_both_coordinate_leaves(tmp_path, geoparquet_poin
 
 
 def test_wkb_manifests_byte_ranges_point_at_the_real_geometry_column(tmp_path, geoparquet_points):
-    import cogp
-    r = cogp.build(geoparquet_points, tmp_path / "w.parquet", encoding="wkb",
+    import co_geoparquet
+    r = co_geoparquet.build(geoparquet_points, tmp_path / "w.parquet", encoding="wkb",
                    row_group_size=500)
     m = read_manifest(str(r.manifest))
     md = pq.ParquetFile(r.parquet).metadata
@@ -142,9 +142,9 @@ def test_wkb_manifests_byte_ranges_point_at_the_real_geometry_column(tmp_path, g
 
 
 def test_both_encodings_round_trip_through_read_manifest(tmp_path, geoparquet_points):
-    import cogp
+    import co_geoparquet
     for enc in ("geoarrow", "wkb"):
-        r = cogp.build(geoparquet_points, tmp_path / f"{enc}.parquet", encoding=enc)
+        r = co_geoparquet.build(geoparquet_points, tmp_path / f"{enc}.parquet", encoding=enc)
         m = read_manifest(str(r.manifest))
         assert m.header["encoding"] == enc
         assert len(m.layers) > 0
@@ -156,9 +156,9 @@ def test_geoarrow_output_and_manifest_are_unchanged_by_the_encoding_parameter(tm
     """The default path must stay byte-identical to what it produced before
     the `encoding` parameter existed - this is what keeps the migration-parity
     test (geoparquet-tiling repo) valid."""
-    import cogp
-    r_default = cogp.build(geoparquet_points, tmp_path / "default.parquet")
-    r_explicit = cogp.build(geoparquet_points, tmp_path / "explicit.parquet",
+    import co_geoparquet
+    r_default = co_geoparquet.build(geoparquet_points, tmp_path / "default.parquet")
+    r_explicit = co_geoparquet.build(geoparquet_points, tmp_path / "explicit.parquet",
                             encoding="geoarrow")
     assert (tmp_path / "default.parquet").read_bytes() == \
            (tmp_path / "explicit.parquet").read_bytes()

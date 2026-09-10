@@ -58,7 +58,7 @@ def _check_column_free(names, column, flag):
     if column in names:
         raise ValueError(
             f"the input already has a column named {column!r}, and "
-            f"{flag}=True would write cogp's own column over it. Rename the "
+            f"{flag}=True would write co-geoparquet's own column over it. Rename the "
             f"input column, or build without {flag} (the default), which "
             "passes it through untouched."
         )

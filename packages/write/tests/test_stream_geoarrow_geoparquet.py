@@ -1,4 +1,4 @@
-"""Task 9: `cogp.build(src, out, streaming=True)` on point input with the
+"""Task 9: `co_geoparquet.build(src, out, streaming=True)` on point input with the
 default `encoding="geoarrow"` used to emit a legacy quantized int32 `x`/`y`
 grid with no `geo` file metadata - not GeoParquet at all, unlike the other
 three path/encoding combinations. `build/stream.py`'s GeoArrow branch is fixed
@@ -19,8 +19,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.manifest.format import read_manifest
-from cogp.pipeline import FeatureConfig, FeaturePipeline
+from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.pipeline import FeatureConfig, FeaturePipeline
 
 
 def _fcfg(tmp_path, **kw):
@@ -172,7 +172,7 @@ def test_duckdb_core_spatial_reads_streaming_point_wkb(tmp_path, geoparquet_poin
 # ---------------------------------------------------------------------------
 
 def test_write_geometry_artifact_raises_on_invalid_encoding_called_directly(tmp_path):
-    from cogp.build.vertex import _write_geometry_artifact
+    from co_geoparquet.build.vertex import _write_geometry_artifact
 
     geometry = pa.array([], type=pa.list_(pa.field(
         "vertices", pa.struct([pa.field("x", pa.float64()), pa.field("y", pa.float64())]))))
@@ -249,8 +249,8 @@ def test_fixture_actually_creates_hilbert_ties():
     quantize the same lon/lat this fixture writes and count duplicate Hilbert
     values directly, exactly as the task-18 diagnosis did on the 10M-point
     production build (6 pairs, 6 surplus rows)."""
-    from cogp.core.hilbert import xy_to_hilbert
-    from cogp.core.quantize import lonlat_to_xy
+    from co_geoparquet.core.hilbert import xy_to_hilbert
+    from co_geoparquet.core.quantize import lonlat_to_xy
 
     lon, lat = _make_tied_lonlat()
     x, y = lonlat_to_xy(lon, lat)

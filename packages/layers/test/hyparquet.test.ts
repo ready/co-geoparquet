@@ -11,7 +11,7 @@
  *      and `ready.bbox`.
  *   2. **The byte-bounded decode cache**, whose absence crashed the tab on a continental
  *      pan: it must evict by BYTES, oldest first, and never drop its last entry.
- *   3. **The whole stack, end to end, against a real cogp artifact** -- `viewer/data`'s
+ *   3. **The whole stack, end to end, against a real co-geoparquet artifact** -- `viewer/data`'s
  *      shipped `tx.parquet` (5M points, 501 row groups, 47.5 MB) read through a
  *      file-backed `fetchImpl` that honours Range and HEAD exactly as S3 does. This is
  *      what pins down the properties nothing smaller can: one range request per row group,
@@ -43,7 +43,7 @@ import { ObjectChangedError, isAbort } from "../src/buffer.js";
 import type { FetchLike } from "../src/buffer.js";
 import type { FeatureBatch } from "../src/geoarrow.js";
 
-// dist/test -> render -> packages -> cogp (same walk as conformance.test.ts).
+// dist/test -> render -> packages -> co-geoparquet (same walk as conformance.test.ts).
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const TX_PARQUET = path.join(REPO_ROOT, "viewer/data/tx.parquet");
 
@@ -204,7 +204,7 @@ test("createDecodeCache: clear() resets entries and bytes but keeps the eviction
   assert.equal(cache.evicted, 1, "an eviction that happened is still a fact about the session");
 });
 
-test("CACHE_BYTE_BUDGET is 192 MiB, and DEFAULT_COLUMNS is the two columns cogp can carry", () => {
+test("CACHE_BYTE_BUDGET is 192 MiB, and DEFAULT_COLUMNS is the two columns co-geoparquet can carry", () => {
   assert.equal(CACHE_BYTE_BUDGET, 192 * 1024 * 1024);
   // `lod_level` is the optional one -- narrowed away per file by
   // `readableDefaultColumns` when the artifact was built without it, which is the default

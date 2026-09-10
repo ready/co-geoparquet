@@ -2,10 +2,10 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from cogp.build.feature import build
-from cogp.core.hilbert import xy_to_hilbert
-from cogp.core.quantize import lonlat_to_xy
-from cogp.manifest.format import read_manifest, row_groups_for_ranges
+from co_geoparquet.build.feature import build
+from co_geoparquet.core.hilbert import xy_to_hilbert
+from co_geoparquet.core.quantize import lonlat_to_xy
+from co_geoparquet.manifest.format import read_manifest, row_groups_for_ranges
 
 
 @pytest.fixture
@@ -140,7 +140,7 @@ def test_row_group_lookup_finds_the_group_holding_a_known_range(tmp_path, ingest
 
 def test_header_declares_a_producer_version_and_no_layout(tmp_path, ingested):
     """C6: layout is gone from the parameter surface and from the manifest."""
-    from cogp.manifest.format import read_manifest
+    from co_geoparquet.manifest.format import read_manifest
     _build(tmp_path, ingested)
     m = read_manifest(str(tmp_path / "A.gpqm"))
     assert m.header["version"] == "0.2"

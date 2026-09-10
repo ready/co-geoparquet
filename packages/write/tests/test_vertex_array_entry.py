@@ -11,8 +11,8 @@ import numpy as np
 import pyarrow as pa
 from shapely import Polygon, LineString, to_wkb
 
-from cogp.build.vertex import build_geometry, build_geometry_from_arrays
-from cogp.io.prepare import _coords_and_counts
+from co_geoparquet.build.vertex import build_geometry, build_geometry_from_arrays
+from co_geoparquet.io.prepare import _coords_and_counts
 
 
 class _Source:

@@ -3,10 +3,10 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.build.feature import build
-from cogp.core.hilbert import xy_to_hilbert
-from cogp.manifest.format import read_manifest
-from cogp.build.stream import build_streaming
+from co_geoparquet.build.feature import build
+from co_geoparquet.core.hilbert import xy_to_hilbert
+from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.build.stream import build_streaming
 
 TARGETS = [1_000, 5_000, 20_000]
 
