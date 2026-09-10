@@ -80,7 +80,7 @@ site cannot always provide:
   ([Measurements](/MEASUREMENTS#older-measurements)).
 
 So the local artifact is **not staged into the deployed site by default**, and the preset
-greys itself out when it is absent. The six S3 presets need none of this. To get the local
+greys itself out when it is absent. The S3 presets need none of this. To get the local
 one:
 
 ```sh

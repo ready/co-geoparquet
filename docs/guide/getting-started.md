@@ -6,10 +6,13 @@ one on screen without building anything.
 
 ## Install the writer
 
-The repo is not on PyPI or npm yet, so both halves are installed from a checkout.
+Both packages are released from this repository: the Python writer as `co-geoparquet` and
+the layers as `@ready/co-geoparquet-layers`. To USE them in a project of your own, follow
+[Installing](/guide/installing), which covers both registries and their authentication. The
+instructions below set up a checkout for working ON them.
 
 ```sh
-git clone https://github.com/ready/co_geoparquet.git
+git clone https://github.com/ready/co-geoparquet.git
 cd co-geoparquet
 python3.12 -m venv .venv
 .venv/bin/pip install -e "packages/write[dev]"
@@ -20,7 +23,7 @@ Installing the package also installs a `co-geoparquet` command:
 
 ```sh
 .venv/bin/co-geoparquet build --help
-.venv/bin/python -m pytest packages/write     # 457 passed, 1 skipped
+.venv/bin/python -m pytest packages/write     # 525 passed, 2 skipped
 ```
 
 ## Build an artifact
@@ -48,7 +51,7 @@ and geometry byte span.
 cd packages/layers
 npm install
 npm run build     # tsc -p tsconfig.json -> dist/
-npm test          # node --test dist/test/*.test.js — 243 tests
+npm test          # node --test dist/test/*.test.js — 343 tests
 ```
 
 `npm run build` is not optional: `dist/` is gitignored, and the layer is imported from

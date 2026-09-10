@@ -9,7 +9,8 @@ co-geoparquet ships two packages from one repository:
 
 Releases are cut by [release-please](https://github.com/googleapis/release-please) from
 conventional commits on `master`. Tags are `co-geoparquet-layers-vX.Y.Z` and
-`co-geoparquet-vX.Y.Z`; each package has its own `CHANGELOG.md`.
+`co-geoparquet-vX.Y.Z`, and each package has its own `CHANGELOG.md` and its own version;
+one release pull request carries whichever of them have pending changes.
 
 ## Node: `@ready/co-geoparquet-layers`
 
@@ -52,7 +53,7 @@ the repo.
 ```toml
 [project]
 dependencies = [
-  "co-geoparquet @ git+https://github.com/ready/co-geoparquet@co-geoparquet-v0.1.0#subdirectory=packages/write",
+  "co-geoparquet @ git+https://github.com/ready/co-geoparquet@co-geoparquet-v0.1.1#subdirectory=packages/write",
 ]
 ```
 
@@ -63,7 +64,7 @@ dependencies = [
 dependencies = ["co-geoparquet"]
 
 [tool.uv.sources]
-co-geoparquet = { git = "https://github.com/ready/co-geoparquet", subdirectory = "packages/write", tag = "co-geoparquet-v0.1.0" }
+co-geoparquet = { git = "https://github.com/ready/co-geoparquet", subdirectory = "packages/write", tag = "co-geoparquet-v0.1.1" }
 ```
 
 Authentication goes through git, not the URL:
@@ -97,7 +98,7 @@ The wheel attached to each release becomes directly installable, no git or token
 
 ```toml
 dependencies = [
-  "co-geoparquet @ https://github.com/ready/co-geoparquet/releases/download/co-geoparquet-v0.1.0/co_geoparquet-0.1.0-py3-none-any.whl",
+  "co-geoparquet @ https://github.com/ready/co-geoparquet/releases/download/co-geoparquet-v0.1.1/co_geoparquet-0.1.1-py3-none-any.whl",
 ]
 ```
 

@@ -20,6 +20,10 @@ node_modules/
 # and alone accounts for most of Overture's 28.7 B/row, versus 9.5 B/row without it.
 # 45.4 MiB, under GitHub's 50 MiB warning threshold.
 !viewer/data/tx.parquet
+# A 35,000-row slice of real building footprints (5.2 MiB, zstd), 60 of them MultiPolygon:
+# the depth-3 geometry several write-side tests need. Committed so the suite runs anywhere,
+# including CI, rather than against a file that only exists on one machine.
+!packages/write/tests/data/buildings_la_sample.parquet
 !viewer/data/tx.gpqm
 *.log
 */superpowers/
