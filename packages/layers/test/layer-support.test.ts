@@ -174,7 +174,34 @@ test("assertRenderableEncoding: encoding 'wkb' throws, naming 'wkb' and the fix"
   );
 });
 
-test("assertRenderableEncoding: an absent encoding key throws a DISTINCT message from 'wkb'", () => {
+test("assertRenderableEncoding: no encoding key but a parquet_schema group column is GeoArrow", () => {
+  // A producer that omits `encoding` but ships `parquet_schema` has still said what the
+  // column is: element 1 is the geometry column, and a group (struct<x, y>) is GeoArrow.
+  assert.doesNotThrow(() => assertRenderableEncoding({
+    fields: [],
+    parquet_schema: [
+      { name: "schema", num_children: 1 },
+      { name: "geometry", repetition_type: "OPTIONAL", num_children: 2 },
+      { name: "x", type: "DOUBLE", repetition_type: "REQUIRED" },
+      { name: "y", type: "DOUBLE", repetition_type: "REQUIRED" },
+    ],
+  }));
+});
+
+test("assertRenderableEncoding: no encoding key but a parquet_schema BYTE_ARRAY leaf is WKB", () => {
+  assert.throws(
+    () => assertRenderableEncoding({
+      fields: [],
+      parquet_schema: [
+        { name: "schema", num_children: 1 },
+        { name: "geometry", type: "BYTE_ARRAY", repetition_type: "OPTIONAL" },
+      ],
+    }),
+    /"wkb"/,
+  );
+});
+
+test("assertRenderableEncoding: no encoding key and no parquet_schema throws a DISTINCT message from 'wkb'", () => {
   assert.throws(
     () => assertRenderableEncoding({ fields: [] }),
     (err: unknown) => {
@@ -292,10 +319,13 @@ test("resolveParquetUrl: the companion resolves RELATIVE to the manifest URL", (
     "https://host/bulk/x.parquet");
 });
 
-test("resolveParquetUrl: a relative manifest URL (a local demo path) resolves too", () => {
-  // The shipped datasets are served as `./data/tx.gpqm`, which is not a valid absolute URL.
-  const url = resolveParquetUrl(manifestWithCompanion("tx.parquet"), { manifestUrl: "./data/tx.gpqm" });
-  assert.ok(url.endsWith("/data/tx.parquet"), `unexpected ${url}`);
+test("resolveParquetUrl: a relative manifest URL with no document to resolve against is an error", () => {
+  // In a browser `./data/x.gpqm` resolves against the page. Under Node there is no page, and
+  // an invented base would produce a URL nothing can fetch, so it is refused with the fix.
+  assert.throws(
+    () => resolveParquetUrl(manifestWithCompanion("x.parquet"), { manifestUrl: "./data/x.gpqm" }),
+    /relative and there is no document/,
+  );
 });
 
 test("resolveParquetUrl: an inline manifest with no URLs at all says which prop is missing", () => {

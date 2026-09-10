@@ -170,7 +170,10 @@ Reading a 0.1 manifest as 0.2:
 artifacts written before the `encoding` key existed have no `encoding` key at all, not a
 different value. A reader that finds no `encoding` key in the header MUST treat the
 Parquet's coordinate columns as the older quantized layout — `x: int32, y: int32` — rather
-than the `geometry: struct<x: double, y: double>` layout described below. The 0.1 x/y
+than the `geometry: struct<x: double, y: double>` layout described below, unless the header
+carries `parquet_schema`: that is the geometry column's own schema, so a reader MAY take a
+group element there as the GeoArrow layout and a `BYTE_ARRAY` leaf as WKB, whatever the
+reason the `encoding` key is missing. The 0.1 x/y
 byte-range pair still addresses the same conceptual x and y coordinate columns in either
 case, so only the decode of the fetched bytes changes, not the fetch mechanism.
 

@@ -1,10 +1,9 @@
 /**
  * Bbox -> Hilbert index range decomposition.
  *
- * Port of `viewer/gpq.js` (frozen reference) `hilbertSmall` / `depthForBox` /
- * `hilbertRanges` / `mergeRanges`. Ranges are always BigInt: hilbert_start is a 62-bit
- * index (order 31, 2 bits per level), and a range's `end` for a shallow cell can already
- * exceed 2^53 (e.g. depth 0 spans the whole 4^31 curve), so this never touches `number`.
+ * Ranges are always BigInt: hilbert_start is a 62-bit index (order 31, 2 bits per level),
+ * and a range's `end` for a shallow cell can already exceed 2^53 (e.g. depth 0 spans the
+ * whole 4^31 curve), so this never touches `number`.
  */
 
 import { ORDER } from "./mercator.js";
@@ -53,9 +52,10 @@ function hilbertSmall(cx: number, cy: number, order: number): number {
  * Quadtree depth at which a cell is comfortably smaller than the query box.
  *
  * A fixed maxDepth of 12 makes a cell 2^19 units - about 9.8 km - which is fine for a
- * statewide view and absurd for a city block: the ranges then over-cover the viewport by
+ * regional view and absurd for a city block: the ranges then over-cover the viewport by
  * ~100x in area, so we fetch row groups we do not need AND the budget estimate is inflated
- * by the same factor, which stopped deep zoom from ever reaching the finest levels.
+ * by the same factor - enough to keep a deep-zoom plan from ever reaching the finest
+ * levels. Sizing the depth to the box bounds both.
  */
 export function depthForBox(
   x0: number,

@@ -1,9 +1,8 @@
 /**
  * Web Mercator quantization to the 31-bit integer grid GPQM3 indexes on.
  *
- * Port of `viewer/gpq.js` (frozen reference, geoparquet-tiling repo) `lonlatToXY` /
- * `xyToLonLat`. See docs/FORMAT.md Appendix A for why order 31 (18.7mm cells) is load
- * bearing: a coarser grid can't discriminate row groups at deep zoom.
+ * See docs/FORMAT.md Appendix A for why order 31 (18.7mm cells) is load bearing: a coarser
+ * grid can't discriminate row groups at deep zoom.
  */
 
 /** Max value on one axis of the quantized grid: 2^31 - 1. */

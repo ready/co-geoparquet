@@ -15,7 +15,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { planView, hilbertRanges, lonlatToXY } from "../src/index.js";
+import { planView, hilbertRanges, lonlatToXY, DEFAULT_MAX_DILATION } from "../src/index.js";
 import type { Manifest, ManifestFieldArray, ManifestLayer } from "../src/index.js";
 
 /** Quadtree depth every range in this test is decomposed at: cells of 2^(31-17) = 16384
@@ -142,6 +142,19 @@ test("planView: a row group's own max_extent still reaches it when a neighbour's
   const plan = planView(manifestWithTwoRowGroups(REACHING_EXTENT, 0), BBOX, 500_000, OPTS);
   const groups = plan.picked[0]?.groups ?? [];
   assert.ok(groups.includes(0), `row group 0 must be selected, got ${JSON.stringify(groups)}`);
+});
+
+test("planView: a row group whose max_extent exceeds maxDilation is fetched outright, not dilated", () => {
+  // Row group 0 is far outside the viewport (no dilation this test allows reaches it) and
+  // claims an extent wider than the cap: its features could be anywhere, so it is taken
+  // unconditionally. Row group 1 has the same span with a modest extent and is not.
+  const HUGE = DEFAULT_MAX_DILATION * 4;
+  const plan = planView(manifestWithTwoRowGroups(HUGE, 0), BBOX, 500_000, OPTS);
+  assert.deepEqual(plan.picked[0]?.groups, [0]);
+  // The cap is the caller's: lowered under REACHING_EXTENT, a row group that would normally
+  // be reached by dilation is taken outright instead, and its extent-0 neighbour still is not.
+  const strict = planView(manifestWithTwoRowGroups(0, REACHING_EXTENT), BBOX, 500_000, { ...OPTS, maxDilation: CELL });
+  assert.deepEqual(strict.picked[0]?.groups, [1]);
 });
 
 test("planView: a layer with no max_extent field is planned undilated (points)", () => {

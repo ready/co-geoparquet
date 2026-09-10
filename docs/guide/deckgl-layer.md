@@ -17,9 +17,9 @@ It is not on npm yet, so a consumer depends on the built directory —
 `npm run build` must have run: `dist/` is gitignored, and the layer is imported from
 it.
 
-Peer dependencies: **deck.gl 9.3** (`@deck.gl/core`, `@deck.gl/layers`,
-`@deck.gl/geo-layers`), **`@geoarrow/deck.gl-geoarrow` 0.4**, **`@geoarrow/geoarrow-js`
-0.3** and **`apache-arrow` 15+**. `hyparquet` and `hyparquet-compressors` are *optional*
+Peer dependencies: **`@deck.gl/core` 9.3**, **`@geoarrow/deck.gl-geoarrow` 0.4** (which
+brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`), and **`apache-arrow`
+15+**. `hyparquet` and `hyparquet-compressors` are *optional*
 peers: the layer reaches them through a dynamic `import()` of the package's `./hyparquet`
 export, so a consumer who passes [their own `fetchRowGroup`](/guide/byo-reader) never
 installs them. **`parquet-wasm` 0.6** is optional for the same reason and by the same
@@ -105,7 +105,7 @@ one, the first row group is drawn at 181 ms against 321 ms for the last (§3).
 | `manifestUrl` | `string` | Fetched and gzip-decoded once when the layer initializes |
 | `manifest` | `Manifest` | A manifest you already have in hand — for tests, SSR, or sharing one fetch across several layers |
 | `parquetUrl` | `string` | **Alone:** names the artifact by its Parquet file, and the manifest is looked for beside it. **Alongside a manifest:** the companion-Parquet override — normally unnecessary, but required when the manifest is passed inline, or when the Parquet lives somewhere the manifest does not name (a mirror, a signed URL) |
-| `missingManifest` | `"error" \| "plain"` | What to do when a `.parquet` URL has no manifest beside it. Default `"plain"` — see [Plain GeoParquet](/guide/plain-geoparquet) |
+| `missingManifest` | `"error" \| "plain"` | What to do when a `.parquet` URL has no manifest beside it. Default `"error"` — see [Plain GeoParquet](/guide/plain-geoparquet) |
 | `fetchRowGroup` | `RowGroupFetcher` | [Bring your own Parquet reader](/guide/byo-reader) |
 
 Exactly one of `manifestUrl` / `manifest` / `parquetUrl` identifies the artifact: passing
@@ -128,6 +128,7 @@ recolouring by another attribute there needs neither a new `id` nor a refetch.)
 |---|---|---|
 | `budget` | `60000` | Rows expected *on screen* (not rows fetched) before the plan stops climbing to a finer LOD level |
 | `maxRanges` | `32` | Cap on the Hilbert ranges derived from the viewport |
+| `maxDilation` | `2^25` grid units | Largest `max_extent` a row group may widen the viewport query by; a row group claiming more is fetched outright instead of dilating the whole level |
 | `debounceMs` | `200` | Delay between a viewport/prop change and the next fetch, so a pan gesture does not re-plan every frame |
 | `simplify` | `1` | Screen-pixel tolerance for geometry thinning, or `false` for none — see [Simplify by zoom](/guide/simplify) |
 | `columns` | `null` | Passthrough attribute columns to carry through to every batch, e.g. `["class", "height"]` — see [Attribute columns](/guide/attributes). Ignored on the [plain path](/guide/plain-geoparquet), where every column is carried anyway |
