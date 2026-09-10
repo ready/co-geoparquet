@@ -1,0 +1,12 @@
+# Changelog
+
+## [0.1.1](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.0...co-geoparquet-v0.1.1) (2026-09-10)
+
+
+### Features
+
+* Add demo scripts for building and planning cogp artifacts ([8ea0dd0](https://github.com/ready/co-geoparquet/commit/8ea0dd05988324396ef4a43ed5e3aa3408db926e))
+* add rendering and view plan modules for GeoArrow layers ([24feeac](https://github.com/ready/co-geoparquet/commit/24feeac8ed78fb2b8fb8ccf0cf9ebee180c748d7))
+* **build:** optimize table chunking to prevent Arrow offset overflow ([a28f5ca](https://github.com/ready/co-geoparquet/commit/a28f5ca9a0bd690902974f9c62e48c43148e6213))
+* refactor imports to co_geoparquet namespace across tests and viewer files ([bc348a1](https://github.com/ready/co-geoparquet/commit/bc348a1b909175d5f0ae72caccd1429a6e98516d))
+* **viewer:** add Hilbert curve overlay and manifest inspector ([617e737](https://github.com/ready/co-geoparquet/commit/617e7375d85fa70ee190b77ad7930dc12e92cc3a))
