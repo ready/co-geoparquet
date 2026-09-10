@@ -18,8 +18,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.io.sidecar import feature_metadata
-from cogp.io.sources import areas_from_wkb
+from co_geoparquet.io.sidecar import feature_metadata
+from co_geoparquet.io.sources import areas_from_wkb
 
 
 def _square_wkb(cx, cy, size):
@@ -86,7 +86,7 @@ def test_cx_cy_are_the_quantized_bbox_center_not_a_lonlat_centroid(polygons):
     degrees and not a true centroid. Checked two ways: the values are on the
     quantized grid (order of 1e8-1e9, not small lon/lat-sized numbers), and
     they land inside the independently-quantized bbox for each square."""
-    from cogp.core.quantize import lonlat_to_xy
+    from co_geoparquet.core.quantize import lonlat_to_xy
 
     t = feature_metadata(polygons, selector="area")
     cx = np.asarray(t.column("cx").to_pylist())

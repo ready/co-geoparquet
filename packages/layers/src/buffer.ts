@@ -13,7 +13,7 @@
  *
  * **Deliberately dependency-free.** Not even hyparquet's types: the AsyncBuffer shape
  * below is hyparquet's `{ byteLength, slice(start, end) }` contract restated locally, so
- * `@cogp/render`'s main entry point stays free of a Parquet dependency (see `index.ts`)
+ * `@ready/co-geoparquet-layers`'s main entry point stays free of a Parquet dependency (see `index.ts`)
  * and this module can be unit tested with a fake `fetch` and no network at all. The
  * footer-metadata types are likewise the minimal structural subset `planSpans` reads,
  * which hyparquet's own `FileMetaData` satisfies.
@@ -146,7 +146,7 @@ export interface FooterMetadata {
  * own 2MB `runLimit` sits in the `else` branch of `else if (columns)`, which pushes every
  * selected chunk's range as its own fetch). This package selects `["geometry"]`, plus
  * `lod_level` on the artifacts that have it (it is opt-in) and any attribute columns the
- * caller asked for -- and cogp writes those leaf columns adjacently at the end of every row
+ * caller asked for -- and co-geoparquet writes those leaf columns adjacently at the end of every row
  * group, so each row group costs one range request per chunk (`geometry.x`, `geometry.y`,
  * and the ~2KB `lod_level` chunk where present) when one request over a contiguous span
  * would do. Statewide first paints measured in Node on the current artifacts:
@@ -186,7 +186,7 @@ export interface FooterMetadata {
  * A span is the union of the chunk ranges of the columns this read will touch, so with
  * `runBytes = 0` the coalesced fetch transfers the same bytes as the individual chunk
  * fetches it replaces, plus only whatever sits BETWEEN those chunks inside the row group
- * (nothing, for cogp's layout). `runBytes > 0` additionally merges consecutive row-group
+ * (nothing, for co-geoparquet's layout). `runBytes > 0` additionally merges consecutive row-group
  * spans into one run while the run stays under that many bytes; see
  * {@link DEFAULT_RUN_BYTES} for the measurements behind the default.
  *

@@ -133,7 +133,7 @@ def main(argv=None):
     if as_json:
         argv.remove("--json")
     if len(argv) != 2:
-        print("usage: python -m cogp.manifest.compare [--json] A.gpqm B.gpqm",
+        print("usage: python -m co_geoparquet.manifest.compare [--json] A.gpqm B.gpqm",
               file=sys.stderr)
         return 2
     d = compare_manifests(argv[0], argv[1])

@@ -200,7 +200,7 @@ test("planManifestGeometry: a 0.1 manifest falls back to the footer, saying whic
 });
 
 test("planManifestGeometry: a `parquet_schema` with no root element is read the same way", async () => {
-  // 0.2 calls the key "the geometry column's Parquet schema subtree"; cogp's writer copies
+  // 0.2 calls the key "the geometry column's Parquet schema subtree"; co-geoparquet's writer copies
   // it out of the footer WITH the file's root element ahead of it, and a producer that
   // copies only the column's own subtree is equally within that description. Both must
   // yield the same synthesized metadata -- see `hyparquet.ts#interpretSchema`.

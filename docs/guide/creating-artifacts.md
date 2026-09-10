@@ -1,19 +1,19 @@
 # Creating artifacts
 
-`cogp build` takes a GeoParquet file and writes a Hilbert-ordered, LOD-partitioned
+`co-geoparquet build` takes a GeoParquet file and writes a Hilbert-ordered, LOD-partitioned
 GeoParquet file plus its `.gpqm` manifest.
 
 ```sh
-.venv/bin/cogp build INPUT.parquet OUTPUT.parquet [--manifest PATH] [options]
+.venv/bin/co-geoparquet build INPUT.parquet OUTPUT.parquet [--manifest PATH] [options]
 ```
 
 ```python
-import cogp
-cogp.build("cities.parquet", "cities.cogp.parquet")   # -> .parquet + .cogp.gpqm
-cogp.build("buildings.parquet", "out.parquet", streaming=True, row_group_size=5000)
+import co_geoparquet
+co_geoparquet.build("cities.parquet", "cities.co-geoparquet.parquet")   # -> .parquet + .co-geoparquet.gpqm
+co_geoparquet.build("buildings.parquet", "out.parquet", streaming=True, row_group_size=5000)
 ```
 
-`cogp.build(src, out_parquet, out_manifest=None, **options)` returns a `BuildResult`
+`co_geoparquet.build(src, out_parquet, out_manifest=None, **options)` returns a `BuildResult`
 (`rows`, `features`, `levels`, `parquet_bytes`, `manifest_bytes`, `seconds`). The manifest
 path defaults to the output path with its suffix replaced by `.gpqm`. **Every keyword is
 also a CLI flag**, and the tables below list both.
@@ -21,12 +21,12 @@ also a CLI flag**, and the tables below list both.
 ## Input requirements
 
 The input must already be **GeoParquet in lon/lat degrees** (OGC:CRS84 / EPSG:4326), with
-its geometry in either WKB or a GeoArrow encoding. `cogp` reads the file's `geo` metadata
+its geometry in either WKB or a GeoArrow encoding. `co-geoparquet` reads the file's `geo` metadata
 and rejects a declared CRS it cannot use:
 
 ```
-cogp: error: input CRS {'id': {'authority': 'EPSG', 'code': 3857}} is not supported:
-cogp assumes lon/lat degrees (OGC:CRS84 / EPSG:4326). Reproject before building,
+co-geoparquet: error: input CRS {'id': {'authority': 'EPSG', 'code': 3857}} is not supported:
+co-geoparquet assumes lon/lat degrees (OGC:CRS84 / EPSG:4326). Reproject before building,
 e.g. in DuckDB: ST_Transform(geom, 'EPSG:3857', 'EPSG:4326').
 ```
 
@@ -34,7 +34,7 @@ Converting from another format is the caller's job. From DuckDB, with the `spati
 extension loaded:
 
 ```sql
--- from lon/lat columns to a GeoParquet file cogp can read:
+-- from lon/lat columns to a GeoParquet file co-geoparquet can read:
 COPY (SELECT * EXCLUDE (lon, lat), ST_Point(lon, lat) AS geometry FROM 'cities.csv')
   TO 'cities.parquet' (FORMAT parquet);
 
@@ -104,13 +104,13 @@ GeoParquet 1.1 encoding (`"encoding": "point"` for points, the matching nested G
 encoding for lines and polygons); with `--encoding wkb` the column is WKB, which is the
 safer choice for readers that predate GeoParquet 1.1. One row per feature in both cases.
 
-Your own columns are carried through unchanged, and **cogp adds no column of its own**: the
+Your own columns are carried through unchanged, and **co-geoparquet adds no column of its own**: the
 LOD level a row was assigned lives in the manifest, since its layer index *is* the level
 and a row group never straddles one. Pass `--lod-column` if you want it written anyway,
 for LOD filtering in a plain GeoParquet reader:
 
 ```sql
-SELECT * FROM 'cities.cogp.parquet' WHERE lod_level <= 1
+SELECT * FROM 'cities.co-geoparquet.parquet' WHERE lod_level <= 1
 ```
 
 It costs ~0.16% of a point artifact's bytes (47,483,050 B without it, 47,558,256 B with,
@@ -136,10 +136,10 @@ failure without re-quantizing. Safe to delete.
 ### The manifest
 
 `<output>.gpqm`: a gzipped sidecar, **5.6 KB to 139.7 KB** for the artifacts here. Read it
-with `cogp inspect`:
+with `co-geoparquet inspect`:
 
 ```sh
-.venv/bin/cogp inspect out.gpqm [--rows N]
+.venv/bin/co-geoparquet inspect out.gpqm [--rows N]
 ```
 
 which prints the header keys and, per LOD layer, each row group's Hilbert start, row

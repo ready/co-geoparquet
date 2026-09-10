@@ -1,20 +1,20 @@
 # The deck.gl layer
 
-`packages/render` is a TypeScript package: a manifest decoder, a viewport-to-byte-range
+`packages/layers` is a TypeScript package: a manifest decoder, a viewport-to-byte-range
 query planner, and a deck.gl layer integration (strict mode, 336 tests).
 
 ## Install and import
 
 ```sh
-cd packages/render
+cd packages/layers
 npm install
 npm run build     # tsc -p tsconfig.json -> dist/
 npm test          # node --test dist/test/*.test.js
 ```
 
 It is not on npm yet, so a consumer depends on the built directory —
-`"@cogp/render": "file:../cogp/packages/render"` in `package.json`, or a workspace entry.
-`npm run build` must have run: the package ships `dist/`, and the layer is imported from
+`"@ready/co-geoparquet-layers": "file:../co-geoparquet/packages/layers"` in `package.json`, or a workspace entry.
+`npm run build` must have run: `dist/` is gitignored, and the layer is imported from
 it.
 
 Peer dependencies: **deck.gl 9.3** (`@deck.gl/core`, `@deck.gl/layers`,
@@ -26,7 +26,7 @@ installs them. **`parquet-wasm` 0.6** is optional for the same reason and by the
 mechanism — it is reached only through `./plain`, on the manifest-less
 [plain path](/guide/plain-geoparquet), and it carries a 5.5 MB wasm binary nobody who only
 opens real artifacts should have to install. Check `peerDependenciesMeta` in
-`packages/render/package.json` for the current set, since only the paths you actually use
+`packages/layers/package.json` for the current set, since only the paths you actually use
 need installing.
 
 ### Why the layer is imported by file path
@@ -37,21 +37,21 @@ need installing.
 `COGeoParquetLayer` is in **none of them**, because importing it
 pulls in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolve under
 plain Node — so re-exporting it from the barrel would break
-`import { decodeManifest } from "@cogp/render"` for consumers who never construct a layer.
+`import { decodeManifest } from "@ready/co-geoparquet-layers"` for consumers who never construct a layer.
 
 Until a `./layers` subpath is added, import the compiled module **by file path**, in a
 bundler or import-map context, exactly as you would one of deck.gl's own layers:
 
 ```js
-import { COGeoParquetLayer } from "./node_modules/@cogp/render/dist/src/layers.js";
+import { COGeoParquetLayer } from "./node_modules/@ready/co-geoparquet-layers/dist/src/layers.js";
 ```
 
-A bare `@cogp/render/dist/src/layers.js` will not resolve — the `exports` map refuses
+A bare `@ready/co-geoparquet-layers/dist/src/layers.js` will not resolve — the `exports` map refuses
 undeclared subpaths (`ERR_PACKAGE_PATH_NOT_EXPORTED`) — so use a path, or a bundler alias.
 The [demo viewer](/viewer) does exactly this against the repo:
 
 ```js
-import { COGeoParquetLayer } from "../packages/render/dist/src/layers.js";
+import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
 ```
 
 ::: warning Import-map note
@@ -194,7 +194,7 @@ to both.
 ## A fuller example
 
 ```js
-import { COGeoParquetLayer } from "./node_modules/@cogp/render/dist/src/layers.js";
+import { COGeoParquetLayer } from "./node_modules/@ready/co-geoparquet-layers/dist/src/layers.js";
 
 let fetcher = null;
 
@@ -221,7 +221,7 @@ const layer = new COGeoParquetLayer({
 });
 ```
 
-Every layer prop is documented at its definition in `packages/render/src/layers.ts`, which
+Every layer prop is documented at its definition in `packages/layers/src/layers.ts`, which
 stays the reference.
 
 ## Next

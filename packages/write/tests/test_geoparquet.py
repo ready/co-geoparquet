@@ -8,7 +8,7 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import LineString, Point, to_wkb
 
-from cogp.io.geoparquet import read_geoparquet
+from co_geoparquet.io.geoparquet import read_geoparquet
 
 
 def _write(path, geoms, extra=None):

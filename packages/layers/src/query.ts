@@ -126,7 +126,7 @@ export type Bbox = readonly [west: number, south: number, east: number, north: n
  * (a polygon crossing the screen edge never arrives), an over-fetch is a few extra row
  * groups, which is the trade the field exists to make ("expand the query box instead of
  * storing the index box... at the price of slight over-fetch",
- * `cogp/manifest/format.py`). The writer also caps how bad that gets: any feature wider
+ * `co-geoparquet/manifest/format.py`). The writer also caps how bad that gets: any feature wider
  * than `oversize_span` (2^31 / 64) is forced down to level 0.
  *
  * Why PER ROW GROUP and not the layer-wide maximum this used to take: one long feature
@@ -155,7 +155,7 @@ function dilationBucket(layer: ManifestLayer, i: number): number {
 /**
  * Turn a viewport bbox into the row groups to fetch, exact budget arithmetic on the
  * manifest alone — no network, no heuristic. Requires every layer to carry a `row_count`
- * field (all known cogp producers include it; see docs/FORMAT.md's BASE_FIELDS).
+ * field (all known co-geoparquet producers include it; see docs/FORMAT.md's BASE_FIELDS).
  */
 export function planView(
   manifest: Manifest,

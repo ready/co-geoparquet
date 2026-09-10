@@ -107,7 +107,7 @@ test("familyForRecordBatch: a RecordBatch with no geometry field throws", () => 
 
 test("familyForRecordBatch: all SIX GeoArrow extension names map to a sublayer family", () => {
   // The four this package's own writer produces are covered above, through real batches.
-  // These two are what a PLAIN GeoParquet can carry and cogp never writes: `multipoint`
+  // These two are what a PLAIN GeoParquet can carry and co-geoparquet never writes: `multipoint`
   // nests exactly as deeply as `linestring` and `multilinestring` as deeply as `polygon`,
   // so depth alone cannot tell them apart -- and drawing a bag of points as a path is a
   // wrong picture rather than an error. `@geoarrow/deck.gl-geoarrow` handles all six (its
@@ -126,7 +126,7 @@ test("familyForRecordBatch: all SIX GeoArrow extension names map to a sublayer f
 });
 
 test("familyForRecordBatch: the geometry column need not be CALLED 'geometry'", () => {
-  // A cogp artifact's always is, but a plain GeoParquet's `primary_column` can be anything
+  // A co-geoparquet artifact's always is, but a plain GeoParquet's `primary_column` can be anything
   // (`geom`, `wkb_geometry`, `the_geom`), and the plain path keeps the file's own name --
   // deck.gl's own auto-inference finds the column by extension name, so renaming it here
   // purely to satisfy this function would be a rewrite for nothing.
@@ -281,14 +281,14 @@ test("resolveParquetUrl: an explicit parquetUrl wins and needs no manifest field
 
 test("resolveParquetUrl: the companion resolves RELATIVE to the manifest URL", () => {
   assert.equal(
-    resolveParquetUrl(manifestWithCompanion("ca-buildings.parquet"), { manifestUrl: "https://host/cogp/ca-buildings.gpqm" }),
-    "https://host/cogp/ca-buildings.parquet");
+    resolveParquetUrl(manifestWithCompanion("ca-buildings.parquet"), { manifestUrl: "https://host/co-geoparquet/ca-buildings.gpqm" }),
+    "https://host/co-geoparquet/ca-buildings.parquet");
   // A sibling directory, and an absolute path, both behave as `new URL` says they should.
   assert.equal(
-    resolveParquetUrl(manifestWithCompanion("../data/x.parquet"), { manifestUrl: "https://host/cogp/m/x.gpqm" }),
-    "https://host/cogp/data/x.parquet");
+    resolveParquetUrl(manifestWithCompanion("../data/x.parquet"), { manifestUrl: "https://host/co-geoparquet/m/x.gpqm" }),
+    "https://host/co-geoparquet/data/x.parquet");
   assert.equal(
-    resolveParquetUrl(manifestWithCompanion("/bulk/x.parquet"), { manifestUrl: "https://host/cogp/x.gpqm" }),
+    resolveParquetUrl(manifestWithCompanion("/bulk/x.parquet"), { manifestUrl: "https://host/co-geoparquet/x.gpqm" }),
     "https://host/bulk/x.parquet");
 });
 

@@ -1,9 +1,9 @@
 /**
- * Reading a PLAIN GeoParquet file -- one nobody built a cogp artifact for -- through
+ * Reading a PLAIN GeoParquet file -- one nobody built a co-geoparquet artifact for -- through
  * parquet-wasm, on the ordinary GeoArrow route.
  *
  * This is `COGeoParquetLayer`'s `missingManifest: "plain"` path, and it is deliberately not
- * the manifest path with the manifest taken away. A cogp artifact is read by planning byte
+ * the manifest path with the manifest taken away. A co-geoparquet artifact is read by planning byte
  * ranges from its manifest and decoding the geometry column alone through hyparquet
  * (`hyparquet.ts`, and see its docstring for why the footer is never touched); none of that
  * applies here, because with no manifest there is nothing to plan FROM. What is left is the
@@ -50,7 +50,7 @@
  *     to and no response header for it to compare. `stats().etagEnforcement` is therefore
  *     `"unpinned"` and `ready.etag` is `null`: an artifact overwritten mid-read would be
  *     read as a mix of versions, silently, and saying so is better than implying a pin that
- *     is not there. (A cogp artifact is pinned; this is one more reason to build one.)
+ *     is not there. (A co-geoparquet artifact is pinned; this is one more reason to build one.)
  *   - **`columns`.** There is nothing to select: the table IS the file, so every column
  *     comes along and `COGeoParquetLayer`'s `columns` prop is ignored. That is a feature
  *     rather than a compromise -- an attribute column picker works on a plain file with no
@@ -102,7 +102,7 @@ import type { DrawableRowGroup } from "./view-plan.js";
  * the one thing a depth-keyed table gets wrong: `multipoint` nests exactly as deeply as
  * `linestring` (depth 1) and `multilinestring` as deeply as `polygon` (depth 2), so a
  * depth-derived name would tag a bag of points `geoarrow.linestring` and draw it as a path.
- * A cogp artifact never carries either encoding -- `cogp build` writes point / linestring /
+ * A co-geoparquet artifact never carries either encoding -- `co-geoparquet build` writes point / linestring /
  * polygon / multipolygon -- which is why `geoarrow.ts`'s depth-keyed table is enough there
  * and not here.
  */

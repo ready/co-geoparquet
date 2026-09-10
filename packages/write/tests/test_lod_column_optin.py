@@ -5,7 +5,7 @@ Manifest 0.2 made that column dead weight for this format's own reader: the laye
 index IS the level (a row group never straddles one) and the geometry span
 deliberately excludes it, so the reader never fetches it. Adding a column to
 someone else's data for a reader that does not read it is the wrong default, so it
-is now written only when asked for - `lod_column=True`, `cogp build --lod-column` -
+is now written only when asked for - `lod_column=True`, `co-geoparquet build --lod-column` -
 for a consumer that wants LOD filtering in a plain GeoParquet reader
 (`WHERE lod_level <= 1`).
 
@@ -28,9 +28,9 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Point, Polygon, to_wkb
 
-import cogp
-from cogp.cli import main
-from cogp.manifest.format import read_manifest
+import co_geoparquet
+from co_geoparquet.cli import main
+from co_geoparquet.manifest.format import read_manifest
 
 _GEO_META = {"version": "1.1.0", "primary_column": "geometry",
              "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
@@ -65,7 +65,7 @@ def _polygons_src(path, n=400, seed=11, extra=None):
     return _write(path, columns)
 
 
-#: `cogp.build` kwargs per pipeline, small enough that every build here produces
+#: `co_geoparquet.build` kwargs per pipeline, small enough that every build here produces
 #: several row groups across several levels - the shape that would expose a
 #: row-group boundary or level-ordering regression, which one big layer would not.
 _POINT_KW = dict(targets=(1_200, 2_600), row_group_size=256)
@@ -73,7 +73,7 @@ _POLYGON_KW = dict(row_group_size=64, n_feature_levels=3, level_bytes=320)
 
 
 def _build(src, tmp_path, name, **kw):
-    return cogp.build(src, tmp_path / f"{name}.parquet", tmp_path / f"{name}.gpqm", **kw)
+    return co_geoparquet.build(src, tmp_path / f"{name}.parquet", tmp_path / f"{name}.gpqm", **kw)
 
 
 def _names(parquet):
@@ -218,7 +218,7 @@ def test_omitting_the_column_makes_the_artifact_smaller(tmp_path):
 
 @pytest.mark.parametrize("streaming", [False, True])
 def test_a_users_own_lod_level_column_passes_through_points(tmp_path, streaming):
-    """With the column off, `lod_level` is just another attribute name: cogp
+    """With the column off, `lod_level` is just another attribute name: co-geoparquet
     writes nothing of its own there, so the user's values must arrive intact."""
     values = (np.arange(4_000) % 7).astype(np.int64)
     src = _points_src(tmp_path / "src.parquet",

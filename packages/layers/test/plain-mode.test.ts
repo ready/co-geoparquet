@@ -54,7 +54,7 @@ const missing = FIXTURES.filter((name) => !existsSync(path.join(DATA, `${name}.p
 const skip = missing.length === 0
   ? undefined
   : `needs viewer/data/{${missing.join(",")}}.parquet, which are gitignored -- build them ` +
-    "with `.venv/bin/python packages/render/test/support/gen_plain.py`";
+    "with `.venv/bin/python packages/layers/test/support/gen_plain.py`";
 const plainTest = (name: string, fn: () => void | Promise<void>): void => {
   if (skip === undefined) test(name, fn);
   else test(name, { skip }, fn);

@@ -10,9 +10,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.io.writer import (GEOM_ENCODING, NULL_LEVEL, WRITE_OPTS,
+from co_geoparquet.io.writer import (GEOM_ENCODING, NULL_LEVEL, WRITE_OPTS,
                             column_span_single, column_spans, make_layer)
-from cogp.manifest.format import _DTYPE
+from co_geoparquet.manifest.format import _DTYPE
 
 
 def test_null_level_is_255():

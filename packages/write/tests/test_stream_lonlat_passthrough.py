@@ -1,6 +1,6 @@
 """A passthrough attribute column named `lon`/`lat` (or `x`/`y`) — extremely
 common, e.g. the DuckDB recipe in the README that builds geometry from lon/lat
-columns and keeps them — used to crash `cogp.build(src, out, streaming=True)`:
+columns and keeps them — used to crash `co_geoparquet.build(src, out, streaming=True)`:
 
     KeyError: 'Field "lon" exists 2 times in schema'
 
@@ -23,7 +23,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from shapely import Point, to_wkb
 
-import cogp
+import co_geoparquet
 
 
 def _geoparquet_with_lonlat_xy(path, n=500, seed=0):
@@ -53,7 +53,7 @@ def test_streaming_build_with_lon_lat_x_y_passthrough_columns_succeeds(tmp_path)
     KeyError."""
     src = tmp_path / "src.parquet"
     _geoparquet_with_lonlat_xy(src, n=500)
-    result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm",
+    result = co_geoparquet.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm",
                         streaming=True)
     assert result.rows == 500
 
@@ -63,7 +63,7 @@ def test_non_streaming_build_with_lon_lat_x_y_passthrough_columns_succeeds(tmp_p
     the byte-identity test below has a known-good baseline on both sides."""
     src = tmp_path / "src.parquet"
     _geoparquet_with_lonlat_xy(src, n=500)
-    result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm",
+    result = co_geoparquet.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm",
                         streaming=False)
     assert result.rows == 500
 
@@ -74,7 +74,7 @@ def test_passthrough_lon_lat_x_y_retain_their_original_values_streaming(tmp_path
     src = tmp_path / "src.parquet"
     lon, lat = _geoparquet_with_lonlat_xy(src, n=500, seed=1)
     original = pq.read_table(src, columns=["lon", "lat", "x", "y"])
-    result = cogp.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm",
+    result = co_geoparquet.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm",
                         streaming=True)
 
     out_attrs = pq.read_table(result.parquet, columns=["lon", "lat", "x", "y"])
@@ -102,7 +102,7 @@ def test_streaming_and_in_memory_outputs_are_byte_identical_with_lonlat_xy_passt
     *header* legitimately differs - the streaming path stamps `"streaming":
     True` into it - so header bytes are not part of the byte-identity
     guarantee; see `build/stream.py`'s `build_streaming` docstring)."""
-    from cogp.manifest.format import read_manifest
+    from co_geoparquet.manifest.format import read_manifest
 
     src = tmp_path / "src.parquet"
     _geoparquet_with_lonlat_xy(src, n=500, seed=2)
@@ -114,8 +114,8 @@ def test_streaming_and_in_memory_outputs_are_byte_identical_with_lonlat_xy_passt
     stream_parquet = tmp_path / "stream" / "out.parquet"
     stream_manifest = tmp_path / "stream" / "out.gpqm"
 
-    cogp.build(src, mem_parquet, mem_manifest, streaming=False)
-    cogp.build(src, stream_parquet, stream_manifest, streaming=True)
+    co_geoparquet.build(src, mem_parquet, mem_manifest, streaming=False)
+    co_geoparquet.build(src, stream_parquet, stream_manifest, streaming=True)
 
     pb_mem = mem_parquet.read_bytes()
     pb_stream = stream_parquet.read_bytes()

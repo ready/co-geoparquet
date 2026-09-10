@@ -23,8 +23,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.manifest.format import read_manifest
-from cogp.pipeline import VertexConfig, VertexPipeline
+from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
 #: Real LA building footprints (READ-ONLY -- never written to).
 BUILDINGS_LA = "/path/to/checkout/data/buildings_la.parquet"
@@ -310,7 +310,7 @@ def test_vertex_fixture_actually_creates_hilbert_ties():
     """Prove the fixture's collisions are real -- and land in the same LOD
     level -- before trusting it as a test, exactly as
     test_fixture_actually_creates_hilbert_ties does for the point path."""
-    from cogp.build.vertex_stream import assign_levels
+    from co_geoparquet.build.vertex_stream import assign_levels
 
     wkb, fid = _make_la_wkb_with_ties()
     t = pa.table({"geometry": pa.array(wkb, type=pa.binary())})

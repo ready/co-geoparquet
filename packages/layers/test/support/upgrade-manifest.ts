@@ -47,7 +47,7 @@ function compact(element: SchemaElement): ParquetSchemaElement {
 /**
  * The `column`-rooted subtree of a Parquet schema, depth-first, as 0.2's
  * `header.parquet_schema` carries it: a ROOT element declaring the one column, then the
- * column's own subtree verbatim -- the shape cogp's writer emits (verified against
+ * column's own subtree verbatim -- the shape co-geoparquet's writer emits (verified against
  * `conformance/expected/*.json`), with the keys hyparquet's own decode produced and nothing
  * else (`undefined` values dropped, so the JSON round-trips to a writer's shape).
  */

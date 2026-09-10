@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from cogp.manifest.format import Layer, Manifest, read_manifest, row_groups_for_ranges, write_manifest
+from co_geoparquet.manifest.format import Layer, Manifest, read_manifest, row_groups_for_ranges, write_manifest
 
 
 def _layer(starts, counts):
@@ -74,7 +74,7 @@ def test_manifest_of_realistic_size_stays_small(tmp_path):
 
 def test_varint_roundtrip_on_hostile_values():
     """Negative, zero, huge, and non-monotone - delta+zigzag must survive all of them."""
-    from cogp.manifest.format import decode_varints, encode_varints
+    from co_geoparquet.manifest.format import decode_varints, encode_varints
     cases = [
         np.array([0], dtype=np.int64),
         np.array([-1, 0, 1], dtype=np.int64),
@@ -93,7 +93,7 @@ def test_varint_roundtrip_on_hostile_values():
 def test_new_encoding_is_materially_smaller(tmp_path):
     """Monotone arrays are why this pays: offsets and row starts collapse to tiny deltas."""
     import gzip as _gz
-    from cogp.manifest.format import LEGACY_MAGIC, MAGIC
+    from co_geoparquet.manifest.format import LEGACY_MAGIC, MAGIC
     rng = np.random.default_rng(0)
     layers = []
     for n in (13, 38, 150, 600, 207):

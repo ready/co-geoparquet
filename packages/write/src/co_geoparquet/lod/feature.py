@@ -1,6 +1,6 @@
 """Which features appear at which level.
 
-Points use a density quota (cogp.lod.density). Lines and polygons are RANKED here - by
+Points use a density quota (co_geoparquet.lod.density). Lines and polygons are RANKED here - by
 area for discrete polygons, by class (then length) for networks - and the ladder is cut
 against cumulative GEOMETRY BYTES: `rank_by_area`/`rank_by_class` produce the ranking,
 `levels_by_bytes` does the cut.

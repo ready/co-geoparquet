@@ -19,7 +19,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-import cogp
+import co_geoparquet
 
 
 def _src_with_strings(path, n=60_000, seed=11):
@@ -58,7 +58,7 @@ def test_row_order_and_attrs_survive_chunked_take(tmp_path, encoding):
     src = tmp_path / "src.parquet"
     lon, lat = _src_with_strings(src)
     out = tmp_path / "out.parquet"
-    cogp.build(str(src), str(out), str(tmp_path / "out.gpqm"),
+    co_geoparquet.build(str(src), str(out), str(tmp_path / "out.gpqm"),
                encoding=encoding, row_group_size=8192)
 
     t = pq.read_table(out)
@@ -96,7 +96,7 @@ def test_chunk_boundaries_match_the_written_row_groups(tmp_path):
     src = tmp_path / "src.parquet"
     _src_with_strings(src, n=60_000)
     out = tmp_path / "out.parquet"
-    cogp.build(str(src), str(out), str(tmp_path / "out.gpqm"),
+    co_geoparquet.build(str(src), str(out), str(tmp_path / "out.gpqm"),
                encoding="geoarrow", row_group_size=8192)
 
     md = pq.ParquetFile(out).metadata
@@ -134,6 +134,6 @@ def test_string_column_over_2gb_does_not_overflow_int32_offsets(tmp_path):
     assert t.column("blob").nbytes > 2**31
 
     out = tmp_path / "big_out.parquet"
-    cogp.build(str(src), str(out), str(tmp_path / "big_out.gpqm"),
+    co_geoparquet.build(str(src), str(out), str(tmp_path / "big_out.gpqm"),
                encoding="geoarrow", row_group_size=4096)
     assert pq.ParquetFile(out).metadata.num_rows == n

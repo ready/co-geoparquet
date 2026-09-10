@@ -409,7 +409,7 @@ export async function* streamViewPlan(
  * Turn a `ViewPlan` (from `planView`) into the per-level Arrow RecordBatches a
  * GeoArrow-consuming deck.gl layer draws. For each picked level: fetch every selected row
  * group via `fetchRowGroup` -- one call per row group, all of them in flight at once --
- * filter each to rows actually at that `lod_level` (cogp's own semantics -- see
+ * filter each to rows actually at that `lod_level` (co-geoparquet's own semantics -- see
  * `geoarrow.ts`'s `selectLevel`), concatenate them in `plan.picked` order, and build one
  * RecordBatch.
  *

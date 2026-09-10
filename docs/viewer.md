@@ -1,6 +1,6 @@
 ---
 title: Live viewer
-description: The cogp demo viewer, embedded — six public artifacts read straight from S3 over HTTP Range requests.
+description: The co-geoparquet demo viewer, embedded — six public artifacts read straight from S3 over HTTP Range requests.
 sidebar: false
 aside: false
 outline: false
@@ -62,7 +62,7 @@ against. They are public, CORS-enabled and Range-enabled, so they load from anyw
 | LA road segments | LineString | 682,066 | 68.40 MB | 5.6 KB |
 | Overture US places | points | 125,449,230 | 2,926.53 MB | 128.4 KB |
 
-Two more presets are the same data rebuilt with `cogp build --vertex-err`: **LA buildings +
+Two more presets are the same data rebuilt with `co-geoparquet build --vertex-err`: **LA buildings +
 vertex_err** (2,957,071 MultiPolygons, 515.01 MB Parquet, 37.2 KB manifest, 5 levels) and
 **LA road segments + vertex_err** (682,066 lines, 73.27 MB Parquet, 6.0 KB manifest). They are
 the two presets where the **simplify** control does anything: the other six were built without
@@ -88,16 +88,19 @@ one:
 node viewer/devserver.mjs
 # then http://127.0.0.1:5199/viewer/index.html
 
-# or the docs dev server, which serves viewer/ from the repo with Range support:
-npm run docs:dev
+# or the docs dev server, which serves viewer/ from the repo with Range support
+# (the docs manifest lives in docs/, so run these from there):
+cd docs && npm run docs:dev
 
 # or a docs build that includes the 47 MB artifact:
-DOCS_VIEWER_DATA=1 npm run docs:build && npm run docs:preview
+cd docs && DOCS_VIEWER_DATA=1 npm run docs:build && npm run docs:preview
 ```
 
 ## Running it from a checkout
 
-The viewer needs a static server with HTTP Range support — `viewer/devserver.mjs` is one:
+The viewer imports the compiled layer from `packages/layers/dist/`, which is gitignored,
+so build it once (`npm install && npm run build` in `packages/layers`). It also needs a
+static server with HTTP Range support — `viewer/devserver.mjs` is one:
 
 ```sh
 node viewer/devserver.mjs [port] [logfile]
@@ -118,7 +121,7 @@ manifest beside it is governed by the page's **missing manifest** toggle under t
 [`?missingManifest=error`](/guide/plain-geoparquet) presets the strict mode, and on the plain
 path the HUD's "offsets
 from" row then reads `plain (whole file, <size>)`. On that path the **simplify** control is
-greyed out with a note saying it needs a cogp manifest (it is greyed the same way on an
+greyed out with a note saying it needs a co-geoparquet manifest (it is greyed the same way on an
 artifact built without `--vertex-err`, and the HUD's threshold row reads `n/a`), the
 "footer read" row reads `n/a`
 (parquet-wasm reads the file's metadata inside the wasm module), and the pin row reads
@@ -126,18 +129,18 @@ artifact built without `--vertex-err`, and the HUD's threshold row reads `n/a`),
 
 ## Working on the viewer and the docs together
 
-`npm run docs:dev` serves `viewer/` and `packages/render/dist/` straight from the working
+`npm run docs:dev` (from `docs/`) serves `viewer/` and `packages/layers/dist/` straight from the working
 tree, so a viewer edit shows up on reload. To point the frame at the viewer's own dev
 server instead — useful when that server's request log is what you are reading:
 
 ```sh
 node viewer/devserver.mjs &
-VIEWER_DEV_URL=http://127.0.0.1:5199 npm run docs:dev
+cd docs && VIEWER_DEV_URL=http://127.0.0.1:5199 npm run docs:dev
 ```
 
 For the deployed site the viewer is copied in at build time (`docs/.vitepress/stage-viewer.mts`),
-reproducing the repo's own layout — `/viewer/` and `/packages/render/dist/` as siblings —
-so the viewer's relative import of `../packages/render/dist/src/layers.js` resolves with no
+reproducing the repo's own layout — `/viewer/` and `/packages/layers/dist/` as siblings —
+so the viewer's relative import of `../packages/layers/dist/src/layers.js` resolves with no
 edit to the viewer itself.
 
 </div>

@@ -15,11 +15,11 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from cogp.build.vertex import _feature_stats, _geoarrow_geometry
-from cogp.build.vertex_stream import (_LEVEL, assign_levels, spilling_sort,
+from co_geoparquet.build.vertex import _feature_stats, _geoarrow_geometry
+from co_geoparquet.build.vertex_stream import (_LEVEL, assign_levels, spilling_sort,
                                        stream_sorted)
-from cogp.io.sidecar import feature_metadata
-from cogp.pipeline import VertexConfig, VertexPipeline
+from co_geoparquet.io.sidecar import feature_metadata
+from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
 ROAD_CLASSES = ("motorway", "trunk", "primary", "secondary", "tertiary", "residential",
                 "unclassified", "living_street", "service", "pedestrian", "footway",
@@ -133,7 +133,7 @@ def test_level_distribution_matches_the_in_memory_path(buildings_geoparquet):
     buildings are 32 KB in total, so the 2 MiB default would put every one of
     them in level 0 and a per-level comparison would compare nothing.
     """
-    from cogp.io.geoparquet import read_geoparquet
+    from co_geoparquet.io.geoparquet import read_geoparquet
 
     lut = assign_levels(buildings_geoparquet, selector="area", level_bytes=800)
     got = np.bincount(np.asarray(lut.column("lod_level")), minlength=5)

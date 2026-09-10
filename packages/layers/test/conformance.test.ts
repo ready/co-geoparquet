@@ -1,10 +1,10 @@
 /**
  * Cross-language conformance check: decode every `conformance/fixtures/*.gpqm` and compare
  * against its `conformance/expected/<name>.json`, the ground truth both the Python
- * (`~/cogp/packages/write`) and TypeScript implementations are checked against.
+ * (`~/co-geoparquet/packages/write`) and TypeScript implementations are checked against.
  *
  * The fixture set is enumerated, not listed: `conformance/generate.py` adds a fixture per
- * artifact kind cogp can write (default-encoding points, streaming points, WKB points,
+ * artifact kind co-geoparquet can write (default-encoding points, streaming points, WKB points,
  * points carrying the opt-in `lod_level` column, `kind: "geometry"` polygons with
  * `max_extent`) alongside the legacy `small_points` artifact, and each declares its own
  * `header.fields`. Nothing here may assume a field set
@@ -31,7 +31,7 @@ import { decodeManifest, requireField } from "../src/index.js";
 import type { Manifest, ManifestFieldArray } from "../src/index.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(here, "../../../.."); // dist/test -> render -> packages -> cogp
+const REPO_ROOT = path.resolve(here, "../../../.."); // dist/test -> render -> packages -> co-geoparquet
 const FIXTURE_DIR = path.join(REPO_ROOT, "conformance/fixtures");
 const EXPECTED_DIR = path.join(REPO_ROOT, "conformance/expected");
 

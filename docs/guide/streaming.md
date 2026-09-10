@@ -4,7 +4,7 @@
 instead of holding the input plus a sorted copy in RAM.
 
 ```sh
-.venv/bin/cogp build big.parquet out.parquet --streaming
+.venv/bin/co-geoparquet build big.parquet out.parquet --streaming
 ```
 
 ## Both paths produce the same artifact

@@ -89,7 +89,7 @@ test("selectLevel: attributes survive the nested (depth > 0) filter path too", (
 });
 
 test("selectLevel: a batch already entirely at `level` is returned unchanged, attributes and all", () => {
-  // The common case, and the footer-free path's only case: a cogp row group never straddles
+  // The common case, and the footer-free path's only case: a co-geoparquet row group never straddles
   // levels. Returning the same object is what keeps that path from copying every coordinate
   // (and every attribute value) to prove a filter was a no-op.
   const batch = pointBatch([2, 2, 2], { class: ["a", "b", "c"] });

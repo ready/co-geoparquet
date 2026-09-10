@@ -1,6 +1,6 @@
 """The opt-in `vertex_err` column: per-vertex BLG/Douglas-Peucker importance.
 
-`cogp.build(..., vertex_err=True)` writes one extra column, `vertex_err:
+`co_geoparquet.build(..., vertex_err=True)` writes one extra column, `vertex_err:
 list<uint8>`, immediately before `geometry`. Each list holds one value per vertex
 of that feature's geometry, in the geometry's own leaf-vertex order (parts ->
 rings -> vertices, `build/vertex.py`'s `_flatten_with_counts` walk), so a reader
@@ -37,12 +37,12 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import LineString, MultiLineString, MultiPolygon, Point, Polygon, to_wkb
 
-import cogp
-from cogp.cli import main
-from cogp.core.quantize import lonlat_to_xy
-from cogp.core.simplify import VERR_LOG2_STEPS, quantize_errors, vertex_errors
-from cogp.io.writer import VERTEX_ERR_COLUMN, resolve_leaf_index
-from cogp.manifest.format import read_manifest
+import co_geoparquet
+from co_geoparquet.cli import main
+from co_geoparquet.core.quantize import lonlat_to_xy
+from co_geoparquet.core.simplify import VERR_LOG2_STEPS, quantize_errors, vertex_errors
+from co_geoparquet.io.writer import VERTEX_ERR_COLUMN, resolve_leaf_index
+from co_geoparquet.manifest.format import read_manifest
 
 _GEO_META = {"version": "1.1.0", "primary_column": "geometry",
              "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
@@ -72,7 +72,7 @@ _POLYGON_KW = dict(row_group_size=64, n_feature_levels=3, level_bytes=320)
 
 
 def _build(src, tmp_path, name, **kw):
-    return cogp.build(src, tmp_path / f"{name}.parquet", tmp_path / f"{name}.gpqm", **kw)
+    return co_geoparquet.build(src, tmp_path / f"{name}.parquet", tmp_path / f"{name}.gpqm", **kw)
 
 
 # ---------------------------------------------------------------------------
@@ -565,7 +565,7 @@ def test_vertex_errors_ranges_matches_the_single_ring_function():
     hundreds of thousands of rings; it must produce IDENTICAL errors, not
     merely similar ones, or the wire values would depend on which entry point
     the writer happened to call."""
-    from cogp.core.simplify import vertex_errors_ranges
+    from co_geoparquet.core.simplify import vertex_errors_ranges
 
     rng = np.random.default_rng(3)
     sizes = [0, 1, 2, 3, 4, 5, 9, 12, 40, 400, 4_000]
@@ -595,7 +595,7 @@ def test_vertex_errors_ranges_matches_on_real_collinear_and_duplicate_rings():
     """The cases a random fixture will not produce: fully collinear rings (every
     interior error 0, so the argmax lands on an endpoint) and rings of repeated
     identical vertices (a zero-length chord at every level)."""
-    from cogp.core.simplify import vertex_errors_ranges
+    from co_geoparquet.core.simplify import vertex_errors_ranges
 
     rings = [
         np.arange(11, dtype=np.float64),          # collinear, x varying

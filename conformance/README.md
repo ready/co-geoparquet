@@ -1,7 +1,7 @@
 # Conformance fixtures
 
 GPQM3 has two independent implementations: `packages/write` (Python) and
-`packages/render` (JavaScript). These files are the shared ground truth that
+`packages/layers` (JavaScript). These files are the shared ground truth that
 keeps them from drifting.
 
 - `fixtures/*.gpqm` — real manifests
@@ -11,12 +11,12 @@ Both suites enumerate the directory rather than naming fixtures, and compare
 the arrays each fixture's own `header.fields` declares — adding a fixture here
 extends both suites with no test change
 (`packages/write/tests/test_conformance.py`,
-`packages/render/test/conformance.test.ts`).
+`packages/layers/test/conformance.test.ts`).
 
 ## Generated fixtures
 
-`generate.py` builds one fixture per artifact kind `cogp` can write, with
-`cogp` itself:
+`generate.py` builds one fixture per artifact kind `co-geoparquet` can write, with
+`co-geoparquet` itself:
 
 | Fixture | What it pins down |
 |---|---|
@@ -51,7 +51,7 @@ off `header.fields` — as `docs/FORMAT.md` requires — or off a hardcoded 0.2 
 set that happens to have been right until now. `row_start`, `row_count`,
 `num_values`, `byte_length_geom` and `max_extent` are identical across the pair;
 only the geometry offsets move, and `byte_length_verr` is exactly what they move
-by (cumulatively, one chunk per row group). `packages/render` decodes
+by (cumulatively, one chunk per row group). `packages/layers` decodes
 `byte_length_verr` through its unknown-field fallback (int64/bigint, always
 lossless) with no change to `manifest.ts`.
 
@@ -82,7 +82,7 @@ generated from the frozen `gpq` reference implementation in a separate, private
 research repo (`geoparquet-tiling`), so it encodes verified behaviour rather
 than either new implementation's opinion of it. Regenerating it requires that
 research repo and its `scripts_conformance/generate.py`, which are not part of
-this public repository. Its header carries pre-`cogp` keys (`layout`,
+this public repository. Its header carries pre-`co-geoparquet` keys (`layout`,
 `cell_order`, and no `version`/`encoding`/`kind`) and it is still valid GPQM3 —
 which is exactly what makes it worth keeping: it is the only fixture proving
 both readers still accept an artifact no current producer writes.

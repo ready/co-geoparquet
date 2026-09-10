@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Point, Polygon, to_wkb
 
-from cogp.cli import main
+from co_geoparquet.cli import main
 
 _WKB_POINT_META = {"version": "1.1.0", "primary_column": "geometry",
                    "columns": {"geometry": {"encoding": "WKB", "crs": None}}}

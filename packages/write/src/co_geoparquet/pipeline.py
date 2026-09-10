@@ -51,7 +51,7 @@ class BuildConfig:
     OFF by default, and for a plainer reason than `lod_column`: it is roughly a
     byte per vertex of data nothing in the current read path uses yet, and it only
     means anything for lines and polygons. Declared here rather than on
-    `VertexConfig` so `cogp.build(..., vertex_err=True)` and `cogp build
+    `VertexConfig` so `co_geoparquet.build(..., vertex_err=True)` and `co-geoparquet build
     --vertex-err` are accepted whatever the input geometry turns out to be; a
     POINT build warns and ignores it (a point has no chord to deviate from)
     rather than failing.
@@ -123,7 +123,7 @@ def _check_no_reserved_columns(names):
     if collisions:
         raise ValueError(
             f"input column(s) {collisions} use the {_RESERVED_PREFIX!r} prefix, "
-            "which cogp reserves for its own internal columns. Rename them in "
+            "which co-geoparquet reserves for its own internal columns. Rename them in "
             "the input before building."
         )
 
@@ -168,7 +168,7 @@ class FeaturePipeline:
         Mirrors what the old CSV/Parquet `ingest` step did, but starting from an
         already-decoded `GeoSource` instead of a file: a row with a non-finite
         coordinate (e.g. a NaN point) is kept in the output but marked
-        unrenderable with `hilbert = -1`, exactly as `cogp.io.ingest` used to.
+        unrenderable with `hilbert = -1`, exactly as `co_geoparquet.io.ingest` used to.
         """
         _check_no_reserved_columns(source.table.column_names)
 
@@ -251,7 +251,7 @@ class FeaturePipeline:
         # The staging file has served its purpose: a build writes TWO files and
         # nothing else. Deliberately AFTER the builder returned rather than in a
         # `finally`, so a failed build keeps it - it is what the failing call read,
-        # and it can be handed straight back to `cogp.build.feature.build()` to
+        # and it can be handed straight back to `co_geoparquet.build.feature.build()` to
         # reproduce the failure without re-quantizing. It is a full second copy of
         # the input (4.5 GB on the Overture US points artifact), which is why
         # leaving it behind on success was worth a bug fix rather than a shrug.
@@ -506,7 +506,7 @@ def build(src, out_parquet, out_manifest=None, *, encoding="geoarrow", **kw):
     `encoding` is `"geoarrow"` (default) or `"wkb"` — see `BuildConfig.encoding`.
     This function does not resolve it independently: it is forwarded straight
     into `FeatureConfig`/`VertexConfig`, whose own default is the same
-    `"geoarrow"`, so calling `cogp.build()` and constructing a config directly
+    `"geoarrow"`, so calling `co_geoparquet.build()` and constructing a config directly
     always agree on the default with no separate resolution path to drift.
     """
     out_parquet = Path(out_parquet)

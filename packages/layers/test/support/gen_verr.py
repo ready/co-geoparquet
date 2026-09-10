@@ -1,6 +1,6 @@
 """Build the small artifacts `test/vertex-err.test.ts` reads, into `viewer/data/`.
 
-    .venv/bin/python packages/render/test/support/gen_verr.py     # from the repo root
+    .venv/bin/python packages/layers/test/support/gen_verr.py     # from the repo root
 
 Four fixtures, all 300 features, row groups of 64, three feature levels:
 
@@ -30,7 +30,7 @@ import pyarrow.parquet as pq
 
 ROOT = Path(__file__).resolve().parents[4]
 sys.path.insert(0, str(ROOT / "packages/write/src"))
-import cogp
+import co_geoparquet
 
 GEO_META = {
     "version": "1.1.0",
@@ -71,7 +71,7 @@ def lines_source(path):
     return write_geoparquet(path, wkb)
 
 # The WKB inputs are scratch -- only the built artifacts are kept.
-work = Path(__import__("tempfile").mkdtemp(prefix="cogp-gen-verr-"))
+work = Path(__import__("tempfile").mkdtemp(prefix="co-geoparquet-gen-verr-"))
 data = ROOT / "viewer/data"
 data.mkdir(parents=True, exist_ok=True)
 
@@ -86,7 +86,7 @@ for name, source, verr, lod in (("polygons_verr", polygons_source, True, False),
                                 ("polygons_verr_lod", polygons_source, True, True),
                                 ("lines_verr", lines_source, True, False)):
     src = source(work / f"{name}_src.parquet")
-    out = cogp.build(src, data / f"{name}.parquet", row_group_size=64,
+    out = co_geoparquet.build(src, data / f"{name}.parquet", row_group_size=64,
                      n_feature_levels=3, level_bytes=4096, vertex_err=verr,
                      lod_column=lod)
     print(name, out)

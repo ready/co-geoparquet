@@ -3,7 +3,7 @@ layout: home
 titleTemplate: cloud-optimized GeoParquet
 
 hero:
-  name: cogp
+  name: co-geoparquet
   text: Cloud-optimized GeoParquet
   tagline: Store each vertex once, fetch only the bytes a viewport needs.
   actions:
@@ -34,7 +34,7 @@ features:
   - title: Still an ordinary GeoParquet file
     details: >
       DuckDB, GDAL and geopandas open the Parquet unchanged — one row per feature, a
-      GeoParquet 1.1 geometry column, and no column cogp added. The manifest is a 5.6 KB
+      GeoParquet 1.1 geometry column, and no column co-geoparquet added. The manifest is a 5.6 KB
       to 139.7 KB sidecar, and it is the only thing that is new.
     link: /FORMAT
   - title: No tile server, no request-time work
@@ -49,7 +49,7 @@ features:
 
 ## Two files, and nothing else
 
-A cogp artifact is a **GeoParquet file** whose rows are sorted along a Hilbert curve and
+A co-geoparquet artifact is a **GeoParquet file** whose rows are sorted along a Hilbert curve and
 grouped into LOD levels, plus a small gzipped **manifest** (`.gpqm`) recording, per row
 group, the Hilbert range its rows cover and the byte range that holds their geometry.
 
@@ -59,11 +59,11 @@ static host, with no tile server, no preprocessing step at request time, and no 
 footer read.
 
 ```sh
-.venv/bin/cogp build input.parquet out.parquet    # -> out.parquet + out.gpqm
+.venv/bin/co-geoparquet build input.parquet out.parquet    # -> out.parquet + out.gpqm
 ```
 
 ```js
-import { COGeoParquetLayer } from "./node_modules/@cogp/render/dist/src/layers.js";
+import { COGeoParquetLayer } from "./node_modules/@ready/co-geoparquet-layers/dist/src/layers.js";
 
 new COGeoParquetLayer({ id: "mine", manifestUrl: "https://…/out.gpqm" })
 ```

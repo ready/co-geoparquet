@@ -112,10 +112,10 @@ The cleanest way to never see a torn read is to never overwrite. Publish each bu
 its own key and switch what the page points at:
 
 ```
-s3://bucket/cogp/2026-09-03/ca-buildings.parquet
-s3://bucket/cogp/2026-09-03/ca-buildings.gpqm
-s3://bucket/cogp/2026-09-04/ca-buildings.parquet
-s3://bucket/cogp/2026-09-04/ca-buildings.gpqm
+s3://bucket/co-geoparquet/2026-09-03/ca-buildings.parquet
+s3://bucket/co-geoparquet/2026-09-03/ca-buildings.gpqm
+s3://bucket/co-geoparquet/2026-09-04/ca-buildings.parquet
+s3://bucket/co-geoparquet/2026-09-04/ca-buildings.gpqm
 ```
 
 That gives you three things at once:

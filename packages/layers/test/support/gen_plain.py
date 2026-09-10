@@ -1,10 +1,10 @@
 """Rebuild the PLAIN-GeoParquet fixtures `test/plain-mode.test.ts` reads.
 
-    .venv/bin/python packages/render/test/support/gen_plain.py
+    .venv/bin/python packages/layers/test/support/gen_plain.py
 
 "Plain" means what a user who was simply handed a `.parquet` link actually has: GeoParquet
 with no companion `.gpqm` beside it. So these are deliberately files with NO manifest --
-which is why they cannot be produced by `cogp build`, and why the two renderable ones are
+which is why they cannot be produced by `co-geoparquet build`, and why the two renderable ones are
 copies of artifacts whose `.gpqm` is left behind:
 
   * `plain_demo.parquet` -- a copy of `lines.parquet` (GeoArrow LineString, 10 row groups,
