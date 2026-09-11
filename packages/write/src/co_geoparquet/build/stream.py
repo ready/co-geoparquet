@@ -19,7 +19,6 @@ approach in the streaming design note and is not done here.
 import json
 import os
 
-import duckdb
 import geoarrow.pyarrow as ga
 import numpy as np
 import pyarrow as pa
