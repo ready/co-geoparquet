@@ -1,7 +1,7 @@
 """Stages 2-3 of the streaming vertex build path: level assignment over the
 Stage 1 sidecar, then the spilling external sort that joins it back to the
 source and streams out Arrow batches ordered (lod_level, hilbert) - where the
-level rides through the sort as the hidden `_lv` column (`vertex_stream._LEVEL`),
+level rides through the sort as the hidden `_lv` column (`io.writer.LEVEL_COLUMN`),
 so a source column actually named `lod_level` stays a passthrough attribute.
 
 `build/vertex.py`'s in-memory path (via `VertexPipeline`) is the reference for
@@ -16,8 +16,9 @@ import pyarrow.parquet as pq
 import pytest
 
 from co_geoparquet.build.vertex import _feature_stats, _geoarrow_geometry
-from co_geoparquet.build.vertex_stream import (_LEVEL, assign_levels, spilling_sort,
-                                       stream_sorted)
+from co_geoparquet.io.writer import LEVEL_COLUMN as _LEVEL
+from co_geoparquet.build.vertex_stream import (assign_levels, spilling_sort,
+                                               stream_sorted)
 from co_geoparquet.io.sidecar import feature_metadata
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 

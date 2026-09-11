@@ -288,6 +288,10 @@ test("createHyparquetFetcher: `columns` carries lod_level through as itself, not
   // recognises it by name and fills `lodLevel` from it rather than making it an attribute.
   // The reverse case -- naming it on an artifact that has no such column -- is
   // `test/lod-column-optional.test.ts`.
+  //
+  // `lod_level` is never an addressed attribute -- the layer index IS the level -- so asking
+  // for it is asking for a column the manifest does not address, and the read falls back to
+  // the footer with a reason naming it.
   const manifest = readManifestFile("lines");
   const server = fileServer(path.join(DATA, "lines.parquet"));
   const fetcher = createHyparquetFetcher({
@@ -296,9 +300,8 @@ test("createHyparquetFetcher: `columns` carries lod_level through as itself, not
   });
   try {
     const ready = await fetcher.ready;
-    // Attribute columns need the file's own schema, so this is the footer path by design.
     assert.equal(ready.source, "footer");
-    assert.match(ready.footerReason ?? "", /attribute columns/);
+    assert.match(ready.footerReason ?? "", /lod_level/);
     const rows = Number(ready.metadata.row_groups[0]!.num_rows);
     const batch = await fetcher.fetchRowGroup({ level: 0, start: 0, end: rows });
     assert.equal(batch.lodLevel.length, rows);

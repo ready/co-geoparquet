@@ -24,14 +24,25 @@ sits in the middle of that band, away from both edges, to keep this test
 non-flaky.
 """
 import os
+
+import pytest
 import threading
 import time
 
 from co_geoparquet.build.vertex_stream import spilling_sort
 
-#: Real LA building footprints (READ-ONLY -- never written to).
-BUILDINGS_LA = "/path/to/checkout/data/buildings_la.parquet"
-_TOTAL_ROWS = 2_957_071
+#: The spilling sort can only be PROVEN to spill against a working set far larger than the
+#: memory limit under test, so this module needs a genuinely large file and cannot use the
+#: committed sample the other write-side tests share. Point `COGP_BUILDINGS_LA` at one to run
+#: it; without that the module skips, because a sort that fits in memory proves nothing here.
+BUILDINGS_LA = os.environ.get("COGP_BUILDINGS_LA", "")
+_TOTAL_ROWS = int(os.environ.get("COGP_BUILDINGS_LA_ROWS", "0"))
+
+pytestmark = pytest.mark.skipif(
+    not (BUILDINGS_LA and _TOTAL_ROWS and os.path.exists(BUILDINGS_LA)),
+    reason="set COGP_BUILDINGS_LA (and COGP_BUILDINGS_LA_ROWS) to a large source file to "
+           "exercise the spilling sort under real memory pressure",
+)
 
 
 def _run_with_spill_poll(src, *, sort_memory_limit, temp_directory, **kw):

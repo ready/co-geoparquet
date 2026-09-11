@@ -15,11 +15,14 @@ type RowGroupFetcher =
 where `[start, end)` is a row range **in file order** and a `FeatureBatch` is
 
 ```ts
-{ lodLevel, x, y, offsets, attributes? }
+{ lodLevel, x, y, offsets, attributes?, vertexErr? }
 ```
 
 — flat coordinate arrays plus one `Int32Array` of offsets per nesting level, and optionally
-the passthrough columns.
+the passthrough columns and the per-vertex `vertex_err` bytes. `vertexErr` is what
+[`simplify`](/guide/simplify) thresholds against, one value per vertex and aligned with
+`x`/`y`; leave it out and `simplify` is a silent no-op, exactly as on an artifact that does
+not carry the column.
 
 Supply one to read through parquet-wasm, DuckDB-WASM, a server-side decoder, or something
 that is not an HTTP-range-served object at all. The package's core then has no Parquet
@@ -75,9 +78,14 @@ test — the planner is exported from the barrel with no deck.gl dependency at a
 import { readManifest, planView } from "@ready/co-geoparquet-layers";
 
 const manifest = await readManifest("https://…/ca-buildings.gpqm");
-// planView(manifest, bbox, budget = 500_000, hilbertRangesOptions = {})
+// planView(manifest, bbox, budget = 500_000, options = {})
 const plan = planView(manifest, [-118.5, 33.7, -117.5, 34.5], 5_000, { maxRanges: 32 });
 ```
+
+The options are the Hilbert-range ones (`maxRanges`) plus `maxDilation`, the largest
+`max_extent` a row group may widen the query box by before it is simply selected outright;
+it defaults to the exported `DEFAULT_MAX_DILATION` (2^25 grid units) and is the same knob
+the layer's `maxDilation` prop passes through.
 
 The plan comes back as `{ level, picked, ranges, plannedRows, estimatedRows }` — `picked`
 being one `{ level, groups }` entry per selected LOD level. Turning a selected row group

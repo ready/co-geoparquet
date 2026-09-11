@@ -1,9 +1,20 @@
 # The deck.gl layer
 
-`packages/layers` is a TypeScript package: a manifest decoder, a viewport-to-byte-range
-query planner, and a deck.gl layer integration (strict mode, 336 tests).
+`@ready/co-geoparquet-layers` is a TypeScript package: a manifest decoder, a
+viewport-to-byte-range query planner, and a deck.gl layer integration (strict mode, 343
+tests).
 
 ## Install and import
+
+It is published to GitHub Packages, which serves the `@ready` scope. With the registry and
+a token configured as [Installing](/guide/installing#node-ready-co-geoparquet-layers)
+describes:
+
+```sh
+npm install @ready/co-geoparquet-layers
+```
+
+To work on the package itself, from a checkout of this repository:
 
 ```sh
 cd packages/layers
@@ -12,10 +23,8 @@ npm run build     # tsc -p tsconfig.json -> dist/
 npm test          # node --test dist/test/*.test.js
 ```
 
-It is not on npm yet, so a consumer depends on the built directory —
-`"@ready/co-geoparquet-layers": "file:../co-geoparquet/packages/layers"` in `package.json`, or a workspace entry.
-`npm run build` must have run: `dist/` is gitignored, and the layer is imported from
-it.
+`dist/` is gitignored, so that build is not optional in a checkout: the layer is imported
+from it, and the docs site and the demo viewer both read it from there.
 
 Peer dependencies: **`@deck.gl/core` 9.3**, **`@geoarrow/deck.gl-geoarrow` 0.4** (which
 brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`), and **`apache-arrow`
@@ -29,17 +38,18 @@ opens real artifacts should have to install. Check `peerDependenciesMeta` in
 `packages/layers/package.json` for the current set, since only the paths you actually use
 need installing.
 
-### Why the layer is imported by file path
+### Why the layer has its own subpath
 
-`package.json`'s `exports` map publishes three entries: `.` (the barrel — manifest decode,
-`planView`, `ObjectChangedError`), `./hyparquet` (the default fetcher,
-`createHyparquetFetcher`) and `./plain` (the manifest-less reader, `openPlainParquet`).
-`COGeoParquetLayer` is in **none of them**, because importing it
+`package.json`'s `exports` map publishes four entries: `.` (the barrel — manifest decode,
+`planView`, `ObjectChangedError`), `./layers` (the deck.gl layer, `COGeoParquetLayer`),
+`./hyparquet` (the default fetcher, `createHyparquetFetcher`) and `./plain` (the
+manifest-less reader, `openPlainParquet`).
+`COGeoParquetLayer` is **not in the barrel**, because importing it
 pulls in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolve under
 plain Node — so re-exporting it from the barrel would break
 `import { decodeManifest } from "@ready/co-geoparquet-layers"` for consumers who never construct a layer.
 
-It has its own subpath instead, `./layers`, so a consumer that draws imports from there
+It has a subpath of its own instead, `./layers`, so a consumer that draws imports from there
 and one that only decodes manifests never loads deck.gl:
 
 ```js
@@ -48,7 +58,8 @@ import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
 
 A deep path such as `@ready/co-geoparquet-layers/dist/src/layers.js` will not resolve —
 the `exports` map refuses undeclared subpaths (`ERR_PACKAGE_PATH_NOT_EXPORTED`) — so use
-the subpath. The [demo viewer](/viewer) is served from the repo without an install, so it uses the relative path to the same file:
+the subpath. The [demo viewer](/viewer) is served from the repository without an install, so it reaches
+the same module by relative path:
 
 ```js
 import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
@@ -166,7 +177,7 @@ factory can serve an artifact whose shape it does not know in advance.
 |---|---|---|
 | `onPlan` | `{ bbox, plan, manifest }` | Right after `planView` runs, before any fetch |
 | `onRowGroup` | `{ level, group, rows, arrived, planned, verticesDecoded, verticesDrawn }` | As each row group arrives — the only progress signal that moves while a view loads; `arrived / planned` is a progress fraction |
-| `onLodLoad` | `{ level, features, rowGroups }` | Once, when the *last* row group of a view has landed — long after the first pixels |
+| `onLodLoad` | `{ level, features, rowGroups, verticesDecoded, verticesDrawn, qMin }` | Once, when the *last* row group of a view has landed — long after the first pixels |
 | `onError` | `unknown` | [Real failures only](/guide/errors) |
 | `onFetcher` | `COGeoParquetSource \| null` | Once, with the source the layer built for itself; `null` when the layer is finalized and has disposed it |
 

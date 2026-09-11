@@ -13,7 +13,6 @@ import time
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pyarrow as pa
@@ -25,11 +24,12 @@ from .build import vertex as _build_vertex
 from .core.hilbert import xy_to_hilbert
 from .core.quantize import lonlat_to_xy
 from .io import sources as _sources
-from .io.geoparquet import _find_geometry_column
+from .io.sidecar import _detect_geometry_column
+from .io.writer import (COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
+                        RESERVED_PREFIX, VALID_ENCODINGS)
 from .lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
                           levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
 
-_VALID_ENCODINGS = ("geoarrow", "wkb")
 
 
 @dataclass(frozen=True)
@@ -64,11 +64,18 @@ class BuildConfig:
     encoding: str = "geoarrow"
     lod_column: bool = False
     vertex_err: bool = False
+    #: Passthrough attribute columns whose byte ranges the manifest addresses, so a reader
+    #: can fetch one without reading the Parquet footer. `None` (the default) addresses every
+    #: eligible column; a tuple narrows it; `()` addresses none. Each addressed column adds
+    #: two arrays of one value per row group to the manifest -- measured at about a fifth of
+    #: its size per column -- which is what narrowing is for on a wide input. Both pipelines
+    #: honour it; see docs/FORMAT.md, "Attribute columns".
+    attribute_offsets: tuple[str, ...] | None = None
 
     def __post_init__(self):
-        if self.encoding not in _VALID_ENCODINGS:
+        if self.encoding not in VALID_ENCODINGS:
             raise ValueError(
-                f"encoding must be one of {_VALID_ENCODINGS!r}, got {self.encoding!r}")
+                f"encoding must be one of {VALID_ENCODINGS!r}, got {self.encoding!r}")
 
 
 @dataclass(frozen=True)
@@ -76,7 +83,12 @@ class FeatureConfig(BuildConfig):
     """One row per feature. LOD selects which features appear."""
     targets: tuple | None = None
     alpha: float = 0.6
-    streaming: bool = False
+    #: Streaming is the default. Both paths produce byte-identical output for the same
+    #: input, so this is a policy choice rather than a behaviour change: the streaming
+    #: geometry path never decodes every feature's coordinate array up front, which is the
+    #: cost that decides whether a large input builds at all. Set False for the in-memory
+    #: path, which is also the reference the byte-identity tests compare against.
+    streaming: bool = True
     batch_rows: int = 200_000
     spill_dir: Path | None = None
 
@@ -94,73 +106,37 @@ class BuildResult:
     stages: dict = field(default_factory=dict)
 
 
-#: Internal columns FeaturePipeline appends to carry quantized coordinates and the
-#: Hilbert index into the low-level builder (build/feature.py, build/stream.py).
-#: Reserved so they can never collide with a passthrough attribute column from
-#: the input GeoParquet - `x` and `y` in particular are extremely common
-#: attribute names, and a plain "x"/"y" collision either crashes
-#: (ArrowInvalid: Multiple matches for FieldRef.Name(x)) or, worse, resolves
-#: silently to the wrong column later on. See build/feature.py's
-#: `resolve_leaf_index` for the other half of this fix.
-COGP_X = "__cogp_x"
-COGP_Y = "__cogp_y"
-COGP_HILBERT = "__cogp_hilbert"
-# The SOURCE lon/lat, carried through so the writer never has to reconstruct a coordinate
-# from its quantized form. `__cogp_x`/`__cogp_y` are index inputs -- they feed the Hilbert
-# key and the density quota, both of which work in grid space -- and they are lossy by
-# construction (18.7mm). Writing the de-quantized grid value back out made every point
-# artifact unfaithful to its source for no benefit: the output is float64 either way, so it
-# was paying 16 bytes per vertex to store ~31 bits per axis. See build/vertex.py, which has
-# always read source coordinates and is bit-faithful as a result.
-COGP_LON = "__cogp_lon"
-COGP_LAT = "__cogp_lat"
-_RESERVED_INTERNAL_COLUMNS = (COGP_X, COGP_Y, COGP_HILBERT, COGP_LON, COGP_LAT)
-_RESERVED_PREFIX = "__cogp_"
 
 
 def _check_no_reserved_columns(names):
-    collisions = [n for n in names if n.startswith(_RESERVED_PREFIX)]
+    collisions = [n for n in names if n.startswith(RESERVED_PREFIX)]
     if collisions:
         raise ValueError(
-            f"input column(s) {collisions} use the {_RESERVED_PREFIX!r} prefix, "
+            f"input column(s) {collisions} use the {RESERVED_PREFIX!r} prefix, "
             "which co-geoparquet reserves for its own internal columns. Rename them in "
             "the input before building."
         )
 
 
-def _resolve_geometry_column(src):
-    """The geometry column name for a GeoParquet file, via the same precedence
-    `io/geoparquet.py`'s `_find_geometry_column` already uses for `.build()`
-    (explicit arg, then `geo` metadata's primary_column, then a literal
-    'geometry') - reused rather than duplicated, so `.levels()` (which reads a
-    raw path straight through DuckDB) and `.build()` (which reads via
-    `read_geoparquet`) cannot silently disagree on which column is geometry.
+class _Pipeline:
+    """What both pipelines share: they hold a config, and `run` is an alias for `build`.
 
-    Reads only the Parquet schema, not any row data - `.levels()` stays a cheap
-    DuckDB scan, it does not materialise coordinates the way `.build()` does.
-
-    Falls back to a literal 'wkb' column, if present, when `_find_geometry_column`
-    finds nothing: plain Parquet with a `wkb` column and no `geo` metadata at all
-    is `.levels()`'s own pre-existing convention (matching `areas_from_wkb`'s old
-    hardcoded default, and the convention `io/sources.py`'s own tests use) and
-    must keep working, not just the GeoParquet case this fix adds.
+    `run` existed twice, identically, as a two-line method. It stays as the name callers
+    use; it is just not written out once per subclass any more.
     """
-    schema = pq.ParquetFile(str(src)).schema_arrow
-    table_like = SimpleNamespace(column_names=schema.names,
-                                 schema=SimpleNamespace(metadata=schema.metadata))
-    try:
-        return _find_geometry_column(table_like, None)
-    except ValueError:
-        if "wkb" in schema.names:
-            return "wkb"
-        raise
 
-
-class FeaturePipeline:
-    """build -> write, for data whose features occupy one row each (GeoParquet points)."""
-
-    def __init__(self, config: FeatureConfig):
+    def __init__(self, config: BuildConfig):
         self.config = config
+
+    def build(self, src) -> BuildResult:
+        raise NotImplementedError
+
+    def run(self, src) -> BuildResult:
+        return self.build(src)
+
+
+class FeaturePipeline(_Pipeline):
+    """build -> write, for data whose features occupy one row each (GeoParquet points)."""
 
     def _quantize_and_index(self, source):
         """Quantize lon/lat to the int32 grid and Hilbert-index it.
@@ -235,7 +211,8 @@ class FeaturePipeline:
 
         common = dict(row_group_size=cfg.row_group_size,
                       targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha,
-                      lod_column=cfg.lod_column)
+                      lod_column=cfg.lod_column,
+                      attribute_offsets=cfg.attribute_offsets)
 
         if cfg.streaming:
             stats = _build_stream.build_streaming(
@@ -272,8 +249,6 @@ class FeaturePipeline:
         from .io.geoparquet import read_geoparquet
         return self.build_from_source(read_geoparquet(src))
 
-    def run(self, src) -> BuildResult:
-        return self.build(src)
 
 
 @dataclass(frozen=True)
@@ -305,18 +280,20 @@ class VertexConfig(BuildConfig):
     oversize_span: int = 2**31 // 64
     selector: str = "area"
     class_order: tuple[str, ...] | None = None
-    streaming: bool = False
+    #: Streaming is the default. Both paths produce byte-identical output for the same
+    #: input, so this is a policy choice rather than a behaviour change: the streaming
+    #: geometry path never decodes every feature's coordinate array up front, which is the
+    #: cost that decides whether a large input builds at all. Set False for the in-memory
+    #: path, which is also the reference the byte-identity tests compare against.
+    streaming: bool = True
     target_bytes: int = 262_144
     batch_size: int = 100_000
     level_bytes: int | None = DEFAULT_LEVEL_BYTES
     level_ratio: int = DEFAULT_LEVEL_RATIO
 
 
-class VertexPipeline:
+class VertexPipeline(_Pipeline):
     """WKB -> feature levels -> one-row-per-feature GeoParquet geometry artifact."""
-
-    def __init__(self, config: VertexConfig):
-        self.config = config
 
     def levels(self, src):
         """One LOD level per feature, in file row order.
@@ -332,7 +309,7 @@ class VertexPipeline:
         self._check_selector()
         if cfg.level_bytes:
             stats = _sources.geometry_stats_from_wkb(
-                src, wkb_col=_resolve_geometry_column(src),
+                src, wkb_col=_detect_geometry_column(src),
                 area=cfg.selector == "area", length=cfg.selector == "class",
                 threads=cfg.threads, memory_limit=cfg.memory_limit)
             classes = (None if cfg.selector == "area" else
@@ -340,7 +317,7 @@ class VertexPipeline:
             return self._levels_from_stats(stats, classes)
 
         if cfg.selector == "area":
-            wkb_col = _resolve_geometry_column(src)
+            wkb_col = _detect_geometry_column(src)
             areas = _sources.areas_from_wkb(
                 src, wkb_col=wkb_col, threads=cfg.threads, memory_limit=cfg.memory_limit)
             return levels_by_area(areas, n_levels=cfg.n_feature_levels)
@@ -413,7 +390,8 @@ class VertexPipeline:
             row_group_size=cfg.row_group_size, oversize_span=cfg.oversize_span,
             target_bytes=cfg.target_bytes, encoding=cfg.encoding,
             level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio,
-            lod_column=cfg.lod_column, vertex_err=cfg.vertex_err)
+            lod_column=cfg.lod_column, vertex_err=cfg.vertex_err,
+            attribute_offsets=cfg.attribute_offsets)
 
         seconds = time.perf_counter() - t0
         return BuildResult(
@@ -460,7 +438,8 @@ class VertexPipeline:
             target_bytes=cfg.target_bytes, threads=cfg.threads,
             sidecar_memory_limit=cfg.memory_limit, sort_memory_limit=cfg.memory_limit,
             batch_size=cfg.batch_size, encoding=cfg.encoding,
-            lod_column=cfg.lod_column, vertex_err=cfg.vertex_err)
+            lod_column=cfg.lod_column, vertex_err=cfg.vertex_err,
+            attribute_offsets=cfg.attribute_offsets)
         seconds = time.perf_counter() - t0
 
         return BuildResult(
@@ -470,8 +449,6 @@ class VertexPipeline:
             manifest_bytes=stats["manifest_bytes"],
             seconds=seconds, stages={"build": seconds})
 
-    def run(self, src) -> BuildResult:
-        return self.build(src)
 
 
 def _peek_geometry_depth(src, threads=10, memory_limit="24GB"):
@@ -484,7 +461,6 @@ def _peek_geometry_depth(src, threads=10, memory_limit="24GB"):
     exists to avoid for line/polygon input.
     """
     from .io.prepare import geometry_depth
-    from .io.sidecar import _detect_geometry_column
     from .io.sources import connect
 
     geom_col = _detect_geometry_column(src, None)

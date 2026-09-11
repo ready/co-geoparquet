@@ -118,25 +118,25 @@ export { depthForGeometryTypes } from "./geometry-types.js";
 import type { Bbox } from "./query.js";
 import type { RowGroupFetcher } from "./view-plan.js";
 
-/** The columns this package's pipeline can carry on the FOOTER path: `geometry`, which
- *  every artifact has, and `lod_level`, which is OPTIONAL -- co-geoparquet writes it only when built
- *  with `lod_column=True` / `--lod-column` (docs/FORMAT.md "Output encoding"). Attribute
- *  columns a caller asked for come after these.
+/** The columns a read asks for by default: the geometry, and nothing else. Attribute
+ *  columns a caller asked for come after it.
  *
- *  Narrowed per file by {@link readableDefaultColumns}: naming a column the file does not
- *  declare makes `parquetRead` throw, and nothing here needs `lod_level` anyway -- see
- *  below. Shared with the coalescing planner, which computes byte spans for exactly the
- *  columns `parquetRead` will select; if the two lists drifted, every read would fall
- *  outside its planned span and pass through uncoalesced (correct, just one request per
- *  column chunk instead of one per row group), so they are one list.
+ *  `lod_level` is deliberately NOT here, on either path. A row group never straddles an LOD
+ *  level, so the level a row group belongs to IS the layer it was found in, which
+ *  `RowGroupFetcher` is handed on every call and which `rowsToFeatureBatch` fills each batch
+ *  from. Requesting the column would fetch and decode a constant the reader already knows.
  *
- *  The footer-free path reads `geometry` ALONE, whether or not the file has the column:
- *  `lod_level` is not addressable from the manifest (0.2's geometry range deliberately
- *  excludes it) and does not need to be, because a row group never straddles LOD levels --
- *  the level a row group belongs to is the layer it was found in, which `RowGroupFetcher`
- *  is handed on every call. That is also why an absent `lod_level` costs a reader nothing:
- *  the level it would have carried is the one thing the manifest already says. */
-export const DEFAULT_COLUMNS: readonly string[] = ["geometry", "lod_level"];
+ *  It is nearly free on the wire -- constant within a row group, so Parquet flattens it to
+ *  a rounding error against the geometry -- and that is not why it is excluded. It is
+ *  excluded because asking for it is the read path contradicting the format's own rule, and
+ *  because a redundant column on the default list is something every later reader would
+ *  have to re-derive the harmlessness of.
+ *
+ *  Shared with the coalescing planner, which computes byte spans for exactly the columns
+ *  `parquetRead` will select; if the two lists drifted, every read would fall outside its
+ *  planned span and pass through uncoalesced (correct, just one request per column chunk
+ *  instead of one per row group), so they are one list. */
+export const DEFAULT_COLUMNS: readonly string[] = ["geometry"];
 
 /** {@link DEFAULT_COLUMNS}, minus any this file does not declare -- in practice
  *  `lod_level` on an artifact built without it, which is the default (the column is
@@ -648,8 +648,13 @@ export interface ManifestGeometryPlan {
    */
   readonly vertexErrColumn: string | null;
   /** Leaf chunks each row group's span holds: 2 for GeoArrow (x, y), 1 for WKB, plus one
-   *  more when {@link vertexErrColumn} is non-null -- in FILE order, `vertex_err` first. */
+   *  more when {@link vertexErrColumn} is non-null -- in FILE order, `vertex_err` first.
+   *  Addressed attribute columns are NOT counted: each has a byte range of its own, so
+   *  nothing has to be split out of a shared span for it. */
   readonly leafCount: number;
+  /** Addressed attribute columns this plan carries, in the order they are appended to the
+   *  synthesized schema and to `parquetRead`'s `columns`. Empty when none were asked for. */
+  readonly attributeColumns: readonly string[];
   /** GeoArrow nesting depth, cross-checked between `geometry_types` and the schema. */
   readonly depth: GeometryDepth | undefined;
   /** `[west, south, east, north]` from the header, or `null` if it carries none. */
@@ -721,7 +726,14 @@ export function planManifestGeometry(
   {
     runBytes = DEFAULT_RUN_BYTES,
     vertexErr: wantVertexErr = false,
-  }: { readonly runBytes?: number; readonly vertexErr?: boolean } = {},
+    columns: requestedColumns = [],
+  }: {
+    readonly runBytes?: number;
+    readonly vertexErr?: boolean;
+    /** Attribute columns the caller wants carried. Every one must be addressed by the
+     *  manifest, or the plan falls back to the footer naming the ones that are not. */
+    readonly columns?: readonly string[];
+  } = {},
 ): ManifestGeometryResult {
   const header = manifest.header;
 
@@ -852,7 +864,36 @@ export function planManifestGeometry(
   // array has to be in. Layers are written coarsest-first and their rows do not interleave,
   // so this is normally already sorted -- sorting anyway costs nothing and is what makes
   // the contiguity check below meaningful rather than an assumption.
-  interface Entry { readonly rowStart: number; readonly rowCount: number; readonly numValues: number; readonly span: readonly [number, number] }
+  // Addressed attribute columns. A requested column the manifest does not address is the
+  // one thing that still forces the footer, and the reason names it so a caller can see
+  // which one cost them the footer-free open.
+  const addressed = header.attributes ?? [];
+  const wantedAttrs = requestedColumns.filter((name) => name !== geometryElement.name);
+  const unaddressed = wantedAttrs.filter((name) => !addressed.some((a) => a.name === name));
+  if (unaddressed.length > 0) {
+    return footerFallback(
+      `attribute columns [${unaddressed.join(", ")}] were requested and this manifest does ` +
+        "not address them, so only the file's own footer says where their column chunks are",
+    );
+  }
+  const attrPlan = wantedAttrs.map((name) => {
+    const index = addressed.findIndex((a) => a.name === name);
+    return { name, index, leaf: addressed[index]!.parquet_schema };
+  });
+  const missingSchema = attrPlan.filter((a) => a.leaf === undefined).map((a) => a.name);
+  if (missingSchema.length > 0) {
+    return footerFallback(
+      `this manifest addresses attribute columns [${missingSchema.join(", ")}] but carries no ` +
+        "`parquet_schema` for them, so their bytes are locatable and their shape is not",
+    );
+  }
+
+  interface Entry {
+    readonly rowStart: number; readonly rowCount: number; readonly numValues: number;
+    readonly span: readonly [number, number];
+    /** One [start, end) per addressed attribute column, in `attrPlan` order. */
+    readonly attrSpans: readonly (readonly [number, number])[];
+  }
   const entries: Entry[] = [];
   for (let level = 0; level < manifest.layers.length; level++) {
     const layer = manifest.layers[level]!;
@@ -891,7 +932,22 @@ export function planManifestGeometry(
         return footerFallback(e instanceof Error ? e.message : String(e));
       }
       const numValues = Number(numValuesField?.values[group] ?? rowCount[group]!);
-      entries.push({ rowStart: rowStart[group]!, rowCount: rowCount[group]!, numValues, span });
+      const attrSpans: (readonly [number, number])[] = [];
+      try {
+        for (const attr of attrPlan) {
+          const offset = requireField(layer, `byte_offset_attr${attr.index}`, "number");
+          const length = requireField(layer, `byte_length_attr${attr.index}`, "number");
+          const start = offset[group]!;
+          attrSpans.push([start, start + length[group]!]);
+        }
+      } catch (e) {
+        return footerFallback(
+          `layer ${level} of this manifest declares \`attributes\` but not the matching ` +
+            `byte_offset_attrN/byte_length_attrN fields (${e instanceof Error ? e.message : String(e)})`,
+        );
+      }
+      entries.push({
+        rowStart: rowStart[group]!, rowCount: rowCount[group]!, numValues, span, attrSpans });
     }
   }
   if (entries.length === 0) {
@@ -916,7 +972,16 @@ export function planManifestGeometry(
   // cast is the one place a producer's JSON becomes hyparquet's typed schema, and every
   // field it reads has been validated above (leaf `type`s against Parquet's own list,
   // `num_children` by the tree walk that found the leaves in the first place).
-  const schema = allElements as readonly SchemaElement[] as SchemaElement[];
+  // Each addressed column's own leaf, appended after the geometry (and `vertex_err`)
+  // elements so the synthesized schema declares every column `parquetRead` will select.
+  // Element 0 of each entry's subtree is its own root, which this file already has.
+  const attrLeaves = attrPlan.map((attr) => attr.leaf![1]!);
+  const schema = [...allElements, ...attrLeaves] as readonly SchemaElement[] as SchemaElement[];
+  if (attrLeaves.length > 0) {
+    // The root's child count must include them, or `getSchemaPath` stops before they exist.
+    const root = schema[0]!;
+    schema[0] = { ...root, num_children: (root.num_children ?? 0) + attrLeaves.length };
+  }
   const rowGroups: RowGroup[] = entries.map((entry) => {
     // Leaf 0 provisionally owns the whole range and the rest are empty at its end, so a
     // read that somehow reached the decoder before `resolveLeaves` would fail loudly rather
@@ -939,6 +1004,26 @@ export function planManifestGeometry(
         data_page_offset: BigInt(k === 0 ? entry.span[0] : entry.span[1]),
       },
     }));
+    // An addressed attribute's chunk has a real offset of its own, so unlike the geometry
+    // leaves it needs no page walk to place -- and `resolveLeaves` must leave it alone.
+    // Its value count is the ROW count: only flat columns are addressed, and a flat
+    // column has one value per row (docs/FORMAT.md, "Attribute columns").
+    attrPlan.forEach((attr, k) => {
+      const [start, end] = entry.attrSpans[k]!;
+      columns.push({
+        file_offset: BigInt(start),
+        meta_data: {
+          type: attr.leaf![1]!.type as ParquetType,
+          encodings: [],
+          total_uncompressed_size: 0n,
+          path_in_schema: [attr.name],
+          codec: codec as CompressionCodec,
+          num_values: BigInt(entry.rowCount),
+          total_compressed_size: BigInt(end - start),
+          data_page_offset: BigInt(start),
+        },
+      });
+    });
     return {
       columns,
       total_byte_size: BigInt(entry.span[1] - entry.span[0]),
@@ -959,10 +1044,15 @@ export function planManifestGeometry(
   const walked = new Map<number, Promise<void>>();
   const plan: ManifestGeometryPlan = {
     metadata,
-    spans: planSpansFromRanges(entries.map((e) => e.span), { runBytes }),
+    // Geometry span plus one range per addressed attribute column, per row group. They are
+    // not adjacent -- an attribute chunk sits wherever the Parquet writer put it -- so the
+    // coalescing planner is what merges whatever happens to touch.
+    spans: planSpansFromRanges(
+      entries.flatMap((e) => [e.span, ...e.attrSpans]), { runBytes }),
     geometryColumn: geometryElement.name,
     vertexErrColumn: verr === undefined ? null : VERTEX_ERR_COLUMN,
     leafCount: allLeaves.length,
+    attributeColumns: attrPlan.map((a) => a.name),
     ...(depth === undefined ? { depth: undefined } : { depth }),
     bbox: headerBbox(header.bbox),
     resolveLeaves(rowStart: number, file: AsyncBuffer): Promise<void> {
@@ -981,6 +1071,9 @@ export function planManifestGeometry(
       // fetch the leaf reads below it will share -- the walk costs no request of its own.
       const promise = Promise.resolve(file.slice(entry.span[0], entry.span[1])).then((span) => {
         const sizes = splitGeometrySpan(span, entry.numValues, allLeaves.length);
+        // Only the geometry (and `vertex_err`) leaves share one span and need splitting;
+        // `sizes.length === allLeaves.length`, so the addressed attribute chunks appended
+        // after them are never touched here.
         const chunks = rowGroups[i]!.columns;
         let at = entry.span[0];
         for (let k = 0; k < sizes.length; k++) {
@@ -1394,14 +1487,8 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
           "no `manifest` was supplied to createHyparquetFetcher, so the Parquet footer is " +
           "the only source of byte offsets",
       }
-      : attributeColumns.length > 0
-        ? {
-          kind: "footer",
-          reason:
-            `attribute columns [${attributeColumns.join(", ")}] were requested, and only the ` +
-            "file's own footer says where their column chunks are",
-        }
-        : planManifestGeometry(manifest, { runBytes, vertexErr: wantVertexErr });
+      : planManifestGeometry(manifest, {
+        runBytes, vertexErr: wantVertexErr, columns: attributeColumns });
 
     if (planned.kind === "manifest") {
       const plan = planned.plan;
@@ -1431,9 +1518,13 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
         // `planSpans` is not involved on this path (the spans came from the manifest), so
         // nothing here depends on the order; naming geometry first keeps the array the same
         // shape for every read that does not want the column.
-        readColumns: plan.vertexErrColumn === null
-          ? [plan.geometryColumn]
-          : [plan.geometryColumn, plan.vertexErrColumn],
+        readColumns: [
+          plan.geometryColumn,
+          ...(plan.vertexErrColumn === null ? [] : [plan.vertexErrColumn]),
+          // Addressed attribute columns the caller asked for. Their byte ranges are already
+          // in `plan.spans`, so naming them here costs no extra request.
+          ...plan.attributeColumns,
+        ],
         geometryColumn: plan.geometryColumn,
         vertexErrColumn: plan.vertexErrColumn,
       };

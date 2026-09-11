@@ -1,4 +1,4 @@
-"""co_geoparquet.manifest.compare is the one canonical manifest equivalence check.
+"""`tests/support/manifest_compare.py` is the one canonical manifest equivalence check.
 
 The point of these tests is that it must be BOTH forgiving of the gzip
 container's filename/clock fields and strict about content - a comparator that
@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 
 import co_geoparquet
-from co_geoparquet.manifest.compare import compare_manifests
+from support.manifest_compare import compare_manifests
 from co_geoparquet.manifest.format import read_manifest, write_manifest, Manifest
 
 
@@ -40,7 +40,7 @@ class TestIgnoresTheGzipContainer:
         assert "parquet" in d.ignored
 
     def test_streaming_and_in_memory_are_equivalent(self, geoparquet_points, tmp_path):
-        a = _build(geoparquet_points, tmp_path, "mem")
+        a = _build(geoparquet_points, tmp_path, "mem", streaming=False)
         b = _build(geoparquet_points, tmp_path, "str", streaming=True)
         d = compare_manifests(a, b)
         assert d.equivalent, d.describe()
@@ -100,17 +100,24 @@ class TestDetectsRealDifferences:
         assert "encoding" in d.header_changed
 
 
-def test_cli_exit_code_reflects_equivalence(geoparquet_points, tmp_path, capsys):
-    from co_geoparquet.manifest.compare import main
+def test_equivalence_is_decided_by_content_not_by_the_file(geoparquet_points, tmp_path):
+    """Two builds of the same input are equivalent; one header key apart, they are not.
+
+    This used to go through a `python -m` entry point the comparator shipped. The entry
+    point is gone -- the comparator is a test helper now, not library code -- so the same
+    two cases are asserted directly, which is what they were checking anyway.
+    """
     a = _build(geoparquet_points, tmp_path, "a")
     b = _build(geoparquet_points, tmp_path, "b")
-    assert main([str(a), str(b)]) == 0
+    assert compare_manifests(a, b).equivalent
 
     m = read_manifest(a)
     m.header["alpha"] = 0.5
     t = tmp_path / "t.gpqm"
     write_manifest(m, t)
-    assert main([str(a), str(t)]) == 1
+    d = compare_manifests(a, t)
+    assert not d.equivalent
+    assert "alpha" in d.header_changed
 
 
 class TestRoundTripPreservesTheFieldSet:

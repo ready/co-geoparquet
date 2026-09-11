@@ -79,44 +79,52 @@ def test_higher_alpha_gives_the_dense_region_a_bigger_share(clustered):
 
 def test_derive_targets_grows_by_the_ratio():
     from co_geoparquet.lod.density import derive_targets
-    t = derive_targets(20_000_000, screen_budget=125_000, ratio=4)
-    assert t == [125_000, 500_000, 2_000_000, 8_000_000]
+    t = derive_targets(20_000_000, level_bytes=2 * 2**20, ratio=4)
+    assert t == [131_072, 524_288, 2_097_152, 8_388_608]
     assert all(t[i + 1] == t[i] * 4 for i in range(len(t) - 1))
+
+
+def test_level_zero_is_the_byte_budget_divided_by_the_size_of_a_point():
+    """The ladder's one input is a BYTE budget -- what the reader fetches before it can draw
+    -- not a guess at how many features a GPU will hold. A point is two float64, so the
+    conversion is exact and no measurement is involved."""
+    from co_geoparquet.lod.density import derive_targets
+    from co_geoparquet.lod.feature import BYTES_PER_VERTEX
+    for level_bytes in (256 * 1024, 2 * 2**20, 8 * 2**20):
+        assert derive_targets(50_000_000, level_bytes=level_bytes)[0] == (
+            level_bytes // BYTES_PER_VERTEX)
+
+
+def test_points_and_geometry_share_one_budget():
+    """The point ladder and the geometry ladder start from the same number, which is the
+    whole point of deriving it: one rule, not two."""
+    from co_geoparquet.lod.density import derive_targets
+    from co_geoparquet.lod.feature import (BYTES_PER_VERTEX, DEFAULT_LEVEL_BYTES,
+                                           DEFAULT_LEVEL_RATIO)
+    t = derive_targets(50_000_000)
+    assert t[0] == DEFAULT_LEVEL_BYTES // BYTES_PER_VERTEX
+    assert t[1] == t[0] * DEFAULT_LEVEL_RATIO
 
 
 def test_the_top_level_always_reaches_the_dataset():
     """Every feature must appear by the final level, whatever the size."""
     from co_geoparquet.lod.density import derive_targets
     for n in (200_000, 1_000_000, 19_677_188, 125_449_230, 2_545_162_734):
-        t = derive_targets(n, screen_budget=125_000)
+        t = derive_targets(n)
         assert t[-1] < n, "last target must leave a remainder for the final level"
         assert t[-1] * 4 >= n, "ladder should not be longer than needed"
 
 
 def test_a_small_dataset_needs_no_ladder():
     from co_geoparquet.lod.density import derive_targets
-    assert derive_targets(50_000, screen_budget=125_000) == []
-
-
-def test_screen_budget_sets_level_zero():
-    """Level 0 is sized by what you can draw, not by the data."""
-    from co_geoparquet.lod.density import derive_targets
-    for budget in (20_000, 125_000, 500_000):
-        assert derive_targets(20_000_000, screen_budget=budget)[0] == budget
+    assert derive_targets(50_000) == []
 
 
 def test_a_bigger_budget_means_fewer_levels():
     from co_geoparquet.lod.density import derive_targets
-    small = derive_targets(20_000_000, screen_budget=20_000)
-    big = derive_targets(20_000_000, screen_budget=500_000)
+    small = derive_targets(20_000_000, level_bytes=256 * 1024)
+    big = derive_targets(20_000_000, level_bytes=8 * 2**20)
     assert len(small) > len(big)
-
-
-def test_derive_targets_matches_the_hand_picked_point_ladder():
-    """The shipped points artifact was built with hand-chosen targets; the derivation
-    must reproduce them, or one of the two is wrong."""
-    from co_geoparquet.lod.density import LAYER_TARGETS, derive_targets
-    assert derive_targets(10_065_186, screen_budget=125_000) == LAYER_TARGETS
 
 
 def test_level_assignment_is_order_invariant():

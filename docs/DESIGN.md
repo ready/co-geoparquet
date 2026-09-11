@@ -68,11 +68,11 @@ C7 and C8 are what make `~/co-geoparquet` a real repo rather than a directory th
   packages/
     write/                       Python — builds artifacts
       pyproject.toml
-      src/co-geoparquet/
+      src/co_geoparquet/
         __init__.py
         core/       hilbert  quantize  ranges  simplify     pure math, no I/O
         lod/        density (was lod)  feature (was flod)  vertex (was vchunk)
-        manifest/   format.py (GPQM3)  paged.py (GPQM2)
+        manifest/   format.py (GPQM3)
         io/         ingest.py  prepare.py  writer.py
         build/      feature.py (was build)  vertex.py (was gbuild)  stream.py
         pipeline.py                                        module, not a package
@@ -252,7 +252,7 @@ identically. This is preventive, not corrective.
 ### Shape
 
 ```python
-# packages/write/src/co-geoparquet/io/writer.py
+# packages/write/src/co_geoparquet/io/writer.py
 NULL_LEVEL     = 255
 GEOM_ENCODING  = {"x": "DELTA_BINARY_PACKED", "y": "DELTA_BINARY_PACKED"}
 WRITE_OPTS     = dict(compression="zstd", use_dictionary=False,
@@ -284,7 +284,7 @@ class BuildConfig:
 @dataclass(frozen=True)
 class FeatureConfig(BuildConfig):
     """One row per feature. LOD selects which features appear."""
-    targets: tuple[int, ...] | None = None   # None -> lod.density.LAYER_TARGETS
+    targets: tuple[int, ...] | None = None   # None -> lod.density.derive_targets(n)
     alpha: float = 0.6
     streaming: bool = False                  # False -> build.feature, True -> build.stream
     batch_rows: int = 200_000

@@ -1,4 +1,9 @@
-"""Semantic comparison of two GPQM3 manifests.
+"""Manifest equivalence check, used by `test_manifest_compare.py`.
+
+Lives under `tests/` rather than in the package: nothing on a build path imports it, and
+it exists to assert that two manifests agree in CONTENT while differing in the gzip
+container's filename and clock fields -- which is what proves the streaming and
+in-memory builders produce the same artifact.
 
 Two manifests of the same content ARE byte-identical now - `write_manifest`
 gzips with `mtime=0` and no FNAME - but a byte comparison still answers the wrong
@@ -32,7 +37,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .format import read_manifest
+from co_geoparquet.manifest.format import read_manifest
 
 #: Header keys that legitimately differ between two builds of the same input.
 EXPECTED_HEADER_DIFFS = ("parquet", "streaming")
@@ -125,32 +130,3 @@ def compare_manifests(path_a, path_b, ignore=EXPECTED_HEADER_DIFFS):
                               f"first at index {int(where[0])}: "
                               f"{xa[where[0]]} != {xb[where[0]]}"))
     return d
-
-
-def main(argv=None):
-    argv = list(sys.argv[1:] if argv is None else argv)
-    as_json = "--json" in argv
-    if as_json:
-        argv.remove("--json")
-    if len(argv) != 2:
-        print("usage: python -m co_geoparquet.manifest.compare [--json] A.gpqm B.gpqm",
-              file=sys.stderr)
-        return 2
-    d = compare_manifests(argv[0], argv[1])
-    if as_json:
-        print(json.dumps({
-            "equivalent": d.equivalent,
-            "header_changed": {k: list(v) for k, v in d.header_changed.items()},
-            "header_only_in_a": d.header_only_in_a,
-            "header_only_in_b": d.header_only_in_b,
-            "layer_count": list(d.layer_count) if d.layer_count else None,
-            "layer_diffs": [[i, n, t] for i, n, t in d.layer_diffs],
-            "ignored": {k: list(v) for k, v in d.ignored.items()},
-        }, indent=2))
-    else:
-        print(d.describe())
-    return 0 if d.equivalent else 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

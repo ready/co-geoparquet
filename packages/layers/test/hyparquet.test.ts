@@ -56,10 +56,12 @@ const TX_PARQUET = path.join(REPO_ROOT, "viewer/data/tx.parquet");
 // `[[{x,y},{x,y},{x,y}], 0]`).
 
 test("rowsToFeatureBatch: depth 0 (Point) -- one coordinate per feature, no offsets", () => {
+  // `columns` is named explicitly: this pins how a row array maps to a batch, which is
+  // independent of what DEFAULT_COLUMNS happens to request.
   const batch = rowsToFeatureBatch([
     [{ x: 1, y: 2 }, 0],
     [{ x: 3, y: 4 }, 1],
-  ], 0);
+  ], 0, { columns: ["geometry", "lod_level"] });
   assert.deepEqual([...batch.x], [1, 3]);
   assert.deepEqual([...batch.y], [2, 4]);
   assert.deepEqual([...batch.lodLevel], [0, 1]);
@@ -70,7 +72,7 @@ test("rowsToFeatureBatch: depth 1 (LineString) -- one vertex-offsets array", () 
   const batch = rowsToFeatureBatch([
     [[{ x: 0, y: 0 }, { x: 1, y: 1 }, { x: 2, y: 2 }], 0],
     [[{ x: 9, y: 9 }, { x: 8, y: 8 }], 2],
-  ], 1);
+  ], 1, { columns: ["geometry", "lod_level"] });
   assert.deepEqual([...batch.x], [0, 1, 2, 9, 8]);
   assert.deepEqual([...batch.lodLevel], [0, 2]);
   assert.equal(batch.offsets.length, 1);
@@ -209,7 +211,7 @@ test("CACHE_BYTE_BUDGET is 192 MiB, and DEFAULT_COLUMNS is the two columns co-ge
   // `lod_level` is the optional one -- narrowed away per file by
   // `readableDefaultColumns` when the artifact was built without it, which is the default
   // (see test/lod-column-optional.test.ts).
-  assert.deepEqual(DEFAULT_COLUMNS, ["geometry", "lod_level"]);
+  assert.deepEqual(DEFAULT_COLUMNS, ["geometry"]);
 });
 
 // ---- end to end, over a real artifact -------------------------------------------------
