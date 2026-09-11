@@ -16,7 +16,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.build.vertex import _flatten_with_counts
+from co_geoparquet.io.prepare import flatten_with_counts
 from co_geoparquet.build.vertex_stream import build_geometry_streaming
 from co_geoparquet.manifest.format import read_manifest
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
@@ -78,7 +78,7 @@ def _row_group_slices(parquet_path):
 def _row_group_geometry_bytes(table, lo, hi):
     """Raw coordinate byte volume (16 B/vertex: two float64) for rows [lo, hi)."""
     geom = table.column("geometry").combine_chunks().slice(lo, hi - lo)
-    _, counts = _flatten_with_counts(geom)
+    _, counts = flatten_with_counts(geom)
     return int(counts.sum()) * 16, counts
 
 

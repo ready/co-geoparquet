@@ -39,6 +39,34 @@ def _coords_and_counts(wkb):
     return _coords_from_array(arr)
 
 
+def flatten_with_counts(cur):
+    """Walk down GeoArrow list nesting to the coordinate struct, composing the per-feature
+    vertex count as we go. Returns `(innermost array, counts)`.
+
+    Each list level maps a parent element to a child range, so composing the offsets gives
+    vertices per feature. Deliberately NOT `np.add.reduceat`: for an empty group its start
+    index equals the next one and it returns that element instead of 0, so an empty geometry
+    would silently inherit the following feature's vertex count. Indexing a cumulative sum
+    has no such edge case.
+
+    Points have no list nesting, so the loop never runs and one vertex per feature is
+    exactly right.
+    """
+    counts = None
+    while pa.types.is_list(cur.type) or pa.types.is_large_list(cur.type):
+        child = np.diff(np.asarray(cur.offsets)).astype(np.int64)
+        if counts is None:
+            counts = child
+        else:
+            csum = np.concatenate([[0], np.cumsum(child)]).astype(np.int64)
+            starts = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
+            counts = np.diff(csum[starts])
+        cur = cur.flatten()
+    if counts is None:
+        counts = np.ones(len(cur), dtype=np.int64)
+    return cur, counts
+
+
 def _coords_from_array(arr):
     # The extension type must match the array's offset width: ga.wkb() is int32-offset and
     # silently misreads a large_binary buffer ("Expected endian byte but found end of buffer").
@@ -53,27 +81,7 @@ def _coords_from_array(arr):
         ) from exc
     cur = nat.storage if hasattr(nat, "storage") else nat
 
-    # Walk down the nesting, carrying the per-feature vertex count with us. Each list level
-    # maps parent element -> child range; composing the offsets gives vertices per feature.
-    counts = None
-    while pa.types.is_list(cur.type) or pa.types.is_large_list(cur.type):
-        child = np.diff(np.asarray(cur.offsets)).astype(np.int64)
-        if counts is None:
-            counts = child
-        else:
-            # Compose one nesting level onto the next. Deliberately NOT np.add.reduceat:
-            # for an empty group its start index equals the next one and it returns that
-            # element instead of 0, so an empty geometry silently inherits the following
-            # feature's vertex count. Indexing a cumulative sum has no such edge case.
-            csum = np.concatenate([[0], np.cumsum(child)]).astype(np.int64)
-            starts = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
-            counts = np.diff(csum[starts])
-        cur = cur.flatten()
-
-    # Points have no list nesting at all, so the loop above never ran and `counts`
-    # is still None. One vertex per feature is exactly right for a point.
-    if counts is None:
-        counts = np.ones(len(cur), dtype=np.int64)
+    cur, counts = flatten_with_counts(cur)
 
     if not pa.types.is_struct(cur.type):
         raise TypeError(

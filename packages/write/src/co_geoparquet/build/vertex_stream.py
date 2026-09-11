@@ -40,20 +40,21 @@ spilling sort, not decoding.
 import json
 import os
 
-import geoarrow.pyarrow as ga
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from ..build.vertex import (WRITE_OPTS as _VERTEX_WRITE_OPTS, _GEOM_TYPES,
-                            _VALID_ENCODINGS, _feature_stats, _flatten_with_counts,
+from ..io.prepare import flatten_with_counts
+from ..build.vertex import (_feature_stats,
+                            _geoarrow_geometry,
                             _wkb_storage, vertex_err_array)
 from ..build.rowgroup import DEFAULT_TARGET_BYTES, find_take as _find_take
 from ..core.hilbert import ORDER, xy_to_hilbert
 from ..io.sidecar import _detect_geometry_column, feature_metadata
 from ..io.sources import connect
 from ..io.footer import geometry_leaf_paths
-from ..io.writer import (LOD_COLUMN, NULL_LEVEL, VERTEX_ERR_COLUMN,
+from ..io.writer import (LEVEL_COLUMN, LOD_COLUMN, NULL_LEVEL, VALID_ENCODINGS,
+                          VERTEX_ERR_COLUMN, WKB_WRITE_OPTS,
                           VERTEX_ERR_HEADER, check_lod_column_free,
                           check_vertex_err_free, column_span_single, column_spans,
                           attribute_header, attribute_span,
@@ -72,7 +73,6 @@ DEFAULT_OVERSIZE_SPAN = 2**31 // 64
 #: `lod_column=False` a source column of that name is a legal passthrough
 #: attribute, and aliasing the LUT's level to the same name would leave the join's
 #: projection with two `lod_level` columns.
-_LEVEL = "_lv"
 
 def assign_levels(src, *, selector="area", geometry_column=None, class_column=None,
                    sidecar=None, n_levels=4, ratio=4, targets=None, class_order=None,
@@ -191,7 +191,7 @@ def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
     `lod_level`, `hilbert`. Registered as an Arrow table and joined back to `src`
     on `feature_index`, derived on the source side the same way Stage 1 does
     (`row_number() OVER () - 1`), so both sides agree on identity. The joined
-    level arrives as `_lv`, not `lod_level`: see this module's `_LEVEL` - a source
+    level arrives as `_lv`, not `lod_level`: see this module's `LEVEL_COLUMN` - a source
     column named `lod_level` is a passthrough attribute and must not be shadowed.
 
     Rows are streamed `ORDER BY (lod_level, hilbert, feature_index)` via
@@ -280,28 +280,6 @@ def spilling_sort(src, *, selector="area", geometry_column=None, class_column=No
 # ---------------------------------------------------------------------------
 
 
-def _decode_geometry_batch(wkb, promote_multi):
-    """Decode one batch's WKB to its native nested GeoArrow array, mirroring
-    `build/vertex.py`'s `_geoarrow_geometry` - but with `promote_multi` forced
-    consistently the same way for every batch of one file (see
-    `_geometry_summary`), so a batch boundary can never split what should be
-    one homogeneous decode into two different Parquet schemas: a batch that
-    happens to contain only single-part features must still decode to the
-    same GeoArrow type (e.g. MultiPolygon) as one that doesn't, whenever ANY
-    feature anywhere in the file is a multi-part one - exactly what decoding
-    the whole file as a single WKB array (`build/vertex.py`'s approach) would
-    produce automatically by seeing every feature at once.
-    """
-    arr = pa.array(np.asarray(wkb, dtype=object), type=pa.large_binary())
-    if isinstance(arr, pa.ChunkedArray):
-        arr = arr.combine_chunks()
-    wkb_type = ga.large_wkb() if pa.types.is_large_binary(arr.type) else ga.wkb()
-    nat = ga.as_geoarrow(wkb_type.wrap_array(arr), promote_multi=promote_multi)
-    ext_name = nat.type.extension_name
-    if ext_name not in _GEOM_TYPES:
-        raise ValueError(f"unsupported geometry type {ext_name!r}")
-    storage = nat.storage if hasattr(nat, "storage") else nat
-    return storage, _GEOM_TYPES[ext_name]
 
 
 def _geometry_summary(src, geom_col, threads, memory_limit):
@@ -355,7 +333,7 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box, vertex_err=False)
     agree on column order to write the same bytes.
     """
     wkb = np.asarray(tb.column(geom_col).to_pylist(), dtype=object)
-    geometry, geom_type = _decode_geometry_batch(wkb, promote_multi)
+    geometry, geom_type = _geoarrow_geometry(wkb, promote_multi)
     if geom_type_box.get("t") is None:
         geom_type_box["t"] = geom_type
     elif geom_type_box["t"] != geom_type:
@@ -365,7 +343,7 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box, vertex_err=False)
             "geometry column must be one consistent type end to end"
         )
 
-    _, counts = _flatten_with_counts(geometry)
+    _, counts = flatten_with_counts(geometry)
     _, ext, _keep, _lon, _lat, _finite = _feature_stats(geometry)
 
     attrs = tb.drop_columns([geom_col, "feature_index", "hilbert"])
@@ -417,7 +395,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
 
     def flush(chunk):
         nonlocal written, writer
-        lv = chunk.column(_LEVEL).to_numpy(zero_copy_only=False)
+        lv = chunk.column(LEVEL_COLUMN).to_numpy(zero_copy_only=False)
         hh = chunk.column("_h").to_numpy(zero_copy_only=False)
         ee = chunk.column("_ext").to_numpy(zero_copy_only=False)
         if lod_column:
@@ -425,11 +403,11 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
             # sits where `build/vertex.py` appends `lod_level` (after the
             # passthrough attributes, before `geometry`), and the two paths must
             # agree on column order to write the same bytes.
-            out = chunk.rename_columns([LOD_COLUMN if n == _LEVEL else n
+            out = chunk.rename_columns([LOD_COLUMN if n == LEVEL_COLUMN else n
                                         for n in chunk.column_names])
             out = out.drop_columns(["_bytes", "_ext", "_h"])
         else:
-            out = chunk.drop_columns(["_bytes", "_ext", "_h", _LEVEL])
+            out = chunk.drop_columns(["_bytes", "_ext", "_h", LEVEL_COLUMN])
         gt = geom_type_box["t"]
         if encoding == "wkb":
             geom_arr = out.column("geometry")
@@ -441,7 +419,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         out = out.replace_schema_metadata(
             {"geo": json.dumps(geo_metadata(bbox, encoding=geo_encoding, geometry_types=[gt]))})
         if writer is None:
-            writer = pq.ParquetWriter(out_parquet, out.schema, **_VERTEX_WRITE_OPTS)
+            writer = pq.ParquetWriter(out_parquet, out.schema, **WKB_WRITE_OPTS)
         writer.write_table(out, row_group_size=len(out))
         groups.append((int(lv[0]), int(hh[0]), int(hh[-1]), written, len(out), int(ee.max())))
         written += len(out)
@@ -455,7 +433,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         buf.append(prepared)
         merged = pa.concat_tables(buf) if len(buf) > 1 else buf[0]
         while True:
-            lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
+            lv = merged.column(LEVEL_COLUMN).to_numpy(zero_copy_only=False)
             byt = merged.column("_bytes").to_numpy(zero_copy_only=False)
             take = _find_take(lv, byt, row_group_size, target_bytes, final=False)
             if take is None:
@@ -471,7 +449,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     if buf:
         merged = pa.concat_tables(buf) if len(buf) > 1 else buf[0]
         while merged.num_rows:
-            lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
+            lv = merged.column(LEVEL_COLUMN).to_numpy(zero_copy_only=False)
             byt = merged.column("_bytes").to_numpy(zero_copy_only=False)
             take = _find_take(lv, byt, row_group_size, target_bytes, final=True)
             flush(merged.slice(0, take))
@@ -546,7 +524,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         # Every key build/vertex.py writes plus `streaming: True`; the two paths
         # write byte-identical Parquet, so `parquet_schema` and `bbox` match too.
         **footer_free_header(out_parquet, bbox, [geom_type],
-                             _VERTEX_WRITE_OPTS["compression"]),
+                             WKB_WRITE_OPTS["compression"]),
     }
     manifest_bytes = write_manifest(
         Manifest(header=header, layers=layers), out_manifest,
@@ -585,8 +563,8 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
     `encoding="wkb"` writes a flat binary `geometry` leaf instead of the
     nested GeoArrow struct - see `_write_geometry_stream`.
     """
-    if encoding not in _VALID_ENCODINGS:
-        raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+    if encoding not in VALID_ENCODINGS:
+        raise ValueError(f"encoding must be one of {VALID_ENCODINGS!r}, got {encoding!r}")
     src_names = pq.ParquetFile(str(src)).schema_arrow.names
     check_lod_column_free(src_names, lod_column)
     check_vertex_err_free(src_names, vertex_err)

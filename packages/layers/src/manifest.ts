@@ -57,7 +57,6 @@ export function toSafeNumber(v: bigint, field: string): number {
 }
 
 const MAGIC = "GPQM3\0\0\0";
-const LEGACY_MAGIC = "GPQM1\0\0\0";
 
 /**
  * Declared wire width of a manifest field, per docs/FORMAT.md's "Types" table. This is a
@@ -92,29 +91,17 @@ interface FieldSpec {
 }
 
 // Every field named in the format's Types table, plus its
-// GPQM1 fixed-width wire size, and the in-memory representation this reader chooses for
-// it. A field not in this table (future format extension) falls back to int64/bigint in
-// `fieldSpecFor` below — bigint never loses precision, so that's the safe default when
-// a field's structural bound is unknown.
+// Each field's wire width and the in-memory representation this reader chooses for it. A
+// field not in this table (a future format extension) falls back to int64/bigint in
+// `fieldSpecFor` below — bigint never loses precision, so that is the safe default when a
+// field's structural bound is unknown.
 //
-// The first six entries are load-bearing IN THAT ORDER: `LEGACY_DEFAULT_FIELDS` below is
-// their prefix, which is the field set a GPQM1 manifest with no `header.fields` implies.
-//
-// `byte_offset_x`/`byte_length_x`/`byte_offset_y`/`byte_length_y` are kept for legacy
-// decode only. Manifest layout 0.2 writes ONE geometry range for both encodings
-// (`byte_offset_geom`/`byte_length_geom`, previously WKB-only) plus `num_values`, the
-// Parquet `num_values` of each geometry leaf chunk — see {@link geometrySpan}, which is how
-// a reader consumes either layout without branching, and `hyparquet.ts`, which needs
-// `num_values` to split the two GeoArrow leaves inside one range without the footer.
-// `bbox_xmin`/`bbox_ymin`/`bbox_xmax`/`bbox_ymax` were declared by the format but written
-// by NOTHING, in any version; manifest layout 0.2 drops them. A manifest that declares one
-// anyway still decodes, at `fieldSpecFor`'s safe bigint default.
+// One geometry range serves both encodings (`byte_offset_geom`/`byte_length_geom`) plus
+// `num_values`, the Parquet `num_values` of each geometry leaf chunk — see
+// {@link geometrySpan}, and `hyparquet.ts`, which needs `num_values` to split the two
+// GeoArrow leaves inside one range without the footer.
 const KNOWN_FIELDS: readonly FieldSpec[] = [
   { wire: "row_start", wireWidth: "int64", representation: "number" },
-  { wire: "byte_offset_x", wireWidth: "int64", representation: "number" },
-  { wire: "byte_length_x", wireWidth: "int32", representation: "number" },
-  { wire: "byte_offset_y", wireWidth: "int64", representation: "number" },
-  { wire: "byte_length_y", wireWidth: "int32", representation: "number" },
   { wire: "row_count", wireWidth: "int32", representation: "number" },
   { wire: "byte_offset_geom", wireWidth: "int64", representation: "number" },
   { wire: "byte_length_geom", wireWidth: "int32", representation: "number" },
@@ -125,9 +112,6 @@ const KNOWN_FIELDS: readonly FieldSpec[] = [
   { wire: "max_extent", wireWidth: "int64", representation: "number" },
 ];
 const FIELD_BY_WIRE = new Map(KNOWN_FIELDS.map((f) => [f.wire, f] as const));
-// Field set written by co-geoparquet 0.1 when a manifest's header omits `fields` entirely — only
-// legitimate for legacy (GPQM1) manifests; GPQM3 requires `header.fields` (FORMAT.md).
-const LEGACY_DEFAULT_FIELDS = KNOWN_FIELDS.slice(0, 6).map((f) => f.wire);
 
 function fieldSpecFor(wire: string): FieldSpec {
   const known = FIELD_BY_WIRE.get(wire);
@@ -253,7 +237,7 @@ export interface ManifestLayer {
   readonly fields: ReadonlyMap<string, ManifestFieldArray>;
 }
 
-export type ManifestMagic = "GPQM3" | "GPQM1";
+export type ManifestMagic = "GPQM3";
 
 export interface Manifest {
   readonly magic: ManifestMagic;
@@ -318,7 +302,7 @@ function isStringArray(v: unknown): v is string[] {
 }
 
 /**
- * Decode an already-decompressed GPQM3 (or legacy GPQM1) manifest buffer. Pure and
+ * Decode an already-decompressed GPQM3 manifest buffer. Pure and
  * synchronous — does no I/O. See {@link "./io.js"}'s `readManifest` for the fetch +
  * gunzip wrapper used against a URL.
  */
@@ -329,11 +313,10 @@ export function decodeManifest(buffer: ArrayBuffer): Manifest {
   const bytes = new Uint8Array(buffer);
   const view = new DataView(buffer);
   const magicStr = readMagic(bytes);
-  if (magicStr !== MAGIC && magicStr !== LEGACY_MAGIC) {
+  if (magicStr !== MAGIC) {
     throw new Error(`gpqm: not a gpqm manifest (bad magic ${JSON.stringify(magicStr)})`);
   }
-  const legacy = magicStr === LEGACY_MAGIC;
-  const magic: ManifestMagic = legacy ? "GPQM1" : "GPQM3";
+  const magic: ManifestMagic = "GPQM3";
 
   const hdrLen = view.getUint32(8, true);
   const headerJson = new TextDecoder().decode(bytes.subarray(12, 12 + hdrLen));
@@ -343,13 +326,10 @@ export function decodeManifest(buffer: ArrayBuffer): Manifest {
   }
   const headerRecord = parsedHeader as Record<string, unknown>;
   const declaredFields = headerRecord["fields"];
-  const fieldNames: readonly string[] = isStringArray(declaredFields)
-    ? declaredFields
-    : legacy
-      ? LEGACY_DEFAULT_FIELDS
-      : (() => {
-          throw new Error("gpqm: header.fields is required and must be a string array");
-        })();
+  if (!isStringArray(declaredFields)) {
+    throw new Error("gpqm: header.fields is required and must be a string array");
+  }
+  const fieldNames: readonly string[] = declaredFields;
   const header = { ...headerRecord, fields: fieldNames } as ManifestHeader;
 
   let pos = 12 + hdrLen;
@@ -362,59 +342,22 @@ export function decodeManifest(buffer: ArrayBuffer): Manifest {
     let hilbertStart: BigInt64Array;
     const fields = new Map<string, ManifestFieldArray>();
 
-    if (legacy) {
-      hilbertStart = new BigInt64Array(n + 1);
-      for (let i = 0; i <= n; i++) {
-        hilbertStart[i] = view.getBigInt64(pos, true);
-        pos += 8;
-      }
-      for (const wire of fieldNames) {
-        const spec = fieldSpecFor(wire);
-        if (spec.wireWidth === "int64") {
-          if (spec.representation === "bigint") {
-            const values = new BigInt64Array(n);
-            for (let i = 0; i < n; i++) {
-              values[i] = view.getBigInt64(pos, true);
-              pos += 8;
-            }
-            fields.set(wire, { representation: "bigint", values });
-          } else {
-            const values = new Float64Array(n);
-            for (let i = 0; i < n; i++) {
-              values[i] = toSafeNumber(view.getBigInt64(pos, true), wire);
-              pos += 8;
-            }
-            fields.set(wire, { representation: "number", values });
-          }
-        } else {
-          // wireWidth "int32": a true 32-bit value always fits `number` exactly, so no
-          // narrowing check is needed (and no known int32 field asks for "bigint").
-          const values = new Float64Array(n);
-          for (let i = 0; i < n; i++) {
-            values[i] = view.getInt32(pos, true);
-            pos += 4;
-          }
-          fields.set(wire, { representation: "number", values });
-        }
-      }
-    } else {
-      let blen = view.getUint32(pos, true);
-      pos += 4;
-      const arrayStart = pos;
-      hilbertStart = decodeVarintsBigInt(view, arrayStart, n + 1);
-      // Advance by the declared byte length, not the decode loop's own bookkeeping — blen
-      // is the wire contract (FORMAT.md); trusting it (rather than recomputing) is also
-      // what lets a reader skip an array whose contents it doesn't need to decode.
-      pos = arrayStart + blen;
+    let blen = view.getUint32(pos, true);
+    pos += 4;
+    const arrayStart = pos;
+    hilbertStart = decodeVarintsBigInt(view, arrayStart, n + 1);
+    // Advance by the declared byte length, not the decode loop's own bookkeeping — blen
+    // is the wire contract (FORMAT.md); trusting it (rather than recomputing) is also
+    // what lets a reader skip an array whose contents it doesn't need to decode.
+    pos = arrayStart + blen;
 
-      for (const wire of fieldNames) {
-        blen = view.getUint32(pos, true);
-        pos += 4;
-        const spec = fieldSpecFor(wire);
-        const fieldStart = pos;
-        fields.set(wire, decodeField(view, fieldStart, n, spec));
-        pos = fieldStart + blen;
-      }
+    for (const wire of fieldNames) {
+      blen = view.getUint32(pos, true);
+      pos += 4;
+      const spec = fieldSpecFor(wire);
+      const fieldStart = pos;
+      fields.set(wire, decodeField(view, fieldStart, n, spec));
+      pos = fieldStart + blen;
     }
 
     layers.push({ rowGroupCount: n, hilbertStart, fields });
@@ -475,17 +418,9 @@ function optionalNumberAt(layer: ManifestLayer, wire: string, i: number): number
  * The `[start, end)` byte range of row group `i`'s GEOMETRY column group, from whichever
  * field set this manifest happens to declare.
  *
- * One function rather than two code paths because there was never more than one fetch. A
- * 0.1 GeoArrow manifest describes the geometry column as two leaf chunks and a 0.1 WKB
- * manifest as one, but co-geoparquet writes the GeoArrow `x` and `y` leaves ADJACENTLY inside every
- * row group, so a reader fetches `[byte_offset_x, byte_offset_y + byte_length_y)` as a
- * single range — the two-field layout describes a range no reader uses separately.
- * Manifest layout 0.2 therefore writes the single-range form
- * (`byte_offset_geom`/`byte_length_geom`) for both encodings, and this function returns the
- * same answer for all three shapes.
- *
- * Preference order is 0.2 first: if a manifest somehow carries both field sets, the
- * single-range fields are the normative ones from 0.2 on.
+ * One range for both encodings. The writer places the GeoArrow `x` and `y` leaf chunks
+ * ADJACENTLY inside every row group, so one span addresses both, and a WKB artifact's single
+ * binary leaf is one span by construction.
  *
  * Throws rather than returning a sentinel when neither field set is declared. A manifest
  * with no addressable geometry cannot be read at all, and the alternative — `NaN`, or a
@@ -498,16 +433,9 @@ export function geometrySpan(layer: ManifestLayer, i: number): GeometrySpan {
   if (geomOffset !== undefined && geomLength !== undefined) {
     return [geomOffset, geomOffset + geomLength];
   }
-  const xOffset = optionalNumberAt(layer, "byte_offset_x", i);
-  const yOffset = optionalNumberAt(layer, "byte_offset_y", i);
-  const yLength = optionalNumberAt(layer, "byte_length_y", i);
-  if (xOffset !== undefined && yOffset !== undefined && yLength !== undefined) {
-    return [xOffset, yOffset + yLength];
-  }
   throw new Error(
-    "gpqm: this layer declares no geometry byte range — expected either " +
-      '"byte_offset_geom" + "byte_length_geom" (manifest layout 0.2, and 0.1 WKB) or ' +
-      '"byte_offset_x" + "byte_offset_y" + "byte_length_y" (0.1 GeoArrow). Declared: ' +
+    "gpqm: this layer declares no geometry byte range — expected " +
+      '"byte_offset_geom" + "byte_length_geom". Declared: ' +
       `[${[...layer.fields.keys()].join(", ")}]`,
   );
 }

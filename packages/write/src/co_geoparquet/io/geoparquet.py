@@ -32,25 +32,41 @@ class GeoSource:
     geometry_column: str
 
 
-def _find_geometry_column(table, geometry_column):
+def geometry_column_of(names, metadata, geometry_column=None, wkb_fallback=False):
+    """Which column holds the geometry, by one precedence rule.
+
+    Explicit override, else GeoParquet's declared `primary_column`, else a literal
+    `geometry`, else -- only when `wkb_fallback` -- a literal `wkb`, which is the
+    plain-Parquet convention for a file with no `geo` metadata at all.
+
+    Takes the names and metadata rather than a table or a path, because the callers differ
+    only in where those come from: `read_geoparquet` has a decoded Table, the builders have
+    a Parquet file's schema. The precedence itself lives here once -- it used to exist three
+    times, and the third copy built a fake table so it could call the first.
+    """
     if geometry_column is not None:
-        if geometry_column not in table.column_names:
+        if geometry_column not in names:
             raise ValueError(
-                f"geometry column {geometry_column!r} not found; "
-                f"file has {table.column_names}")
+                f"geometry column {geometry_column!r} not found; file has {list(names)}")
         return geometry_column
 
-    meta = table.schema.metadata or {}
+    meta = metadata or {}
     if GEO_METADATA_KEY in meta:
         primary = json.loads(meta[GEO_METADATA_KEY]).get("primary_column")
-        if primary and primary in table.column_names:
+        if primary and primary in names:
             return primary
-    if "geometry" in table.column_names:
+    if "geometry" in names:
         return "geometry"
+    if wkb_fallback and "wkb" in names:
+        return "wkb"
     raise ValueError(
         "no geometry column found: the input must be GeoParquet (a geometry column "
         "plus 'geo' file metadata), or pass geometry_column explicitly. "
-        f"File has {table.column_names}.")
+        f"File has {list(names)}.")
+
+
+def _find_geometry_column(table, geometry_column):
+    return geometry_column_of(table.column_names, table.schema.metadata, geometry_column)
 
 
 def _crs_is_crs84(crs):

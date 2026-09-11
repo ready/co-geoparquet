@@ -72,7 +72,7 @@ C7 and C8 are what make `~/co-geoparquet` a real repo rather than a directory th
         __init__.py
         core/       hilbert  quantize  ranges  simplify     pure math, no I/O
         lod/        density (was lod)  feature (was flod)  vertex (was vchunk)
-        manifest/   format.py (GPQM3)  paged.py (GPQM2)
+        manifest/   format.py (GPQM3)
         io/         ingest.py  prepare.py  writer.py
         build/      feature.py (was build)  vertex.py (was gbuild)  stream.py
         pipeline.py                                        module, not a package
