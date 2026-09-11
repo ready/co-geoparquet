@@ -111,10 +111,10 @@ def feature_metadata(src, *, selector="area", geometry_column=None, class_column
 
     `selector="area"` (default): `lod_input` is `ST_Area(geometry)`, matching what
     `io/sources.py`'s `areas_from_wkb` returns for the same file - this is what
-    `lod.feature.levels_by_area` consumes.
+    `lod.AreaSelector` consumes.
 
     `selector="class"`: `lod_input` carries `class_column`'s own values instead,
-    and ST_Area is never computed - `lod.feature.levels_by_class` never looks at
+    and ST_Area is never computed - `lod.ClassSelector` never looks at
     area, so computing it would be pure waste on exactly the datasets (road
     networks) where geometry can be largest. `class_column` is required in this
     case; there is no default taxonomy column name.
@@ -131,11 +131,11 @@ def feature_metadata(src, *, selector="area", geometry_column=None, class_column
     rather than the bbox corners already computed here.
 
     `npoints` (ST_NPoints) is always carried out as its own column: it is what the
-    byte-capped ladder charges 16 B against per vertex (`lod.feature.levels_by_bytes`),
+    byte-capped ladder charges 16 B against per vertex (`lod.Ladder.cut_by_bytes`),
     and `renderable` was already evaluating it, so this is one more reference to a
     scalar the scan computes anyway. `length` (ST_Length) is carried only for
     `selector="class"`, where it is the within-class tie-break
-    (`lod.feature.rank_by_class`); the area selector would pay 8 B/feature of sidecar
+    (`lod.ClassSelector.rank`); the area selector would pay 8 B/feature of sidecar
     for a column it never reads, and 8 B/feature is 24 MB on the 2,957,071-row LA
     buildings file and 129 MB on California's 16,145,036 - exactly the kind of cost
     this module exists to refuse.

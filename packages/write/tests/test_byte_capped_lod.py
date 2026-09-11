@@ -3,7 +3,7 @@ feature counts (docs/superpowers/specs/2026-09-03-byte-capped-lod-ladder-design.
 
 The reader always fetches all of level 0 for whatever is on screen, so L0's byte
 size IS the first paint. The count ladder chose L0 as a fraction of the feature
-count (n/256 for `levels_by_area`) or as whole road classes, which measured
+count (n/256 for the area count ladder) or as whole road classes, which measured
 20.2 MB for California buildings and 31.5 MB for California road segments
 against the point pipeline's 1.3 MB - 15-25x, entirely because a building
 averages 25 vertices and a segment 8 while the count ladder cannot see vertices
@@ -27,7 +27,7 @@ from co_geoparquet.io.prepare import flatten_with_counts
 from co_geoparquet.build.vertex import _geoarrow_geometry
 from co_geoparquet.build.vertex_stream import assign_levels
 from co_geoparquet.io.sidecar import feature_metadata
-from co_geoparquet.lod.feature import BYTES_PER_VERTEX, DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO
+from co_geoparquet.lod import AreaSelector, FeatureStats, Ladder
 from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
@@ -164,8 +164,8 @@ def test_level_zero_geometry_bytes_stay_within_level_bytes(
         f"level 0 fetches {on_disk} B against a {level_bytes} B budget")
     assert int(l0.row_count.sum()) == int((lv == 0).sum())
 
-    raw = int(npoints[lv == 0].sum()) * BYTES_PER_VERTEX
-    assert raw <= level_bytes + int(npoints.max()) * BYTES_PER_VERTEX
+    raw = int(npoints[lv == 0].sum()) * Ladder.BYTES_PER_VERTEX
+    assert raw <= level_bytes + int(npoints.max()) * Ladder.BYTES_PER_VERTEX
 
 
 def test_the_default_budget_puts_a_small_file_entirely_in_level_zero(
@@ -174,7 +174,7 @@ def test_the_default_budget_puts_a_small_file_entirely_in_level_zero(
     one layer here - stated as a test because it is exactly why several existing
     tests now pass an explicit small `level_bytes`."""
     src, npoints = polygons_with_known_vertex_counts
-    assert int(npoints.sum()) * BYTES_PER_VERTEX < DEFAULT_LEVEL_BYTES
+    assert int(npoints.sum()) * Ladder.BYTES_PER_VERTEX < Ladder.DEFAULT_LEVEL_BYTES
     result = VertexPipeline(_cfg(tmp_path)).build(src)
     assert len(Manifest.read(str(result.manifest)).layers) == 1
 
@@ -228,19 +228,19 @@ def test_level_bytes_none_restores_the_count_ladder(
         tmp_path, polygons_with_known_vertex_counts):
     """Anyone who needs the old cut - e.g. unpunctured road classes - sets
     `level_bytes=None` and gets it back unchanged."""
-    from co_geoparquet.lod.feature import levels_by_area
     from co_geoparquet.io.sources import areas_from_wkb
 
     src, _npoints = polygons_with_known_vertex_counts
     lv = VertexPipeline(_cfg(tmp_path, level_bytes=None)).levels(src)
-    want = levels_by_area(areas_from_wkb(src, wkb_col="geometry"), n_levels=4)
+    want = AreaSelector(Ladder(level_bytes=None, n_levels=4)).levels(
+        FeatureStats(area=areas_from_wkb(src, wkb_col="geometry")))
     assert np.array_equal(lv, want)
 
 
 def test_defaults_are_two_mebibytes_and_ratio_four(tmp_path):
     cfg = _cfg(tmp_path)
-    assert cfg.level_bytes == DEFAULT_LEVEL_BYTES == 2 * 2**20
-    assert cfg.level_ratio == DEFAULT_LEVEL_RATIO == 4
+    assert cfg.level_bytes == Ladder.DEFAULT_LEVEL_BYTES == 2 * 2**20
+    assert cfg.level_ratio == Ladder.DEFAULT_LEVEL_RATIO == 4
 
 
 @pytest.mark.parametrize("streaming", [False, True])

@@ -100,7 +100,7 @@ def _build(tmp_path, name, src, streaming, **extra):
     # of dropping the whole fixture into level 0 under the 2 MiB default - and the
     # NaN polygon, which carries 80 B of its own, must not shift that cut on either
     # path (an unrenderable feature is excluded from the ranking, see
-    # lod/feature.py's `rank_by_area`).
+    # lod/feature.py's `AreaSelector.rank`).
     # `lod_column=True` throughout: what this file compares between the two paths
     # IS the per-row level (including the NULL_LEVEL set), read back off the
     # artifact, and the column is opt-in now - see tests/test_lod_column_optin.py.

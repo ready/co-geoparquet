@@ -79,9 +79,9 @@ any particular dataset. They follow from two choices:
   scale and so quadruples area.
 
 The level count then follows rather than being chosen: enough rungs for the top one to
-reach the dataset. `co_geoparquet.lod.density.derive_targets(n_features)` computes exactly
+reach the dataset. `co_geoparquet.lod.Ladder().point_targets(n_features)` computes exactly
 that, and for a 10M-point input it reproduces the built-in ladder. Pass `--targets` when
-your rendering budget differs from 125,000; the shape of the ladder should not otherwise
+your rendering budget differs from 131,072; the shape of the ladder should not otherwise
 need changing.
 
 ### Lines and polygons

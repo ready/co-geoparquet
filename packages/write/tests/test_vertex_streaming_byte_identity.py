@@ -256,7 +256,7 @@ class TestStreamingIsByteIdenticalWithDegenerateGeometry:
 # smallest-area buildings in the dataset are picked as duplication sources so
 # both twins fall to the same LOD level (the "no explicit level, in the
 # oversize_span- and target-based ranking" fallback bucket) regardless of how
-# `levels_by_area`'s stable-argsort tie-break lands - see that function's
+# `AreaSelector.rank`'s stable-argsort tie-break lands - see that method's
 # `np.argsort(-areas, kind="stable")` call, which would otherwise risk
 # splitting a duplicate pair across two DIFFERENT levels if their area
 # happened to straddle a target-count cutoff, which would make this fixture
@@ -272,7 +272,7 @@ _VERTEX_HILBERT_TIE_PAIRS = [(0, 210), (1, 260), (2, 5), (3, 240), (4, 20), (5, 
 
 def _make_la_wkb_with_ties(n=300, pairs=_VERTEX_HILBERT_TIE_PAIRS):
     """`n` real LA building footprints, smallest-area-first (so duplicated
-    features are guaranteed to rank outside any `levels_by_area` target
+    features are guaranteed to rank outside any count-ladder target
     bucket -- see the module comment above), with `pairs` duplicated at
     scattered positions. Returns the WKB list AND a parallel `fid` list (a
     distinguishing attribute -- geometry alone can't reveal a tie-break

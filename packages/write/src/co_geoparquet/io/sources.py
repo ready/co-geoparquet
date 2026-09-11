@@ -125,7 +125,7 @@ def geometry_stats_from_wkb(src_path, wkb_col="wkb", *, area=True, length=False,
 
     `area=True` (the area selector) is ST_Area, the same value `areas_from_wkb`
     returns for the same file. `length=True` (the class selector) is ST_Length,
-    the within-class tie-break `lod.feature.rank_by_class` needs. Both are
+    the within-class tie-break `lod.ClassSelector.rank` needs. Both are
     computed by `renderable_expr` regardless, for the finiteness check, so asking
     for them costs nothing beyond carrying one more column out.
 
