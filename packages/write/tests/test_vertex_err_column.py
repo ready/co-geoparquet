@@ -42,7 +42,7 @@ from co_geoparquet.cli import main
 from co_geoparquet.core.quantize import lonlat_to_xy
 from co_geoparquet.core.simplify import VERR_LOG2_STEPS, quantize_errors, vertex_errors
 from co_geoparquet.io.writer import VERTEX_ERR_COLUMN, resolve_leaf_index
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 
 _GEO_META = {"version": "1.1.0", "primary_column": "geometry",
              "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
@@ -343,7 +343,7 @@ class TestOffByDefault:
         src = _squares_src(tmp_path / "src.parquet")
         r = _build(src, tmp_path, "out", **_POLYGON_KW)
         assert pq.ParquetFile(r.parquet).schema_arrow.names == ["geometry"]
-        header = read_manifest(str(r.manifest)).header
+        header = Manifest.read(str(r.manifest)).header
         assert VERTEX_ERR_COLUMN not in header
         assert "byte_length_verr" not in header["fields"]
 
@@ -351,7 +351,7 @@ class TestOffByDefault:
             self, tmp_path):
         """The strongest available "byte-identical to before this change" pin:
         `conformance/fixtures/polygon_geoarrow.gpqm` is committed, and
-        `write_manifest` gzips deterministically, so a default build of the same
+        `Manifest.write` gzips deterministically, so a default build of the same
         input must reproduce it byte for byte."""
         import sys
         from pathlib import Path
@@ -405,7 +405,7 @@ class TestPlacementAndManifest:
         src = _squares_src(tmp_path / "src.parquet")
         r = _build(src, tmp_path, "out", streaming=streaming, vertex_err=True,
                    **_POLYGON_KW)
-        header = read_manifest(str(r.manifest)).header
+        header = Manifest.read(str(r.manifest)).header
         assert header[VERTEX_ERR_COLUMN] == {"encoding": "log2x8", "units": "grid"}
         assert header["fields"][-1] == "byte_length_verr"
 
@@ -418,7 +418,7 @@ class TestPlacementAndManifest:
                    **_POLYGON_KW)
         md = pq.ParquetFile(r.parquet).metadata
         vi = resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
-        m = read_manifest(str(r.manifest))
+        m = Manifest.read(str(r.manifest))
         seen = 0
         for layer in m.layers:
             for i in range(len(layer.row_count)):
@@ -444,7 +444,7 @@ class TestPlacementAndManifest:
             VERTEX_ERR_COLUMN, "geometry"]
         md = pq.ParquetFile(r.parquet).metadata
         vi = resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
-        m = read_manifest(str(r.manifest))
+        m = Manifest.read(str(r.manifest))
         layer = m.layers[0]
         assert int(layer.byte_length_verr[0]) == md.row_group(0).column(vi).total_compressed_size
         assert int(layer.byte_offset_geom[0]) - int(layer.byte_length_verr[0]) == \
@@ -461,7 +461,7 @@ class TestPlacementAndManifest:
                    **_POLYGON_KW)
         md = pq.ParquetFile(r.parquet).metadata
         vi = resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
-        m = read_manifest(str(r.manifest))
+        m = Manifest.read(str(r.manifest))
         seen = 0
         for layer in m.layers:
             for i in range(len(layer.row_count)):
@@ -506,7 +506,7 @@ def test_points_warn_and_ignore_the_flag(tmp_path, streaming):
         r = _build(src, tmp_path, "out", streaming=streaming, vertex_err=True,
                    targets=(600, 1_300), row_group_size=256)
     assert pq.ParquetFile(r.parquet).schema_arrow.names == ["geometry"]
-    header = read_manifest(str(r.manifest)).header
+    header = Manifest.read(str(r.manifest)).header
     assert VERTEX_ERR_COLUMN not in header
     assert "byte_length_verr" not in header["fields"]
 
@@ -522,7 +522,7 @@ def test_cli_vertex_err_flag(tmp_path):
                  "--feature-levels", "3", "--level-bytes", "320",
                  "--vertex-err"]) == 0
     assert pq.ParquetFile(out).schema_arrow.names == [VERTEX_ERR_COLUMN, "geometry"]
-    header = read_manifest(str(out.with_suffix(".gpqm"))).header
+    header = Manifest.read(str(out.with_suffix(".gpqm"))).header
     assert header[VERTEX_ERR_COLUMN] == {"encoding": "log2x8", "units": "grid"}
 
 
@@ -548,7 +548,7 @@ def test_the_flag_moves_no_row(tmp_path, streaming):
             == pq.read_table(on.parquet).column("geometry").to_pylist())
 
     def arrays(manifest):
-        m = read_manifest(str(manifest))
+        m = Manifest.read(str(manifest))
         fields = ("hilbert_start", "row_start", "row_count", "num_values",
                   "max_extent")
         return [{f: getattr(layer, f).tolist() for f in fields} for layer in m.layers]

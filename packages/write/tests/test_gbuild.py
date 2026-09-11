@@ -12,7 +12,7 @@ from shapely import Polygon, to_wkb
 
 from co_geoparquet.build.vertex import build_geometry
 from co_geoparquet.core.quantize import lonlat_to_xy
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 
 
 def _polygon(cx, cy, r, n=40):
@@ -96,7 +96,7 @@ def test_row_groups_never_straddle_a_level(tmp_path):
 def test_manifest_layers_match_the_renderable_rows(tmp_path):
     source, levels = _source(n=200, seed=9)
     stats = _build(tmp_path, source, levels)
-    m = read_manifest(str(tmp_path / "g.gpqm"))
+    m = Manifest.read(str(tmp_path / "g.gpqm"))
     assert len(m.layers) == stats["layers"]
     assert sum(int(l.row_count.sum()) for l in m.layers) == stats["renderable_features"]
 
@@ -105,7 +105,7 @@ def test_manifest_carries_max_extent_and_no_bbox_arrays(tmp_path):
     """RESULTS §18: one array plus query dilation, at 4x less manifest cost."""
     source, levels = _source(n=200, seed=10)
     _build(tmp_path, source, levels)
-    m = read_manifest(str(tmp_path / "g.gpqm"))
+    m = Manifest.read(str(tmp_path / "g.gpqm"))
     assert "max_extent" in m.header["fields"]
     assert "bbox_xmin" not in m.header["fields"]
     assert all(l.has_extent() for l in m.layers)
@@ -117,7 +117,7 @@ def test_max_extent_really_bounds_the_features_in_each_row_group(tmp_path):
     build did, and check no feature in a row group exceeds its declared max_extent."""
     source, levels = _source(n=300, seed=11)
     _build(tmp_path, source, levels, row_group_size=20)
-    m = read_manifest(str(tmp_path / "g.gpqm"))
+    m = Manifest.read(str(tmp_path / "g.gpqm"))
     pf = pq.ParquetFile(str(tmp_path / "g.parquet"))
     md = pf.metadata
     rg_start = np.concatenate([[0], np.cumsum(
@@ -167,5 +167,5 @@ def test_unrenderable_feature_is_kept_as_a_row_but_excluded_from_every_layer(tmp
     stats = _build(tmp_path, _Source(t), levels)
     assert stats["rows"] == 31
     assert stats["renderable_features"] == 30
-    m = read_manifest(str(tmp_path / "g.gpqm"))
+    m = Manifest.read(str(tmp_path / "g.gpqm"))
     assert sum(int(l.row_count.sum()) for l in m.layers) == 30

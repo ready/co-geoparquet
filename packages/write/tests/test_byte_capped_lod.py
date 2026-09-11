@@ -28,7 +28,7 @@ from co_geoparquet.build.vertex import _geoarrow_geometry
 from co_geoparquet.build.vertex_stream import assign_levels
 from co_geoparquet.io.sidecar import feature_metadata
 from co_geoparquet.lod.feature import BYTES_PER_VERTEX, DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
 _GEO_META = {"version": "1.1.0", "primary_column": "geometry",
@@ -155,7 +155,7 @@ def test_level_zero_geometry_bytes_stay_within_level_bytes(
 
     lv = pipeline.levels(src)
     result = pipeline.build(src)
-    m = read_manifest(str(result.manifest))
+    m = Manifest.read(str(result.manifest))
     assert len(m.layers) > 1, "fixture too coarse to exercise more than one layer"
 
     l0 = m.layers[0]
@@ -176,7 +176,7 @@ def test_the_default_budget_puts_a_small_file_entirely_in_level_zero(
     src, npoints = polygons_with_known_vertex_counts
     assert int(npoints.sum()) * BYTES_PER_VERTEX < DEFAULT_LEVEL_BYTES
     result = VertexPipeline(_cfg(tmp_path)).build(src)
-    assert len(read_manifest(str(result.manifest)).layers) == 1
+    assert len(Manifest.read(str(result.manifest)).layers) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -211,8 +211,8 @@ def test_streaming_and_in_memory_parquet_bytes_agree_under_the_byte_ladder(
     VertexPipeline(cfg_stream).build(src)
 
     assert cfg_mem.out_parquet.read_bytes() == cfg_stream.out_parquet.read_bytes()
-    m_mem = read_manifest(str(cfg_mem.out_manifest))
-    m_stream = read_manifest(str(cfg_stream.out_manifest))
+    m_mem = Manifest.read(str(cfg_mem.out_manifest))
+    m_stream = Manifest.read(str(cfg_stream.out_manifest))
     assert len(m_mem.layers) == len(m_stream.layers) > 1
     for i, (la, lb) in enumerate(zip(m_mem.layers, m_stream.layers)):
         assert np.array_equal(la.row_count, lb.row_count), f"layer {i}"
@@ -252,7 +252,7 @@ def test_the_header_records_how_the_ladder_was_cut(
     src, _npoints = polygons_with_known_vertex_counts
     cfg = _cfg(tmp_path, level_bytes=4_096, level_ratio=2, streaming=streaming)
     result = VertexPipeline(cfg).build(src)
-    header = read_manifest(str(result.manifest)).header
+    header = Manifest.read(str(result.manifest)).header
     assert header["level_bytes"] == 4_096
     assert header["level_ratio"] == 2
 
@@ -261,7 +261,7 @@ def test_the_header_says_null_level_bytes_for_the_count_ladder(
         tmp_path, polygons_with_known_vertex_counts):
     src, _npoints = polygons_with_known_vertex_counts
     result = VertexPipeline(_cfg(tmp_path, level_bytes=None)).build(src)
-    assert read_manifest(str(result.manifest)).header["level_bytes"] is None
+    assert Manifest.read(str(result.manifest)).header["level_bytes"] is None
 
 
 def test_cli_exposes_the_budget(tmp_path, polygons_with_known_vertex_counts, capsys):
@@ -271,16 +271,16 @@ def test_cli_exposes_the_budget(tmp_path, polygons_with_known_vertex_counts, cap
     out = tmp_path / "cli.parquet"
     assert main(["build", str(src), str(out), "--level-bytes", "4096",
                  "--level-ratio", "2"]) == 0
-    header = read_manifest(str(out.with_suffix(".gpqm"))).header
+    header = Manifest.read(str(out.with_suffix(".gpqm"))).header
     assert (header["level_bytes"], header["level_ratio"]) == (4_096, 2)
 
     out2 = tmp_path / "cli_none.parquet"
     assert main(["build", str(src), str(out2), "--level-bytes", "none"]) == 0
-    assert read_manifest(str(out2.with_suffix(".gpqm"))).header["level_bytes"] is None
+    assert Manifest.read(str(out2.with_suffix(".gpqm"))).header["level_bytes"] is None
 
     out3 = tmp_path / "cli_zero.parquet"
     assert main(["build", str(src), str(out3), "--level-bytes", "0"]) == 0
-    assert read_manifest(str(out3.with_suffix(".gpqm"))).header["level_bytes"] is None
+    assert Manifest.read(str(out3.with_suffix(".gpqm"))).header["level_bytes"] is None
 
 
 # ---------------------------------------------------------------------------

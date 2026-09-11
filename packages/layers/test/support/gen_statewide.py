@@ -54,8 +54,8 @@ def main() -> None:
     # Parquet, and a 4.9 MB file nothing reads has no business in the repo.
     out.unlink()
 
-    from co_geoparquet.manifest.format import read_manifest
-    m = read_manifest(str(DATA / "statewide.gpqm"))
+    from co_geoparquet.manifest.format import Manifest
+    m = Manifest.read(str(DATA / "statewide.gpqm"))
     big = max(int(v) for layer in m.layers for v in layer.hilbert_start)
     print(f"wrote statewide: {len(m.layers)} layers, "
           f"{sum(l.rowGroupCount if hasattr(l, 'rowGroupCount') else len(l.row_count) for l in m.layers)}"

@@ -5,7 +5,7 @@ it exists to assert that two manifests agree in CONTENT while differing in the g
 container's filename and clock fields -- which is what proves the streaming and
 in-memory builders produce the same artifact.
 
-Two manifests of the same content ARE byte-identical now - `write_manifest`
+Two manifests of the same content ARE byte-identical now - `Manifest.write`
 gzips with `mtime=0` and no FNAME - but a byte comparison still answers the wrong
 question, because it cannot distinguish "different content" from "the same
 content with a different `parquet` basename in the header", which is the normal
@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 
 #: Header keys that legitimately differ between two builds of the same input.
 EXPECTED_HEADER_DIFFS = ("parquet", "streaming")
@@ -94,7 +94,7 @@ def _array_names(layer):
 
 def compare_manifests(path_a, path_b, ignore=EXPECTED_HEADER_DIFFS):
     """Compare two manifests semantically. Returns a falsy ManifestDiff if equal."""
-    a, b = read_manifest(path_a), read_manifest(path_b)
+    a, b = Manifest.read(path_a), Manifest.read(path_b)
     d = ManifestDiff()
 
     ignore = set(ignore)

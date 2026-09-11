@@ -5,7 +5,7 @@ that build/feature.py writes GeoArrow-encoded GeoParquet unconditionally (see
 GEOARROW_WRITE_OPTS). build/vertex.py writes a `seq` column instead of `x`/`y`
 and uses its own encoding.
 
-The dtypes in `make_layer` are a wire contract with `manifest.format._FIELDS_02`:
+The dtypes in `make_layer` are a wire contract with `manifest.format.FieldSet`:
 byte_length_geom, num_values, row_count and byte_length_verr are int32, everything
 else int64. They
 lived in three copies across build/feature.py, build/vertex.py and build/stream.py,
@@ -422,7 +422,7 @@ class ArtifactSpans:
 
 def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
               max_extent=None, byte_length_verr=None, attribute_spans=None):
-    """Assemble a Layer with the dtypes manifest.format._FIELDS_02 requires.
+    """Assemble a Layer with the dtypes manifest.format.FieldSet declares.
 
     `hilbert_starts` holds one more entry than `row_counts`: the trailing sentinel
     bounds the last row group. `spans` is an iterable of the 3-tuples
@@ -432,7 +432,7 @@ def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
 
     `max_extent` and `byte_length_verr` are the two optional field groups (see
     `manifest.format`): passed when the build writes them, left None otherwise,
-    and the caller declares the matching `fields=` tuple to `write_manifest`.
+    and the caller declares the matching `FieldSet` to `Manifest.write`.
     """
     if spans is None:
         raise ValueError("make_layer requires spans")

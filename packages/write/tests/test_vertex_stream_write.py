@@ -18,7 +18,7 @@ import pytest
 
 from co_geoparquet.io.prepare import flatten_with_counts
 from co_geoparquet.build.vertex_stream import build_geometry_streaming
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
 BUILDINGS_LA = str(Path(__file__).parent / "data" / "buildings_la_sample.parquet")
@@ -140,7 +140,7 @@ class TestManifestRowCountSum:
         out_p, out_m, stats = _build(
             tmp_path / "b3", src, row_group_size=5_000, target_bytes=65_536, batch_size=113)
 
-        m = read_manifest(str(out_m))
+        m = Manifest.read(str(out_m))
         total = sum(int(layer.row_count.sum()) for layer in m.layers)
         assert total == pq.read_table(out_p).num_rows
         assert total == 800

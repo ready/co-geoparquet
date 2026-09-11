@@ -43,8 +43,7 @@ from ..io.writer import (VALID_ENCODINGS, WKB_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL
                           check_vertex_err_free, attribute_header, ArtifactSpans, footer_free_header,
                           geo_metadata, make_layer)
 from ..lod.feature import DEFAULT_LEVEL_RATIO
-from ..manifest.format import (_DILATED_FIELDS_02, _DILATED_FIELDS_02_VERR,
-                                Manifest, attr_field_names, write_manifest)
+from ..manifest.format import FieldSet, Manifest
 
 
 
@@ -584,10 +583,10 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         **footer_free_header(out_parquet, bbox, [geom_type],
                              WKB_WRITE_OPTS["compression"]),
     }
-    manifest_bytes = write_manifest(
-        Manifest(header=header, layers=layers), out_manifest,
-        fields=((_DILATED_FIELDS_02_VERR if vertex_err else _DILATED_FIELDS_02)
-                + attr_field_names(len(sp.attr_names))))
+    manifest_bytes = Manifest(header=header, layers=layers).write(
+        out_manifest,
+        fields=FieldSet.for_artifact(extent=True, vertex_err=vertex_err,
+                                     attributes=len(sp.attr_names)))
 
     geom_bytes = sp.geometry_bytes()
     return {

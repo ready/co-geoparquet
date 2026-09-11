@@ -32,7 +32,7 @@ def _build_via_table(tmp_path, wkb, levels, name, encoding="geoarrow"):
     # records that basename - so keeping it equal is what makes the two
     # manifests comparable byte-for-byte. (It used to matter twice over: gzip's
     # header embedded the output filename and the current clock too, which made
-    # this comparison flake across a second boundary. `write_manifest` now gzips
+    # this comparison flake across a second boundary. `Manifest.write` now gzips
     # with mtime=0 and no FNAME.)
     d = tmp_path / name
     d.mkdir()

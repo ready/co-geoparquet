@@ -22,8 +22,7 @@ from shapely import Point, Polygon, to_wkb
 
 import co_geoparquet
 from co_geoparquet.io.footer import geometry_schema_elements, schema_elements
-from co_geoparquet.manifest.format import (_DILATED_FIELDS_02, _FIELDS_02, Layer, Manifest,
-                                  read_manifest, write_manifest)
+from co_geoparquet.manifest.format import FieldSet, Layer, Manifest
 
 _WKB_META = {"version": "1.1.0", "primary_column": "geometry",
              "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
@@ -82,21 +81,21 @@ def polygon_artifact(tmp_path):
 
 def test_the_02_field_set_is_the_same_for_both_encodings(point_artifact,
                                                           point_wkb_artifact):
-    ga = read_manifest(str(point_artifact[1])).header["fields"]
-    wkb = read_manifest(str(point_wkb_artifact[1])).header["fields"]
-    assert ga == wkb == [n for n, _ in _FIELDS_02]
+    ga = Manifest.read(str(point_artifact[1])).header["fields"]
+    wkb = Manifest.read(str(point_wkb_artifact[1])).header["fields"]
+    assert ga == wkb == FieldSet.base().names
 
 
 def test_a_geometry_manifest_adds_max_extent_and_nothing_else(polygon_artifact):
-    m = read_manifest(str(polygon_artifact[1]))
-    assert m.header["fields"] == [n for n, _ in _DILATED_FIELDS_02]
-    assert m.header["fields"][:5] == [n for n, _ in _FIELDS_02]
+    m = Manifest.read(str(polygon_artifact[1]))
+    assert m.header["fields"] == FieldSet.for_artifact(extent=True).names
+    assert m.header["fields"][:5] == FieldSet.base().names
 
 
 @pytest.mark.parametrize("fixture", ["point_artifact", "point_wkb_artifact",
                                      "polygon_artifact"])
 def test_the_removed_01_fields_are_gone_from_every_manifest(fixture, request):
-    m = read_manifest(str(request.getfixturevalue(fixture)[1]))
+    m = Manifest.read(str(request.getfixturevalue(fixture)[1]))
     for gone in ("byte_offset_x", "byte_length_x", "byte_offset_y", "byte_length_y",
                  "bbox_xmin", "bbox_ymin", "bbox_xmax", "bbox_ymax"):
         assert gone not in m.header["fields"], gone
@@ -124,7 +123,7 @@ def _row_group_index(m, layer_index, rg):
 
 def test_point_span_covers_exactly_the_x_and_y_leaves(point_artifact):
     parquet, manifest = point_artifact
-    m = read_manifest(str(manifest))
+    m = Manifest.read(str(manifest))
     md = pq.ParquetFile(parquet).metadata
     xi, yi = _leaf(md, "geometry.x"), _leaf(md, "geometry.y")
 
@@ -145,7 +144,7 @@ def test_point_num_values_equals_the_row_count(point_artifact):
     """One coordinate per row for points: num_values is row_count, and it is the
     x leaf's own Parquet num_values, not a recomputation."""
     parquet, manifest = point_artifact
-    m = read_manifest(str(manifest))
+    m = Manifest.read(str(manifest))
     md = pq.ParquetFile(parquet).metadata
     xi, yi = _leaf(md, "geometry.x"), _leaf(md, "geometry.y")
     for li, layer in enumerate(m.layers):
@@ -158,7 +157,7 @@ def test_point_num_values_equals_the_row_count(point_artifact):
 
 def test_wkb_span_covers_exactly_the_single_binary_leaf(point_wkb_artifact):
     parquet, manifest = point_wkb_artifact
-    m = read_manifest(str(manifest))
+    m = Manifest.read(str(manifest))
     md = pq.ParquetFile(parquet).metadata
     gi = _leaf(md, "geometry")
     for li, layer in enumerate(m.layers):
@@ -173,7 +172,7 @@ def test_polygon_num_values_counts_vertices_not_rows(polygon_artifact):
     """A nested geometry leaf carries one value per VERTEX, so num_values is the
     row group's vertex count - the number the page walk must account for."""
     parquet, manifest = polygon_artifact
-    m = read_manifest(str(manifest))
+    m = Manifest.read(str(manifest))
     md = pq.ParquetFile(parquet).metadata
     xi = md.schema.names.index("x")
     yi = md.schema.names.index("y")
@@ -228,7 +227,7 @@ def _walk_pages(blob, want_values):
 
 def test_the_page_walk_finds_the_x_y_boundary_inside_the_span(point_artifact):
     parquet, manifest = point_artifact
-    m = read_manifest(str(manifest))
+    m = Manifest.read(str(manifest))
     md = pq.ParquetFile(parquet).metadata
     xi, yi = _leaf(md, "geometry.x"), _leaf(md, "geometry.y")
     raw = parquet.read_bytes()
@@ -250,7 +249,7 @@ def test_the_page_walk_works_on_a_multi_page_polygon_span(polygon_artifact):
     """Nested geometry puts many values in a row group, so x's chunk can span
     several pages - which is the case the walk exists for."""
     parquet, manifest = polygon_artifact
-    m = read_manifest(str(manifest))
+    m = Manifest.read(str(manifest))
     md = pq.ParquetFile(parquet).metadata
     yi = md.schema.names.index("y")
     raw = parquet.read_bytes()
@@ -272,7 +271,7 @@ def test_the_page_walk_works_on_a_multi_page_polygon_span(polygon_artifact):
                                      "polygon_artifact"])
 def test_the_new_header_keys_are_present(fixture, request):
     parquet, manifest = request.getfixturevalue(fixture)
-    m = read_manifest(str(manifest))
+    m = Manifest.read(str(manifest))
     assert m.header["version"] == "0.2"
     assert m.header["codec"] == "zstd"
     assert len(m.header["bbox"]) == 4
@@ -284,13 +283,13 @@ def test_the_new_header_keys_are_present(fixture, request):
 
 
 def test_the_point_pipeline_declares_its_geometry_type(point_artifact):
-    m = read_manifest(str(point_artifact[1]))
+    m = Manifest.read(str(point_artifact[1]))
     assert m.header["geometry_types"] == ["Point"]
 
 
 def test_the_header_bbox_matches_the_geoparquet_geo_bbox(point_artifact):
     parquet, manifest = point_artifact
-    m = read_manifest(str(manifest))
+    m = Manifest.read(str(manifest))
     geo = json.loads(pq.ParquetFile(parquet).schema_arrow.metadata[b"geo"])
     assert m.header["bbox"] == geo["columns"]["geometry"]["bbox"]
 
@@ -301,7 +300,7 @@ def test_parquet_schema_is_the_files_own_geometry_subtree(fixture, request):
     """Copied from the footer, not reconstructed: it must equal what a thrift
     read of the written file produces for the same subtree."""
     parquet, manifest = request.getfixturevalue(fixture)
-    m = read_manifest(str(manifest))
+    m = Manifest.read(str(manifest))
     assert m.header["parquet_schema"] == geometry_schema_elements(parquet)
 
 
@@ -310,7 +309,7 @@ def test_parquet_schema_is_a_self_contained_hyparquet_schema(point_artifact):
     it declares exactly the one geometry child, and the leaves are the x/y
     doubles a reader will assign column chunks to."""
     parquet, manifest = point_artifact
-    els = read_manifest(str(manifest)).header["parquet_schema"]
+    els = Manifest.read(str(manifest)).header["parquet_schema"]
     assert els[0]["num_children"] == 1
     assert "type" not in els[0], "the root is a group, not a leaf"
     assert els[1]["name"] == "geometry"
@@ -331,13 +330,13 @@ def test_parquet_schema_omits_the_files_other_columns(tmp_path):
     src = _points_src(tmp_path / "points_src.parquet")
     parquet = tmp_path / "points_lodcol.parquet"
     co_geoparquet.build(src, parquet, targets=(120, 260), row_group_size=64, lod_column=True)
-    els = read_manifest(str(parquet.with_suffix(".gpqm"))).header["parquet_schema"]
+    els = Manifest.read(str(parquet.with_suffix(".gpqm"))).header["parquet_schema"]
     assert "lod_level" not in [e["name"] for e in els]
     assert "lod_level" in [e["name"] for e in schema_elements(parquet)]
 
 
 def test_parquet_schema_for_wkb_is_one_byte_array_leaf(point_wkb_artifact):
-    els = read_manifest(str(point_wkb_artifact[1])).header["parquet_schema"]
+    els = Manifest.read(str(point_wkb_artifact[1])).header["parquet_schema"]
     assert len(els) == 2
     assert els[1]["name"] == "geometry"
     assert els[1]["type"] == "BYTE_ARRAY"
@@ -346,7 +345,7 @@ def test_parquet_schema_for_wkb_is_one_byte_array_leaf(point_wkb_artifact):
 def test_parquet_schema_for_a_polygon_keeps_the_full_list_nesting(polygon_artifact):
     """Depth-3 nesting (rings of vertices) is what a reader must rebuild to
     assemble the column, so every intermediate group element is carried."""
-    els = read_manifest(str(polygon_artifact[1])).header["parquet_schema"]
+    els = Manifest.read(str(polygon_artifact[1])).header["parquet_schema"]
     assert els[1]["name"] == "geometry"
     assert els[1]["converted_type"] == "LIST"
     assert els[1]["logical_type"] == {"type": "LIST"}
@@ -373,19 +372,19 @@ def _tiny_manifest(header=None):
 
 
 def test_identical_content_is_identical_bytes(tmp_path):
-    """`write_manifest` gzips with mtime=0 through a plain file object, so
+    """`Manifest.write` gzips with mtime=0 through a plain file object, so
     neither the clock nor the output filename reaches the gzip header - two
     manifests with the same content are the same bytes, whatever they are
     called and whenever they are written."""
     a, b = tmp_path / "a.gpqm", tmp_path / "differently-named-b.gpqm"
-    write_manifest(_tiny_manifest(), str(a), fields=_FIELDS_02)
-    write_manifest(_tiny_manifest(), str(b), fields=_FIELDS_02)
+    _tiny_manifest().write(str(a), fields=FieldSet.base())
+    _tiny_manifest().write(str(b), fields=FieldSet.base())
     assert a.read_bytes() == b.read_bytes()
 
 
 def test_the_gzip_mtime_field_is_zero(tmp_path):
     p = tmp_path / "m.gpqm"
-    write_manifest(_tiny_manifest(), str(p), fields=_FIELDS_02)
+    _tiny_manifest().write(str(p), fields=FieldSet.base())
     raw = p.read_bytes()
     assert raw[:2] == b"\x1f\x8b"
     assert raw[4:8] == b"\x00\x00\x00\x00", "MTIME must be 0, not the clock"

@@ -59,8 +59,7 @@ from ..io.writer import (LEVEL_COLUMN, LOD_COLUMN, NULL_LEVEL, VALID_ENCODINGS,
                           geo_metadata, make_layer)
 from ..lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
                             levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
-from ..manifest.format import (_DILATED_FIELDS_02, _DILATED_FIELDS_02_VERR,
-                                Manifest, attr_field_names, write_manifest)
+from ..manifest.format import FieldSet, Manifest
 
 #: Same default as `build/vertex.py`'s `build_geometry`/`VertexConfig.oversize_span`.
 DEFAULT_OVERSIZE_SPAN = 2**31 // 64
@@ -364,7 +363,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     manifest - byte-bounded row groups, never straddling an LOD level.
 
     Mirrors `build/vertex.py`'s `_write_geometry_artifact` for the manifest
-    assembly (`column_spans`/`make_layer`, `_DILATED_FIELDS_02` for `max_extent`)
+    assembly (`column_spans`/`make_layer`, `FieldSet.for_artifact(extent=True)` for `max_extent`)
     and pyarrow write options (`WRITE_OPTS`, no BYTE_STREAM_SPLIT - measured
     byte-identical with and without on nested geometry) - the difference is
     entirely in how row groups are decided, not in what a row group looks
@@ -507,10 +506,10 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         **footer_free_header(out_parquet, bbox, [geom_type],
                              WKB_WRITE_OPTS["compression"]),
     }
-    manifest_bytes = write_manifest(
-        Manifest(header=header, layers=layers), out_manifest,
-        fields=((_DILATED_FIELDS_02_VERR if vertex_err else _DILATED_FIELDS_02)
-                + attr_field_names(len(sp.attr_names))))
+    manifest_bytes = Manifest(header=header, layers=layers).write(
+        out_manifest,
+        fields=FieldSet.for_artifact(extent=True, vertex_err=vertex_err,
+                                     attributes=len(sp.attr_names)))
 
     geom_bytes = sp.geometry_bytes()
     return {

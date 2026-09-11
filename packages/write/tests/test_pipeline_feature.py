@@ -22,7 +22,7 @@ from shapely import Point, to_wkb
 from co_geoparquet.build.feature import build
 from co_geoparquet.core.hilbert import xy_to_hilbert
 from co_geoparquet.core.quantize import lonlat_to_xy
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import BuildResult, FeatureConfig, FeaturePipeline
 
 TARGETS = [1_000, 5_000, 20_000]
@@ -150,7 +150,7 @@ def test_pipeline_output_matches_calling_build_directly(tmp_path, ingested):
 def test_streaming_flag_selects_the_streaming_builder(tmp_path, ingested):
     result = FeaturePipeline(_config(tmp_path, streaming=True)).build(ingested)
     assert result.rows == 60_500
-    m = read_manifest(str(tmp_path / "out.gpqm"))
+    m = Manifest.read(str(tmp_path / "out.gpqm"))
     assert m.header["version"] == "0.2"
     assert m.header.get("streaming") is True      # only build_streaming sets this
 
@@ -160,7 +160,7 @@ def test_non_streaming_build_does_not_set_the_streaming_header(tmp_path, ingeste
 
     `streaming=False` is explicit because it is no longer the default."""
     FeaturePipeline(_config(tmp_path, streaming=False)).build(ingested)
-    m = read_manifest(str(tmp_path / "out.gpqm"))
+    m = Manifest.read(str(tmp_path / "out.gpqm"))
     assert "streaming" not in m.header
 
 

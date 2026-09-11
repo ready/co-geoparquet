@@ -579,7 +579,7 @@ see the array data below, which matched exactly).
 
 **"Value-identical", not "byte-identical", is deliberate for the manifest** — but no
 longer because of the gzip container. Two manifests of the same content are now the same
-bytes: `write_manifest` gzips with `MTIME = 0` and no `FNAME`. What still legitimately
+bytes: `Manifest.write` gzips with `MTIME = 0` and no `FNAME`. What still legitimately
 differs between a streaming and an in-memory build of the same input is two *header* keys:
 `parquet`, which records each build's own companion filename, and `streaming`, present
 only on streaming builds. So compare semantically — decompress, split the 8-byte magic,

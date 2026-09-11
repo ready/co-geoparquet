@@ -262,7 +262,7 @@ def column_spans(md, rg_index, xi, yi):
     """(offset_x, length_x, offset_y, length_y) for one row group."""
 
 def make_layer(hilbert_starts, row_starts, spans, row_counts, max_extent=None):
-    """Assemble a Layer with the dtypes manifest.format._FIELDS requires."""
+    """Assemble a Layer with the dtypes manifest.format.FieldSet declares."""
 ```
 
 All three callers keep their own enumeration loop and end with one `make_layer(...)` call.

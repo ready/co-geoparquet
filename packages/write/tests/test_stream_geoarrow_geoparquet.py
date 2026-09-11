@@ -19,7 +19,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import FeatureConfig, FeaturePipeline
 
 
@@ -90,8 +90,8 @@ class TestPointGeoArrowStreamingIsByteIdenticalToInMemory:
                                                  lod_column):
         cfg_mem, r_mem, cfg_stream, r_stream = _build_both_geoarrow(
             tmp_path, geoparquet_points, lod_column)
-        m_mem = read_manifest(str(cfg_mem.out_manifest))
-        m_stream = read_manifest(str(cfg_stream.out_manifest))
+        m_mem = Manifest.read(str(cfg_mem.out_manifest))
+        m_stream = Manifest.read(str(cfg_stream.out_manifest))
         assert len(m_mem.layers) == len(m_stream.layers)
         assert len(m_mem.layers) >= 1
 
@@ -131,8 +131,8 @@ class TestPointWKBStreamingIsByteIdenticalToInMemory:
                                                  lod_column):
         cfg_mem, r_mem, cfg_stream, r_stream = _build_both_wkb(
             tmp_path, geoparquet_points, lod_column)
-        m_mem = read_manifest(str(cfg_mem.out_manifest))
-        m_stream = read_manifest(str(cfg_stream.out_manifest))
+        m_mem = Manifest.read(str(cfg_mem.out_manifest))
+        m_stream = Manifest.read(str(cfg_stream.out_manifest))
         assert len(m_mem.layers) == len(m_stream.layers)
         assert len(m_mem.layers) >= 1
 
@@ -294,8 +294,8 @@ class TestPointStreamingIsByteIdenticalWithHilbertTies:
                                                  lod_column):
         cfg_mem, r_mem, cfg_stream, r_stream = _build_both_geoarrow(
             tmp_path, geoparquet_points_with_hilbert_ties, lod_column)
-        m_mem = read_manifest(str(cfg_mem.out_manifest))
-        m_stream = read_manifest(str(cfg_stream.out_manifest))
+        m_mem = Manifest.read(str(cfg_mem.out_manifest))
+        m_stream = Manifest.read(str(cfg_stream.out_manifest))
         assert len(m_mem.layers) == len(m_stream.layers)
 
         fields = ("hilbert_start", "row_start", "row_count",

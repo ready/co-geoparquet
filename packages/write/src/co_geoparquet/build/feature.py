@@ -22,8 +22,7 @@ from ..io.writer import (VALID_ENCODINGS, WKB_WRITE_OPTS, GEOARROW_WRITE_OPTS, L
                           attribute_header, ArtifactSpans, footer_free_header,
                           geo_metadata, make_layer)
 from ..lod.density import assign_lod_levels, resolve_targets
-from ..manifest.format import (_FIELDS_02, Manifest, attr_field_names,
-                                write_manifest)
+from ..manifest.format import FieldSet, Manifest
 
 # Same shape as GEOARROW_WRITE_OPTS but with no column_encoding entry: WKB's
 # `geometry` column is a flat binary leaf, not a nested struct with `.x`/`.y`
@@ -273,9 +272,8 @@ def build(ingested_path, out_parquet, out_manifest,
         **footer_free_header(out_parquet, bbox, ["Point"],
                              write_opts["compression"]),
     }
-    manifest_bytes = write_manifest(
-        Manifest(header=header, layers=layers), out_manifest,
-        fields=_FIELDS_02 + attr_field_names(len(sp.attr_names)))
+    manifest_bytes = Manifest(header=header, layers=layers).write(
+        out_manifest, fields=FieldSet.for_artifact(attributes=len(sp.attr_names)))
 
     geom_bytes = sp.geometry_bytes()
     return {
