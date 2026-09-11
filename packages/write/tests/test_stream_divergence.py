@@ -110,3 +110,28 @@ def test_a_passthrough_geometry_column_is_refused_not_duplicated(tmp_path):
                                              str(tmp_path / "b.gpqm")))):
         with pytest.raises(ValueError, match="already has a column named 'geometry'"):
             builder(*args)
+
+
+def test_a_mixed_geometry_file_is_refused_clearly_on_both_paths(tmp_path):
+    """A real-world shape: one file carrying both lines and points.
+
+    GeoArrow leaves such a column as WKB because it cannot resolve one family for it. The
+    in-memory path already said so; the streaming path used to surface GeoArrow's internal
+    fallback as `unsupported geometry type 'geoarrow.wkb'`, which tells a user nothing about
+    their data. Both now name the actual problem.
+    """
+    from shapely import LineString
+
+    geoms = [to_wkb(Point(-93.2 + i * 1e-3, 44.9)) if i % 2 else
+             to_wkb(LineString([(-93.2, 44.9), (-93.1, 45.0)])) for i in range(40)]
+    t = pa.table({"geometry": pa.array(geoms, pa.binary())})
+    meta = {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+    src = tmp_path / "mixed.parquet"
+    pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), src)
+
+    import co_geoparquet
+    for streaming in (True, False):
+        with pytest.raises(TypeError, match="mixes geometry families"):
+            co_geoparquet.build(str(src), str(tmp_path / "o.parquet"),
+                                str(tmp_path / "o.gpqm"), streaming=streaming)

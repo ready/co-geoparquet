@@ -108,6 +108,18 @@ def _geoarrow_geometry(wkb, promote_multi=False):
     wkb_type = ga.large_wkb() if pa.types.is_large_binary(arr.type) else ga.wkb()
     nat = ga.as_geoarrow(wkb_type.wrap_array(arr), promote_multi=promote_multi)
     ext_name = nat.type.extension_name
+    if ext_name == "geoarrow.wkb":
+        # GeoArrow leaves the column as WKB when it cannot resolve ONE family for it, which
+        # in practice means the file mixes families -- a real and common shape, e.g. a
+        # utility dataset carrying both the lines and the substations. An artifact is one
+        # family by construction (the manifest declares one geometry column of one nesting
+        # depth), so this is a refusal, and it says which types were found rather than
+        # naming the internal encoding GeoArrow fell back to.
+        raise TypeError(
+            "the geometry column mixes geometry families (e.g. points and lines, or lines "
+            "and polygons), so GeoArrow could not resolve it to one type. An artifact holds "
+            "one family: split the input by geometry type and build each separately."
+        )
     if ext_name not in _GEOM_TYPES:
         raise ValueError(f"unsupported geometry type {ext_name!r}")
     storage = nat.storage if hasattr(nat, "storage") else nat
