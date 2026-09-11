@@ -1,9 +1,9 @@
 """Streaming build: bound peak memory by never materialising the sorted table.
 
-`co_geoparquet.build.feature.build` holds the whole table twice - `pq.read_table` plus the copy `take()`
-makes - so peak RSS is ~2x the table plus the permutation. Measured at 10.9 GB for a 10M-row
-California build (the geoparquet-tiling research repo's docs/RESULTS.md §15), and that is
-with 28 attribute columns; the same
+A whole-table build - read everything, then permute it into sorted order - holds the whole
+table twice: `pq.read_table` plus the copy `take()` makes, so peak RSS is ~2x the table plus
+the permutation. Measured at 10.9 GB for a 10M-row California build (the geoparquet-tiling
+research repo's docs/RESULTS.md §15), and that is with 28 attribute columns; the same
 approach cannot carry attributes at 125M.
 
 Here DuckDB does the ORDER BY with its spilling external sort under an explicit
@@ -26,7 +26,7 @@ import pyarrow.parquet as pq
 
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
-from ..io.sources import connect as _connect
+from ..io.duckdb import connect as _connect
 from ..io.writer import (LEVEL_COLUMN, VALID_ENCODINGS, WKB_WRITE_OPTS, GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
                           check_geometry_column_free, check_lod_column_free, attribute_header, ArtifactSpans, footer_free_header,
                           geo_metadata, make_layer)
@@ -40,9 +40,9 @@ from ..manifest.format import FieldSet, Manifest
 #: level to the same name would give the projection two `lod_level` columns and
 #: make every `chunk.column("lod_level")` below ambiguous.
 
-# Same shape as build/feature.py's WKB_WRITE_OPTS: a flat binary `geometry`
-# leaf has no `.x`/`.y` children for DELTA_BINARY_PACKED/BYTE_STREAM_SPLIT to
-# attach to, so this carries no column_encoding entry.
+# `WKB_WRITE_OPTS` (imported above): a flat binary `geometry` leaf has no
+# `.x`/`.y` children for DELTA_BINARY_PACKED/BYTE_STREAM_SPLIT to attach to,
+# so this carries no column_encoding entry.
 
 
 def _lod_sidecar(ingested_path, side_path, targets, alpha):
@@ -88,9 +88,9 @@ def _chunk_lonlat(chunk):
 
     Prefers the source lon/lat the pipeline carries through (`__cogp_lon`/`__cogp_lat`,
     aliased to the hidden `_lon`/`_lat` by the sort query) over de-quantizing the int32
-    grid, so the streaming path writes the same bytes as the in-memory one -- which now
-    writes source coordinates. The de-quantize branch remains for a pre-quantized input
-    that has no exact columns to offer.
+    grid, so the output is bit-faithful to the source rather than lossy through
+    quantization (see `io/writer.py`'s `COGP_LON`/`COGP_LAT`). The de-quantize branch
+    remains for a pre-quantized input that has no exact columns to offer.
 
     The grid and source coordinates ride through under the reserved `_x`/`_y`/`_lon`/`_lat`
     names -- not the bare `x`/`y`/`lon`/`lat` this used before -- because those bare names
@@ -111,11 +111,10 @@ def _to_output_chunk(chunk, bbox, encoding):
     """One chunk's hidden `_x`/`_y` (quantized int32, aliased from the sort query -- see
     `build_streaming`) converted to the output `geometry` column, and dropped.
 
-    The same de-quantize-then-convert that `build/feature.py` does once over a whole table,
-    applied per row group here, so the two paths write byte-identical output. The two
-    encodings share everything up to the last step: GeoParquet 1.1 mandates float64
-    coordinates, so both start from the same `struct<x: double, y: double>`, and `"wkb"`
-    then serialises it.
+    De-quantize-then-convert, applied per row group rather than once over the whole table,
+    so this never materialises the full geometry column at once. The two encodings share
+    everything up to the last step: GeoParquet 1.1 mandates float64 coordinates, so both
+    start from the same `struct<x: double, y: double>`, and `"wkb"` then serialises it.
     """
     lon, lat, drop = _chunk_lonlat(chunk)
     geom = pa.StructArray.from_arrays(
@@ -135,8 +134,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
                     attribute_offsets=None):
     """Writes GeoParquet, streaming: a `geometry` column - GeoArrow-native
     `struct<x: double, y: double>` by default, or a flat binary WKB leaf when
-    `encoding="wkb"` - plus `geo` file metadata, matching `build/feature.py`'s
-    in-memory output byte-for-byte for the same input. Both branches de-quantize
+    `encoding="wkb"` - plus `geo` file metadata. Both branches de-quantize
     the int32 grid back to float64 lon/lat per row group rather than publishing
     the quantized grid directly, which is what this path used to do for
     `encoding="geoarrow"` - that quantized-grid output was never valid
@@ -144,10 +142,10 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     any more.
 
     `lod_column=False` (the default) keeps the per-row `lod_level` column out of
-    the output, exactly as `build/feature.py` does - the ORDER BY still sorts on
-    the level (it rides through the sort as `_lv`, a hidden column like `_h`), and
-    row groups still never straddle one, so both paths stay byte-identical in
-    either mode.
+    the output - the ORDER BY still sorts on the level (it rides through the
+    sort as `_lv`, a hidden column like `_h`), and row groups still never
+    straddle one, so turning the column on changes nothing else about the
+    output.
     """
     if encoding not in VALID_ENCODINGS:
         raise ValueError(f"encoding must be one of {VALID_ENCODINGS!r}, got {encoding!r}")
@@ -155,8 +153,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     check_geometry_column_free(pq.ParquetFile(ingested_path).schema_arrow.names)
     check_lod_column_free(pq.ParquetFile(ingested_path).schema_arrow.names, lod_column)
 
-    # Same derivation as build/feature.py, from the same number, so the streaming and
-    # in-memory paths produce byte-identical output for the same input.
+    # Read once here, from the footer, rather than recomputed per row group.
     n_rows = pq.ParquetFile(ingested_path).metadata.num_rows
     if n_rows == 0:
         # Checked here, not at the writer: the LOD sidecar reduces over the coordinate
@@ -173,7 +170,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
         # `enable_geoparquet_conversion=false`, which this function used to omit. That setting
         # is only unnecessary here because `pipeline.py` strips the `geo` metadata from the
         # staging file; a direct `build_streaming()` call on a real GeoParquet would hit exactly
-        # the auto-conversion bug `io/sources.connect` was centralised to fix.
+        # the auto-conversion bug `io/duckdb.connect` was centralised to fix.
         con = _connect(threads=threads, memory_limit=memory_limit)
         if spill_dir:
             con.execute(f"SET temp_directory='{spill_dir}';")
@@ -182,11 +179,9 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
         sd = side.replace("'", "''")
         # `ingested_path` carries the reserved __cogp_x/__cogp_y/__cogp_hilbert names
         # (see pipeline.py); alias them to the hidden `_x`/`_y` here so the per-chunk
-        # `_to_geoarrow_table`/`_to_wkb_table` conversion below - the
-        # same de-quantize-then-convert dance `build/feature.py` does once over the
-        # whole table - can find them, rather than leaking the reserved ones into the
-        # artifact this function writes. Both output branches consume and then drop
-        # them; neither publishes the quantized grid any more.
+        # `_to_output_table` conversion below can find them, rather than leaking the
+        # reserved ones into the artifact this function writes. Both output branches
+        # consume and then drop them; neither publishes the quantized grid any more.
         #
         # Aliased to the hidden `_x`/`_y` (not bare `x`/`y`), following the same convention as
         # the sort's own hidden columns (`_h`, `_lv`, `_pos` below): `x`/`y` are extremely common
@@ -194,7 +189,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
         # named `x` would otherwise collide with this alias - `s.* EXCLUDE (...)` only strips the
         # reserved `__cogp_*` names, so a user's own `x` rides through in `s.*` untouched and
         # would end up duplicated. See tests/test_stream_lonlat_passthrough.py (this bug, for
-        # `lon`/`lat`/`x`/`y`) and tests/test_column_collision.py (the in-memory path's guard).
+        # `lon`/`lat`/`x`/`y`) and tests/test_column_collision.py (the reserved-column guard).
         #
         # NULL_LEVEL rows sort last, which puts null geometry in a tail the manifest ignores.
         #
@@ -214,12 +209,11 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
         # stability guarantee for rows that share both - at production scale (~10M
         # points) two points quantize to the exact same 31-bit grid cell often
         # enough to matter (core/quantize.py: 18.7mm at the equator), and DuckDB
-        # can then emit them in either order. `build/feature.py`'s in-memory path
-        # sorts via `np.lexsort((h, level))`, which IS stable, so its ties fall
-        # back to original file order - matched here by carrying `s`'s row_number()
-        # position (the row's index in `ingested_path`, the exact array `np.lexsort`
-        # is itself stable over) as a final sort key, then excluding it from the
-        # output columns. See tests/test_stream_geoarrow_geoparquet.py's
+        # can then emit them in either order, which would make the same input
+        # produce different output bytes from one run to the next. Carrying `s`'s
+        # row_number() position (the row's index in `ingested_path`) as a final,
+        # stable sort key fixes that - excluded from the output columns. See
+        # tests/test_stream_geoarrow_geoparquet.py's
         # TestPointStreamingIsByteIdenticalWithHilbertTies for the fixture that
         # exercises this (task 18).
         reader = con.execute(f"""
@@ -242,9 +236,8 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
 
         def _output_base(chunk):
             """One chunk with the hidden sort columns removed - and `_lv` restored as
-            `lod_level` at the position `build/feature.py` appends it (after the
-            coordinate columns `_to_output_table` then drops, so it lands immediately
-            before `geometry`), when the caller asked for it."""
+            `lod_level` immediately before `geometry` (after the coordinate columns
+            `_to_output_table` then drops), when the caller asked for it."""
             out = chunk.drop_columns(["_h", LEVEL_COLUMN])
             if lod_column:
                 out = out.append_column(LOD_COLUMN, chunk.column(LEVEL_COLUMN))
@@ -322,14 +315,11 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
             layers.append(make_layer(starts, rs, spans=spans, row_counts=rc,
                                       attribute_spans=attr_spans))
 
-        # Every key build/feature.py writes plus `streaming: True` - including the
-        # footer-free 0.2 keys, whose values are identical because the two paths
-        # write byte-identical Parquet for the same input.
         header = {"version": "0.2", "order": ORDER, "row_group_size": row_group_size,
                   "alpha": alpha, "targets": list(targets), "rows": written,
-                  "renderable_rows": n_good, "streaming": True,
+                  "renderable_rows": n_good,
                   "parquet": os.path.basename(out_parquet), "encoding": encoding,
-                  # Present only when the column is; see build/feature.py.
+                  # Present only when the column is.
                   **({"lod_column": True} if lod_column else {}),
                   **attribute_header(out_parquet, sp.attr_names),
                   **footer_free_header(out_parquet, bbox, ["Point"],

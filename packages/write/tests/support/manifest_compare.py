@@ -2,14 +2,14 @@
 
 Lives under `tests/` rather than in the package: nothing on a build path imports it, and
 it exists to assert that two manifests agree in CONTENT while differing in the gzip
-container's filename and clock fields -- which is what proves the streaming and
-in-memory builders produce the same artifact.
+container's filename and clock fields -- which is what proves two builds of the same
+input produce the same artifact.
 
 Two manifests of the same content ARE byte-identical now - `Manifest.write`
 gzips with `mtime=0` and no FNAME - but a byte comparison still answers the wrong
 question, because it cannot distinguish "different content" from "the same
 content with a different `parquet` basename in the header", which is the normal
-case when comparing a streaming build against an in-memory one.
+case when comparing two independent builds of the same input.
 
 It used to be worse: `gzip.open(path, "wb")` set the `FNAME` flag and embedded
 the output filename, and wrote the current clock into the 4-byte `MTIME` field,
@@ -18,15 +18,13 @@ since gzip compresses two different filename strings to two different lengths. A
 `byte_identity_report.json` produced during that work reported
 `manifest_bytes_identical: false` for every dataset on exactly that basis while
 every manifest's decompressed content was in fact identical. Both container
-fields are gone; this module remains so the streaming-vs-in-memory guarantee is
-checked one canonical way instead of being re-derived, differently, per caller.
+fields are gone; this module remains so build reproducibility is checked one
+canonical way instead of being re-derived, differently, per caller.
 
-Two header fields are expected to differ between two builds of the same input and
-are ignored by default:
+One header field is expected to differ between two builds of the same input and
+is ignored by default:
 
   `parquet`    each build records its own companion Parquet filename.
-  `streaming`  written only by the streaming builds (`build/stream.py`,
-               `build/vertex_stream.py`); absent from in-memory manifests.
 
 The Parquet files themselves have no such container and ARE compared
 byte-for-byte - use a plain checksum for those, not this.
@@ -40,7 +38,7 @@ import numpy as np
 from co_geoparquet.manifest.format import Manifest
 
 #: Header keys that legitimately differ between two builds of the same input.
-EXPECTED_HEADER_DIFFS = ("parquet", "streaming")
+EXPECTED_HEADER_DIFFS = ("parquet",)
 
 
 @dataclass

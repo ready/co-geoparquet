@@ -1,23 +1,22 @@
 """Stage 1 of the streaming build: a cheap per-feature metadata pass.
 
-The line/polygon path materialises everything - decoded coordinates, the whole
-geometry - just to decide which LOD level each feature lands in and what order it
-goes in. Measured on the real production path that costs ~2,667 B/feature
-marginal, which extrapolates to ~43 GB for California's 16.1M buildings (the
+A naive line/polygon build would materialise everything - decoded coordinates,
+the whole geometry - just to decide which LOD level each feature lands in and
+what order it goes in. That whole-table approach measured ~2,667 B/feature
+marginal, extrapolating to ~43 GB for California's 16.1M buildings (the
 geoparquet-tiling research repo's task brief for this stage). `feature_metadata`
-produces one small row per feature instead - `feature_index`, `lod_input`, `cx`,
+avoids it: it produces one small row per feature instead - `feature_index`, `lod_input`, `cx`,
 `cy`, `ext`, `renderable`, `npoints` (plus `length` for the class selector) - without
 decoding geometry into Python at all: DuckDB's
 spatial extension computes ST_Area/ST_XMin/ST_XMax/ST_YMin/ST_YMax/ST_NPoints
 inside the scan, and only those numbers per feature ever reach pyarrow.
 
-`renderable` reproduces `build/vertex.py`'s `_feature_stats` unrenderable rule
-(fewer than 2 vertices, or any non-finite coordinate) entirely in SQL, as a
+`renderable` reproduces `io/geometry.py`'s `GeoArrowGeometry.feature_stats` unrenderable
+rule (fewer than 2 vertices, or any non-finite coordinate) entirely in SQL, as a
 plain per-row scalar expression - no second pass, no JOIN: `ST_NPoints >= 2`
 for the vertex-count half, and `isfinite(ST_Area(geom)) AND
-isfinite(ST_Length(geom))` for the finiteness half. The expression itself lives in
-io/sources.py (`renderable_expr`) because the in-memory ladder needs the identical
-rule over the identical geometry - see that function's docstring.
+isfinite(ST_Length(geom))` for the finiteness half. The expression itself is
+this module's own `renderable_expr`, below - see its docstring.
 
 Two things had to be verified empirically before trusting that finiteness
 expression, both confirmed directly against hand-built WKB (every vertex
@@ -50,67 +49,74 @@ at 330 MB for the full 2,957,071-row file. Do not reintroduce a per-vertex
 explosion here without re-measuring peak RSS against this baseline.
 
 `assign_levels` (Stage 2, build/vertex_stream.py) forces `lod_level =
-NULL_LEVEL` for any row this marks unrenderable, exactly mirroring
-`_write_geometry_artifact`'s `level[~keep] = NULL_LEVEL`.
+NULL_LEVEL` for any row this marks unrenderable - the same rule `io/geometry.py`'s
+`GeoArrowGeometry.feature_stats` applies through its own `keep` mask.
 
 `cx`/`cy` are the QUANTIZED BOUNDING-BOX CENTER (`core.quantize`'s int32 grid) -
 NOT a true centroid, and NOT lon/lat doubles. This has to match
-`build/vertex.py`'s in-memory `_feature_stats` exactly, because both paths sort
-by the same Hilbert key and must produce the same order for the same input:
+`GeoArrowGeometry.feature_stats` exactly, because this SQL computation and that
+numpy one both sort by the same Hilbert key and must produce the same row order
+for the same input:
 
     x0, x1 = int(xs.min()), int(xs.max())     # quantized vertex extremes
     y0, y1 = int(ys.min()), int(ys.max())
     cx, cy = (x0 + x1) // 2, (y0 + y1) // 2    # BBOX CENTER, integer floor div
 
 A true centroid (ST_Centroid) is a DIFFERENT point for any asymmetric feature -
-computing one here would silently give the streaming and in-memory paths two
-different sort orders for the same input. Do not "fix" this back to
-ST_Centroid; there is deliberately no ST_Centroid call anywhere in this module.
+computing one here would silently give this SQL computation and
+`GeoArrowGeometry.feature_stats` two different sort orders for the same input.
+Do not "fix" this back to ST_Centroid; there is deliberately no ST_Centroid
+call anywhere in this module.
 
-`ext` is the same quantized bbox extent `build/vertex.py`'s `oversize_span` rule
-needs (`max(x1-x0, y1-y0)`) - computed here from the SAME bbox corners as `cx`/
-`cy`, so `assign_levels()` (Stage 2) needs no second DuckDB pass just for that;
-it reads `ext` straight off this table.
+`ext` is the same quantized bbox extent the `oversize_span` rule in
+`build/vertex_stream.py`'s `assign_levels` needs (`max(x1-x0, y1-y0)`) -
+computed here from the SAME bbox corners as `cx`/`cy`, so `assign_levels()`
+(Stage 2) needs no second DuckDB pass just for that; it reads `ext` straight
+off this table.
 
-This module never decodes WKB itself and must never replace io/prepare.py's
+This module never decodes WKB itself and must never replace `io/geometry.py`'s
 geoarrow decode path for the coordinates stage 2 actually needs - geoarrow is
-1.5x faster than DuckDB for that. DuckDB's job here is scanning (and, in a later
-stage, its spilling sort), not decoding.
+3.5x faster than DuckDB for that (see `io/geometry.py`'s benchmark table).
+DuckDB's job here is scanning (and, in a later stage, its spilling sort), not
+decoding.
 """
-
-from .geoparquet import geometry_column_of
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
 
 from ..core.quantize import lonlat_to_xy
-from .sources import connect, renderable_expr
+
+#: `io/geometry.py`'s `GeoArrowGeometry.feature_stats` unrenderable threshold, in
+#: SQL's copy of that rule. Not a parameter there either - see its signature.
+_MIN_VERTICES = 2
 
 
-def _detect_geometry_column(src, geometry_column=None):
-    """The geometry column of a Parquet file on disk, by `geometry_column_of`'s precedence.
+def renderable_expr(geom_expr, min_vertices=_MIN_VERTICES):
+    """SQL for `io/geometry.py`'s `GeoArrowGeometry.feature_stats` unrenderable rule - fewer than
+    `min_vertices` vertices, or any non-finite coordinate - as one per-row scalar
+    expression over `geom_expr`.
 
-    Reads only the schema, never row data, so a caller planning a DuckDB scan does not
-    materialise coordinates to find out which column to scan. `wkb_fallback` is on: a plain
-    Parquet with a `wkb` column and no `geo` metadata is a convention this package's own
-    inputs use, and it must keep working.
+    Used by `feature_metadata`, below - the streaming path's single scan for
+    the byte-capped ladder's renderability check.
+
+    See this module's own docstring for why the finiteness half is
+    ST_Area/ST_Length rather than the bbox corners (DuckDB's bbox aggregation
+    silently swallows a NaN vertex) and why a per-vertex explosion is the wrong
+    trade even though it would also be correct.
     """
-    schema = pq.ParquetFile(str(src)).schema_arrow
-    return geometry_column_of(schema.names, schema.metadata, geometry_column,
-                              wkb_fallback=True)
+    return (f"(ST_NPoints({geom_expr}) >= {min_vertices}"
+            f" AND isfinite(ST_Area({geom_expr}))"
+            f" AND isfinite(ST_Length({geom_expr})))")
 
 
-def feature_metadata(src, *, selector="area", geometry_column=None, class_column=None,
-                      threads=10, memory_limit="24GB"):
+def feature_metadata(con, src, geom_col, *, selector="area", class_column=None):
     """One small row per feature, in source row order: feature_index, lod_input,
     cx, cy, ext, renderable, npoints (and `length` for the class selector).
 
     `feature_index` is the 0-based position in the source file - the join key a
     later stage uses to re-associate this metadata with its feature.
 
-    `selector="area"` (default): `lod_input` is `ST_Area(geometry)`, matching what
-    `io/sources.py`'s `areas_from_wkb` returns for the same file - this is what
+    `selector="area"` (default): `lod_input` is `ST_Area(geometry)` - this is what
     `lod.AreaSelector` consumes.
 
     `selector="class"`: `lod_input` carries `class_column`'s own values instead,
@@ -124,7 +130,7 @@ def feature_metadata(src, *, selector="area", geometry_column=None, class_column
     centroid) and why. One DuckDB scan (`ST_XMin`/`ST_XMax`/`ST_YMin`/`ST_YMax`)
     produces the raw corners; the quantization and the center/extent arithmetic
     happen here in Python via `core.quantize.lonlat_to_xy`, matching
-    `build/vertex.py`'s integer floor-division exactly.
+    `GeoArrowGeometry.feature_stats`'s integer floor-division exactly.
 
     `renderable` is always computed too - see the module docstring for exactly
     what it means and why the finiteness half is checked via ST_Area/ST_Length
@@ -140,9 +146,14 @@ def feature_metadata(src, *, selector="area", geometry_column=None, class_column
     buildings file and 129 MB on California's 16,145,036 - exactly the kind of cost
     this module exists to refuse.
 
-    The geometry column name is auto-detected (GeoParquet's declared
-    primary_column, else 'geometry', else 'wkb') unless `geometry_column` is
-    given explicitly.
+    `con` and `geom_col` are supplied by the caller (`io/reader.py`'s
+    `GeoParquetReader.sidecar`, in production) rather than built here: the
+    column is resolved once, in the reader's `__init__`, and the connection is
+    the reader's own, opened on first use and reused across scans.
+    `con` must have the spatial extension loaded and
+    `enable_geoparquet_conversion` off (`io/duckdb.py`'s `connect(spatial=True)`),
+    which is what lets the explicit `ST_GeomFromWKB()` below work on real
+    GeoParquet input.
     """
     if selector not in ("area", "class"):
         raise ValueError(f"unknown selector {selector!r}; expected 'area' or 'class'")
@@ -152,16 +163,11 @@ def feature_metadata(src, *, selector="area", geometry_column=None, class_column
             "to carry as lod_input. There is no default taxonomy column."
         )
 
-    geom_col = _detect_geometry_column(src, geometry_column)
-    # connect(spatial=True) disables DuckDB's own GeoParquet auto-conversion
-    # (see io/sources.py's connect()), which is what lets the explicit
-    # ST_GeomFromWKB() below work on real GeoParquet input.
-    con = connect(threads=threads, memory_limit=memory_limit, spatial=True)
     src_str = str(src).replace("'", "''")
     geom_expr = f'ST_GeomFromWKB("{geom_col}")'
     lod_expr = f'ST_Area({geom_expr})' if selector == "area" else f'"{class_column}"'
 
-    # `min_vertices=2` matches build/vertex.py's `_feature_stats` default exactly
+    # `min_vertices=2` matches `GeoArrowGeometry.feature_stats`'s default exactly
     # (not exposed as a parameter there either - see its docstring/signature).
     # `renderable` is a plain per-row scalar expression, no JOIN or second pass
     # - see the module docstring for why ST_Area/ST_Length (not the bbox
@@ -217,8 +223,8 @@ def feature_metadata(src, *, selector="area", geometry_column=None, class_column
         "cy": pa.array(cy, type=pa.int64()),
         "ext": pa.array(ext, type=pa.int64()),
         "renderable": t.column("renderable"),
-        # A null geometry has a null ST_NPoints; 0 is what `build/vertex.py`'s
-        # `_flatten_with_counts` sees for the same row, and such a row is
+        # A null geometry has a null ST_NPoints; 0 is what `io/geometry.py`'s
+        # `GeoArrowGeometry.counts` sees for the same row, and such a row is
         # unrenderable anyway (`renderable=False` forces NULL_LEVEL).
         "npoints": t.column("npoints").fill_null(0).cast(pa.int64()),
     }

@@ -20,15 +20,14 @@ extends both suites with no test change
 
 | Fixture | What it pins down |
 |---|---|
-| `points_geoarrow` | `FeaturePipeline`, in-memory, default encoding: manifest 0.2's one geometry span over the adjacent `x`/`y` leaves, `num_values == row_count` |
-| `points_streaming` | the same input through `build/stream.py`: identical arrays, `streaming: true` in the header |
+| `points_geoarrow` | `FeaturePipeline`, default encoding: manifest 0.2's one geometry span over the adjacent `x`/`y` leaves, `num_values == row_count` |
 | `points_wkb` | `encoding="wkb"`: the **same** field set, its span covering the single binary `geometry` leaf |
 | `points_geoarrow_lodcol` | the opt-in `lod_level` column (`lod_column=True`): `lod_column: true` in the header, a `parquet_schema` still declaring `geometry` alone, and geometry spans shifted by the extra column chunk |
 | `polygon_geoarrow` | `VertexPipeline`: `kind: "geometry"` and the dilated field set, including `max_extent`; `num_values` counts vertices, not rows; and the byte-capped LOD ladder, as `level_bytes` + `level_ratio` in the header (320 B and 4 here, scaled down from the 2 MiB default so 300 small polygons still produce a multi-level ladder) |
 | `polygon_geoarrow_verr` | the opt-in `vertex_err` column (`vertex_err=True`): ONE MORE per-row-group array, `byte_length_verr`, appended after `max_extent`, plus a `vertex_err` header key naming the `log2x8`/`grid` quantisation. `byte_offset_geom - byte_length_verr` addresses the `vertex_err` chunk |
 | `polygon_attributes` | addressed attribute columns (`--attribute-offsets`, on by default): the header gains `attributes`, naming `class` and `height` and carrying each one's `parquet_schema` subtree, and `header.fields` gains TWO arrays per column. The field names are INDEXED (`byte_offset_attr0`, `byte_length_attr0`, `byte_offset_attr1`, …) by position in `header.attributes`, never by column name — a reader keying off the name decodes the right bytes here only by luck |
 
-All seven are manifest 0.2 (`version: "0.2"`): one field set for both encodings,
+All six are manifest 0.2 (`version: "0.2"`): one field set for both encodings,
 plus `num_values` and the footer-free header keys (`bbox`, `geometry_types`,
 `codec`, `parquet_schema`).
 

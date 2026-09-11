@@ -9,11 +9,12 @@ against the point pipeline's 1.3 MB - 15-25x, entirely because a building
 averages 25 vertices and a segment 8 while the count ladder cannot see vertices
 at all.
 
-`tests/test_flod.py` covers the cut itself over arrays. This module covers the
-two things only a real build can show: that the manifest's L0 really does stay
-inside the budget end to end, and that the streaming and in-memory paths cut the
-ladder at exactly the same feature - which requires DuckDB's `ST_NPoints` to
-count the same vertices `build/vertex.py`'s `_flatten_with_counts` walks.
+`tests/test_flod.py` covers the cut itself over arrays. This module covers what
+only a real build can show: that the manifest's L0 really does stay inside the
+budget end to end, and that the sidecar's `ST_NPoints` (what the ladder charges
+the budget against) counts the same vertices the written geometry's nested-list
+walk does (`GeoArrowGeometry.counts`) - a mismatch there would
+cut the ladder at a different feature than the one actually written to level 0.
 """
 import json
 import struct
@@ -23,10 +24,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.io.prepare import flatten_with_counts
-from co_geoparquet.build.vertex import _geoarrow_geometry
+from co_geoparquet.io.geometry import GeoArrowGeometry
 from co_geoparquet.build.vertex_stream import assign_levels
-from co_geoparquet.io.sidecar import feature_metadata
+from co_geoparquet.io.reader import GeoParquetReader
 from co_geoparquet.lod import AreaSelector, FeatureStats, Ladder
 from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
@@ -107,24 +107,42 @@ def _cfg(tmp_path, name="g", **kw):
                         out_manifest=tmp_path / f"{name}.gpqm", **kw)
 
 
+def _levels(cfg, src):
+    """`VertexPipeline` has no direct level-assignment entry point - `assign_levels`
+    (Stage 2) is what `.build()` itself calls, over the same config fields
+    `pipeline.py`'s `_build_streaming` passes it. That does NOT include
+    `assign_levels`'s `ratio` parameter (the count ladder's own ratio, distinct
+    from `level_ratio`) - `_build_streaming` never wires `cfg.level_ratio`
+    through to it either, so both leave it at its default."""
+    class_column = "class" if cfg.selector == "class" else None
+    lut = assign_levels(str(src), selector=cfg.selector, class_column=class_column,
+                        n_levels=cfg.n_feature_levels, class_order=cfg.class_order,
+                        level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio,
+                        oversize_span=cfg.oversize_span,
+                        threads=cfg.threads, memory_limit=cfg.memory_limit)
+    return np.asarray(lut.column("lod_level").to_pylist(), dtype=np.uint8)
+
+
 # ---------------------------------------------------------------------------
 # 1. ST_NPoints is the same count the GeoArrow storage carries
 # ---------------------------------------------------------------------------
 
 def test_st_npoints_equals_the_geoarrow_vertex_count(multipolygons_with_holes):
-    """The two paths charge the ladder from two different vertex counts - the
-    sidecar's `ST_NPoints` (streaming) and `_flatten_with_counts` over the
-    nested GeoArrow storage (in-memory). A mismatch would cut the ladder at
-    different features and break byte identity, so this is asserted rather than
-    assumed: ring-closing vertices and hole rings are counted by both.
+    """The ladder charges its byte budget against the sidecar's `ST_NPoints`,
+    but the bytes actually written come from the GeoArrow storage's own vertex
+    count (`GeoArrowGeometry.counts`). Those are two independent counts of the
+    same vertices, and a mismatch between them would cut the ladder at a
+    different feature than the one actually written to level 0 - so this is
+    asserted rather than assumed: ring-closing vertices and hole rings are
+    counted by both.
     """
-    sidecar = feature_metadata(multipolygons_with_holes, selector="area")
+    with GeoParquetReader(multipolygons_with_holes) as r:
+        sidecar = r.sidecar(selector="area")
     got = np.asarray(sidecar.column("npoints").to_pylist(), dtype=np.int64)
 
     wkb = np.asarray(pq.read_table(multipolygons_with_holes)
                      .column("geometry").to_pylist(), dtype=object)
-    geometry, _ = _geoarrow_geometry(wkb)
-    _, want = flatten_with_counts(geometry)
+    want = GeoArrowGeometry.from_wkb(wkb).counts
 
     assert np.array_equal(got, want)
     assert got[0] == 20, "fixture: 4 rings x 5 stored vertices"
@@ -133,7 +151,8 @@ def test_st_npoints_equals_the_geoarrow_vertex_count(multipolygons_with_holes):
 def test_sidecar_npoints_matches_st_npoints_on_simple_polygons(
         polygons_with_known_vertex_counts):
     src, npoints = polygons_with_known_vertex_counts
-    sidecar = feature_metadata(src, selector="area")
+    with GeoParquetReader(src) as r:
+        sidecar = r.sidecar(selector="area")
     assert np.array_equal(
         np.asarray(sidecar.column("npoints").to_pylist(), dtype=np.int64), npoints)
 
@@ -153,7 +172,7 @@ def test_level_zero_geometry_bytes_stay_within_level_bytes(
     cfg = _cfg(tmp_path, level_bytes=level_bytes, row_group_size=16)
     pipeline = VertexPipeline(cfg)
 
-    lv = pipeline.levels(src)
+    lv = _levels(cfg, src)
     result = pipeline.build(src)
     m = Manifest.read(str(result.manifest))
     assert len(m.layers) > 1, "fixture too coarse to exercise more than one layer"
@@ -180,60 +199,20 @@ def test_the_default_budget_puts_a_small_file_entirely_in_level_zero(
 
 
 # ---------------------------------------------------------------------------
-# 3. Both paths cut the ladder at the same feature
-# ---------------------------------------------------------------------------
-
-def test_streaming_and_in_memory_cut_the_byte_ladder_identically(
-        tmp_path, multipolygons_with_holes):
-    """A direct equality test on MultiPolygons with holes - the geometry family
-    where the streaming path's `ST_NPoints` and the in-memory path's nested-list
-    walk are most likely to disagree (ring closings, hole rings, parts)."""
-    cfg = _cfg(tmp_path, level_bytes=1_024)
-    in_memory = VertexPipeline(cfg).levels(multipolygons_with_holes)
-    streaming = assign_levels(multipolygons_with_holes, selector="area",
-                              level_bytes=1_024)
-    assert np.array_equal(
-        in_memory, np.asarray(streaming.column("lod_level").to_pylist(), dtype=np.uint8))
-    assert len(np.unique(in_memory)) > 1, "fixture too coarse to split any level"
-
-
-@pytest.mark.parametrize("lod_column", [False, True])
-def test_streaming_and_in_memory_parquet_bytes_agree_under_the_byte_ladder(
-        tmp_path, polygons_with_known_vertex_counts, lod_column):
-    """Run in both `lod_column` modes: the column is opt-in, and the two paths
-    reach it differently (a numpy append vs a projected sort column), so the
-    byte-identity guarantee has to hold either way."""
-    src, _npoints = polygons_with_known_vertex_counts
-    common = dict(level_bytes=4_096, row_group_size=16, lod_column=lod_column)
-    cfg_mem = _cfg(tmp_path, "mem", streaming=False, **common)
-    cfg_stream = _cfg(tmp_path, "stream", streaming=True, **common)
-    VertexPipeline(cfg_mem).build(src)
-    VertexPipeline(cfg_stream).build(src)
-
-    assert cfg_mem.out_parquet.read_bytes() == cfg_stream.out_parquet.read_bytes()
-    m_mem = Manifest.read(str(cfg_mem.out_manifest))
-    m_stream = Manifest.read(str(cfg_stream.out_manifest))
-    assert len(m_mem.layers) == len(m_stream.layers) > 1
-    for i, (la, lb) in enumerate(zip(m_mem.layers, m_stream.layers)):
-        assert np.array_equal(la.row_count, lb.row_count), f"layer {i}"
-        assert np.array_equal(la.byte_length_geom, lb.byte_length_geom), f"layer {i}"
-        assert np.array_equal(la.num_values, lb.num_values), f"layer {i}"
-
-
-# ---------------------------------------------------------------------------
-# 4. Configuration surface
+# 3. Configuration surface
 # ---------------------------------------------------------------------------
 
 def test_level_bytes_none_restores_the_count_ladder(
         tmp_path, polygons_with_known_vertex_counts):
-    """Anyone who needs the old cut - e.g. unpunctured road classes - sets
-    `level_bytes=None` and gets it back unchanged."""
-    from co_geoparquet.io.sources import areas_from_wkb
+    """Anyone who needs the count-based cut - e.g. unpunctured road classes -
+    sets `level_bytes=None` and gets it back unchanged."""
+    from shapely import area, from_wkb
 
     src, _npoints = polygons_with_known_vertex_counts
-    lv = VertexPipeline(_cfg(tmp_path, level_bytes=None)).levels(src)
+    lv = _levels(_cfg(tmp_path, level_bytes=None), src)
+    wkb = np.asarray(pq.read_table(src).column("geometry").to_pylist(), dtype=object)
     want = AreaSelector(Ladder(level_bytes=None, n_levels=4)).levels(
-        FeatureStats(area=areas_from_wkb(src, wkb_col="geometry")))
+        FeatureStats(area=area(from_wkb(wkb))))
     assert np.array_equal(lv, want)
 
 
@@ -243,14 +222,13 @@ def test_defaults_are_two_mebibytes_and_ratio_four(tmp_path):
     assert cfg.level_ratio == Ladder.DEFAULT_LEVEL_RATIO == 4
 
 
-@pytest.mark.parametrize("streaming", [False, True])
 def test_the_header_records_how_the_ladder_was_cut(
-        tmp_path, polygons_with_known_vertex_counts, streaming):
+        tmp_path, polygons_with_known_vertex_counts):
     """`level_bytes`/`level_ratio` are the geometry pipeline's counterpart of the
     point pipeline's `alpha`/`targets`: without them a reader (or `co-geoparquet inspect`)
     cannot tell how L0 was chosen."""
     src, _npoints = polygons_with_known_vertex_counts
-    cfg = _cfg(tmp_path, level_bytes=4_096, level_ratio=2, streaming=streaming)
+    cfg = _cfg(tmp_path, level_bytes=4_096, level_ratio=2)
     result = VertexPipeline(cfg).build(src)
     header = Manifest.read(str(result.manifest)).header
     assert header["level_bytes"] == 4_096
@@ -284,7 +262,7 @@ def test_cli_exposes_the_budget(tmp_path, polygons_with_known_vertex_counts, cap
 
 
 # ---------------------------------------------------------------------------
-# 5. The class selector's length tie-break, through the pipeline
+# 4. The class selector's length tie-break, through the pipeline
 # ---------------------------------------------------------------------------
 
 @pytest.fixture
@@ -308,21 +286,10 @@ def test_a_split_class_drops_the_short_segments_first(tmp_path, segments_one_cla
     # 2 vertices/segment = 32 B: a 128 B budget admits four of the forty.
     cfg = _cfg(tmp_path, selector="class", class_order=("motorway",),
                level_bytes=128, n_feature_levels=2, level_ratio=4)
-    lv = VertexPipeline(cfg).levels(src)
+    lv = _levels(cfg, src)
 
     assert (lv == 0).sum() == 4
     assert set(np.flatnonzero(lv == 0).tolist()) == {39, 38, 37, 36}, (
         "the four longest segments, not an arbitrary subset")
     order = np.argsort(-lengths, kind="stable")
     assert np.all(np.diff(lv[order].astype(int)) >= 0)
-
-
-def test_the_class_selector_agrees_between_both_paths(tmp_path, segments_one_class):
-    src, _lengths = segments_one_class
-    cfg = _cfg(tmp_path, selector="class", class_order=("motorway",),
-               level_bytes=128, n_feature_levels=2)
-    in_memory = VertexPipeline(cfg).levels(src)
-    streaming = assign_levels(src, selector="class", class_column="class",
-                              class_order=["motorway"], n_levels=2, level_bytes=128)
-    assert np.array_equal(
-        in_memory, np.asarray(streaming.column("lod_level").to_pylist(), dtype=np.uint8))

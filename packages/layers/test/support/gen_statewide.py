@@ -46,7 +46,7 @@ def main() -> None:
     # is what `planView` needs to exercise level selection, and deriving one from 400k rows
     # would give a single rung.
     cfg = FeatureConfig(out_parquet=out, out_manifest=DATA / "statewide.gpqm",
-                        row_group_size=2_000, streaming=False,
+                        row_group_size=2_000,
                         targets=(5_000, 20_000, 80_000, 320_000))
     FeaturePipeline(cfg).run(str(src))
     src.unlink()

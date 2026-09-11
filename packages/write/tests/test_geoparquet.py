@@ -1,98 +1,110 @@
-"""Input is GeoParquet and nothing else. The geometry column's nesting depth
-selects the row grain, so the caller does not choose a pipeline."""
+"""Geometry-column selection and CRS validation: the two rules every read path
+applies. Tested directly against `geometry_column_of` and `_check_crs` -- the
+functions themselves, not through a decode path (there is no whole-file decode
+path any more; the streaming reader is Task 9/10's, and calls these same rules
+on every path).
+"""
 import json
 
-import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
-from shapely import LineString, Point, to_wkb
 
-from co_geoparquet.io.geoparquet import read_geoparquet
-
-
-def _write(path, geoms, extra=None):
-    meta = {"version": "1.1.0", "primary_column": "geometry",
-            "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
-    cols = {"geometry": pa.array([to_wkb(g) for g in geoms], pa.binary())}
-    cols.update(extra or {})
-    t = pa.table(cols).replace_schema_metadata({"geo": json.dumps(meta)})
-    pq.write_table(t, path)
-    return path
+from co_geoparquet.io.geoparquet import _check_crs, geometry_column_of
 
 
-def test_reads_points_and_reports_depth_zero(tmp_path):
-    src = _write(tmp_path / "p.parquet", [Point(-118.2, 34.0), Point(-122.4, 37.7)])
-    g = read_geoparquet(src)
-    assert g.depth == 0
-    assert g.counts.tolist() == [1, 1]
-    assert len(g.x) == 2
-
-
-def test_reads_lines_and_reports_depth_one(tmp_path):
-    src = _write(tmp_path / "l.parquet",
-                 [LineString([(0, 0), (1, 1), (2, 2)]), LineString([(3, 3), (4, 4)])])
-    g = read_geoparquet(src)
-    assert g.depth == 1
-    assert g.counts.tolist() == [3, 2]
-
-
-def test_carries_the_other_columns_through(tmp_path):
-    src = _write(tmp_path / "a.parquet", [Point(0, 0), Point(1, 1)],
-                 extra={"name": pa.array(["a", "b"])})
-    g = read_geoparquet(src)
-    assert "name" in g.table.column_names
-
-
-def test_rejects_a_file_with_no_geometry_column(tmp_path):
-    p = tmp_path / "plain.parquet"
-    pq.write_table(pa.table({"lon": pa.array([1.0]), "lat": pa.array([2.0])}), p)
-    with pytest.raises(ValueError, match="geometry"):
-        read_geoparquet(p)
-
-
-def test_named_geometry_column_is_honoured(tmp_path):
-    p = tmp_path / "named.parquet"
-    pq.write_table(pa.table({"geom": pa.array([to_wkb(Point(0, 0))], pa.binary())}), p)
-    g = read_geoparquet(p, geometry_column="geom")
-    assert g.depth == 0
-
-
-def test_crs84_input_builds_fine(tmp_path):
-    """An explicit CRS84 declaration (by name or omission/null) is accepted."""
-    meta = {"version": "1.1.0", "primary_column": "geometry",
-            "columns": {"geometry": {"encoding": "WKB", "crs": "OGC:CRS84"}}}
-    p = tmp_path / "crs84.parquet"
-    t = pa.table({"geometry": pa.array([to_wkb(Point(-118.2, 34.0))], pa.binary())}
-                 ).replace_schema_metadata({"geo": json.dumps(meta)})
-    pq.write_table(t, p)
-    g = read_geoparquet(p)
-    assert g.depth == 0
-
-
-def test_projected_crs_input_is_rejected(tmp_path):
-    """A projected CRS (e.g. EPSG:3857 metres) would silently quantize into garbage
-    if not caught here — core/quantize.py's lonlat_to_xy assumes lon/lat degrees."""
-    meta = {"version": "1.1.0", "primary_column": "geometry",
-            "columns": {"geometry": {"encoding": "WKB", "crs": "EPSG:3857"}}}
-    p = tmp_path / "proj.parquet"
-    t = pa.table({"geometry": pa.array([to_wkb(Point(-1e7, 4e6))], pa.binary())}
-                 ).replace_schema_metadata({"geo": json.dumps(meta)})
-    pq.write_table(t, p)
-    with pytest.raises(ValueError, match="not supported"):
-        read_geoparquet(p)
-
-
-def _write_with_crs(path, crs):
+def _meta_with_crs(crs):
     meta = {"version": "1.1.0", "primary_column": "geometry",
             "columns": {"geometry": {"encoding": "WKB", "crs": crs}}}
-    t = pa.table({"geometry": pa.array([to_wkb(Point(-118.2, 34.0))], pa.binary())}
-                 ).replace_schema_metadata({"geo": json.dumps(meta)})
-    pq.write_table(t, path)
-    return path
+    table = pa.table({"geometry": pa.array([b""], type=pa.binary())}
+                     ).replace_schema_metadata({"geo": json.dumps(meta)})
+    return table.schema.metadata
 
 
-def test_projjson_projected_crs_is_rejected(tmp_path):
+# ---------------------------------------------------------------------------
+# geometry-column precedence
+# ---------------------------------------------------------------------------
+
+def test_rejects_a_file_with_no_geometry_column():
+    # Not just "geometry": that substring also appears in the explicit-override
+    # branch's message ("geometry column {name!r} not found"), so a match this
+    # loose would pass even if precedence somehow routed through that branch.
+    with pytest.raises(ValueError, match="no geometry column found"):
+        geometry_column_of(["lon", "lat"], None)
+
+
+def test_named_geometry_column_is_honoured():
+    """An explicit override wins even when it is not named `geometry`."""
+    assert geometry_column_of(["geom", "other"], None, geometry_column="geom") == "geom"
+
+
+def test_explicit_override_must_exist_in_the_file():
+    # "geom" alone is a substring of "geometry", so it also matches the
+    # fallthrough's "no geometry column found" message -- removing the
+    # explicit-override check entirely (io/geoparquet.py:30-34) would still
+    # raise (via the fallthrough) and this would keep passing. Anchor on the
+    # explicit branch's own wording instead.
+    with pytest.raises(ValueError, match="geometry column 'geom' not found"):
+        geometry_column_of(["other"], None, geometry_column="geom")
+
+
+def test_declared_primary_column_wins_over_a_literal_geometry_name():
+    """GeoParquet's own `primary_column` takes precedence over the `geometry`
+    convention when both are present and name different columns."""
+    meta = {b"geo": json.dumps({"primary_column": "geom"}).encode()}
+    assert geometry_column_of(["geometry", "geom"], meta) == "geom"
+
+
+def test_literal_geometry_name_is_used_with_no_geo_metadata():
+    assert geometry_column_of(["geometry", "other"], None) == "geometry"
+
+
+def test_wkb_fallback_only_applies_when_requested():
+    """`wkb` is the plain-Parquet convention -- only honoured when the caller
+    opts in, never by default."""
+    with pytest.raises(ValueError, match="no geometry column found"):
+        geometry_column_of(["wkb", "other"], None)
+    assert geometry_column_of(["wkb", "other"], None, wkb_fallback=True) == "wkb"
+
+
+# ---------------------------------------------------------------------------
+# CRS validation
+# ---------------------------------------------------------------------------
+
+def test_crs84_input_is_accepted():
+    """An explicit CRS84 declaration by name (the "OGC:CRS84" string form) is
+    accepted."""
+    _check_crs(_meta_with_crs("OGC:CRS84"), "geometry")  # must not raise
+
+
+def test_epsg_4326_string_is_accepted():
+    """A bare "EPSG:4326" string -- as opposed to "OGC:CRS84" or a PROJJSON dict --
+    is also accepted; `_crs_is_crs84` has an explicit substring branch for it."""
+    _check_crs(_meta_with_crs("EPSG:4326"), "geometry")  # must not raise
+
+
+def test_no_geo_metadata_at_all_is_accepted():
+    """Per the GeoParquet spec, no `geo` key on the schema means CRS84 -- this is
+    the shape this package's own plain-Parquet-with-a-`wkb`-column convention has,
+    and it must not be rejected just for carrying no metadata."""
+    table = pa.table({"geometry": pa.array([b""], type=pa.binary())})
+    _check_crs(table.schema.metadata, "geometry")  # must not raise
+
+
+def test_explicit_null_crs_is_accepted():
+    """Per the GeoParquet spec, an explicit `"crs": null` means CRS84 too --
+    absent and null are equivalent, and the `columns` block being present at all
+    with a null `crs` must not be rejected."""
+    _check_crs(_meta_with_crs(None), "geometry")  # must not raise
+
+
+def test_projected_crs_input_is_rejected():
+    """A projected CRS (e.g. EPSG:3857 metres) would silently quantize into garbage
+    if not caught here — core/quantize.py's lonlat_to_xy assumes lon/lat degrees."""
+    with pytest.raises(ValueError, match="not supported"):
+        _check_crs(_meta_with_crs("EPSG:3857"), "geometry")
+
+
+def test_projjson_projected_crs_is_rejected():
     """The regression test for the PROJJSON substring-match bug: EPSG:3857's PROJJSON
     embeds its geographic base_crs, which is literally EPSG:4326 — a naive search over
     the whole serialized blob would match "4326" inside it and wrongly accept a
@@ -103,22 +115,17 @@ def test_projjson_projected_crs_is_rejected(tmp_path):
                         "id": {"authority": "EPSG", "code": 4326}},
            "conversion": {"name": "Popular Visualisation Pseudo-Mercator"},
            "id": {"authority": "EPSG", "code": 3857}}
-    p = _write_with_crs(tmp_path / "proj_projjson.parquet", crs)
     with pytest.raises(ValueError, match="not supported"):
-        read_geoparquet(p)
+        _check_crs(_meta_with_crs(crs), "geometry")
 
 
-def test_projjson_wgs84_geographic_crs_is_accepted(tmp_path):
+def test_projjson_wgs84_geographic_crs_is_accepted():
     crs = {"type": "GeographicCRS", "name": "WGS 84",
            "id": {"authority": "EPSG", "code": 4326}}
-    p = _write_with_crs(tmp_path / "wgs84_projjson.parquet", crs)
-    g = read_geoparquet(p)
-    assert g.depth == 0
+    _check_crs(_meta_with_crs(crs), "geometry")  # must not raise
 
 
-def test_projjson_ogc_crs84_is_accepted(tmp_path):
+def test_projjson_ogc_crs84_is_accepted():
     crs = {"type": "GeographicCRS", "name": "WGS 84 (CRS84)",
            "id": {"authority": "OGC", "code": "CRS84"}}
-    p = _write_with_crs(tmp_path / "crs84_projjson.parquet", crs)
-    g = read_geoparquet(p)
-    assert g.depth == 0
+    _check_crs(_meta_with_crs(crs), "geometry")  # must not raise

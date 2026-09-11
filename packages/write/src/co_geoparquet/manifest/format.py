@@ -367,7 +367,7 @@ class Manifest:
         and differ in SIZE, since gzip compresses two different filename strings to
         two different lengths. That churned every conformance fixture on every
         regeneration and made byte-identity tests flake across a second boundary
-        (`tests/test_vertex_array_entry.py`). With neither field carried, identical
+        (`tests/test_manifest_02.py`). With neither field carried, identical
         content is identical bytes, whatever the file is called and whenever it is
         written.
         """

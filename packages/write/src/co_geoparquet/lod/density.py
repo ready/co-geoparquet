@@ -43,9 +43,9 @@ class DensitySelector:
         number.
 
         Pure, so a caller may resolve once against the full row count and pass the result
-        to `levels()` for a subset - which `build/stream.py` and `build/feature.py` both
-        do, because the manifest header records the ladder for every row while levels are
-        only assigned to the rows with usable coordinates.
+        to `levels()` for a subset - which `build/stream.py` does, because the manifest
+        header records the ladder for every row while levels are only assigned to the
+        rows with usable coordinates.
         """
         if targets is not None:
             return list(targets)

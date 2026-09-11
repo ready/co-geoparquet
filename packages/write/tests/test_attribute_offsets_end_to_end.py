@@ -85,12 +85,9 @@ def test_attribute_offsets_can_be_narrowed_and_disabled(src, tmp_path):
     assert not [f for f in m2.header["fields"] if "attr" in f]
 
 
-# ---- the POINT pipelines, in-memory and streaming ------------------------------------
+# ---- the POINT pipeline -----------------------------------------------------------
 #
-# A point artifact carries passthrough columns exactly as a geometry one does, and the two
-# paths write byte-identical Parquet for the same input -- so both must address the same
-# columns at the same offsets, or a reader would get a different answer depending on which
-# path built the file.
+# A point artifact carries passthrough columns exactly as a geometry one does.
 
 
 @pytest.fixture
@@ -112,12 +109,10 @@ def points_src(tmp_path):
     return p
 
 
-@pytest.mark.parametrize("streaming", [False, True], ids=["in-memory", "streaming"])
-def test_point_pipelines_address_attributes(points_src, tmp_path, streaming):
-    out = tmp_path / f"p{int(streaming)}.parquet"
+def test_point_pipeline_addresses_attributes(points_src, tmp_path):
+    out = tmp_path / "p.parquet"
     manifest = out.with_suffix(".gpqm")
-    cfg = FeatureConfig(out_parquet=out, out_manifest=manifest,
-                        row_group_size=500, streaming=streaming)
+    cfg = FeatureConfig(out_parquet=out, out_manifest=manifest, row_group_size=500)
     FeaturePipeline(cfg).run(str(points_src))
     m = Manifest.read(manifest)
 

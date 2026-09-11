@@ -1,17 +1,11 @@
-"""Read a GeoParquet file into the arrays the build path needs.
+"""Geometry-column selection and CRS rules for GeoParquet input.
 
 Input is GeoParquet and nothing else: a geometry column plus `geo` file metadata.
-The column's GeoArrow nesting depth selects the row grain — depth 0 is a point and
-occupies one row, depth 1 or more is a line or polygon and is chunked across rows
-by vertex level — so the caller never picks a pipeline.
+`geometry_column_of` picks the geometry column by one precedence rule, and
+`_check_crs`/`_crs_is_crs84` reject anything but lon/lat degrees (OGC:CRS84 /
+EPSG:4326). Both are rules the reader applies on every path.
 """
 import json
-from dataclasses import dataclass
-
-import numpy as np
-import pyarrow.parquet as pq
-
-from .prepare import _coords_and_counts, geometry_depth
 
 GEO_METADATA_KEY = b"geo"
 
@@ -21,17 +15,6 @@ GEO_METADATA_KEY = b"geo"
 _ACCEPTED_CRS_MARKERS = ("CRS84", "4326")
 
 
-@dataclass(frozen=True)
-class GeoSource:
-    """Decoded geometry plus the table it came from."""
-    x: np.ndarray            # longitude, one entry per vertex
-    y: np.ndarray            # latitude, one entry per vertex
-    counts: np.ndarray       # vertices per feature
-    depth: int               # 0 point, 1 line, 2 polygon
-    table: object            # the full pyarrow Table, geometry column included
-    geometry_column: str
-
-
 def geometry_column_of(names, metadata, geometry_column=None, wkb_fallback=False):
     """Which column holds the geometry, by one precedence rule.
 
@@ -39,10 +22,10 @@ def geometry_column_of(names, metadata, geometry_column=None, wkb_fallback=False
     `geometry`, else -- only when `wkb_fallback` -- a literal `wkb`, which is the
     plain-Parquet convention for a file with no `geo` metadata at all.
 
-    Takes the names and metadata rather than a table or a path, because the callers differ
-    only in where those come from: `read_geoparquet` has a decoded Table, the builders have
-    a Parquet file's schema. The precedence itself lives here once -- it used to exist three
-    times, and the third copy built a fake table so it could call the first.
+    Takes the names and metadata rather than a table or a path: `GeoParquetReader.__init__`
+    resolves this straight from the Parquet footer, before any row data is read or a
+    connection opens. The precedence lives here once, checked by that one caller, rather
+    than duplicated inline.
     """
     if geometry_column is not None:
         if geometry_column not in names:
@@ -63,10 +46,6 @@ def geometry_column_of(names, metadata, geometry_column=None, wkb_fallback=False
         "no geometry column found: the input must be GeoParquet (a geometry column "
         "plus 'geo' file metadata), or pass geometry_column explicitly. "
         f"File has {list(names)}.")
-
-
-def _find_geometry_column(table, geometry_column):
-    return geometry_column_of(table.column_names, table.schema.metadata, geometry_column)
 
 
 def _crs_is_crs84(crs):
@@ -105,7 +84,7 @@ def _crs_is_crs84(crs):
     return False
 
 
-def _check_crs(table, col):
+def _check_crs(metadata, col):
     """Reject any declared CRS other than OGC:CRS84 / EPSG:4326.
 
     Accepts: no `geo` metadata, no per-column entry, an explicit `null`/`None`
@@ -116,7 +95,7 @@ def _check_crs(table, col):
     (core/quantize.py's lonlat_to_xy does no reprojection) and would otherwise
     silently quantize projected coordinates into garbage.
     """
-    meta = table.schema.metadata or {}
+    meta = metadata or {}
     if GEO_METADATA_KEY not in meta:
         return
     geo = json.loads(meta[GEO_METADATA_KEY])
@@ -130,16 +109,3 @@ def _check_crs(table, col):
         "(OGC:CRS84 / EPSG:4326). Reproject before building, e.g. in DuckDB: "
         "ST_Transform(geom, 'EPSG:3857', 'EPSG:4326')."
     )
-
-
-def read_geoparquet(path, geometry_column=None):
-    """Decode a GeoParquet file to coordinates, vertex counts and row grain."""
-    table = pq.read_table(path)
-    col = _find_geometry_column(table, geometry_column)
-    _check_crs(table, col)
-    wkb = np.asarray(table.column(col).to_pylist(), dtype=object)
-    if len(wkb) == 0:
-        raise ValueError(f"{path}: geometry column {col!r} is empty")
-    x, y, counts = _coords_and_counts(wkb)
-    return GeoSource(x=x, y=y, counts=counts, depth=geometry_depth(wkb),
-                     table=table, geometry_column=col)

@@ -59,10 +59,8 @@ def main() -> None:
         src = _source(DATA / f"{name}_src.parquet", wkb)
         out = DATA / f"{name}.parquet"
         # `lod_column=True`: the tests read the column off these two, and it is opt-in.
-        # `streaming=False`: the in-memory builder, so the fixture is reproducible without
-        # a DuckDB spill directory.
         cfg = VertexConfig(out_parquet=out, out_manifest=DATA / f"{name}.gpqm",
-                           row_group_size=rgs, lod_column=True, streaming=False)
+                           row_group_size=rgs, lod_column=True)
         VertexPipeline(cfg).run(str(src))
         src.unlink()
         f = pq.ParquetFile(out)

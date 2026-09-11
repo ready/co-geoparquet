@@ -14,7 +14,7 @@ era it was measured in, and is listed in [Older measurements](#older-measurement
 
 ## 1. The six artifacts
 
-Built with `co-geoparquet build --streaming` and otherwise stock defaults (`row_group_size` 10000;
+Built with `co-geoparquet build` and otherwise stock defaults (`row_group_size` 10000;
 for the geometry pipeline `target_bytes` 262144, `level_bytes` 2097152, `level_ratio` 4;
 for the point pipeline `alpha` 0.6 and the built-in `targets` ladder, except `overture-us`
 whose ladder carries two extra rungs). Rows, levels, bytes and seconds are from the build
@@ -196,7 +196,7 @@ code, not a copy of it).
 
 **Build an artifact** (what §1 and §2 record):
 
-    .venv/bin/co-geoparquet build INPUT.parquet OUTPUT.parquet --streaming
+    .venv/bin/co-geoparquet build INPUT.parquet OUTPUT.parquet
     .venv/bin/co-geoparquet inspect OUTPUT.gpqm          # header keys, per-level row groups/rows
 
 `co-geoparquet build` prints rows, levels, Parquet bytes, manifest bytes and seconds; the six-row
@@ -246,7 +246,8 @@ against something that no longer exists to measure. Each is labelled in place.
 | 22.1 s / 31.5 MB, 42.4 s / 281.6 MB, 42.2 s / 1000.3 MB | three read-ahead strategies tried before span planning, on the 0.1 `ca-segments` artifact | `packages/layers/src/buffer.ts#planSpans` |
 | 5.8 s median duration for a 66 KB chunk; 3042 MB heap of 4192 MB | a browser session against S3 over HTTP/1.1 | `packages/layers/src/buffer.ts`, `viewer/app.js` |
 | 47,558,256 B reported as 46,661,322 B | GitHub Pages gzipping a Parquet, on the Texas artifact while it still carried `lod_level` | `packages/layers/src/buffer.ts#probeObject` |
-| ~2,667 B/feature marginal, ~43 GB extrapolated; 1,461 → 870 → 638 B/feature | the in-memory build path's RSS, from the `geoparquet-tiling` research repo | `README.md`, `docs/FORMAT.md`, `packages/write/src/co_geoparquet/io/sidecar.py` |
+| ~2,667 B/feature marginal, ~43 GB extrapolated | a naive whole-table (in-memory) build's marginal cost, from the `geoparquet-tiling` research repo | `docs/FORMAT.md`, `packages/write/src/co_geoparquet/io/sidecar.py` |
+| 1,461 → 870 → 638 B/feature at 100k → 400k → 800k features | the streaming `VertexPipeline` path's marginal cost (falls as input grows, unlike the naive whole-table cost above), from the same research repo | `docs/FORMAT.md` |
 | 403.63 s / 44.21 GB vs 440.12 s / 36.38 GB | in-memory vs streaming on a 125M-row Overture build | `docs/FORMAT.md` Appendix A.2 |
 | 223.7 MB / 19,949 B / 2.22 MB per statewide trace vs layout B | the pyramid-major vs cell-major layout decision, in `geoparquet-tiling` | `docs/DESIGN.md` §5 |
-| 1.85 MB against a 256 KB budget (7.1x) | row-count-only row-group planning on LA buildings | `packages/write/src/co_geoparquet/build/vertex.py` |
+| 1.85 MB against a 256 KB budget (7.1x) | row-count-only row-group planning on LA buildings, measured against the now-deleted `build/vertex.py` | source removed; the byte-bounded fix it motivated lives in `packages/write/src/co_geoparquet/build/rowgroup.py` and `build/vertex_stream.py`, but this exact number is not quoted in either |

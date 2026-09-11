@@ -4,9 +4,12 @@ source and streams out Arrow batches ordered (lod_level, hilbert) - where the
 level rides through the sort as the hidden `_lv` column (`io.writer.LEVEL_COLUMN`),
 so a source column actually named `lod_level` stays a passthrough attribute.
 
-`build/vertex.py`'s in-memory path (via `VertexPipeline`) is the reference for
-what the level assignment and geometry bytes must agree with - see test 3 and
-test 5.
+Two of the tests below check Stage 2 (this file, DuckDB-based) against
+`GeoArrowGeometry`'s primitives (`feature_stats()`, still used by Stage 4's
+per-batch write - see `build/vertex_stream.py`'s `_prepare_batch`), since the
+two independently compute the same quantities (Hilbert key, level
+distribution) and must agree for the sort/write to stay consistent with the
+level assignment that decided it.
 """
 import json
 
@@ -15,7 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.build.vertex import _feature_stats, _geoarrow_geometry
+from co_geoparquet.io.geometry import GeoArrowGeometry
 from co_geoparquet.io.writer import LEVEL_COLUMN as _LEVEL
 from co_geoparquet.build.vertex_stream import (assign_levels, spilling_sort,
                                                stream_sorted)
@@ -61,8 +64,8 @@ def buildings(tmp_path):
 @pytest.fixture
 def buildings_geoparquet(tmp_path):
     """Same 400 buildings, but real GeoParquet (`geometry` column + `geo`
-    metadata) - what `VertexPipeline.build()` requires, since it reads through
-    `read_geoparquet`. Used for the in-memory-path parity check (test 3)."""
+    metadata). Used for `test_level_distribution_matches_the_written_artifact`,
+    below."""
     rng = np.random.default_rng(11)
     wkb = []
     for i in range(400):
@@ -125,17 +128,17 @@ def test_every_feature_appears_exactly_once(many_buildings):
     assert sorted(ids) == list(range(n))  # multiset identity, not just a count
 
 
-def test_level_distribution_matches_the_in_memory_path(buildings_geoparquet):
-    """build/vertex.py's VertexPipeline.build() is the reference: its written
-    lod_level column (post oversize_span override) must have the same
-    per-level counts as Stage 2's assignment for the same input.
+def test_level_distribution_matches_the_written_artifact(buildings_geoparquet):
+    """`.build()`'s written `lod_level` column (post oversize_span override) must
+    have the same per-level counts as a direct `assign_levels` call for the same
+    input - `.build()` calls `assign_levels` internally, so a mismatch here would
+    mean the write stage is losing or reordering the level assignment somewhere
+    between Stage 2 and the manifest.
 
     Both sides pass the same explicit `level_bytes`: these 400 five-vertex
     buildings are 32 KB in total, so the 2 MiB default would put every one of
     them in level 0 and a per-level comparison would compare nothing.
     """
-    from co_geoparquet.io.geoparquet import read_geoparquet
-
     lut = assign_levels(buildings_geoparquet, selector="area", level_bytes=800)
     got = np.bincount(np.asarray(lut.column("lod_level")), minlength=5)
     assert (got > 0).sum() > 1, "fixture/level_bytes too coarse to spread levels"
@@ -143,8 +146,7 @@ def test_level_distribution_matches_the_in_memory_path(buildings_geoparquet):
     cfg = VertexConfig(out_parquet=buildings_geoparquet.parent / "ref.parquet",
                        out_manifest=buildings_geoparquet.parent / "ref.gpqm",
                        level_bytes=800, lod_column=True)
-    source = read_geoparquet(buildings_geoparquet)
-    VertexPipeline(cfg).build_from_source(source)
+    VertexPipeline(cfg).build(buildings_geoparquet)
     written = pq.read_table(cfg.out_parquet).column("lod_level")
     want = np.bincount(np.asarray(written, dtype=np.int64), minlength=5)
 
@@ -189,7 +191,7 @@ def test_geometry_survives_the_sort_unchanged(buildings):
 def test_oversize_span_forces_a_huge_thin_feature_to_level_0(tmp_path):
     """A thin sliver spanning ~10 degrees of longitude has negligible area (so
     area-ranking alone would push it to the finest level) but an extent far
-    past the default oversize_span - build/vertex.py's rule must still win."""
+    past the default oversize_span - that rule must still win."""
     wkb = [_sliver_wkb(-119.0, 34.0, 10.0, 1e-6)]
     for _ in range(50):
         wkb.append(_square_wkb(-118.3, 34.0, 1e-3))
@@ -201,13 +203,14 @@ def test_oversize_span_forces_a_huge_thin_feature_to_level_0(tmp_path):
     assert levels[0] == 0
 
 
-def test_streaming_hilbert_matches_in_memory_for_an_ASYMMETRIC_polygon(tmp_path):
-    """Regression test for a real spec bug: Stage 2 used to Hilbert-index the
-    TRUE centroid (ST_Centroid) while `build/vertex.py`'s in-memory
-    `_feature_stats` sorts by the quantized bounding-box CENTER -- a different
-    point for any asymmetric feature, which silently gave the two paths
-    different sort orders for the same input (the whole point of the next
-    task's byte-identical comparison would then be unreachable).
+def test_stage2_hilbert_matches_feature_stats_for_an_ASYMMETRIC_polygon(tmp_path):
+    """Stage 2 (this file, over the DuckDB sidecar's `cx`/`cy`) and Stage 4's
+    per-batch write (`GeoArrowGeometry.feature_stats`, called from
+    `_prepare_batch`) must Hilbert-index the SAME point for the SAME feature:
+    the quantized bounding-box CENTER, not a true centroid (ST_Centroid) -- a
+    different point for any asymmetric feature. A mismatch here would mean the
+    row order Stage 3's sort commits to and the order Stage 4 later measures
+    against disagree.
 
     The fixture MUST be asymmetric -- a long, thin right triangle, where the
     true centroid (near one corner) and the bbox center (the rectangle's
@@ -223,13 +226,13 @@ def test_streaming_hilbert_matches_in_memory_for_an_ASYMMETRIC_polygon(tmp_path)
     pq.write_table(pa.table({"wkb": pa.array([wkb], type=pa.binary())}), p)
 
     lut = assign_levels(p, selector="area")
-    streaming_hilbert = lut.column("hilbert").to_pylist()[0]
+    stage2_hilbert = lut.column("hilbert").to_pylist()[0]
 
     wkb_arr = np.asarray([wkb], dtype=object)
-    geometry, _geom_type = _geoarrow_geometry(wkb_arr)
-    in_memory_hilbert, _ext, _keep, _lon, _lat, _finite = _feature_stats(geometry)
+    feature_stats_hilbert, _ext, _keep, _lon, _lat, _finite = (
+        GeoArrowGeometry.from_wkb(wkb_arr).feature_stats())
 
-    assert streaming_hilbert == int(in_memory_hilbert[0])
+    assert stage2_hilbert == int(feature_stats_hilbert[0])
 
 
 def test_spilling_sort_combines_all_three_stages(many_buildings):

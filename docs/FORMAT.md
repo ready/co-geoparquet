@@ -56,8 +56,7 @@ Keys written by `co-geoparquet` 0.2:
 | `rows` | Total rows in the companion Parquet | both |
 | `parquet` | Basename of the companion Parquet file | both |
 | `encoding` | Geometry encoding of the companion Parquet: `"geoarrow"` (default) or `"wkb"` (see "Output encoding" below) | both |
-| `streaming` | `true` on an artifact built by a streaming path (`--streaming`); absent otherwise, never `false` | both, streaming only |
-| `lod_column` | `true` on an artifact whose companion Parquet carries the optional `lod_level` column (`lod_column=True` / `--lod-column`); absent otherwise, never `false` — same convention as `streaming`. Nothing in the read path needs it: the layer index is the level either way. It exists so a consumer can tell, without the footer, whether `WHERE lod_level <= 1` is available in a plain GeoParquet reader | both, `--lod-column` only |
+| `lod_column` | `true` on an artifact whose companion Parquet carries the optional `lod_level` column (`lod_column=True` / `--lod-column`); absent otherwise, never `false`. Nothing in the read path needs it: the layer index is the level either way. It exists so a consumer can tell, without the footer, whether `WHERE lod_level <= 1` is available in a plain GeoParquet reader | both, `--lod-column` only |
 | `vertex_err` | Present only on an artifact whose companion Parquet carries the optional `vertex_err` column (`vertex_err=True` / `--vertex-err`); absent otherwise, never `false`. The value is an object describing the quantisation — `{"encoding": "log2x8", "units": "grid"}` is the only form written so far — so a reader can decode the column without knowing which co-geoparquet version wrote it. When present, `fields` also carries `byte_length_verr`. See "`vertex_err`" below | geometry only, `--vertex-err` only |
 | `attributes` | Present only on an artifact whose manifest addresses passthrough attribute columns (`--attribute-offsets`, on by default). A JSON array, one entry per addressed column, in the order their `byte_offset_attrN`/`byte_length_attrN` field pairs appear in `fields`. Each entry is `{"name": <column name>, "parquet_schema": [...]}`, the subtree copied verbatim out of the written file's footer in the same form as the top-level `parquet_schema`. Absent when nothing is addressed. See "Attribute columns" below | both |
 | `alpha`, `targets` | LOD assignment parameters (the point pipeline's density quota; the geometry pipeline ranks by feature area or class and cuts at `level_bytes` instead) | points only |
@@ -126,9 +125,7 @@ byte span follows — see "Output encoding" below. (`vertex_err` is the one colu
 that wants to decode it needs the footer for its schema subtree, or a hand-written one —
 see "`vertex_err`" below.)
 
-"points" is `build/feature.py` (in-memory) and `build/stream.py` (streaming); "geometry" is
-`build/vertex.py` and `build/vertex_stream.py`. The two streaming paths write exactly their
-in-memory counterpart's keys plus `streaming: true`.
+"points" is `build/stream.py`; "geometry" is `build/vertex_stream.py`.
 
 Readers MUST ignore unknown keys, such as the `layout` and `cell_order` an earlier
 implementation wrote.
@@ -263,8 +260,7 @@ Vertex-grain artifacts (`VertexPipeline`, lines and polygons) are also real GeoP
 either encoding — see "Point and vertex output" below.
 
 **All four grain x encoding combinations — {point, line/polygon} x {geoarrow, wkb} —
-produce valid GeoParquet, streamed or not.** Streaming and in-memory builds of the same
-input produce byte-identical Parquet (see "Streaming" below).
+produce valid GeoParquet.**
 
 ## Point and vertex output
 
@@ -307,7 +303,8 @@ A vertex-grain layer's `hilbert_start` breakpoints index each feature by the **c
 its quantized bounding box, not by the box itself, so the curve position of a large
 polygon says nothing about how far it reaches. `max_extent` is what closes that gap: one
 int64 per row group, in order-31 grid units, holding `max(bbox_width, bbox_height)` over
-every feature in that row group (`build/vertex.py`'s `_feature_stats`). Storing the
+every feature in that row group (`io/geometry.py`'s `GeoArrowGeometry.feature_stats`).
+Storing the
 per-row-group bounding box instead would cost +72% on the manifest against this field's
 +17% — the four-vs-one array trade recorded in `manifest/format.py` — and the cheaper half
 of that trade only works if the reader does its part.
@@ -508,62 +505,51 @@ difference.
 
 ## Streaming
 
-`co_geoparquet.build(src, out, streaming=True)` (`--streaming` on the CLI) is an alternative
-implementation strategy for the same build, not a different output format. **Its central
-guarantee: streaming and in-memory builds of the same input produce byte-identical Parquet
-and value-identical manifests.** This is enforced by the test suite
-(`packages/write/tests/test_stream_geoarrow_geoparquet.py`,
-`test_vertex_streaming_byte_identity.py`, `test_vertex_array_entry.py`). Manifest headers
-differ in two keys only: the companion Parquet filename each build records, and the
-streaming-only `streaming: true`.
+Every build streams: `co_geoparquet.build()` reads the source in batches and orders it
+through DuckDB's spilling external sort, never holding the whole input table (or a
+Hilbert-sorted copy of it) in memory at once. Measured on real line/polygon data (the
+geoparquet-tiling research repo's task reports for this work): a naive whole-table
+approach costs ~2,667 bytes/feature marginal, which extrapolates to ~43 GB for
+California's 16.1M building footprints — well past what fits in memory on an ordinary
+machine. Streaming instead bounds peak memory under an explicit `memory_limit`
+regardless of input size.
 
-**"Value-identical", not "byte-identical", is deliberate for the manifest** — but no
-longer because of the gzip container. Two manifests of the same content are now the same
-bytes: `Manifest.write` gzips with `MTIME = 0` and no `FNAME`. What still legitimately
-differs between a streaming and an in-memory build of the same input is two *header* keys:
-`parquet`, which records each build's own companion filename, and `streaming`, present
-only on streaming builds. So compare semantically — decompress, split the 8-byte magic,
-the `uint32` header length and the JSON header, compare the header field-by-field
-excluding those two, then the varint body. `packages/write/tests/support/manifest_compare.py` is that comparison; the
-Parquet files themselves have no container fields and *are* compared byte-for-byte.
-
-**Why it exists.** The in-memory path holds the input table and a Hilbert-sorted copy of it
-at once. Measured on real line/polygon data (the geoparquet-tiling research repo's task
-reports for this work): ~2,667 bytes/feature marginal cost, which extrapolates to ~43 GB
-for California's 16.1M building footprints — well past what fits in memory on an ordinary
-machine. Streaming instead lets DuckDB's spilling external sort do the ordering, bounding
-peak memory under an explicit `memory_limit` regardless of input size.
+Two manifests built from the same input are value-identical, not necessarily
+byte-identical — but no longer because of the gzip container. Two manifests of the same
+content are now the same bytes: `Manifest.write` gzips with `MTIME = 0` and no `FNAME`.
+What legitimately differs between two independent builds of the same input is one
+*header* key, `parquet`, which records each build's own companion filename. So compare
+semantically — decompress, split the 8-byte magic, the `uint32` header length and the
+JSON header, compare the header field-by-field excluding that key, then the varint body.
+`packages/write/tests/support/manifest_compare.py` is that comparison; the Parquet files
+themselves have no container fields and *are* compared byte-for-byte.
 
 **The two pipelines stream differently**, because their per-feature cost differs:
 
 - **Lines and polygons (`VertexPipeline`, `build/vertex_stream.py`)** — a four-stage path:
-  1. **Sidecar** (`io/sidecar.py`'s `feature_metadata`) — a single DuckDB scan producing one
-     small row per feature (`feature_index`, `lod_input`, quantized bbox center/extent,
-     `renderable`), computed via `ST_Area`/`ST_XMin`/etc. inside the scan, without decoding
-     any feature's full geometry into Python. Roughly 32 bytes/feature.
+  1. **Sidecar** (`io/sidecar.py`'s `feature_metadata`, reached as `GeoParquetReader.sidecar()`)
+     — a single DuckDB scan producing one small row per feature (`feature_index`, `lod_input`,
+     quantized bbox center/extent, `renderable`), computed via `ST_Area`/`ST_XMin`/etc. inside
+     the scan, without decoding any feature's full geometry into Python. Roughly 32 bytes/feature.
   2. **LOD + Hilbert assignment** (`assign_levels`) — runs entirely over that small sidecar
      (numpy arrays, not geometry), assigning `lod_level` and a Hilbert index per feature.
   3. **Spilling sort** (`stream_sorted`) — joins the assignment back to the source on
      `feature_index` and streams `ORDER BY (lod_level, hilbert)` out via DuckDB's spilling
      external sort under `memory_limit`/`temp_directory`.
-  4. **Streaming write** — row-grouped by `build/rowgroup.py`'s byte-bounded planner (the
-     same planner the in-memory `VertexPipeline` path uses): a row group closes at whichever
-     comes first, `row_group_size` rows or `target_bytes` of accumulated geometry, and never
-     straddles an LOD level — because geometry rows are not fixed-width the way point rows
-     are.
+  4. **Streaming write** — row-grouped by `build/rowgroup.py`'s byte-bounded planner: a row
+     group closes at whichever comes first, `row_group_size` rows or `target_bytes` of
+     accumulated geometry, and never straddles an LOD level — because geometry rows are not
+     fixed-width the way point rows are.
 
-  Measured marginal cost falls as input grows, unlike the flat in-memory cost above: 1,461
-  -> 870 -> 638 bytes/feature at 100k -> 400k -> 800k features. The crossover against the
-  in-memory path's peak RSS is around 150k-200k features — below that, streaming's fixed
-  DuckDB connection/extension overhead makes its own peak RSS slightly *higher*, so
-  streaming is not the right default for small files. Spilling itself was verified on the
-  full 2,957,071-row LA buildings file: it spills 300-660 MB of temp files under a
-  600 MB-1 GB `memory_limit` and completes.
+  Measured marginal cost falls as input grows, unlike the flat naive whole-table cost
+  above: 1,461 -> 870 -> 638 bytes/feature at 100k -> 400k -> 800k features. Spilling
+  itself was verified on the full 2,957,071-row LA buildings file: it spills 300-660 MB
+  of temp files under a 600 MB-1 GB `memory_limit` and completes.
 
 - **Points (`FeaturePipeline`, `build/stream.py`)** — simpler, because a point's cost is
   fixed-width and small. The ingest step already quantizes lon/lat and computes each row's
-  Hilbert index eagerly (16 bytes/row: `x`, `y`, `hilbert`) before the streaming/in-memory
-  fork happens at all. `build_streaming` then runs LOD assignment in numpy over just those
+  Hilbert index eagerly (16 bytes/row: `x`, `y`, `hilbert`) as part of ingest, before batching
+  begins. `build_streaming` then runs LOD assignment in numpy over just those
   three small columns, and DuckDB performs the same spilling `ORDER BY` as above, streamed
   out via `to_arrow_reader` and row-grouped by row count alone (`row_group_size`) — point
   rows are fixed-width, so `build/rowgroup.py`'s byte-bounded planner is unneeded here and
@@ -581,7 +567,7 @@ console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.s
 `co-geoparquet build --help`:
 
     usage: co-geoparquet build [-h] [--manifest MANIFEST] [--encoding {geoarrow,wkb}]
-                      [--streaming] [--lod-column] [--vertex-err]
+                      [--lod-column] [--vertex-err]
                       [--row-group-size N] [--threads N] [--memory-limit SIZE]
                       [--target-bytes N] [--selector {area,class}]
                       [--class-order A,B,C] [--feature-levels N] [--level-bytes N]
@@ -600,8 +586,6 @@ console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.s
                             replaced by .gpqm)
       --encoding {geoarrow,wkb}
                             geometry encoding to write (default: geoarrow)
-      --streaming           stream the build through disk/DuckDB instead of
-                            holding it in memory
       --lod-column          also write the per-row lod_level column into the
                             output Parquet (default: off — the manifest's layer
                             index is the level, so no co-geoparquet reader reads it; turn
@@ -638,16 +622,16 @@ console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.s
                             the Parquet footer (default: every eligible column;
                             'none' disables). Each column grows the manifest by
                             about a fifth, so narrow this on a wide input
-      --batch-size N        [lines/polygons, --streaming] rows per streamed batch
+      --batch-size N        [lines/polygons] rows per streamed batch
                             (default: 100000)
       --targets N,N,...     [points] comma-separated cumulative row-count ladder
                             for LOD levels, e.g. 1000,5000,20000 (default: a
                             built-in ladder)
       --alpha F             [points] density/rank blend for LOD assignment, 0..1
                             (default: 0.6)
-      --batch-rows N        [points, --streaming] rows per streamed batch
+      --batch-rows N        [points] rows per streamed batch
                             (default: 200000)
-      --spill-dir DIR       [points, --streaming] directory for spill files
+      --spill-dir DIR       [points] directory for spill files
                             (default: system temp)
 
 `co-geoparquet inspect --help`:
@@ -710,11 +694,6 @@ geometry plus valid `geo` file metadata. `co-geoparquet build` on it:
 in the JSON header. `geom 70+60,574` is `byte_offset_geom + byte_length_geom` — one span
 over both coordinate leaves — and `values 5,000` is `num_values`, equal to `row_count`
 because each point contributes one coordinate.
-
-Building the same input with `--streaming` (`co-geoparquet build cities.parquet cities.stream.parquet
---streaming --manifest cities.stream.gpqm`) produced a `cities.stream.parquet` that `cmp`
-showed byte-identical to `cities.co-geoparquet.parquet` above (62,049 bytes both), confirming the
-byte-identical guarantee this document states above.
 
 ## Array encoding
 
@@ -906,39 +885,32 @@ Not adopted, for three reasons:
 3. The measured parity above is of *values*, not of the code path; adopting it deserves its own
    verification rather than riding along with an unrelated change.
 
-**When to revisit:** the compelling argument is memory, not speed. The current read path —
-`io/geoparquet.py`'s `read_geoparquet`, which calls `pq.read_table(path)`, then
-`io/prepare.py`'s `_coords_and_counts`, which decodes the WKB geometry column via GeoArrow —
-materialises the whole input table and its decoded lon/lat coordinate arrays in memory before
-quantization or Hilbert-indexing ever runs. That is O(N) in RAM. Computing quantize and Hilbert
-*inside* the DuckDB query would let the read stream instead of materialising up front. That is
-a capability change, and it is the reason to reopen this.
+**Memory was the compelling argument for reopening this, and it is already addressed by a
+different mechanism.** The read side used to materialise the whole input table and its
+decoded lon/lat coordinate arrays in memory before quantization or Hilbert-indexing ever ran
+(`io/geoparquet.py`'s `read_geoparquet`, then `io/prepare.py`'s `_coords_and_counts` decoding
+the WKB geometry column via GeoArrow) — O(N) in RAM, and the in-memory build path it fed.
+Neither exists any more: the build reads through `io/reader.py`'s `GeoParquetReader` in
+batches, decoding each with `io/geometry.py`'s `GeoArrowGeometry.from_wkb` rather than
+materialising the whole file up front, and the line/polygon path computes its LOD-assignment
+inputs from a small per-feature sidecar (`io/sidecar.py`'s `feature_metadata`) rather than
+decoded geometry at all. Reopening lindel for the memory reason is therefore moot; a case for
+it now would have to rest on speed, which (1) above already rules out.
 
-**The in-memory path has no known scale ceiling, and `string`/`binary` offsets are why it
-could look as though it did.** Those types carry int32 offsets, so no single such array can
-exceed 2GB, and a 125M-row attribute column does — which surfaces as `ArrowInvalid: offset
-overflow` from the whole-table `take` in `build/feature.py`, at a size that reads like a
-memory limit and is not one. `build/feature.py` widens those columns to their 64-bit-offset
-variants for the reorder and casts each row-group-sized chunk straight back (see
-`_WIDE_OFFSETS` there, and `tests/test_feature_take_chunking.py`). Anyone touching that
-reorder has to keep the widening.
-
-Re-measured on gx10 (10x Cortex-X925, 121.6 GiB), 125,449,230 Overture points, 3 repeats:
+For reference, before the in-memory build path was removed it was benchmarked once against
+streaming at the largest scale published from this repo, on gx10 (10x Cortex-X925, 121.6 GiB),
+125,449,230 Overture points, 3 repeats:
 
 | variant   | median s | peak RSS  | parquet bytes |
 |-----------|----------|-----------|---------------|
 | in-memory | 403.63   | 44.21 GB  | 3,600,260,308 |
 | streaming | 440.12   | 36.38 GB  | 3,600,260,308 |
 
-The in-memory build completes, and is *faster* than streaming at this scale. Both outputs are
-byte-identical (sha256 `6db943a2ebbdf4e6...` for both), which is this document's central
-streaming guarantee verified at the largest scale measured.
-
-So streaming buys exactly one thing: it bounds peak memory under an explicit `memory_limit`
-regardless of input size, using ~8GB less here. It is not a workaround for an in-memory path
-that cannot reach this scale. Any claim of a hard scale ceiling for the in-memory path needs
-a measurement showing memory exhaustion specifically, not an exception that merely occurred
-at large N.
+The in-memory build completed, and was *faster* than streaming at this scale. Both outputs
+were byte-identical (sha256 `6db943a2ebbdf4e6...` for both): the same 125,449,230-point
+input, built two different ways, produced identical Parquet. At that scale, streaming's only
+advantage was ~8GB less peak RSS under an explicit `memory_limit` — it was never a workaround
+for a hard scale ceiling in the in-memory path, which this measurement found no evidence of.
 
 ## A.3 GeoArrow decode has no nesting for points
 

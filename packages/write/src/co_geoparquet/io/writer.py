@@ -1,17 +1,14 @@
 """Parquet write options and manifest-layer assembly.
 
-WRITE_OPTS is the quantized int32 x/y encoding, used only by build/stream.py now
-that build/feature.py writes GeoArrow-encoded GeoParquet unconditionally (see
-GEOARROW_WRITE_OPTS). build/vertex.py writes a `seq` column instead of `x`/`y`
-and uses its own encoding.
+`WKB_WRITE_OPTS` and `GEOARROW_WRITE_OPTS` are the two Parquet write-option sets this
+writer produces, defined once here rather than per builder, since `build/stream.py` and
+`build/vertex_stream.py` both need identical options for the same encoding.
 
 The dtypes in `make_layer` are a wire contract with `manifest.format.FieldSet`:
 byte_length_geom, num_values, row_count and byte_length_verr are int32, everything
-else int64. They
-lived in three copies across build/feature.py, build/vertex.py and build/stream.py,
-where one wrong dtype would have produced a manifest that failed only at read time.
+else int64. One wrong dtype here would produce a manifest that failed only at read time.
 
-The three builds still enumerate their own row groups - they differ for real
+The two builders still enumerate their own row groups - they differ for real
 reasons - and each ends with one make_layer() call.
 """
 import numpy as np
@@ -44,12 +41,12 @@ LOD_COLUMN = "lod_level"
 VERTEX_ERR_COLUMN = "vertex_err"
 
 #: Internal columns FeaturePipeline appends to carry quantized coordinates and the
-#: Hilbert index into the low-level builder (build/feature.py, build/stream.py).
+#: Hilbert index into the low-level builder (build/stream.py).
 #: Reserved so they can never collide with a passthrough attribute column from
 #: the input GeoParquet - `x` and `y` in particular are extremely common
 #: attribute names, and a plain "x"/"y" collision either crashes
 #: (ArrowInvalid: Multiple matches for FieldRef.Name(x)) or, worse, resolves
-#: silently to the wrong column later on. See build/feature.py's
+#: silently to the wrong column later on. See this module's own
 #: `resolve_leaf_index` for the other half of this fix.
 COGP_X = "__cogp_x"
 COGP_Y = "__cogp_y"
@@ -59,8 +56,8 @@ COGP_HILBERT = "__cogp_hilbert"
 # key and the density quota, both of which work in grid space -- and they are lossy by
 # construction (18.7mm). Writing the de-quantized grid value back out made every point
 # artifact unfaithful to its source for no benefit: the output is float64 either way, so it
-# was paying 16 bytes per vertex to store ~31 bits per axis. See build/vertex.py, which has
-# always read source coordinates and is bit-faithful as a result.
+# was paying 16 bytes per vertex to store ~31 bits per axis. See build/vertex_stream.py, which
+# reads source coordinates directly and is bit-faithful as a result.
 COGP_LON = "__cogp_lon"
 COGP_LAT = "__cogp_lat"
 RESERVED_PREFIX = "__cogp_"
@@ -76,7 +73,7 @@ VERTEX_ERR_HEADER = {"encoding": "log2x8", "units": "grid"}
 #: Parquet write options for a WKB artifact, and for the geometry pipeline generally: one
 #: binary leaf, so there is no per-leaf `column_encoding` to set. `GEOARROW_WRITE_OPTS`
 #: below adds BYTE_STREAM_SPLIT for the two float64 coordinate leaves. Defined once here
-#: rather than per builder -- three modules used to carry byte-identical copies.
+#: rather than per builder, so the two builders can't drift apart on it.
 WKB_WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
 
 #: The two geometry encodings this writer produces. Checked by every entry point, so it
@@ -152,7 +149,7 @@ def check_vertex_err_free(names, vertex_err):
 def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
     """GeoParquet 1.1 `geo` file metadata for a GeoArrow-encoded geometry column.
 
-    Defaults describe the point path unchanged. build/vertex.py passes the real
+    Defaults describe the point path unchanged. build/vertex_stream.py passes the real
     covering encoding ("linestring", "polygon", "multipolygon", ...) and
     `geometry_types` for whatever GeoArrow actually produced.
 
@@ -174,8 +171,8 @@ def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
     column that already carries a concrete GeoArrow extension type in its
     schema — our WKB output writes the unwrapped flat-binary storage, so that
     column never has one. Every call site already knows its own `encoding` and
-    `geometry_types` exactly (build/vertex.py and build/vertex_stream.py
-    additionally cross-validate single-geometry-type consistency across the
+    `geometry_types` exactly (build/vertex_stream.py additionally cross-validates
+    single-geometry-type consistency across the
     whole file, stricter than what the library infers) and bbox is never
     covered by this path either way — it needs a real aggregate over the
     written data (`_ga.box_agg`), which every build here already computes more

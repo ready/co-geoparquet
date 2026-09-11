@@ -88,7 +88,7 @@ export default defineConfig({
         items: [
           { text: "Concepts", link: "/guide/concepts" },
           { text: "Creating artifacts", link: "/guide/creating-artifacts" },
-          { text: "Streaming builds", link: "/guide/streaming" },
+          { text: "How builds use memory", link: "/guide/streaming" },
           { text: "Vertex importance (BLG-tree)", link: "/BLG_TREE" },
           { text: "Cloud storage", link: "/guide/cloud-storage" },
         ],

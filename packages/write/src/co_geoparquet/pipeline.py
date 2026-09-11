@@ -18,16 +18,14 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .build import feature as _build_feature
 from .build import stream as _build_stream
-from .build import vertex as _build_vertex
 from .core.hilbert import xy_to_hilbert
 from .core.quantize import lonlat_to_xy
-from .io import sources as _sources
-from .io.sidecar import _detect_geometry_column
+from .io.geometry import GeoArrowGeometry
+from .io.reader import GeoParquetReader
 from .io.writer import (COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
-                        RESERVED_PREFIX, VALID_ENCODINGS)
-from .lod import FeatureSelector, FeatureStats, Ladder
+                        RESERVED_PREFIX, VALID_ENCODINGS, VERTEX_ERR_COLUMN)
+from .lod import Ladder
 
 
 
@@ -82,12 +80,6 @@ class FeatureConfig(BuildConfig):
     """One row per feature. LOD selects which features appear."""
     targets: tuple | None = None
     alpha: float = 0.6
-    #: Streaming is the default. Both paths produce byte-identical output for the same
-    #: input, so this is a policy choice rather than a behaviour change: the streaming
-    #: geometry path never decodes every feature's coordinate array up front, which is the
-    #: cost that decides whether a large input builds at all. Set False for the in-memory
-    #: path, which is also the reference the byte-identity tests compare against.
-    streaming: bool = True
     batch_rows: int = 200_000
     spill_dir: Path | None = None
 
@@ -137,20 +129,21 @@ class _Pipeline:
 class FeaturePipeline(_Pipeline):
     """build -> write, for data whose features occupy one row each (GeoParquet points)."""
 
-    def _quantize_and_index(self, source):
-        """Quantize lon/lat to the int32 grid and Hilbert-index it.
+    def _quantize_batch(self, batch, geometry_column):
+        """One batch of source rows, quantized to the int32 grid and Hilbert-indexed.
 
-        Mirrors what the old CSV/Parquet `ingest` step did, but starting from an
-        already-decoded `GeoSource` instead of a file: a row with a non-finite
-        coordinate (e.g. a NaN point) is kept in the output but marked
-        unrenderable with `hilbert = -1`, exactly as `co_geoparquet.io.ingest` used to.
+        A row with a non-finite coordinate (e.g. a NaN point) is kept in the
+        output but marked unrenderable with `hilbert = -1`.
+
+        A point is one vertex, so the whole transform is elementwise and a batch
+        boundary cannot change any row's result - which is what lets this read
+        in batches at all.
         """
-        _check_no_reserved_columns(source.table.column_names)
+        wkb = np.asarray(batch.column(geometry_column).to_pylist(), dtype=object)
+        geom = GeoArrowGeometry.from_wkb(wkb)
+        lon, lat = geom.coords()
 
-        lon = np.asarray(source.x, dtype=np.float64)
-        lat = np.asarray(source.y, dtype=np.float64)
         good = np.isfinite(lon) & np.isfinite(lat)
-
         x = np.zeros(len(lon), dtype=np.int32)
         y = np.zeros(len(lon), dtype=np.int32)
         x[good], y[good] = lonlat_to_xy(lon[good], lat[good])
@@ -158,32 +151,75 @@ class FeaturePipeline(_Pipeline):
         h = np.full(len(lon), -1, dtype=np.int64)
         h[good] = xy_to_hilbert(x[good], y[good])
 
-        table = source.table.drop_columns([source.geometry_column])
-        table = table.append_column(COGP_X, pa.array(x))
-        table = table.append_column(COGP_Y, pa.array(y))
-        table = table.append_column(COGP_HILBERT, pa.array(h))
-        # Exact source coordinates, for the writer to emit verbatim. A non-finite input
-        # stays non-finite here rather than being coerced: those rows are already marked
-        # unrenderable by `hilbert = -1` and land in the NULL_LEVEL tail.
-        table = table.append_column(COGP_LON, pa.array(lon))
-        table = table.append_column(COGP_LAT, pa.array(lat))
-        # The source table's schema metadata still carries the GeoParquet `geo` key,
-        # which names `source.geometry_column` as the primary geometry column - a
-        # column this table no longer has. DuckDB's Parquet reader (build_streaming's
-        # path) auto-detects that key and errors on the dangling reference, so drop
-        # it: this temporary file is quantized ints, not GeoParquet.
-        return table.replace_schema_metadata(None)
+        out = pa.table(batch).drop_columns([geometry_column])
+        out = out.append_column(COGP_X, pa.array(x))
+        out = out.append_column(COGP_Y, pa.array(y))
+        out = out.append_column(COGP_HILBERT, pa.array(h))
+        # Exact source coordinates, for the writer to emit verbatim. A non-finite
+        # input stays non-finite here rather than being coerced: those rows are
+        # already marked unrenderable by `hilbert = -1` and land in the
+        # NULL_LEVEL tail.
+        out = out.append_column(COGP_LON, pa.array(lon))
+        out = out.append_column(COGP_LAT, pa.array(lat))
+        return out
 
-    def build_from_source(self, source) -> BuildResult:
-        """Build from an already-decoded `GeoSource` — no re-read of the GeoParquet file.
+    def _write_staging(self, src, geometry_column, path, batch_rows=200_000):
+        """Quantize `src` (a `GeoParquetReader`) batch by batch into the staging
+        Parquet at `path`.
 
-        `source.depth` must be 0 (points): one row per feature is exactly what a
-        point occupies. Lines and polygons go through `VertexPipeline` instead.
+        The staging file is what `build/stream.py` reads back through DuckDB, so
+        it carries no `geo` metadata: that key still names the source's geometry
+        column, which this file does not have, and DuckDB's Parquet reader
+        errors on the dangling reference.
         """
-        if source.depth != 0:
-            raise ValueError(
-                f"FeaturePipeline handles points only (depth 0), got depth {source.depth}; "
-                "lines and polygons are chunked by VertexPipeline instead.")
+        _check_no_reserved_columns(src.schema.names)
+
+        writer = None
+        try:
+            for batch in src.batches(batch_rows):
+                table = self._quantize_batch(batch, geometry_column)
+                table = table.replace_schema_metadata(None)
+                if writer is None:
+                    writer = pq.ParquetWriter(str(path), table.schema,
+                                              compression="zstd")
+                writer.write_table(table)
+            if writer is None:
+                # `src.batches()` yields zero batches for a 0-row file, so there
+                # is no batch to quantize and infer a schema from - and, unlike a
+                # populated batch, an empty one can't be handed to
+                # `_quantize_batch` either: GeoArrow's own type inference fails
+                # on an empty WKB array the same way `GeoParquetReader.depth`'s
+                # own empty-column guard does. Build the post-quantize schema by
+                # hand instead and write zero rows, so `build_streaming` reaches
+                # its own "input stream was empty" guard rather than being
+                # handed a staging path that was never created.
+                schema = src.schema.remove(
+                    src.schema.get_field_index(geometry_column))
+                for name, dtype in ((COGP_X, pa.int32()), (COGP_Y, pa.int32()),
+                                    (COGP_HILBERT, pa.int64()),
+                                    (COGP_LON, pa.float64()), (COGP_LAT, pa.float64())):
+                    schema = schema.append(pa.field(name, dtype))
+                # Same metadata strip as the populated-batch path above (see the
+                # docstring): a lingering `geo` key would still name a column
+                # this file does not have.
+                schema = schema.with_metadata(None)
+                writer = pq.ParquetWriter(str(path), schema, compression="zstd")
+                writer.write_table(schema.empty_table())
+        finally:
+            if writer is not None:
+                writer.close()
+
+    def build(self, src) -> BuildResult:
+        """Build from a GeoParquet path or an open `GeoParquetReader`, reading
+        it in batches.
+
+        A point occupies one row, so the quantize step is elementwise and the
+        source never has to be held whole.
+        """
+        if not isinstance(src, GeoParquetReader):
+            with GeoParquetReader(src, threads=self.config.threads,
+                                 memory_limit=self.config.memory_limit) as reader:
+                return self.build(reader)
 
         cfg = self.config
         t0 = time.perf_counter()
@@ -197,45 +233,39 @@ class FeaturePipeline(_Pipeline):
             warnings.warn(
                 "vertex_err=True has no effect on a point build: a point has no "
                 "vertex error to record. Ignoring it; the output carries no "
-                f"{_build_vertex.VERTEX_ERR_COLUMN!r} column.",
+                f"{VERTEX_ERR_COLUMN!r} column.",
                 UserWarning, stacklevel=3)
 
-        table = self._quantize_and_index(source)
-        # A staging file, not an output: the quantized table written where both
-        # builders below can read it back (the streaming one reads it through
-        # DuckDB, which needs a path rather than an in-memory table). It is
-        # removed after a successful build - see below.
+        geometry_column = src.geometry_column
+        # A staging file, not an output: the quantized rows written where
+        # build/stream.py can read them back through DuckDB, which needs a path
+        # rather than an in-memory table. Removed after a successful build.
         ingested = Path(str(cfg.out_parquet) + ".ingested.parquet")
-        pq.write_table(table, ingested, compression="zstd")
+        self._write_staging(src, geometry_column, ingested,
+                            batch_rows=cfg.batch_rows)
 
-        common = dict(row_group_size=cfg.row_group_size,
-                      targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha,
-                      lod_column=cfg.lod_column,
-                      attribute_offsets=cfg.attribute_offsets)
+        stats = _build_stream.build_streaming(
+            str(ingested), str(cfg.out_parquet), str(cfg.out_manifest),
+            memory_limit=cfg.memory_limit, threads=cfg.threads,
+            batch_rows=cfg.batch_rows, spill_dir=cfg.spill_dir,
+            encoding=cfg.encoding, row_group_size=cfg.row_group_size,
+            targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha,
+            lod_column=cfg.lod_column, attribute_offsets=cfg.attribute_offsets)
 
-        if cfg.streaming:
-            stats = _build_stream.build_streaming(
-                str(ingested), str(cfg.out_parquet), str(cfg.out_manifest),
-                memory_limit=cfg.memory_limit, threads=cfg.threads,
-                batch_rows=cfg.batch_rows, spill_dir=cfg.spill_dir,
-                encoding=cfg.encoding, **common)
-        else:
-            stats = _build_feature.build(
-                str(ingested), str(cfg.out_parquet), str(cfg.out_manifest),
-                encoding=cfg.encoding, **common)
-
-        # The staging file has served its purpose: a build writes TWO files and
-        # nothing else. Deliberately AFTER the builder returned rather than in a
-        # `finally`, so a failed build keeps it - it is what the failing call read,
-        # and it can be handed straight back to `co_geoparquet.build.feature.build()` to
-        # reproduce the failure without re-quantizing. It is a full second copy of
-        # the input (4.5 GB on the Overture US points artifact), which is why
-        # leaving it behind on success was worth a bug fix rather than a shrug.
-        # `missing_ok` because a builder is free to consume it.
+        # Deliberately AFTER the builder returned rather than in a `finally`, so
+        # a failed build keeps it - it is what the failing call read, and it can
+        # be handed straight back to reproduce the failure without re-quantizing.
+        # It is a full second copy of the input (4.5 GB on the Overture US points
+        # artifact), which is why leaving it behind on success was worth a bug
+        # fix rather than a shrug. `missing_ok` because a builder is free to
+        # consume it.
         ingested.unlink(missing_ok=True)
 
         seconds = time.perf_counter() - t0
+        return self._result(stats, seconds)
 
+    def _result(self, stats, seconds) -> BuildResult:
+        cfg = self.config
         return BuildResult(
             parquet=Path(cfg.out_parquet), manifest=Path(cfg.out_manifest),
             rows=stats["rows"], features=None, levels=stats["layers"],
@@ -243,19 +273,13 @@ class FeaturePipeline(_Pipeline):
             manifest_bytes=stats["manifest_bytes"],
             seconds=seconds, stages={"build": seconds})
 
-    def build(self, src) -> BuildResult:
-        """Build from a GeoParquet path. Reads it, then delegates to `build_from_source`."""
-        from .io.geoparquet import read_geoparquet
-        return self.build_from_source(read_geoparquet(src))
-
 
 
 @dataclass(frozen=True)
 class VertexConfig(BuildConfig):
     """One row per feature (GeoParquet line/polygon). LOD selects which features
-    appear, same as FeatureConfig; there is no vertex-level decimation anymore, so
-    unlike the old chunked path there is no `tolerances` or chunking threshold to
-    configure.
+    appear, same as FeatureConfig; there is no vertex-level decimation, so there is
+    no `tolerances` or chunking threshold to configure.
 
     `level_bytes`/`level_ratio` are the LOD ladder's cumulative geometry-byte
     budgets: level L holds features up to `level_bytes * level_ratio**L` of
@@ -279,12 +303,6 @@ class VertexConfig(BuildConfig):
     oversize_span: int = 2**31 // 64
     selector: str = "area"
     class_order: tuple[str, ...] | None = None
-    #: Streaming is the default. Both paths produce byte-identical output for the same
-    #: input, so this is a policy choice rather than a behaviour change: the streaming
-    #: geometry path never decodes every feature's coordinate array up front, which is the
-    #: cost that decides whether a large input builds at all. Set False for the in-memory
-    #: path, which is also the reference the byte-identity tests compare against.
-    streaming: bool = True
     target_bytes: int = 262_144
     batch_size: int = 100_000
     level_bytes: int | None = Ladder.DEFAULT_LEVEL_BYTES
@@ -294,124 +312,18 @@ class VertexConfig(BuildConfig):
 class VertexPipeline(_Pipeline):
     """WKB -> feature levels -> one-row-per-feature GeoParquet geometry artifact."""
 
-    def levels(self, src):
-        """One LOD level per feature, in file row order.
-
-        The byte ladder (`cfg.level_bytes`, the default) needs the selector's
-        ranking key, each feature's vertex count and its renderability; all three
-        come out of ONE DuckDB scan (`io.sources.geometry_stats_from_wkb`) because
-        this path has no cheap sidecar to re-read the way the streaming path does.
-        The count ladder needs only the ranking key, so it keeps the narrower
-        queries: ST_Area, or nothing at all but the class column.
-        """
-        cfg = self.config
-        selector = self._selector()
-        if cfg.level_bytes:
-            stats = _sources.geometry_stats_from_wkb(
-                src, wkb_col=_detect_geometry_column(src),
-                area=cfg.selector == "area", length=cfg.selector == "class",
-                threads=cfg.threads, memory_limit=cfg.memory_limit)
-            classes = (None if cfg.selector == "area" else
-                       pq.read_table(src, columns=["class"]).column("class").to_pylist())
-            return selector.levels(self._stats(stats, classes))
-
-        if cfg.selector == "area":
-            wkb_col = _detect_geometry_column(src)
-            areas = _sources.areas_from_wkb(
-                src, wkb_col=wkb_col, threads=cfg.threads, memory_limit=cfg.memory_limit)
-            return selector.levels(FeatureStats(area=areas))
-        classes = pq.read_table(src, columns=["class"]).column("class").to_pylist()
-        return selector.levels(FeatureStats(classes=classes))
-
-    def _levels_from_source(self, source):
-        """Same as `levels()`, but from an already-decoded `GeoSource` — no file to re-read."""
-        cfg = self.config
-        selector = self._selector()
-        if cfg.level_bytes:
-            wkb = np.asarray(
-                source.table.column(source.geometry_column).to_pylist(), dtype=object)
-            stats = _sources.geometry_stats_from_wkb_array(
-                wkb, area=cfg.selector == "area", length=cfg.selector == "class",
-                threads=cfg.threads, memory_limit=cfg.memory_limit)
-            classes = (None if cfg.selector == "area"
-                       else source.table.column("class").to_pylist())
-            return selector.levels(self._stats(stats, classes))
-
-        if cfg.selector == "area":
-            wkb = np.asarray(
-                source.table.column(source.geometry_column).to_pylist(), dtype=object)
-            areas = _sources.areas_from_wkb_array(
-                wkb, threads=cfg.threads, memory_limit=cfg.memory_limit)
-            return selector.levels(FeatureStats(area=areas))
-        classes = source.table.column("class").to_pylist()
-        return selector.levels(FeatureStats(classes=classes))
-
-    def _selector(self):
-        """This config's LOD selector, built before any scan runs so that `levels()` and
-        `_levels_from_source()` reject the same inputs with the same message."""
-        cfg = self.config
-        return FeatureSelector.for_name(
-            cfg.selector, class_order=cfg.class_order,
-            ladder=Ladder(level_bytes=cfg.level_bytes, n_levels=cfg.n_feature_levels,
-                          ratio=cfg.level_ratio))
-
-    @staticmethod
-    def _stats(stats, classes):
-        """One `io.sources.geometry_stats_from_wkb` result as a `FeatureStats`.
-
-        `build/vertex_stream.py`'s `assign_levels` builds the same value object from the
-        sidecar's columns and hands it to the same selector - the two paths must cut the
-        identical ladder or the byte-identity guarantee between them breaks.
-        """
-        # `.get`: the scan computes ST_Area or ST_Length, never both, so the key the
-        # other selector would read is absent rather than None.
-        return FeatureStats(npoints=stats["npoints"], renderable=stats["renderable"],
-                            area=stats.get("area"), length=stats.get("length"),
-                            classes=classes)
-
-    def build_from_source(self, source) -> BuildResult:
-        """Build from an already-decoded `GeoSource` — no re-read of the GeoParquet file."""
-        cfg = self.config
-        t0 = time.perf_counter()
-        lv = self._levels_from_source(source)
-
-        stats = _build_vertex.build_geometry(
-            source, lv, str(cfg.out_parquet), str(cfg.out_manifest),
-            row_group_size=cfg.row_group_size, oversize_span=cfg.oversize_span,
-            target_bytes=cfg.target_bytes, encoding=cfg.encoding,
-            level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio,
-            lod_column=cfg.lod_column, vertex_err=cfg.vertex_err,
-            attribute_offsets=cfg.attribute_offsets)
-
-        seconds = time.perf_counter() - t0
-        return BuildResult(
-            parquet=Path(cfg.out_parquet), manifest=Path(cfg.out_manifest),
-            rows=stats["rows"], features=stats["features"], levels=stats["layers"],
-            parquet_bytes=stats["parquet_bytes"],
-            manifest_bytes=stats["manifest_bytes"],
-            seconds=seconds, stages={"build": seconds})
-
     def build(self, src) -> BuildResult:
-        """Build from a GeoParquet path.
+        """Build from a GeoParquet path or an open `GeoParquetReader`, streaming.
 
-        `cfg.streaming=False` (default): reads the whole file through
-        `read_geoparquet`, then delegates to `build_from_source` - the
-        in-memory path.
-
-        `cfg.streaming=True`: routes straight to `build/vertex_stream.py`'s
-        `build_geometry_streaming` over `src` itself, never calling
-        `read_geoparquet` - that call decodes every feature's full coordinate
-        array up front (`io.prepare._coords_and_counts`), exactly the cost the
-        streaming path exists to avoid for large line/polygon inputs (a road
-        segment reaches 4,057 vertices). Points don't have this problem
-        (`FeaturePipeline`'s own streaming path still reads through
-        `read_geoparquet` - see its docstring) so this branch is specific to
-        `VertexPipeline`.
+        The source is never decoded whole: `build/vertex_stream.py` reads it in
+        batches, which is what keeps a line/polygon input tractable (a road
+        segment reaches 4,057 vertices).
         """
-        if self.config.streaming:
-            return self._build_streaming(src)
-        from .io.geoparquet import read_geoparquet
-        return self.build_from_source(read_geoparquet(src))
+        if not isinstance(src, GeoParquetReader):
+            with GeoParquetReader(src, threads=self.config.threads,
+                                 memory_limit=self.config.memory_limit) as reader:
+                return self.build(reader)
+        return self._build_streaming(src)
 
     def _build_streaming(self, src) -> BuildResult:
         cfg = self.config
@@ -420,7 +332,7 @@ class VertexPipeline(_Pipeline):
         t0 = time.perf_counter()
         class_column = "class" if cfg.selector == "class" else None
         stats = _build_vertex_stream.build_geometry_streaming(
-            str(src), str(cfg.out_parquet), str(cfg.out_manifest),
+            src, str(cfg.out_parquet), str(cfg.out_manifest),
             selector=cfg.selector, class_column=class_column,
             n_levels=cfg.n_feature_levels, class_order=cfg.class_order,
             level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio,
@@ -441,67 +353,33 @@ class VertexPipeline(_Pipeline):
 
 
 
-def _peek_geometry_depth(src, threads=10, memory_limit="24GB"):
-    """The GeoArrow nesting depth of `src`'s geometry column, without decoding
-    the file's geometry: a `LIMIT 1` DuckDB scan, same convention as
-    `io/sidecar.py`'s own geometry-column auto-detection. Lets `build()`'s
-    `streaming=True` branch pick FeaturePipeline vs VertexPipeline the way
-    `source.depth == 0` does for the non-streaming path, without paying
-    `read_geoparquet`'s full-file decode first - the very cost `streaming=True`
-    exists to avoid for line/polygon input.
-    """
-    from .io.prepare import geometry_depth
-    from .io.sources import connect
-
-    geom_col = _detect_geometry_column(src, None)
-    con = connect(threads=threads, memory_limit=memory_limit, spatial=False)
-    src_str = str(src).replace("'", "''")
-    t = con.execute(f'SELECT "{geom_col}" FROM read_parquet(\'{src_str}\') LIMIT 1'
-                    ).to_arrow_table()
-    wkb = np.asarray(t.column(0).to_pylist(), dtype=object)
-    return geometry_depth(wkb)
-
-
 def build(src, out_parquet, out_manifest=None, *, encoding="geoarrow", **kw):
     """Build a cloud-optimized artifact from a GeoParquet file.
 
     The geometry's GeoArrow nesting depth selects the pipeline: depth 0 (points)
     goes through FeaturePipeline, depth >= 1 (lines, polygons) through
-    VertexPipeline. Both write one row per feature.
+    VertexPipeline. Both write one row per feature, and both stream.
 
     `encoding` is `"geoarrow"` (default) or `"wkb"` — see `BuildConfig.encoding`.
     This function does not resolve it independently: it is forwarded straight
     into `FeatureConfig`/`VertexConfig`, whose own default is the same
-    `"geoarrow"`, so calling `co_geoparquet.build()` and constructing a config directly
-    always agree on the default with no separate resolution path to drift.
+    `"geoarrow"`, so calling `co_geoparquet.build()` and constructing a config
+    directly always agree on the default with no separate resolution path to
+    drift.
     """
     out_parquet = Path(out_parquet)
     out_manifest = Path(out_manifest) if out_manifest else out_parquet.with_suffix(".gpqm")
 
-    if kw.get("streaming", False):
-        # Peek the depth cheaply (a LIMIT-1 scan) instead of `read_geoparquet`'s
-        # full decode - for line/polygon input that decode is exactly what
-        # streaming=True exists to avoid. Points stay on `read_geoparquet` (see
-        # `VertexPipeline.build`'s docstring: FeaturePipeline's own streaming
-        # path already reads through it, and a point's decode is cheap - one
-        # coordinate per feature, not one per vertex).
-        from .io.geoparquet import read_geoparquet
-        depth = _peek_geometry_depth(src)
-        if depth == 0:
-            cfg = FeatureConfig(out_parquet=out_parquet, out_manifest=out_manifest,
-                               encoding=encoding, **kw)
-            return FeaturePipeline(cfg).build_from_source(read_geoparquet(src))
-        cfg = VertexConfig(out_parquet=out_parquet, out_manifest=out_manifest,
-                           encoding=encoding, **kw)
-        return VertexPipeline(cfg).build(src)
-
-    from .io.geoparquet import read_geoparquet
-    source = read_geoparquet(src)
-
-    if source.depth == 0:
-        cfg = FeatureConfig(out_parquet=out_parquet, out_manifest=out_manifest,
-                           encoding=encoding, **kw)
-        return FeaturePipeline(cfg).build_from_source(source)
-    cfg = VertexConfig(out_parquet=out_parquet, out_manifest=out_manifest,
-                       encoding=encoding, **kw)
-    return VertexPipeline(cfg).build_from_source(source)
+    # Resolve from `kw` (not yet a BuildConfig) rather than re-hardcoding 10/"24GB"
+    # here: a caller's `--threads`/`--memory-limit` must reach the depth peek and
+    # the sidecar scan, the heaviest DuckDB pass in a streaming build, not just
+    # the pipeline's own connections downstream.
+    threads = kw.get("threads", BuildConfig.threads)
+    memory_limit = kw.get("memory_limit", BuildConfig.memory_limit)
+    with GeoParquetReader(src, threads=threads, memory_limit=memory_limit) as reader:
+        depth = reader.depth
+        cls = FeatureConfig if depth == 0 else VertexConfig
+        pipe = FeaturePipeline if depth == 0 else VertexPipeline
+        cfg = cls(out_parquet=out_parquet, out_manifest=out_manifest,
+                  encoding=encoding, **kw)
+        return pipe(cfg).build(reader)

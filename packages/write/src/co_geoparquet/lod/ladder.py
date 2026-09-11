@@ -26,7 +26,7 @@ class Ladder:
 
     #: Raw geometry bytes per vertex: two float64 (x, y). The same unit
     #: `VertexConfig.target_bytes` and `build/rowgroup.py` already budget in, and the same
-    #: `build/vertex.py`'s `_write_geometry_artifact` charges a row group for. It is the
+    #: unit `build/vertex_stream.py`'s writer charges a row group for. It is the
     #: RAW size - measured on-disk (zstd + BYTE_STREAM_SPLIT) is 0.76-0.79x raw for both
     #: real CA artifacts, so a byte budget always over-, never under-estimates what is
     #: fetched.
@@ -71,10 +71,11 @@ class Ladder:
     def geometry_bytes(self, npoints):
         """Raw geometry bytes per feature, from its stored vertex count.
 
-        `npoints` is DuckDB's `ST_NPoints` on the streaming path and
-        `build/vertex.py`'s `_flatten_with_counts` on the in-memory one. Those two must
-        agree exactly, ring-closing vertices included, or the paths cut the ladder at
-        different features; `tests/test_byte_capped_lod.py` asserts it.
+        `npoints` is the sidecar's `ST_NPoints` (`io/sidecar.py`'s `feature_metadata`),
+        counted independently of the vertex count the written GeoArrow storage itself
+        carries (`GeoArrowGeometry.counts`). Those two must agree exactly, ring-closing
+        vertices included, or the ladder is charged for different vertices than the
+        ones actually written to level 0; `tests/test_byte_capped_lod.py` asserts it.
         """
         return np.asarray(npoints, dtype=np.int64) * self.BYTES_PER_VERTEX
 

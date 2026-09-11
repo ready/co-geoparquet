@@ -3,10 +3,9 @@
 artifact plus its manifest -- with row groups bounded by BYTES, not just row
 count, since geometry rows are not fixed-width the way point rows are.
 
-`build/vertex.py`'s in-memory `VertexPipeline` is the reference for what a
-non-streaming build of the same input produces (row/feature counts, `geo`
-metadata shape, manifest field set) -- these tests check the streaming path
-against that same contract, not a new one.
+These tests check the streaming path against the format's own contract --
+row/feature counts, `geo` metadata shape, manifest field set -- rather than
+against a second implementation.
 """
 from pathlib import Path
 import json
@@ -16,7 +15,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.io.prepare import flatten_with_counts
+from co_geoparquet.core.quantize import lonlat_to_xy
+from co_geoparquet.io.geometry import _flatten_with_counts
 from co_geoparquet.build.vertex_stream import build_geometry_streaming
 from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
@@ -78,8 +78,19 @@ def _row_group_slices(parquet_path):
 def _row_group_geometry_bytes(table, lo, hi):
     """Raw coordinate byte volume (16 B/vertex: two float64) for rows [lo, hi)."""
     geom = table.column("geometry").combine_chunks().slice(lo, hi - lo)
-    _, counts = flatten_with_counts(geom)
+    _, counts = _flatten_with_counts(geom)
     return int(counts.sum()) * 16, counts
+
+
+def _flatten_xy(value):
+    """Recursively pull (x, y) pairs out of a nested list-of-lists-of-{'x','y'} value,
+    however deep the geometry's ring/part nesting goes."""
+    if isinstance(value, dict):
+        return [(value["x"], value["y"])]
+    out = []
+    for v in value:
+        out.extend(_flatten_xy(v))
+    return out
 
 
 class TestByteBoundedRowGroups:
@@ -242,20 +253,76 @@ class TestValidGeoParquetOutput:
         assert geom > 0
 
 
+class TestMaxExtentReallyBoundsFeatures:
+    """Test 7: `max_extent` is not just present and round-tripped - it actually
+    bounds every feature in its row group.
+
+    If the dilation under-reports, viewport queries silently miss features. This
+    decodes the on-disk `geometry` column, re-quantizes it exactly as the build
+    did, and checks no feature in a row group exceeds its layer's declared
+    `max_extent`. `_ext` (per-batch, from `_feature_stats`) is a different
+    computation from a full-file re-quantize of the written output, so this is
+    the only test that closes the loop on the value actually being correct
+    rather than merely present or round-tripping through the manifest codec.
+    """
+
+    def test_max_extent_really_bounds_the_features_in_each_row_group(self, tmp_path):
+        from shapely import Polygon, to_wkb
+
+        def _polygon(cx, cy, r, n=40):
+            t = np.linspace(0, 2 * np.pi, n)
+            return Polygon(list(zip((cx + r * np.cos(t)).tolist(),
+                                    (cy + r * np.sin(t)).tolist())))
+
+        rng = np.random.default_rng(11)
+        wkb = []
+        for _ in range(300):
+            cx, cy = rng.uniform(-118.5, -118.1), rng.uniform(33.8, 34.2)
+            r = rng.uniform(0.0002, 0.01)
+            wkb.append(to_wkb(_polygon(cx, cy, r)))
+        meta = {"version": "1.1.0", "primary_column": "geometry",
+                "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+        t = pa.table({"geometry": pa.array(wkb, type=pa.binary())})
+        src = tmp_path / "polys.parquet"
+        pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), src)
+
+        cfg = VertexConfig(out_parquet=tmp_path / "g.parquet", out_manifest=tmp_path / "g.gpqm",
+                           row_group_size=20, level_bytes=8192)
+        VertexPipeline(cfg).build(src)
+
+        m = Manifest.read(str(cfg.out_manifest))
+        pf = pq.ParquetFile(str(cfg.out_parquet))
+        md = pf.metadata
+        rg_start = np.concatenate([[0], np.cumsum(
+            [md.row_group(i).num_rows for i in range(md.num_row_groups)])])
+        for layer in m.layers:
+            for i in range(len(layer.row_count)):
+                lo = int(layer.row_start[i])
+                rg = int(np.searchsorted(rg_start, lo, side="right")) - 1
+                geoms = pf.read_row_group(rg, columns=["geometry"]).to_pydict()["geometry"]
+                worst = 0
+                for g in geoms:
+                    pts = _flatten_xy(g)
+                    lon = np.array([p[0] for p in pts])
+                    lat = np.array([p[1] for p in pts])
+                    x, y = lonlat_to_xy(lon, lat)
+                    worst = max(worst, int(x.max()) - int(x.min()), int(y.max()) - int(y.min()))
+                assert worst <= layer.max_extent[i], (
+                    f"row group {rg} holds a feature spanning {worst} "
+                    f"but declares max_extent {layer.max_extent[i]}")
+
+
 class TestWiring:
-    """Step 4: `streaming`/`target_bytes` on VertexConfig, routed through
+    """Step 4: `target_bytes` on VertexConfig, routed through
     `VertexPipeline.build()` for line/polygon input."""
 
-    def test_vertex_config_has_streaming_and_target_bytes_defaults(self, tmp_path):
+    def test_vertex_config_has_target_bytes_default(self, tmp_path):
         cfg = VertexConfig(out_parquet=tmp_path / "g.parquet", out_manifest=tmp_path / "g.gpqm")
-        # Streaming is the default: it never decodes every coordinate array up front, which
-        # is what decides whether a large input builds at all.
-        assert cfg.streaming is True
         assert cfg.target_bytes == 262_144
 
-    def test_vertex_pipeline_build_routes_streaming_flag(self, tmp_path):
+    def test_vertex_pipeline_build_routes_line_polygon_input(self, tmp_path):
         src = _uneven_dataset(tmp_path, n=250, seed=5, name="wired.parquet")
-        # VertexPipeline.build() reads GeoParquet via read_geoparquet, which
+        # VertexPipeline.build() reads GeoParquet via GeoParquetReader, which
         # requires a `geometry` column + `geo` metadata -- write that shape too.
         raw = pq.read_table(src)
         meta = {"version": "1.1.0", "primary_column": "geometry",
@@ -265,13 +332,12 @@ class TestWiring:
         p = tmp_path / "wired_geo.parquet"
         pq.write_table(geo_t, p)
 
-        cfg = VertexConfig(out_parquet=tmp_path / "w.parquet", out_manifest=tmp_path / "w.gpqm",
-                           streaming=True)
+        cfg = VertexConfig(out_parquet=tmp_path / "w.parquet", out_manifest=tmp_path / "w.gpqm")
         result = VertexPipeline(cfg).build(p)
         assert result.features == 250
         assert pq.read_table(result.parquet).num_rows == 250
 
-    def test_cogp_build_streaming_routes_line_polygon_input(self, tmp_path):
+    def test_cogp_build_routes_line_polygon_input(self, tmp_path):
         import co_geoparquet
         src = _uneven_dataset(tmp_path, n=180, seed=6, name="cb.parquet")
         raw = pq.read_table(src)
@@ -282,5 +348,5 @@ class TestWiring:
         p = tmp_path / "cb_geo.parquet"
         pq.write_table(geo_t, p)
 
-        result = co_geoparquet.build(str(p), str(tmp_path / "c.parquet"), streaming=True)
+        result = co_geoparquet.build(str(p), str(tmp_path / "c.parquet"))
         assert pq.read_table(result.parquet).num_rows == 180
