@@ -28,10 +28,8 @@ from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
 from ..io.sources import connect as _connect
 from ..io.writer import (LEVEL_COLUMN, VALID_ENCODINGS, WKB_WRITE_OPTS, GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
-                          check_lod_column_free, column_span_single, column_spans,
-                          attribute_header, attribute_span,
-                          plan_attribute_columns, footer_free_header,
-                          geo_metadata, make_layer, resolve_leaf_index)
+                          check_lod_column_free, attribute_header, ArtifactSpans, footer_free_header,
+                          geo_metadata, make_layer)
 from ..lod.density import assign_lod_levels, resolve_targets
 from ..manifest.format import (_FIELDS_02, Manifest, attr_field_names,
                                 write_manifest)
@@ -300,17 +298,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
         md = pq.ParquetFile(out_parquet).metadata
         assert md.num_row_groups == len(groups), (
             f"writer emitted {md.num_row_groups} row groups, tracked {len(groups)}")
-        # Resolved by the geometry column's full dotted leaf path (e.g. "geometry.x"),
-        # NOT `md.schema.names.index("x")` - see build/feature.py's `resolve_leaf_index`
-        # docstring for why that would silently prefer a passthrough attribute column
-        # also named "x" over the real coordinate leaf.
-        if encoding == "geoarrow":
-            xi = resolve_leaf_index(md, "geometry.x")
-            yi = resolve_leaf_index(md, "geometry.y")
-        else:
-            gi = resolve_leaf_index(md, "geometry")
-
-        attr_names, attr_indices = plan_attribute_columns(out_parquet, md, attribute_offsets)
+        sp = ArtifactSpans(out_parquet, md, encoding, attribute_offsets)
 
         layers = []
         for L in range(n_layers):
@@ -318,17 +306,14 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
             if not idxs:
                 continue
             starts, rs, spans, rc = [], [], [], []
-            attr_spans = [[] for _ in attr_indices]
+            attr_spans = [[] for _ in sp.attr_names]
             for i in idxs:
                 _, h0, _h1, row_start, count = groups[i]
                 starts.append(h0)
                 rs.append(row_start)
-                if encoding == "geoarrow":
-                    spans.append(column_spans(md, i, xi, yi))
-                else:
-                    spans.append(column_span_single(md, i, gi))
-                for k, ci in enumerate(attr_indices):
-                    attr_spans[k].append(attribute_span(md, i, ci))
+                spans.append(sp.span(i))
+                for k, one in enumerate(sp.attrs(i)):
+                    attr_spans[k].append(one)
                 rc.append(count)
             # Sentinel bounds the last row group. It must be this layer's largest hilbert
             # plus one - NOT the next layer's first value, since layers restart at low
@@ -346,18 +331,13 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
                   "parquet": os.path.basename(out_parquet), "encoding": encoding,
                   # Present only when the column is; see build/feature.py.
                   **({"lod_column": True} if lod_column else {}),
-                  **attribute_header(out_parquet, attr_names),
+                  **attribute_header(out_parquet, sp.attr_names),
                   **footer_free_header(out_parquet, bbox, ["Point"],
                                        write_opts["compression"])}
         mb = write_manifest(Manifest(header=header, layers=layers), out_manifest,
-                            fields=_FIELDS_02 + attr_field_names(len(attr_names)))
+                            fields=_FIELDS_02 + attr_field_names(len(sp.attr_names)))
 
-        if encoding == "geoarrow":
-            geom = sum(md.row_group(i).column(c).total_compressed_size
-                       for i in range(md.num_row_groups) for c in (xi, yi))
-        else:
-            geom = sum(md.row_group(i).column(gi).total_compressed_size
-                       for i in range(md.num_row_groups))
+        geom = sp.geometry_bytes()
         return {"rows": written, "null_geom_rows": n_null, "layers": len(layers),
                 "row_groups": md.num_row_groups,
                 "parquet_bytes": os.path.getsize(out_parquet), "manifest_bytes": mb,

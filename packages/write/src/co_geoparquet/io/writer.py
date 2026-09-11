@@ -19,7 +19,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ..manifest.format import Layer
-from .footer import geometry_schema_elements
+from .footer import geometry_leaf_paths, geometry_schema_elements
 
 #: One flat attribute column's Parquet schema subtree, in `parquet_schema`'s form. The same
 #: copier the geometry uses -- the spec requires these to be COPIED from the written file's
@@ -339,6 +339,67 @@ def resolve_leaf_index(md, path):
         if md.schema.column(i).path == path:
             return i
     raise ValueError(f"no Parquet leaf column at path {path!r}")
+
+
+class ArtifactSpans:
+    """Every byte range one row group of a written artifact contributes to the manifest.
+
+    All four build paths resolved the same leaf indices and then wrote the same three
+    lookups per row group -- the geometry span, the optional `vertex_err` length, and one
+    range per addressed attribute column. That was four copies of one thing, and the kind of
+    copy where a wrong index produces a manifest that fails only at read time.
+
+    Resolution happens once, here, from the WRITTEN file: leaf paths by their full dotted
+    name rather than by `md.schema.names.index("x")`, which drops parent names and would let
+    a passthrough attribute column called `x` silently shadow the real coordinate leaf.
+    """
+
+    def __init__(self, out_parquet, md, encoding, attribute_offsets=None, vertex_err=False):
+        self.md = md
+        self.encoding = encoding
+        self.vertex_err = vertex_err
+        if encoding == "geoarrow":
+            # The two coordinate leaves, by the `.x`/`.y` suffix rather than by position.
+            # A file can carry a bare `geometry` leaf as well -- a passthrough WKB column of
+            # that name riding through a build that writes its own -- and taking the first
+            # two paths would then pick that one. Suffix-matching selects the coordinates
+            # whatever else shares the name.
+            paths = geometry_leaf_paths(out_parquet)
+            xs = [p for p in paths if p.endswith(".x")]
+            ys = [p for p in paths if p.endswith(".y")]
+            if len(xs) != 1 or len(ys) != 1:
+                raise ValueError(
+                    f"expected exactly one x and one y coordinate leaf under the geometry "
+                    f"column, found x={xs} y={ys} in {out_parquet}")
+            self._xi = resolve_leaf_index(md, xs[0])
+            self._yi = resolve_leaf_index(md, ys[0])
+        else:
+            self._gi = resolve_leaf_index(md, "geometry")
+        if vertex_err:
+            (vpath,) = geometry_leaf_paths(out_parquet, column=VERTEX_ERR_COLUMN)
+            self._vi = resolve_leaf_index(md, vpath)
+        self.attr_names, self._attr_indices = plan_attribute_columns(
+            out_parquet, md, attribute_offsets)
+
+    def span(self, rg_index):
+        """`(byte_offset_geom, byte_length_geom, num_values)` for one row group."""
+        if self.encoding == "geoarrow":
+            return column_spans(self.md, rg_index, self._xi, self._yi)
+        return column_span_single(self.md, rg_index, self._gi)
+
+    def verr(self, rg_index, span):
+        """`byte_length_verr`, with the adjacency to `span` asserted."""
+        return verr_length(self.md, rg_index, self._vi, span)
+
+    def attrs(self, rg_index):
+        """One `(offset, length)` per addressed attribute column, in header order."""
+        return [attribute_span(self.md, rg_index, ci) for ci in self._attr_indices]
+
+    def geometry_bytes(self):
+        """Total compressed bytes of the geometry column across every row group."""
+        cols = (self._xi, self._yi) if self.encoding == "geoarrow" else (self._gi,)
+        return sum(self.md.row_group(i).column(c).total_compressed_size
+                   for i in range(self.md.num_row_groups) for c in cols)
 
 
 def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
