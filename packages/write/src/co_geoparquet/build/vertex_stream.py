@@ -56,8 +56,8 @@ from ..io.footer import geometry_leaf_paths
 from ..io.writer import (LOD_COLUMN, NULL_LEVEL, VERTEX_ERR_COLUMN,
                           VERTEX_ERR_HEADER, check_lod_column_free,
                           check_vertex_err_free, column_span_single, column_spans,
-                          attribute_schema, attribute_span,
-                          eligible_attribute_columns, footer_free_header,
+                          attribute_header, attribute_span,
+                          plan_attribute_columns, footer_free_header,
                           geo_metadata, make_layer, resolve_leaf_index, verr_length)
 from ..lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
                             levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
@@ -498,12 +498,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         (vpath,) = geometry_leaf_paths(out_parquet, column=VERTEX_ERR_COLUMN)
         vi = resolve_leaf_index(md, vpath)
 
-    # Addressed attribute columns, resolved from the WRITTEN file -- same rule as the
-    # in-memory path in build/vertex.py.
-    attr_names = eligible_attribute_columns(
-        pq.ParquetFile(out_parquet).schema_arrow, geometry_column="geometry",
-        requested=None if attribute_offsets is None else list(attribute_offsets))
-    attr_indices = [resolve_leaf_index(md, n) for n in attr_names]
+    attr_names, attr_indices = plan_attribute_columns(out_parquet, md, attribute_offsets)
 
     layers = []
     for L in range(n_layers):
@@ -547,8 +542,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         # Present only when the column is; see build/feature.py.
         **({"lod_column": True} if lod_column else {}),
         **({VERTEX_ERR_COLUMN: VERTEX_ERR_HEADER} if vertex_err else {}),
-        **({"attributes": [{"name": n, "parquet_schema": attribute_schema(out_parquet, n)}
-                           for n in attr_names]} if attr_names else {}),
+        **attribute_header(out_parquet, attr_names),
         # Every key build/vertex.py writes plus `streaming: True`; the two paths
         # write byte-identical Parquet, so `parquet_schema` and `bbox` match too.
         **footer_free_header(out_parquet, bbox, [geom_type],

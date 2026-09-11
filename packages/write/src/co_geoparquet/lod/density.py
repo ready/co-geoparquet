@@ -1,38 +1,63 @@
 """Level-of-detail assignment: nested quadtree grids with a sublinear per-cell quota."""
 import numpy as np
 
-LAYER_TARGETS = [125_000, 500_000, 2_000_000, 8_000_000]
+def derive_targets(n_features, level_bytes=None, ratio=None):
+    """Cumulative feature counts per LOD level, derived rather than chosen.
 
+    Level 0 is sized by BYTES, not by a feature count. Bytes are what the reader actually
+    fetches before it can draw anything, so a byte budget is a property of the network and
+    the format; a feature count is a guess about someone's GPU. The geometry pipeline moved
+    to a byte budget for this reason (`lod.feature.DEFAULT_LEVEL_BYTES`), and points use the
+    same one here, which is what makes the two pipelines one rule instead of two.
 
-def derive_targets(n_features, screen_budget=125_000, ratio=4):
-    """Cumulative feature targets per LOD level, for any dataset.
+    A point is fixed-width -- two float64, `lod.feature.BYTES_PER_VERTEX` -- so a byte budget
+    converts exactly to a count, and no per-dataset measurement is involved:
 
-    Two inputs, one of which is not a property of the data at all:
+        level 0 count = level_bytes / BYTES_PER_VERTEX
 
-      screen_budget  how many features you are willing to DRAW at once. This is a rendering
-                     limit, not a data limit - measured at ~52 fps for 80k points and 20 fps
-                     for 500k (the geoparquet-tiling research repo's docs/RESULTS.md §8).
-                     Level 0 is sized to it, because at the
-                     coarsest view the whole of L0 is on screen.
-      ratio          how fast detail grows per level. 4 matches a zoom step, which doubles
-                     linear scale and so quadruples area.
+    `ratio` is 4 because one zoom step doubles linear scale and so quadruples area; it is the
+    same factor the geometry ladder widens its byte budgets by.
 
     The level count then follows rather than being chosen: enough rungs for the top one to
-    reach the dataset, i.e. ceil(log_ratio(n / screen_budget)). The final level absorbs
-    whatever remains, so every feature appears exactly once.
+    reach the dataset. The final level absorbs whatever remains, so every feature appears
+    exactly once. A dataset at or below the first rung gets `[]`: one level holds everything,
+    and a ladder over a file that fits on screen whole is four levels of ceremony.
 
-    Each extra level costs storage: splitting the file by level breaks Hilbert continuity, so
-    coordinate deltas grow. Measured at +6.9% for points and +12.7% for polygons (§3, §20).
-    Fewer, coarser levels are cheaper to store and jumpier to look at.
+    Each extra level costs storage, because splitting the file by level breaks Hilbert
+    continuity and coordinate deltas grow. Fewer, coarser levels are cheaper to store and
+    jumpier to look at.
     """
+    # Imported here rather than at module scope: `lod.feature` imports nothing from this
+    # module, but keeping the dependency local makes the direction obvious.
+    from .feature import BYTES_PER_VERTEX, DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO
+    if level_bytes is None:
+        level_bytes = DEFAULT_LEVEL_BYTES
+    if ratio is None:
+        ratio = DEFAULT_LEVEL_RATIO
+
     n = int(n_features)
-    if n <= screen_budget:
+    first = max(1, int(level_bytes) // BYTES_PER_VERTEX)
+    if n <= first:
         return []                      # one level holds everything
-    targets, t = [], int(screen_budget)
+    targets, t = [], first
     while t < n:
         targets.append(t)
         t *= ratio
     return targets
+
+
+def resolve_targets(targets, n_features):
+    """The ladder to use: the caller's if given, otherwise one derived from the dataset.
+
+The ladder was once a fixed list of four cumulative counts, sized for a ~10M-point
+    artifact and applied to every input regardless. `derive_targets` computes it instead,
+    from the geometry pipeline's own level-0 byte budget, so a dataset of any size gets a
+    ladder with the right number of rungs and both pipelines start from one number.
+
+    A dataset at or below the screen budget gets `[]`: one level holds everything, and a
+    ladder would be four levels of ceremony over a file that fits on screen whole.
+    """
+    return list(derive_targets(n_features)) if targets is None else list(targets)
 
 
 def _stable_uniform(x, y, seed=0):
@@ -87,7 +112,7 @@ def _rank_and_size(cell, r):
 
 
 def assign_lod_levels(x, y, targets=None, alpha=0.6, base_exp=7, seed=0):
-    targets = LAYER_TARGETS if targets is None else targets
+    targets = resolve_targets(targets, len(x))
     n = len(x)
     bounds = (int(x.min()), int(y.min()), int(x.max()), int(y.max()))
 

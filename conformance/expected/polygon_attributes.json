@@ -25,9 +25,12 @@
           },
           {
             "name": "class",
-            "type": "BYTE_ARRAY",
             "repetition_type": "OPTIONAL",
-            "converted_type": "UTF8"
+            "type": "BYTE_ARRAY",
+            "converted_type": "UTF8",
+            "logical_type": {
+              "type": "STRING"
+            }
           }
         ]
       },
@@ -41,8 +44,8 @@
           },
           {
             "name": "height",
-            "type": "DOUBLE",
-            "repetition_type": "OPTIONAL"
+            "repetition_type": "OPTIONAL",
+            "type": "DOUBLE"
           }
         ]
       }

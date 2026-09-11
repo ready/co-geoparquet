@@ -21,6 +21,12 @@ import pyarrow.parquet as pq
 from ..manifest.format import Layer
 from .footer import geometry_schema_elements
 
+#: One flat attribute column's Parquet schema subtree, in `parquet_schema`'s form. The same
+#: copier the geometry uses -- the spec requires these to be COPIED from the written file's
+#: footer rather than reconstructed, so `repetition_type` and any logical annotation are
+#: exactly what pyarrow emitted (docs/FORMAT.md, "Attribute columns").
+attribute_schema = geometry_schema_elements
+
 NULL_LEVEL = 255
 
 #: Name of the optional per-row LOD column (`BuildConfig.lod_column`, off by
@@ -36,6 +42,29 @@ LOD_COLUMN = "lod_level"
 #: geometry span and a reader fetches both in one range (see `verr_length` and
 #: docs/FORMAT.md's "vertex_err" section).
 VERTEX_ERR_COLUMN = "vertex_err"
+
+#: Internal columns FeaturePipeline appends to carry quantized coordinates and the
+#: Hilbert index into the low-level builder (build/feature.py, build/stream.py).
+#: Reserved so they can never collide with a passthrough attribute column from
+#: the input GeoParquet - `x` and `y` in particular are extremely common
+#: attribute names, and a plain "x"/"y" collision either crashes
+#: (ArrowInvalid: Multiple matches for FieldRef.Name(x)) or, worse, resolves
+#: silently to the wrong column later on. See build/feature.py's
+#: `resolve_leaf_index` for the other half of this fix.
+COGP_X = "__cogp_x"
+COGP_Y = "__cogp_y"
+COGP_HILBERT = "__cogp_hilbert"
+# The SOURCE lon/lat, carried through so the writer never has to reconstruct a coordinate
+# from its quantized form. `__cogp_x`/`__cogp_y` are index inputs -- they feed the Hilbert
+# key and the density quota, both of which work in grid space -- and they are lossy by
+# construction (18.7mm). Writing the de-quantized grid value back out made every point
+# artifact unfaithful to its source for no benefit: the output is float64 either way, so it
+# was paying 16 bytes per vertex to store ~31 bits per axis. See build/vertex.py, which has
+# always read source coordinates and is bit-faithful as a result.
+COGP_LON = "__cogp_lon"
+COGP_LAT = "__cogp_lat"
+RESERVED_INTERNAL_COLUMNS = (COGP_X, COGP_Y, COGP_HILBERT, COGP_LON, COGP_LAT)
+RESERVED_PREFIX = "__cogp_"
 
 #: The manifest header value that declares the column's encoding, written
 #: verbatim under the `vertex_err` key and absent when the column is off. A dict
@@ -257,28 +286,30 @@ def eligible_attribute_columns(schema_arrow, geometry_column, requested=None):
     return out
 
 
-def attribute_schema(path, name):
-    """One flat column's Parquet schema subtree, in `parquet_schema`'s form.
+def plan_attribute_columns(out_parquet, md, attribute_offsets):
+    """`(names, leaf_indices)` for the attribute columns a manifest will address.
 
-    Element 0 is a root group with `num_children` rewritten to 1, so the array is a
-    self-contained schema tree a reader can hand straight to a Parquet reader -- exactly the
-    shape the geometry's `parquet_schema` uses.
+    Resolved from the WRITTEN file: its schema is what the artifact actually carries, and
+    the indices are what `attribute_span` addresses per row group. One helper because all
+    four build paths need exactly this and had four copies of it.
     """
-    schema = pq.ParquetFile(path).metadata.schema
-    root = {"name": "schema", "repetition_type": "REQUIRED", "num_children": 1}
-    for i in range(len(schema)):
-        col = schema.column(i)
-        if col.path != name:
-            continue
-        leaf = {
-            "name": name,
-            "type": col.physical_type,
-            "repetition_type": "OPTIONAL" if col.max_definition_level else "REQUIRED",
-        }
-        if col.converted_type is not None and col.converted_type != "NONE":
-            leaf["converted_type"] = col.converted_type
-        return [root, leaf]
-    raise ValueError(f"{name!r} is not a leaf column of {path}")
+    names = eligible_attribute_columns(
+        pq.ParquetFile(out_parquet).schema_arrow, geometry_column="geometry",
+        requested=None if attribute_offsets is None else list(attribute_offsets))
+    return names, [resolve_leaf_index(md, n) for n in names]
+
+
+def attribute_header(out_parquet, names):
+    """The `attributes` header entry, or `{}` when nothing is addressed.
+
+    Absent rather than empty when there is nothing to say, the same convention `vertex_err`
+    and `lod_column` follow. Each entry carries the column's schema subtree so a reader can
+    decode it without the footer.
+    """
+    if not names:
+        return {}
+    return {"attributes": [{"name": n, "parquet_schema": attribute_schema(out_parquet, column=n)}
+                           for n in names]}
 
 
 def resolve_leaf_index(md, path):

@@ -48,7 +48,7 @@ _GEO_META = {"version": "1.1.0", "primary_column": "geometry",
 
 # Point fixtures: 400 points and cumulative LOD targets well below that, so the build
 # produces three layers (120 / 140 / 140 features) rather than the one layer the default
-# LAYER_TARGETS would give at this size, and a 64-row row group so each layer holds
+# the derived ladder would give at this size, and a 64-row row group so each layer holds
 # several. Small on purpose - the point of a conformance fixture is to be read by hand.
 N_POINTS = 400
 POINT_TARGETS = (120, 260)
@@ -101,9 +101,12 @@ def _polygons_source(path):
 
 
 def _points_geoarrow(work, name):
+    # `streaming=False` is explicit, not a default: `points_streaming` below is the same
+    # input through the other path, and the pair only means something if one of them is
+    # pinned to the in-memory builder.
     src = _points_source(work / "points_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
-                      row_group_size=POINT_ROW_GROUP)
+                      row_group_size=POINT_ROW_GROUP, streaming=False)
 
 
 def _points_streaming(work, name):
@@ -115,7 +118,7 @@ def _points_streaming(work, name):
 def _points_wkb(work, name):
     src = _points_source(work / "points_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
-                      row_group_size=POINT_ROW_GROUP, encoding="wkb")
+                      row_group_size=POINT_ROW_GROUP, encoding="wkb", streaming=False)
 
 
 def _points_lod_column(work, name):
@@ -130,7 +133,7 @@ def _points_lod_column(work, name):
     """
     src = _points_source(work / "points_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
-                      row_group_size=POINT_ROW_GROUP, lod_column=True)
+                      row_group_size=POINT_ROW_GROUP, lod_column=True, streaming=False)
 
 
 def _polygons_with_attributes_source(path):
@@ -168,14 +171,14 @@ def _polygon_attributes(work, name):
     src = _polygons_with_attributes_source(work / "polygons_attrs_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
                       n_feature_levels=POLYGON_LEVELS,
-                      level_bytes=POLYGON_LEVEL_BYTES)
+                      level_bytes=POLYGON_LEVEL_BYTES, streaming=False)
 
 
 def _polygon_geoarrow(work, name):
     src = _polygons_source(work / "polygons_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
                       n_feature_levels=POLYGON_LEVELS,
-                      level_bytes=POLYGON_LEVEL_BYTES)
+                      level_bytes=POLYGON_LEVEL_BYTES, streaming=False)
 
 
 def _polygon_vertex_err(work, name):

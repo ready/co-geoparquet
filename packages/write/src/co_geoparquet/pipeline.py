@@ -26,6 +26,8 @@ from .core.hilbert import xy_to_hilbert
 from .core.quantize import lonlat_to_xy
 from .io import sources as _sources
 from .io.geoparquet import _find_geometry_column
+from .io.writer import (COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
+                        RESERVED_INTERNAL_COLUMNS, RESERVED_PREFIX)
 from .lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
                           levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
 
@@ -83,7 +85,12 @@ class FeatureConfig(BuildConfig):
     """One row per feature. LOD selects which features appear."""
     targets: tuple | None = None
     alpha: float = 0.6
-    streaming: bool = False
+    #: Streaming is the default. Both paths produce byte-identical output for the same
+    #: input, so this is a policy choice rather than a behaviour change: the streaming
+    #: geometry path never decodes every feature's coordinate array up front, which is the
+    #: cost that decides whether a large input builds at all. Set False for the in-memory
+    #: path, which is also the reference the byte-identity tests compare against.
+    streaming: bool = True
     batch_rows: int = 200_000
     spill_dir: Path | None = None
 
@@ -101,28 +108,11 @@ class BuildResult:
     stages: dict = field(default_factory=dict)
 
 
-#: Internal columns FeaturePipeline appends to carry quantized coordinates and the
-#: Hilbert index into the low-level builder (build/feature.py, build/stream.py).
-#: Reserved so they can never collide with a passthrough attribute column from
-#: the input GeoParquet - `x` and `y` in particular are extremely common
-#: attribute names, and a plain "x"/"y" collision either crashes
-#: (ArrowInvalid: Multiple matches for FieldRef.Name(x)) or, worse, resolves
-#: silently to the wrong column later on. See build/feature.py's
-#: `resolve_leaf_index` for the other half of this fix.
-COGP_X = "__cogp_x"
-COGP_Y = "__cogp_y"
-COGP_HILBERT = "__cogp_hilbert"
-# The SOURCE lon/lat, carried through so the writer never has to reconstruct a coordinate
-# from its quantized form. `__cogp_x`/`__cogp_y` are index inputs -- they feed the Hilbert
-# key and the density quota, both of which work in grid space -- and they are lossy by
-# construction (18.7mm). Writing the de-quantized grid value back out made every point
-# artifact unfaithful to its source for no benefit: the output is float64 either way, so it
-# was paying 16 bytes per vertex to store ~31 bits per axis. See build/vertex.py, which has
-# always read source coordinates and is bit-faithful as a result.
-COGP_LON = "__cogp_lon"
-COGP_LAT = "__cogp_lat"
-_RESERVED_INTERNAL_COLUMNS = (COGP_X, COGP_Y, COGP_HILBERT, COGP_LON, COGP_LAT)
-_RESERVED_PREFIX = "__cogp_"
+# The reserved internal column names are defined in io/writer.py, the lowest module both
+# this pipeline and every builder already import, so there is exactly one definition of
+# each rather than a constant here and string literals in the builders.
+_RESERVED_INTERNAL_COLUMNS = RESERVED_INTERNAL_COLUMNS
+_RESERVED_PREFIX = RESERVED_PREFIX
 
 
 def _check_no_reserved_columns(names):
@@ -313,7 +303,12 @@ class VertexConfig(BuildConfig):
     oversize_span: int = 2**31 // 64
     selector: str = "area"
     class_order: tuple[str, ...] | None = None
-    streaming: bool = False
+    #: Streaming is the default. Both paths produce byte-identical output for the same
+    #: input, so this is a policy choice rather than a behaviour change: the streaming
+    #: geometry path never decodes every feature's coordinate array up front, which is the
+    #: cost that decides whether a large input builds at all. Set False for the in-memory
+    #: path, which is also the reference the byte-identity tests compare against.
+    streaming: bool = True
     target_bytes: int = 262_144
     batch_size: int = 100_000
     level_bytes: int | None = DEFAULT_LEVEL_BYTES

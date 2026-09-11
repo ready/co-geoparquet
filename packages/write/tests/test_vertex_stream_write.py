@@ -248,7 +248,9 @@ class TestWiring:
 
     def test_vertex_config_has_streaming_and_target_bytes_defaults(self, tmp_path):
         cfg = VertexConfig(out_parquet=tmp_path / "g.parquet", out_manifest=tmp_path / "g.gpqm")
-        assert cfg.streaming is False
+        # Streaming is the default: it never decodes every coordinate array up front, which
+        # is what decides whether a large input builds at all.
+        assert cfg.streaming is True
         assert cfg.target_bytes == 262_144
 
     def test_vertex_pipeline_build_routes_streaming_flag(self, tmp_path):

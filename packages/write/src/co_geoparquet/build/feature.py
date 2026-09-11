@@ -19,10 +19,11 @@ from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
 from ..io.writer import (GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
                           check_lod_column_free, column_span_single, column_spans,
-                          attribute_schema, attribute_span,
-                          eligible_attribute_columns, footer_free_header,
+                          COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
+                          attribute_header, attribute_span,
+                          plan_attribute_columns, footer_free_header,
                           geo_metadata, make_layer, resolve_leaf_index)
-from ..lod.density import LAYER_TARGETS, assign_lod_levels
+from ..lod.density import assign_lod_levels, resolve_targets
 from ..manifest.format import (_FIELDS_02, Manifest, attr_field_names,
                                 write_manifest)
 
@@ -35,22 +36,6 @@ WKB_WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_versio
 _VALID_ENCODINGS = ("geoarrow", "wkb")
 
 
-def _resolve_coord_columns(table):
-    """(x_col, y_col, hilbert_col) names actually present in `ingested_path`.
-
-    `FeaturePipeline._quantize_and_index` (pipeline.py) now writes these under
-    the reserved `__cogp_x`/`__cogp_y`/`__cogp_hilbert` names, so they can never
-    collide with a passthrough attribute column also named `x`/`y` (the bug this
-    was added to fix). But `build()` is also a low-level primitive called
-    directly with a pre-quantized `x`/`y`/`hilbert` Parquet file that predates
-    this rename (see the geoparquet-tiling repo's migration-parity test) - so
-    both names are accepted here, preferring the reserved ones when present.
-    """
-    if "__cogp_hilbert" in table.column_names:
-        return "__cogp_x", "__cogp_y", "__cogp_hilbert"
-    return "x", "y", "hilbert"
-
-
 def _exact_coord_columns(table):
     """(lon_col, lat_col) if the ingested file carries source coordinates, else None.
 
@@ -61,8 +46,8 @@ def _exact_coord_columns(table):
     path taken for a pipeline-produced artifact.
     """
     names = table.column_names
-    if "__cogp_lon" in names and "__cogp_lat" in names:
-        return "__cogp_lon", "__cogp_lat"
+    if COGP_LON in names and COGP_LAT in names:
+        return COGP_LON, COGP_LAT
     return None
 
 
@@ -113,15 +98,19 @@ def build(ingested_path, out_parquet, out_manifest,
     compatibility with this function's pre-existing low-level contract (a
     caller supplying its own pre-quantized `x`/`y`/`hilbert` file directly,
     without going through FeaturePipeline), the bare names. See
-    `_resolve_coord_columns`.
+    the reserved `__cogp_*` names.
     """
     if encoding not in _VALID_ENCODINGS:
         raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
 
-    targets = LAYER_TARGETS if targets is None else targets
     table = pq.read_table(ingested_path)
+    # Derived from the INGESTED row count, not from the renderable subset, so the two point
+    # paths resolve the same ladder for the same input -- `build/stream.py` knows this
+    # number before it has assigned a level to anything, and the rung count is insensitive
+    # to the handful of null-geometry rows the two figures differ by.
+    targets = resolve_targets(targets, table.num_rows)
     check_lod_column_free(table.column_names, lod_column)
-    xcol, ycol, hcol = _resolve_coord_columns(table)
+    xcol, ycol, hcol = COGP_X, COGP_Y, COGP_HILBERT
     h = table.column(hcol).to_numpy()
     x = table.column(xcol).to_numpy()
     y = table.column(ycol).to_numpy()
@@ -256,12 +245,7 @@ def build(ingested_path, out_parquet, out_manifest,
     else:
         gi = resolve_leaf_index(md, "geometry")
 
-    # Addressed attribute columns, resolved from the WRITTEN file -- same rule as the
-    # geometry pipelines in build/vertex.py.
-    attr_names = eligible_attribute_columns(
-        pq.ParquetFile(out_parquet).schema_arrow, geometry_column="geometry",
-        requested=None if attribute_offsets is None else list(attribute_offsets))
-    attr_indices = [resolve_leaf_index(md, n) for n in attr_names]
+    attr_names, attr_indices = plan_attribute_columns(out_parquet, md, attribute_offsets)
 
     per_layer = {L: [] for L in range(n_layers)}
     for rg_idx, (L, lo, hi) in enumerate(plan):
@@ -297,9 +281,7 @@ def build(ingested_path, out_parquet, out_manifest,
         # Only when the column is actually there: absent means absent, never `false`,
         # the same convention `streaming` follows.
         **({"lod_column": True} if lod_column else {}),
-        # Absent when nothing is addressed, the same convention `lod_column` follows.
-        **({"attributes": [{"name": n, "parquet_schema": attribute_schema(out_parquet, n)}
-                           for n in attr_names]} if attr_names else {}),
+        **attribute_header(out_parquet, attr_names),
         # The point pipeline only ever writes points, so `geometry_types` is a
         # constant here - but it is written all the same, because a reader that
         # gets the geometry family from the header must not have to special-case

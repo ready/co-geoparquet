@@ -27,12 +27,13 @@ import pyarrow.parquet as pq
 
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
+from ..io.sources import connect as _connect
 from ..io.writer import (GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
                           check_lod_column_free, column_span_single, column_spans,
-                          attribute_schema, attribute_span,
-                          eligible_attribute_columns, footer_free_header,
+                          attribute_header, attribute_span,
+                          plan_attribute_columns, footer_free_header,
                           geo_metadata, make_layer, resolve_leaf_index)
-from ..lod.density import LAYER_TARGETS, assign_lod_levels
+from ..lod.density import assign_lod_levels, resolve_targets
 from ..manifest.format import (_FIELDS_02, Manifest, attr_field_names,
                                 write_manifest)
 
@@ -173,197 +174,213 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
 
     check_lod_column_free(pq.ParquetFile(ingested_path).schema_arrow.names, lod_column)
 
-    targets = LAYER_TARGETS if targets is None else targets
+    # Same derivation as build/feature.py, from the same number, so the streaming and
+    # in-memory paths produce byte-identical output for the same input.
+    n_rows = pq.ParquetFile(ingested_path).metadata.num_rows
+    if n_rows == 0:
+        # Checked here, not at the writer: the LOD sidecar reduces over the coordinate
+        # arrays to find a bbox, so an empty input dies there first with numpy's
+        # "zero-size array to reduction operation minimum", which says nothing about the
+        # input. Same message the geometry streaming path gives.
+        raise ValueError("no rows to write: the input stream was empty")
+    targets = resolve_targets(targets, n_rows)
     side = str(out_parquet) + ".lod.tmp"
     n_good, n_null, n_layers, bbox = _lod_sidecar(ingested_path, side, targets, alpha)
+    try:
 
-    con = duckdb.connect()
-    con.execute(f"SET threads={threads}; SET memory_limit='{memory_limit}';")
-    con.execute("SET preserve_insertion_order=true;")
-    if spill_dir:
-        con.execute(f"SET temp_directory='{spill_dir}';")
+        # The shared factory, not a local connection: it also sets
+        # `enable_geoparquet_conversion=false`, which this function used to omit. That setting
+        # is only unnecessary here because `pipeline.py` strips the `geo` metadata from the
+        # staging file; a direct `build_streaming()` call on a real GeoParquet would hit exactly
+        # the auto-conversion bug `io/sources.connect` was centralised to fix.
+        con = _connect(threads=threads, memory_limit=memory_limit)
+        if spill_dir:
+            con.execute(f"SET temp_directory='{spill_dir}';")
 
-    src = str(ingested_path).replace("'", "''")
-    sd = side.replace("'", "''")
-    # `ingested_path` carries the reserved __cogp_x/__cogp_y/__cogp_hilbert names
-    # (see pipeline.py); alias them to the hidden `_x`/`_y` here so the per-chunk
-    # `_to_geoarrow_table`/`_to_wkb_table` conversion below - the
-    # same de-quantize-then-convert dance `build/feature.py` does once over the
-    # whole table - can find them, rather than leaking the reserved ones into the
-    # artifact this function writes. Both output branches consume and then drop
-    # them; neither publishes the quantized grid any more.
-    #
-    # Aliased to the hidden `_x`/`_y` (not bare `x`/`y`), following the same convention as
-    # the sort's own hidden columns (`_h`, `_lv`, `_pos` below): `x`/`y` are extremely common
-    # passthrough attribute names (as are `lon`/`lat`, below), and a source column already
-    # named `x` would otherwise collide with this alias - `s.* EXCLUDE (...)` only strips the
-    # reserved `__cogp_*` names, so a user's own `x` rides through in `s.*` untouched and
-    # would end up duplicated. See tests/test_stream_lonlat_passthrough.py (this bug, for
-    # `lon`/`lat`/`x`/`y`) and tests/test_column_collision.py (the in-memory path's guard).
-    #
-    # NULL_LEVEL rows sort last, which puts null geometry in a tail the manifest ignores.
-    #
-    # The exact source coordinates ride through the sort alongside the grid values when the
-    # ingested file carries them, so the per-chunk converter can emit them verbatim. They are
-    # EXCLUDEd from `s.*` and re-aliased to the hidden `_lon`/`_lat`, exactly as x/y are
-    # aliased to `_x`/`_y`, so they never reach the output as stray attribute columns and
-    # never collide with a passthrough column of that name either.
-    _has_exact = {"__cogp_lon", "__cogp_lat"}.issubset(
-        set(pq.ParquetFile(ingested_path).schema_arrow.names))
-    _excl = ("__cogp_x, __cogp_y, __cogp_hilbert, __cogp_lon, __cogp_lat"
-             if _has_exact else "__cogp_x, __cogp_y, __cogp_hilbert")
-    _lonlat = ("\n               s.__cogp_lon AS _lon, s.__cogp_lat AS _lat,"
-               if _has_exact else "")
+        src = str(ingested_path).replace("'", "''")
+        sd = side.replace("'", "''")
+        # `ingested_path` carries the reserved __cogp_x/__cogp_y/__cogp_hilbert names
+        # (see pipeline.py); alias them to the hidden `_x`/`_y` here so the per-chunk
+        # `_to_geoarrow_table`/`_to_wkb_table` conversion below - the
+        # same de-quantize-then-convert dance `build/feature.py` does once over the
+        # whole table - can find them, rather than leaking the reserved ones into the
+        # artifact this function writes. Both output branches consume and then drop
+        # them; neither publishes the quantized grid any more.
+        #
+        # Aliased to the hidden `_x`/`_y` (not bare `x`/`y`), following the same convention as
+        # the sort's own hidden columns (`_h`, `_lv`, `_pos` below): `x`/`y` are extremely common
+        # passthrough attribute names (as are `lon`/`lat`, below), and a source column already
+        # named `x` would otherwise collide with this alias - `s.* EXCLUDE (...)` only strips the
+        # reserved `__cogp_*` names, so a user's own `x` rides through in `s.*` untouched and
+        # would end up duplicated. See tests/test_stream_lonlat_passthrough.py (this bug, for
+        # `lon`/`lat`/`x`/`y`) and tests/test_column_collision.py (the in-memory path's guard).
+        #
+        # NULL_LEVEL rows sort last, which puts null geometry in a tail the manifest ignores.
+        #
+        # The exact source coordinates ride through the sort alongside the grid values when the
+        # ingested file carries them, so the per-chunk converter can emit them verbatim. They are
+        # EXCLUDEd from `s.*` and re-aliased to the hidden `_lon`/`_lat`, exactly as x/y are
+        # aliased to `_x`/`_y`, so they never reach the output as stray attribute columns and
+        # never collide with a passthrough column of that name either.
+        _has_exact = {"__cogp_lon", "__cogp_lat"}.issubset(
+            set(pq.ParquetFile(ingested_path).schema_arrow.names))
+        _excl = ("__cogp_x, __cogp_y, __cogp_hilbert, __cogp_lon, __cogp_lat"
+                 if _has_exact else "__cogp_x, __cogp_y, __cogp_hilbert")
+        _lonlat = ("\n               s.__cogp_lon AS _lon, s.__cogp_lat AS _lat,"
+                   if _has_exact else "")
 
-    # Trailing `_pos` tie-break: plain `ORDER BY (lod_level, hilbert)` gives no
-    # stability guarantee for rows that share both - at production scale (~10M
-    # points) two points quantize to the exact same 31-bit grid cell often
-    # enough to matter (core/quantize.py: 18.7mm at the equator), and DuckDB
-    # can then emit them in either order. `build/feature.py`'s in-memory path
-    # sorts via `np.lexsort((h, level))`, which IS stable, so its ties fall
-    # back to original file order - matched here by carrying `s`'s row_number()
-    # position (the row's index in `ingested_path`, the exact array `np.lexsort`
-    # is itself stable over) as a final sort key, then excluding it from the
-    # output columns. See tests/test_stream_geoarrow_geoparquet.py's
-    # TestPointStreamingIsByteIdenticalWithHilbertTies for the fixture that
-    # exercises this (task 18).
-    reader = con.execute(f"""
-        SELECT s.* EXCLUDE ({_excl}, _pos),
-               s.__cogp_x AS _x, s.__cogp_y AS _y,{_lonlat}
-               l.lod_level AS _lv, s.__cogp_hilbert AS _h
-        FROM (SELECT row_number() OVER () - 1 AS _pos, * FROM read_parquet('{src}')) s
-        POSITIONAL JOIN read_parquet('{sd}') l
-        ORDER BY l.lod_level, s.__cogp_hilbert, s._pos
-    """).fetch_record_batch(batch_rows)  # noqa: DeprecationWarning kept for duckdb 1.5 compat
+        # Trailing `_pos` tie-break: plain `ORDER BY (lod_level, hilbert)` gives no
+        # stability guarantee for rows that share both - at production scale (~10M
+        # points) two points quantize to the exact same 31-bit grid cell often
+        # enough to matter (core/quantize.py: 18.7mm at the equator), and DuckDB
+        # can then emit them in either order. `build/feature.py`'s in-memory path
+        # sorts via `np.lexsort((h, level))`, which IS stable, so its ties fall
+        # back to original file order - matched here by carrying `s`'s row_number()
+        # position (the row's index in `ingested_path`, the exact array `np.lexsort`
+        # is itself stable over) as a final sort key, then excluding it from the
+        # output columns. See tests/test_stream_geoarrow_geoparquet.py's
+        # TestPointStreamingIsByteIdenticalWithHilbertTies for the fixture that
+        # exercises this (task 18).
+        reader = con.execute(f"""
+            SELECT s.* EXCLUDE ({_excl}, _pos),
+                   s.__cogp_x AS _x, s.__cogp_y AS _y,{_lonlat}
+                   l.lod_level AS _lv, s.__cogp_hilbert AS _h
+            FROM (SELECT row_number() OVER () - 1 AS _pos, * FROM read_parquet('{src}')) s
+            POSITIONAL JOIN read_parquet('{sd}') l
+            ORDER BY l.lod_level, s.__cogp_hilbert, s._pos
+        """).to_arrow_reader(batch_rows)  # not fetch_record_batch: deprecated in duckdb 1.5.5
 
-    write_opts = GEOARROW_WRITE_OPTS if encoding == "geoarrow" else WKB_WRITE_OPTS
-    _to_output_table = _to_geoarrow_table if encoding == "geoarrow" else _to_wkb_table
+        write_opts = GEOARROW_WRITE_OPTS if encoding == "geoarrow" else WKB_WRITE_OPTS
+        _to_output_table = _to_geoarrow_table if encoding == "geoarrow" else _to_wkb_table
 
-    schema = None
-    writer = None
-    groups = []          # (level, first_hilbert, last_hilbert, row_start, row_count)
-    buf, buf_rows, written = [], 0, 0
+        schema = None
+        writer = None
+        groups = []          # (level, first_hilbert, last_hilbert, row_start, row_count)
+        buf, buf_rows, written = [], 0, 0
 
-    def _output_base(chunk):
-        """One chunk with the hidden sort columns removed - and `_lv` restored as
-        `lod_level` at the position `build/feature.py` appends it (after the
-        coordinate columns `_to_output_table` then drops, so it lands immediately
-        before `geometry`), when the caller asked for it."""
-        out = chunk.drop_columns(["_h", _LEVEL])
-        if lod_column:
-            out = out.append_column(LOD_COLUMN, chunk.column(_LEVEL))
-        return out
+        def _output_base(chunk):
+            """One chunk with the hidden sort columns removed - and `_lv` restored as
+            `lod_level` at the position `build/feature.py` appends it (after the
+            coordinate columns `_to_output_table` then drops, so it lands immediately
+            before `geometry`), when the caller asked for it."""
+            out = chunk.drop_columns(["_h", _LEVEL])
+            if lod_column:
+                out = out.append_column(LOD_COLUMN, chunk.column(_LEVEL))
+            return out
 
-    def flush(chunk):
-        nonlocal written
-        lv = chunk.column(_LEVEL).to_numpy(zero_copy_only=False)
-        hh = chunk.column("_h").to_numpy(zero_copy_only=False)
-        out = _output_base(chunk)
-        out = _to_output_table(out, bbox)
-        writer.write_table(out, row_group_size=len(out))
-        groups.append((int(lv[0]), int(hh[0]), int(hh[-1]), written, len(out)))
-        written += len(out)
+        def flush(chunk):
+            nonlocal written
+            lv = chunk.column(_LEVEL).to_numpy(zero_copy_only=False)
+            hh = chunk.column("_h").to_numpy(zero_copy_only=False)
+            out = _output_base(chunk)
+            out = _to_output_table(out, bbox)
+            writer.write_table(out, row_group_size=len(out))
+            groups.append((int(lv[0]), int(hh[0]), int(hh[-1]), written, len(out)))
+            written += len(out)
 
-    for batch in reader:
-        tb = pa.Table.from_batches([batch])
-        if writer is None:
-            schema = _to_output_table(_output_base(tb), bbox).schema
-            writer = pq.ParquetWriter(out_parquet, schema, **write_opts)
-        buf.append(tb)
-        buf_rows += tb.num_rows
-        while buf_rows >= row_group_size:
+        for batch in reader:
+            tb = pa.Table.from_batches([batch])
+            if writer is None:
+                schema = _to_output_table(_output_base(tb), bbox).schema
+                writer = pq.ParquetWriter(out_parquet, schema, **write_opts)
+            buf.append(tb)
+            buf_rows += tb.num_rows
+            while buf_rows >= row_group_size:
+                merged = pa.concat_tables(buf)
+                # never let a row group straddle a level boundary
+                lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
+                take = min(row_group_size, len(lv))
+                edge = np.flatnonzero(lv[:take] != lv[0])
+                if len(edge):
+                    take = int(edge[0])
+                flush(merged.slice(0, take))
+                rest = merged.slice(take)
+                buf, buf_rows = ([rest], rest.num_rows) if rest.num_rows else ([], 0)
+        if buf_rows:
             merged = pa.concat_tables(buf)
-            # never let a row group straddle a level boundary
-            lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
-            take = min(row_group_size, len(lv))
-            edge = np.flatnonzero(lv[:take] != lv[0])
-            if len(edge):
-                take = int(edge[0])
-            flush(merged.slice(0, take))
-            rest = merged.slice(take)
-            buf, buf_rows = ([rest], rest.num_rows) if rest.num_rows else ([], 0)
-    if buf_rows:
-        merged = pa.concat_tables(buf)
-        while merged.num_rows:
-            lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
-            take = min(row_group_size, len(lv))
-            edge = np.flatnonzero(lv[:take] != lv[0])
-            if len(edge):
-                take = int(edge[0])
-            flush(merged.slice(0, take))
-            merged = merged.slice(take)
-    writer.close()
-    os.remove(side)
+            while merged.num_rows:
+                lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
+                take = min(row_group_size, len(lv))
+                edge = np.flatnonzero(lv[:take] != lv[0])
+                if len(edge):
+                    take = int(edge[0])
+                flush(merged.slice(0, take))
+                merged = merged.slice(take)
+        if writer is None:
+            # Same message the geometry streaming path gives. Without this the close below
+            # raises `AttributeError: 'NoneType' object has no attribute 'close'`, which says
+            # nothing about the input.
+            raise ValueError("no rows to write: the input stream was empty")
+        writer.close()
 
-    md = pq.ParquetFile(out_parquet).metadata
-    assert md.num_row_groups == len(groups), (
-        f"writer emitted {md.num_row_groups} row groups, tracked {len(groups)}")
-    # Resolved by the geometry column's full dotted leaf path (e.g. "geometry.x"),
-    # NOT `md.schema.names.index("x")` - see build/feature.py's `resolve_leaf_index`
-    # docstring for why that would silently prefer a passthrough attribute column
-    # also named "x" over the real coordinate leaf.
-    if encoding == "geoarrow":
-        xi = resolve_leaf_index(md, "geometry.x")
-        yi = resolve_leaf_index(md, "geometry.y")
-    else:
-        gi = resolve_leaf_index(md, "geometry")
+        md = pq.ParquetFile(out_parquet).metadata
+        assert md.num_row_groups == len(groups), (
+            f"writer emitted {md.num_row_groups} row groups, tracked {len(groups)}")
+        # Resolved by the geometry column's full dotted leaf path (e.g. "geometry.x"),
+        # NOT `md.schema.names.index("x")` - see build/feature.py's `resolve_leaf_index`
+        # docstring for why that would silently prefer a passthrough attribute column
+        # also named "x" over the real coordinate leaf.
+        if encoding == "geoarrow":
+            xi = resolve_leaf_index(md, "geometry.x")
+            yi = resolve_leaf_index(md, "geometry.y")
+        else:
+            gi = resolve_leaf_index(md, "geometry")
 
-    # Addressed attribute columns, resolved from the WRITTEN file -- same rule as the
-    # in-memory point path in build/feature.py.
-    attr_names = eligible_attribute_columns(
-        pq.ParquetFile(out_parquet).schema_arrow, geometry_column="geometry",
-        requested=None if attribute_offsets is None else list(attribute_offsets))
-    attr_indices = [resolve_leaf_index(md, n) for n in attr_names]
+        attr_names, attr_indices = plan_attribute_columns(out_parquet, md, attribute_offsets)
 
-    layers = []
-    for L in range(n_layers):
-        idxs = [i for i, g in enumerate(groups) if g[0] == L]
-        if not idxs:
-            continue
-        starts, rs, spans, rc = [], [], [], []
-        attr_spans = [[] for _ in attr_indices]
-        for i in idxs:
-            _, h0, _h1, row_start, count = groups[i]
-            starts.append(h0)
-            rs.append(row_start)
-            if encoding == "geoarrow":
-                spans.append(column_spans(md, i, xi, yi))
-            else:
-                spans.append(column_span_single(md, i, gi))
-            for k, ci in enumerate(attr_indices):
-                attr_spans[k].append(attribute_span(md, i, ci))
-            rc.append(count)
-        # Sentinel bounds the last row group. It must be this layer's largest hilbert
-        # plus one - NOT the next layer's first value, since layers restart at low
-        # hilbert and that would invert the final range.
-        starts.append(groups[idxs[-1]][2] + 1)
-        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc,
-                                  attribute_spans=attr_spans))
+        layers = []
+        for L in range(n_layers):
+            idxs = [i for i, g in enumerate(groups) if g[0] == L]
+            if not idxs:
+                continue
+            starts, rs, spans, rc = [], [], [], []
+            attr_spans = [[] for _ in attr_indices]
+            for i in idxs:
+                _, h0, _h1, row_start, count = groups[i]
+                starts.append(h0)
+                rs.append(row_start)
+                if encoding == "geoarrow":
+                    spans.append(column_spans(md, i, xi, yi))
+                else:
+                    spans.append(column_span_single(md, i, gi))
+                for k, ci in enumerate(attr_indices):
+                    attr_spans[k].append(attribute_span(md, i, ci))
+                rc.append(count)
+            # Sentinel bounds the last row group. It must be this layer's largest hilbert
+            # plus one - NOT the next layer's first value, since layers restart at low
+            # hilbert and that would invert the final range.
+            starts.append(groups[idxs[-1]][2] + 1)
+            layers.append(make_layer(starts, rs, spans=spans, row_counts=rc,
+                                      attribute_spans=attr_spans))
 
-    # Every key build/feature.py writes plus `streaming: True` - including the
-    # footer-free 0.2 keys, whose values are identical because the two paths
-    # write byte-identical Parquet for the same input.
-    header = {"version": "0.2", "order": ORDER, "row_group_size": row_group_size,
-              "alpha": alpha, "targets": list(targets), "rows": written,
-              "renderable_rows": n_good, "streaming": True,
-              "parquet": os.path.basename(out_parquet), "encoding": encoding,
-              # Present only when the column is; see build/feature.py.
-              **({"lod_column": True} if lod_column else {}),
-              **({"attributes": [
-                  {"name": n, "parquet_schema": attribute_schema(out_parquet, n)}
-                  for n in attr_names]} if attr_names else {}),
-              **footer_free_header(out_parquet, bbox, ["Point"],
-                                   write_opts["compression"])}
-    mb = write_manifest(Manifest(header=header, layers=layers), out_manifest,
-                        fields=_FIELDS_02 + attr_field_names(len(attr_names)))
+        # Every key build/feature.py writes plus `streaming: True` - including the
+        # footer-free 0.2 keys, whose values are identical because the two paths
+        # write byte-identical Parquet for the same input.
+        header = {"version": "0.2", "order": ORDER, "row_group_size": row_group_size,
+                  "alpha": alpha, "targets": list(targets), "rows": written,
+                  "renderable_rows": n_good, "streaming": True,
+                  "parquet": os.path.basename(out_parquet), "encoding": encoding,
+                  # Present only when the column is; see build/feature.py.
+                  **({"lod_column": True} if lod_column else {}),
+                  **attribute_header(out_parquet, attr_names),
+                  **footer_free_header(out_parquet, bbox, ["Point"],
+                                       write_opts["compression"])}
+        mb = write_manifest(Manifest(header=header, layers=layers), out_manifest,
+                            fields=_FIELDS_02 + attr_field_names(len(attr_names)))
 
-    if encoding == "geoarrow":
-        geom = sum(md.row_group(i).column(c).total_compressed_size
-                   for i in range(md.num_row_groups) for c in (xi, yi))
-    else:
-        geom = sum(md.row_group(i).column(gi).total_compressed_size
-                   for i in range(md.num_row_groups))
-    return {"rows": written, "null_geom_rows": n_null, "layers": len(layers),
-            "row_groups": md.num_row_groups,
-            "parquet_bytes": os.path.getsize(out_parquet), "manifest_bytes": mb,
-            "geom_bytes_per_point": geom / max(1, n_good)}
+        if encoding == "geoarrow":
+            geom = sum(md.row_group(i).column(c).total_compressed_size
+                       for i in range(md.num_row_groups) for c in (xi, yi))
+        else:
+            geom = sum(md.row_group(i).column(gi).total_compressed_size
+                       for i in range(md.num_row_groups))
+        return {"rows": written, "null_geom_rows": n_null, "layers": len(layers),
+                "row_groups": md.num_row_groups,
+                "parquet_bytes": os.path.getsize(out_parquet), "manifest_bytes": mb,
+                "geom_bytes_per_point": geom / max(1, n_good)}
+    finally:
+        # A temp file, removed however this function exits. It used to be removed only
+        # on the success path, so any failure mid-stream left a `.lod.tmp` beside the
+        # output for someone else to find.
+        if os.path.exists(side):
+            os.remove(side)
