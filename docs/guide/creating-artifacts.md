@@ -94,6 +94,7 @@ need changing.
 | `--level-ratio N` | `level_ratio=` | `4` | How much bigger each level's budget is than the one before it |
 | `--feature-levels N` | `n_feature_levels=` | `4` | How many budgeted levels there are before the remainder level |
 | `--target-bytes N` | `target_bytes=` | `262144` | How big one row group may get. Nothing to do with `--level-bytes` |
+| `--attribute-offsets A,B\|none` | `attribute_offsets=` | every eligible column | Which passthrough columns the manifest addresses, so a reader can fetch them without the Parquet footer. See below |
 | `--vertex-err` | `vertex_err=True` | off | Also write the per-vertex `vertex_err` column — see [Vertex importance](/BLG_TREE) |
 | `--batch-size N` | `batch_size=` | `100000` | `--streaming` only |
 
@@ -133,6 +134,30 @@ the artifacts published from this repo all land at 1.6–1.9 MB. Set `--level-by
 `--target-bytes` is a different budget that happens to be measured in the same unit. It
 closes a **row group**, which is the unit a reader fetches, and it runs after levels are
 already decided. Changing one does not affect the other.
+
+#### `--attribute-offsets`
+
+By default the manifest records the byte range of every eligible passthrough column, per row
+group, so a reader that colours by `class` never reads the Parquet footer. Without it, asking
+for a single attribute costs the whole footer at open, which on a large artifact is megabytes
+before the first pixel ([Attribute columns and styling](/guide/attributes#what-it-costs)).
+
+The cost is manifest size. Each addressed column adds two arrays of one value per row group.
+Measured on a four-column artifact, the manifest goes from 1,128 B with nothing addressed to
+1,341 B with one column and 1,852 B with all four — about a fifth larger per column. That is
+cheap for a handful of columns and not cheap for a wide input, where the manifest ends up
+driven by column count rather than by geometry. Narrow the set when that matters:
+
+```sh
+co-geoparquet build in.parquet out.parquet --attribute-offsets class,height
+co-geoparquet build in.parquet out.parquet --attribute-offsets none
+```
+
+Only flat columns are addressed. A nested column's Parquet value count is its leaf count
+rather than its row count, and the manifest carries no per-column value count to tell the two
+apart, so nested columns are skipped and stay on the footer path. `geometry`, `lod_level` and
+`vertex_err` are never addressed as attributes: the manifest already locates the first and
+last, and the layer index *is* the LOD level.
 
 `--vertex-err` is ignored with a warning on a point input — a point has no chord to deviate
 from, so there is no vertex error to record.

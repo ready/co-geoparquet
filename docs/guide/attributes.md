@@ -44,13 +44,21 @@ is a plain `getChild(name).get(index)` — null-safe, because a row group may ca
 
 ## What it costs
 
-**Carrying any attribute column costs one Parquet footer read**, because only the footer
-says where an attribute chunk is. Geometry-only stays footer-free. (This is the *planned*
-read. On the [plain path](/guide/plain-geoparquet) the table is the whole file, so every
-column is already there and `columns` is ignored — see below.)
+**Nothing, if the manifest addresses the column.** An artifact built with
+`--attribute-offsets` (the default) records each passthrough column's byte range per row
+group, so a reader fetches one the same way it fetches geometry: from the manifest, with no
+footer read. `ready.source` stays `"manifest"` and `stats().footerBytes` stays `0`.
 
-On the California buildings artifact that footer is 10.40 MB, paid once at open, and the
-columns themselves are nearly free ([Measurements §5](/MEASUREMENTS)):
+**One Parquet footer read, if it does not.** That is the case for an artifact built with
+`--attribute-offsets none`, for one built before the feature existed, and for any column the
+manifest does not address — the reason string names the column that forced it. Only the
+footer says where an unaddressed chunk is. (This is the *planned* read. On the
+[plain path](/guide/plain-geoparquet) the table is the whole file, so every column is
+already there and `columns` is ignored — see below.)
+
+The rest of this section is the cost when the column is **not** addressed. On the California
+buildings artifact that footer is 10.40 MB, paid once at open, and the columns themselves
+are nearly free ([Measurements §5](/MEASUREMENTS)):
 
 | columns carried | source | open | whole L0 | payload past the footer |
 |---|---|---|---|---|
@@ -67,6 +75,10 @@ designing around:
   `columns` set pays a second footer.
 - **Don't add a column to a geometry-only view for free.** Going from none to one is the
   step that costs 10.40 MB on that artifact; going from one to four costs 90 KB.
+- **Or build the artifact so the question does not arise.** With the column addressed,
+  going from none to one costs nothing at open and only the column's own bytes per view.
+  The trade moves to the manifest, which grows by about a fifth per addressed column — see
+  [`--attribute-offsets`](/guide/creating-artifacts#attribute-offsets).
 
 `onFetcher`'s `stats()` reports `footerBytes` so an app can show what it paid, and
 `ready`'s `source` reports `"manifest"` (footer-free) versus `"footer"`.

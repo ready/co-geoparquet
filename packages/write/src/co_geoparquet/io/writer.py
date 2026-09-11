@@ -15,6 +15,8 @@ The three builds still enumerate their own row groups - they differ for real
 reasons - and each ends with one make_layer() call.
 """
 import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from ..manifest.format import Layer
 from .footer import geometry_schema_elements
@@ -212,6 +214,73 @@ def verr_length(md, rg_index, vi, span):
     return c.total_compressed_size
 
 
+#: Columns a manifest never addresses as attributes: the geometry column is addressed by
+#: `byte_offset_geom`, `vertex_err` by `byte_length_verr`, and the layer index IS the LOD
+#: level, so addressing `lod_level` would let a reader pay for a constant it already knows.
+_NEVER_ADDRESSED = (VERTEX_ERR_COLUMN, "lod_level")
+
+
+def attribute_span(md, rg_index, ci):
+    """(byte_offset, byte_length) of one row group's chunk for column index `ci`.
+
+    The WHOLE chunk, dictionary page included. `data_page_offset` points past a dictionary
+    page that `total_compressed_size` still counts, so the naive pair would start after the
+    dictionary and run past the end of the chunk, into whatever column follows -- silently,
+    since nothing downstream can tell a wrong offset from a right one. Taking the chunk's
+    own start makes the range right under either encoding rather than right only because
+    every writer here sets `use_dictionary=False`. See docs/FORMAT.md, "Attribute columns".
+    """
+    c = md.row_group(rg_index).column(ci)
+    start = c.dictionary_page_offset
+    if start is None:
+        start = c.data_page_offset
+    return (start, c.total_compressed_size)
+
+
+def eligible_attribute_columns(schema_arrow, geometry_column, requested=None):
+    """Top-level column names a manifest may address, in schema order.
+
+    Excludes the geometry column and the reserved ones, and any NESTED column: a nested
+    column's Parquet `num_values` is its leaf value count rather than its row count, and the
+    manifest carries no per-attribute value count to tell the two apart. `requested` narrows
+    the result while preserving schema order; `[]` addresses nothing.
+    """
+    out = []
+    for field in schema_arrow:
+        if field.name == geometry_column or field.name in _NEVER_ADDRESSED:
+            continue
+        if pa.types.is_nested(field.type):
+            continue
+        if requested is not None and field.name not in requested:
+            continue
+        out.append(field.name)
+    return out
+
+
+def attribute_schema(path, name):
+    """One flat column's Parquet schema subtree, in `parquet_schema`'s form.
+
+    Element 0 is a root group with `num_children` rewritten to 1, so the array is a
+    self-contained schema tree a reader can hand straight to a Parquet reader -- exactly the
+    shape the geometry's `parquet_schema` uses.
+    """
+    schema = pq.ParquetFile(path).metadata.schema
+    root = {"name": "schema", "repetition_type": "REQUIRED", "num_children": 1}
+    for i in range(len(schema)):
+        col = schema.column(i)
+        if col.path != name:
+            continue
+        leaf = {
+            "name": name,
+            "type": col.physical_type,
+            "repetition_type": "OPTIONAL" if col.max_definition_level else "REQUIRED",
+        }
+        if col.converted_type is not None and col.converted_type != "NONE":
+            leaf["converted_type"] = col.converted_type
+        return [root, leaf]
+    raise ValueError(f"{name!r} is not a leaf column of {path}")
+
+
 def resolve_leaf_index(md, path):
     """The column index whose full dotted leaf path is exactly `path` (e.g.
     "geometry.x"), NOT `md.schema.names.index(...)`.
@@ -233,7 +302,7 @@ def resolve_leaf_index(md, path):
 
 
 def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
-              max_extent=None, byte_length_verr=None):
+              max_extent=None, byte_length_verr=None, attribute_spans=None):
     """Assemble a Layer with the dtypes manifest.format._FIELDS_02 requires.
 
     `hilbert_starts` holds one more entry than `row_counts`: the trailing sentinel
@@ -261,7 +330,7 @@ def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
     else:
         og, lg, nv = [], [], []
 
-    return Layer(
+    layer = Layer(
         hilbert_start=np.array(hilbert_starts, dtype=np.int64),
         row_start=np.array(row_starts, dtype=np.int64),
         row_count=np.array(row_counts, dtype=np.int32),
@@ -270,6 +339,16 @@ def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
         num_values=np.array(nv, dtype=np.int32),
         **extra,
     )
+    # `attribute_spans` is one list per addressed column, each holding this layer's
+    # (offset, length) pairs in the same row-group order as `spans`. Attached after
+    # construction: `Layer` declares a fixed field set and these are indexed by position in
+    # `header.attributes`, so they cannot be declared attributes.
+    for i, per_group in enumerate(attribute_spans or []):
+        offs = [o for o, _ in per_group]
+        lens = [n for _, n in per_group]
+        setattr(layer, f"byte_offset_attr{i}", np.array(offs, dtype=np.int64))
+        setattr(layer, f"byte_length_attr{i}", np.array(lens, dtype=np.int32))
+    return layer
 
 
 def footer_free_header(out_parquet, bbox, geometry_types, codec):

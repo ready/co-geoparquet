@@ -134,6 +134,12 @@ def _add_build_args(sub):
         help="[lines/polygons] factor between consecutive LOD levels' byte budgets "
              "(default: 4)")
     sub.add_argument(
+        "--attribute-offsets", default=None, dest="attribute_offsets", metavar="A,B|none",
+        help="[lines/polygons] passthrough columns whose byte ranges the manifest addresses, "
+             "so a reader can fetch them without reading the Parquet footer (default: every "
+             "eligible column; 'none' disables). Each column grows the manifest by about "
+             "a fifth, so narrow this on a wide input")
+    sub.add_argument(
         "--batch-size", type=int, default=None, dest="batch_size", metavar="N",
         help="[lines/polygons, --streaming] rows per streamed batch (default: 100000)")
     sub.add_argument(
@@ -204,6 +210,10 @@ def _build_kwargs(args):
         kw["level_bytes"] = _level_bytes(args.level_bytes)
     if args.level_ratio is not None:
         kw["level_ratio"] = args.level_ratio
+    if args.attribute_offsets is not None:
+        kw["attribute_offsets"] = (
+            () if args.attribute_offsets == "none"
+            else tuple(n.strip() for n in args.attribute_offsets.split(",") if n.strip()))
     if args.batch_size is not None:
         kw["batch_size"] = args.batch_size
     if args.targets is not None:

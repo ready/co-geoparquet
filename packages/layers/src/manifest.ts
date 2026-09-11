@@ -130,13 +130,18 @@ const FIELD_BY_WIRE = new Map(KNOWN_FIELDS.map((f) => [f.wire, f] as const));
 const LEGACY_DEFAULT_FIELDS = KNOWN_FIELDS.slice(0, 6).map((f) => f.wire);
 
 function fieldSpecFor(wire: string): FieldSpec {
-  return (
-    FIELD_BY_WIRE.get(wire) ?? {
-      wire,
-      wireWidth: "int64",
-      representation: "bigint",
-    }
-  );
+  const known = FIELD_BY_WIRE.get(wire);
+  if (known !== undefined) return known;
+  // The indexed attribute fields cannot be enumerated in `KNOWN_FIELDS` -- there is one pair
+  // per addressed column and the count is per artifact -- so their widths are matched rather
+  // than looked up. Offsets are int64 and lengths int32, per docs/FORMAT.md's Types table.
+  if (/^byte_offset_attr\d+$/.test(wire)) {
+    return { wire, wireWidth: "int64", representation: "number" };
+  }
+  if (/^byte_length_attr\d+$/.test(wire)) {
+    return { wire, wireWidth: "int32", representation: "number" };
+  }
+  return { wire, wireWidth: "int64", representation: "bigint" };
 }
 
 /**
@@ -200,6 +205,19 @@ export interface ManifestHeader {
   readonly codec?: string;
   /** The geometry column's Parquet schema subtree — see {@link ParquetSchemaElement}. */
   readonly parquet_schema?: readonly ParquetSchemaElement[];
+  /**
+   * Passthrough attribute columns this manifest addresses, in the order their
+   * `byte_offset_attrN` / `byte_length_attrN` field pairs appear in `fields`. Absent when
+   * none are addressed, which is every manifest written before the feature existed.
+   *
+   * Each entry's `parquet_schema` is that column's own subtree, in the same form as the
+   * geometry's. It is what makes an attribute read footer-free: without it a reader has the
+   * column's bytes but not its shape. See docs/FORMAT.md, "Attribute columns".
+   */
+  readonly attributes?: readonly {
+    readonly name: string;
+    readonly parquet_schema?: readonly ParquetSchemaElement[];
+  }[];
   /**
    * Present only on an artifact whose companion Parquet carries the optional
    * `vertex_err: list<uint8>` column (`co-geoparquet build --vertex-err`); absent otherwise, and

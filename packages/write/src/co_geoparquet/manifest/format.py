@@ -85,6 +85,34 @@ _FIELDS_01 = (
 _DTYPE = dict(_FIELDS_02 + _EXTENT_FIELDS + _VERR_FIELDS + _FIELDS_01)
 
 
+def attr_field_names(n):
+    """The `(name, dtype)` pairs for `n` addressed attribute columns, in field order.
+
+    Indexed rather than column-named: a column name is arbitrary user data (spaces, dots,
+    non-ASCII) and a field name is a wire contract, so `header.attributes` carries the names
+    and the field carries the position. APPENDED after every other field group, per the
+    prefix-chain rule above, so a fixture written before attributes existed still decodes as
+    a prefix of the newer list.
+    """
+    out = []
+    for i in range(n):
+        out.append((f"byte_offset_attr{i}", "<i8"))
+        out.append((f"byte_length_attr{i}", "<i4"))
+    return tuple(out)
+
+
+def _dtype_for(name):
+    """Wire width for a field name, including the indexed attribute fields `_DTYPE` cannot
+    enumerate. An unknown name falls back to int64, which never loses precision."""
+    if name in _DTYPE:
+        return _DTYPE[name]
+    if name.startswith("byte_offset_attr"):
+        return "<i8"
+    if name.startswith("byte_length_attr"):
+        return "<i4"
+    return "<i8"
+
+
 def _zigzag(a):
     return (a << np.int64(1)) ^ (a >> np.int64(63))
 
@@ -195,7 +223,7 @@ def _fields_from_header(header):
     names = header.get("fields")
     if not names:
         return None
-    return [(n, _DTYPE.get(n, "<i8")) for n in names]
+    return [(n, _dtype_for(n)) for n in names]
 
 
 def write_manifest(m, path, fields=None):
@@ -250,7 +278,7 @@ def read_manifest(path):
     pos += hdr_len
 
     names = header.get("fields") or [n for n, _ in _FIELDS_01]
-    fields = [(n, _DTYPE.get(n, "<i8")) for n in names]
+    fields = [(n, _dtype_for(n)) for n in names]
 
     layers = []
     while pos < len(raw):
@@ -264,7 +292,15 @@ def read_manifest(path):
             pos += blen
             arrays.append(vals)
         kw = {name: arrays[i + 1].astype(code) for i, (name, code) in enumerate(fields)}
-        layers.append(Layer(hilbert_start=arrays[0], **kw))
+        # `Layer` declares the fixed field set; the indexed attribute arrays are attached
+        # after construction so `write_manifest`'s `getattr(layer, name)` finds them exactly
+        # as it finds the declared ones, and `__post_init__`'s zero-filling stays untouched.
+        declared = {k: v for k, v in kw.items() if k in Layer.__dataclass_fields__}
+        layer = Layer(hilbert_start=arrays[0], **declared)
+        for name, values in kw.items():
+            if name not in declared:
+                setattr(layer, name, values)
+        layers.append(layer)
 
     return Manifest(header=header, layers=layers)
 

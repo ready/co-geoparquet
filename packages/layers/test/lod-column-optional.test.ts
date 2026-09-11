@@ -84,17 +84,17 @@ function metadataWithColumns(columns: readonly string[]): FileMetaData {
 
 // ---- readableDefaultColumns ----------------------------------------------------------
 
-test("readableDefaultColumns: keeps lod_level when the file declares it", () => {
+test("readableDefaultColumns: never keeps lod_level, even when the file declares it", () => {
+  // The layer index IS the level, so the column is redundant wherever it appears.
   assert.deepEqual(readableDefaultColumns(metadataWithColumns(["lod_level", "geometry"])),
-                   ["geometry", "lod_level"]);
+                   ["geometry"]);
 });
 
-test("readableDefaultColumns: drops lod_level when the file does not declare it", () => {
-  // The default artifact shape since the column became opt-in.
+test("readableDefaultColumns: a file without lod_level reads the same", () => {
+  // The default artifact shape since the column became opt-in -- and now indistinguishable
+  // from one that has it, as far as what gets requested.
   assert.deepEqual(readableDefaultColumns(metadataWithColumns(["geometry"])), ["geometry"]);
-  // ...and DEFAULT_COLUMNS itself still names both, so the narrowing is per file, not a
-  // change to what this reader can read.
-  assert.deepEqual(DEFAULT_COLUMNS, ["geometry", "lod_level"]);
+  assert.deepEqual(DEFAULT_COLUMNS, ["geometry"]);
 });
 
 test("readableDefaultColumns: a passthrough attribute is not mistaken for the LOD column", () => {
@@ -195,11 +195,11 @@ test("footer path: a genuinely unknown attribute column still fails, and says so
 
 // ---- the footer path over a real artifact WITH the column ------------------------------
 
-test("footer path: an artifact that does carry lod_level is read from the column, not the layer",
+test("footer path: lod_level is not requested even when the artifact carries it",
      async () => {
-  // `lines.parquet` predates the opt-in and still has it. Proof that the column is the
-  // source here: the level passed in is deliberately wrong (99), and the batch reports the
-  // levels the FILE says.
+  // `lines.parquet` predates the opt-in and still has the column. It is not read anyway:
+  // the layer index IS the level, so the batch reports the level it was ASKED for (99 here,
+  // deliberately not a level the file contains) rather than what the column says.
   const server = fileServer(path.join(DATA, "lines.parquet"));
   const fetcher = createHyparquetFetcher({
     parquetUrl: "https://host/lines.parquet", fetchImpl: server.impl,
@@ -211,7 +211,8 @@ test("footer path: an artifact that does carry lod_level is read from the column
     const rows = Number(metadata.row_groups[0]!.num_rows);
     const batch = await fetcher.fetchRowGroup({ level: 99, start: 0, end: rows });
     assert.equal(batch.lodLevel.length, rows);
-    assert.ok(![...batch.lodLevel].includes(99), "the level came from the layer, not the column");
+    assert.ok([...batch.lodLevel].every((v) => v === 99),
+              "the level comes from the layer, and the column is never fetched");
     assert.equal(batch.attributes, undefined, "lod_level is a known column, not an attribute");
   } finally {
     fetcher.dispose();

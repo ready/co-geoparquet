@@ -56,12 +56,13 @@ from ..io.footer import geometry_leaf_paths
 from ..io.writer import (LOD_COLUMN, NULL_LEVEL, VERTEX_ERR_COLUMN,
                           VERTEX_ERR_HEADER, check_lod_column_free,
                           check_vertex_err_free, column_span_single, column_spans,
-                          footer_free_header, geo_metadata, make_layer,
-                          resolve_leaf_index, verr_length)
+                          attribute_schema, attribute_span,
+                          eligible_attribute_columns, footer_free_header,
+                          geo_metadata, make_layer, resolve_leaf_index, verr_length)
 from ..lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
                             levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
 from ..manifest.format import (_DILATED_FIELDS_02, _DILATED_FIELDS_02_VERR,
-                                Manifest, write_manifest)
+                                Manifest, attr_field_names, write_manifest)
 
 #: Same default as `build/vertex.py`'s `build_geometry`/`VertexConfig.oversize_span`.
 DEFAULT_OVERSIZE_SPAN = 2**31 // 64
@@ -381,7 +382,8 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box, vertex_err=False)
 def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
                            row_group_size, target_bytes, promote_multi, bbox, n_layers,
                            level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
-                           encoding="geoarrow", lod_column=False, vertex_err=False):
+                           encoding="geoarrow", lod_column=False, vertex_err=False,
+                           attribute_offsets=None):
     """Stage 4 proper: consume Stage 3's `(lod_level, hilbert)`-sorted
     `RecordBatch`es and write the GeoParquet geometry artifact plus its
     manifest - byte-bounded row groups, never straddling an LOD level.
@@ -496,12 +498,20 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         (vpath,) = geometry_leaf_paths(out_parquet, column=VERTEX_ERR_COLUMN)
         vi = resolve_leaf_index(md, vpath)
 
+    # Addressed attribute columns, resolved from the WRITTEN file -- same rule as the
+    # in-memory path in build/vertex.py.
+    attr_names = eligible_attribute_columns(
+        pq.ParquetFile(out_parquet).schema_arrow, geometry_column="geometry",
+        requested=None if attribute_offsets is None else list(attribute_offsets))
+    attr_indices = [resolve_leaf_index(md, n) for n in attr_names]
+
     layers = []
     for L in range(n_layers):
         idxs = [i for i, g in enumerate(groups) if g[0] == L]
         if not idxs:
             continue
         starts, rs, spans, rc, mx, vl = [], [], [], [], [], []
+        attr_spans = [[] for _ in attr_indices]
         for i in idxs:
             _, h0, _h1, row_start, count, ext_max = groups[i]
             starts.append(h0)
@@ -512,11 +522,14 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
                 spans.append(column_span_single(md, i, gi))
             if vertex_err:
                 vl.append(verr_length(md, i, vi, spans[-1]))
+            for k, ci in enumerate(attr_indices):
+                attr_spans[k].append(attribute_span(md, i, ci))
             rc.append(count)
             mx.append(ext_max)
         starts.append(groups[idxs[-1]][2] + 1)
         layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx,
-                                  byte_length_verr=vl if vertex_err else None))
+                                  byte_length_verr=vl if vertex_err else None,
+                                  attribute_spans=attr_spans))
 
     # Matches build/vertex.py's n_good exactly: the count of rows actually
     # covered by a manifest layer, i.e. every group EXCEPT the NULL_LEVEL tail
@@ -534,6 +547,8 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         # Present only when the column is; see build/feature.py.
         **({"lod_column": True} if lod_column else {}),
         **({VERTEX_ERR_COLUMN: VERTEX_ERR_HEADER} if vertex_err else {}),
+        **({"attributes": [{"name": n, "parquet_schema": attribute_schema(out_parquet, n)}
+                           for n in attr_names]} if attr_names else {}),
         # Every key build/vertex.py writes plus `streaming: True`; the two paths
         # write byte-identical Parquet, so `parquet_schema` and `bbox` match too.
         **footer_free_header(out_parquet, bbox, [geom_type],
@@ -541,7 +556,8 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     }
     manifest_bytes = write_manifest(
         Manifest(header=header, layers=layers), out_manifest,
-        fields=_DILATED_FIELDS_02_VERR if vertex_err else _DILATED_FIELDS_02)
+        fields=((_DILATED_FIELDS_02_VERR if vertex_err else _DILATED_FIELDS_02)
+                + attr_field_names(len(attr_names))))
 
     if encoding == "geoarrow":
         geom_bytes = sum(md.row_group(i).column(c).total_compressed_size
@@ -567,7 +583,7 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
                              threads=10, sidecar_memory_limit="24GB",
                              sort_memory_limit="8GB", temp_directory=None,
                              batch_size=100_000, encoding="geoarrow", lod_column=False,
-                             vertex_err=False):
+                             vertex_err=False, attribute_offsets=None):
     """Stages 1-4 wired together: the cheap sidecar, level/hilbert assignment,
     the spilling sort, and finally the byte-bounded-row-group write - the
     streaming counterpart to `build/vertex.py`'s `build_geometry`.
@@ -609,4 +625,5 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
                                   promote_multi=has_multi, bbox=bbox, n_layers=n_layers,
                                   level_bytes=level_bytes, level_ratio=level_ratio,
                                   encoding=encoding, lod_column=lod_column,
-                                  vertex_err=vertex_err)
+                                  vertex_err=vertex_err,
+                                  attribute_offsets=attribute_offsets)
