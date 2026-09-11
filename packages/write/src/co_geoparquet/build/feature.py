@@ -17,36 +17,19 @@ import pyarrow.parquet as pq
 
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
-from ..io.writer import (GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
-                          check_lod_column_free, column_span_single, column_spans,
-                          footer_free_header, geo_metadata, make_layer,
-                          resolve_leaf_index)
-from ..lod.density import LAYER_TARGETS, assign_lod_levels
-from ..manifest.format import _FIELDS_02, Manifest, write_manifest
+from ..io.writer import (VALID_ENCODINGS, WKB_WRITE_OPTS, GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
+                          check_geometry_column_free, check_lod_column_free, COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
+                          attribute_header, ArtifactSpans, footer_free_header,
+                          geo_metadata, make_layer)
+from ..lod.density import assign_lod_levels, resolve_targets
+from ..manifest.format import (_FIELDS_02, Manifest, attr_field_names,
+                                write_manifest)
 
 # Same shape as GEOARROW_WRITE_OPTS but with no column_encoding entry: WKB's
 # `geometry` column is a flat binary leaf, not a nested struct with `.x`/`.y`
 # children, so BYTE_STREAM_SPLIT (which only applies to fixed-width numeric
 # leaves) has nothing to attach to here.
-WKB_WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
 
-_VALID_ENCODINGS = ("geoarrow", "wkb")
-
-
-def _resolve_coord_columns(table):
-    """(x_col, y_col, hilbert_col) names actually present in `ingested_path`.
-
-    `FeaturePipeline._quantize_and_index` (pipeline.py) now writes these under
-    the reserved `__cogp_x`/`__cogp_y`/`__cogp_hilbert` names, so they can never
-    collide with a passthrough attribute column also named `x`/`y` (the bug this
-    was added to fix). But `build()` is also a low-level primitive called
-    directly with a pre-quantized `x`/`y`/`hilbert` Parquet file that predates
-    this rename (see the geoparquet-tiling repo's migration-parity test) - so
-    both names are accepted here, preferring the reserved ones when present.
-    """
-    if "__cogp_hilbert" in table.column_names:
-        return "__cogp_x", "__cogp_y", "__cogp_hilbert"
-    return "x", "y", "hilbert"
 
 
 def _exact_coord_columns(table):
@@ -59,8 +42,8 @@ def _exact_coord_columns(table):
     path taken for a pipeline-produced artifact.
     """
     names = table.column_names
-    if "__cogp_lon" in names and "__cogp_lat" in names:
-        return "__cogp_lon", "__cogp_lat"
+    if COGP_LON in names and COGP_LAT in names:
+        return COGP_LON, COGP_LAT
     return None
 
 
@@ -90,7 +73,7 @@ def _row_group_plan_a(level_sorted, n_good, row_group_size):
 
 def build(ingested_path, out_parquet, out_manifest,
           row_group_size=10_000, targets=None, alpha=0.6, encoding="geoarrow",
-          lod_column=False):
+          lod_column=False, attribute_offsets=None):
     """Writes GeoParquet.
 
     `encoding="geoarrow"` (default) writes a GeoArrow-native `geometry`
@@ -111,15 +94,20 @@ def build(ingested_path, out_parquet, out_manifest,
     compatibility with this function's pre-existing low-level contract (a
     caller supplying its own pre-quantized `x`/`y`/`hilbert` file directly,
     without going through FeaturePipeline), the bare names. See
-    `_resolve_coord_columns`.
+    the reserved `__cogp_*` names.
     """
-    if encoding not in _VALID_ENCODINGS:
-        raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+    if encoding not in VALID_ENCODINGS:
+        raise ValueError(f"encoding must be one of {VALID_ENCODINGS!r}, got {encoding!r}")
 
-    targets = LAYER_TARGETS if targets is None else targets
     table = pq.read_table(ingested_path)
+    # Derived from the INGESTED row count, not from the renderable subset, so the two point
+    # paths resolve the same ladder for the same input -- `build/stream.py` knows this
+    # number before it has assigned a level to anything, and the rung count is insensitive
+    # to the handful of null-geometry rows the two figures differ by.
+    targets = resolve_targets(targets, table.num_rows)
+    check_geometry_column_free(table.column_names)
     check_lod_column_free(table.column_names, lod_column)
-    xcol, ycol, hcol = _resolve_coord_columns(table)
+    xcol, ycol, hcol = COGP_X, COGP_Y, COGP_HILBERT
     h = table.column(hcol).to_numpy()
     x = table.column(xcol).to_numpy()
     y = table.column(ycol).to_numpy()
@@ -244,15 +232,7 @@ def build(ingested_path, out_parquet, out_manifest,
     assert md.num_row_groups == len(plan) + len(tail), (
         f"writer emitted {md.num_row_groups} row groups, plan had {len(plan) + len(tail)}")
 
-    # Resolved by the geometry column's full dotted leaf path (e.g. "geometry.x"),
-    # NOT `md.schema.names.index("x")` - that list drops the parent struct name,
-    # so a passthrough attribute column also named "x" would silently shadow the
-    # real coordinate leaf instead of failing loudly. See resolve_leaf_index.
-    if encoding == "geoarrow":
-        xi = resolve_leaf_index(md, "geometry.x")
-        yi = resolve_leaf_index(md, "geometry.y")
-    else:
-        gi = resolve_leaf_index(md, "geometry")
+    sp = ArtifactSpans(out_parquet, md, encoding, attribute_offsets)
 
     per_layer = {L: [] for L in range(n_layers)}
     for rg_idx, (L, lo, hi) in enumerate(plan):
@@ -264,16 +244,17 @@ def build(ingested_path, out_parquet, out_manifest,
         if not entries:          # a target ladder can skip a level entirely
             continue
         starts, rs, spans, rc = [], [], [], []
+        attr_spans = [[] for _ in sp.attr_names]
         for rg_idx, lo, hi in entries:
             starts.append(int(h_sorted[lo]))
             rs.append(lo)
-            if encoding == "geoarrow":
-                spans.append(column_spans(md, rg_idx, xi, yi))
-            else:
-                spans.append(column_span_single(md, rg_idx, gi))
+            spans.append(sp.span(rg_idx))
+            for k, one in enumerate(sp.attrs(rg_idx)):
+                attr_spans[k].append(one)
             rc.append(hi - lo)
         starts.append(int(h_sorted[entries[-1][2] - 1]) + 1)
-        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc))
+        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc,
+                                  attribute_spans=attr_spans))
 
     header = {
         "version": "0.2", "order": ORDER, "row_group_size": row_group_size,
@@ -284,6 +265,7 @@ def build(ingested_path, out_parquet, out_manifest,
         # Only when the column is actually there: absent means absent, never `false`,
         # the same convention `streaming` follows.
         **({"lod_column": True} if lod_column else {}),
+        **attribute_header(out_parquet, sp.attr_names),
         # The point pipeline only ever writes points, so `geometry_types` is a
         # constant here - but it is written all the same, because a reader that
         # gets the geometry family from the header must not have to special-case
@@ -291,15 +273,11 @@ def build(ingested_path, out_parquet, out_manifest,
         **footer_free_header(out_parquet, bbox, ["Point"],
                              write_opts["compression"]),
     }
-    manifest_bytes = write_manifest(Manifest(header=header, layers=layers),
-                                    out_manifest, fields=_FIELDS_02)
+    manifest_bytes = write_manifest(
+        Manifest(header=header, layers=layers), out_manifest,
+        fields=_FIELDS_02 + attr_field_names(len(sp.attr_names)))
 
-    if encoding == "geoarrow":
-        geom_bytes = sum(md.row_group(i).column(c).total_compressed_size
-                         for i in range(md.num_row_groups) for c in (xi, yi))
-    else:
-        geom_bytes = sum(md.row_group(i).column(gi).total_compressed_size
-                         for i in range(md.num_row_groups))
+    geom_bytes = sp.geometry_bytes()
     return {
         "rows": int(len(h)), "null_geom_rows": int((~good).sum()), "layers": len(layers),
         "row_groups": md.num_row_groups, "parquet_bytes": os.path.getsize(out_parquet),

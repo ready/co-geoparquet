@@ -93,7 +93,7 @@ def test_varint_roundtrip_on_hostile_values():
 def test_new_encoding_is_materially_smaller(tmp_path):
     """Monotone arrays are why this pays: offsets and row starts collapse to tiny deltas."""
     import gzip as _gz
-    from co_geoparquet.manifest.format import LEGACY_MAGIC, MAGIC
+    from co_geoparquet.manifest.format import MAGIC
     rng = np.random.default_rng(0)
     layers = []
     for n in (13, 38, 150, 600, 207):
@@ -108,7 +108,7 @@ def test_new_encoding_is_materially_smaller(tmp_path):
     m = Manifest(header={"order": 31}, layers=layers)
     p = tmp_path / "m.gpqm"
     size = write_manifest(m, str(p))
-    assert _gz.open(p, "rb").read(8) == MAGIC != LEGACY_MAGIC
+    assert _gz.open(p, "rb").read(8) == MAGIC
     assert size < 20_000, f"expected well under 20 KB, got {size}"
     got = read_manifest(str(p))
     for a, b in zip(m.layers, got.layers):

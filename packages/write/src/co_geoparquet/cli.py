@@ -45,7 +45,7 @@ import gzip
 import sys
 from pathlib import Path
 
-from .manifest.format import LEGACY_MAGIC, MAGIC, read_manifest
+from .manifest.format import MAGIC, read_manifest
 from .pipeline import build as _build
 
 _EXPECTED_ERRORS = (FileNotFoundError, ValueError, TypeError)
@@ -134,6 +134,12 @@ def _add_build_args(sub):
         help="[lines/polygons] factor between consecutive LOD levels' byte budgets "
              "(default: 4)")
     sub.add_argument(
+        "--attribute-offsets", default=None, dest="attribute_offsets", metavar="A,B|none",
+        help="[lines/polygons] passthrough columns whose byte ranges the manifest addresses, "
+             "so a reader can fetch them without reading the Parquet footer (default: every "
+             "eligible column; 'none' disables). Each column grows the manifest by about "
+             "a fifth, so narrow this on a wide input")
+    sub.add_argument(
         "--batch-size", type=int, default=None, dest="batch_size", metavar="N",
         help="[lines/polygons, --streaming] rows per streamed batch (default: 100000)")
     sub.add_argument(
@@ -204,6 +210,10 @@ def _build_kwargs(args):
         kw["level_bytes"] = _level_bytes(args.level_bytes)
     if args.level_ratio is not None:
         kw["level_ratio"] = args.level_ratio
+    if args.attribute_offsets is not None:
+        kw["attribute_offsets"] = (
+            () if args.attribute_offsets == "none"
+            else tuple(n.strip() for n in args.attribute_offsets.split(",") if n.strip()))
     if args.batch_size is not None:
         kw["batch_size"] = args.batch_size
     if args.targets is not None:
@@ -242,8 +252,6 @@ def _cmd_build(args, out=None):
 def _format_str(fmt_bytes):
     if fmt_bytes == MAGIC:
         return "GPQM3 (delta+varint)"
-    if fmt_bytes == LEGACY_MAGIC:
-        return "GPQM1 (raw arrays)"
     return repr(fmt_bytes)
 
 
@@ -285,13 +293,9 @@ def _cmd_inspect(args, out=None):
         rows = int(layer.row_count.sum())
         row_start_end = (int(layer.row_start[0]), int(layer.row_start[-1] + layer.row_count[-1]))
         # 0.2 writes one span for both encodings, so the layer arrays no longer
-        # tell them apart - the header's `encoding` key does. A 0.1 GeoArrow
-        # layer still carries the x/y pair instead of a span, and is labelled as
-        # such rather than silently printed as if it had one.
+        # tell them apart - the header's `encoding` key does.
         kind = m.header.get("encoding", "geoarrow")
         extras = []
-        if layer.has_legacy_xy():
-            extras.append("0.1 x/y pair")
         if layer.has_num_values():
             extras.append("num_values")
         if layer.has_extent():
@@ -308,14 +312,7 @@ def _cmd_inspect(args, out=None):
         for i in show:
             if prev is not None and i != prev + 1:
                 print(f"   ...  ({i - prev - 1} row groups omitted)", file=out)
-            # Byte range printed from whichever field set this manifest carries:
-            # 0.2's single span, or a 0.1 GeoArrow layer's x/y pair collapsed to
-            # the same span a reader derives from it.
-            if layer.has_legacy_xy():
-                off = int(layer.byte_offset_x[i])
-                length = int(layer.byte_offset_y[i] + layer.byte_length_y[i]) - off
-            else:
-                off, length = int(layer.byte_offset_geom[i]), int(layer.byte_length_geom[i])
+            off, length = int(layer.byte_offset_geom[i]), int(layer.byte_length_geom[i])
             nv = (f"  values {int(layer.num_values[i]):>8,}"
                   if layer.has_num_values() else "")
             # Printed as the range it addresses, since that is how a reader uses

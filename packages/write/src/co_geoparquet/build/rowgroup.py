@@ -71,10 +71,34 @@ def plan_byte_bounded_row_groups(level, byte_per_row, row_group_size, target_byt
     a caller decides separately which entries feed a manifest layer.
     """
     n = len(level)
+    # The same closing rule as `find_take`, evaluated with two precomputed arrays instead of
+    # by re-scanning the remaining suffix on every row group.
+    #
+    # Calling `find_take(level[lo:], byte_per_row[lo:], ...)` in a loop is quadratic: each
+    # call runs `flatnonzero` and `cumsum` over everything left, so the total is
+    # O(n^2 / row_group_size). Measured on this machine at row_group_size=10,000: 0.026 s at
+    # 400k rows, 0.41 s at 1.6M, 6.5 s at 6.4M -- 4x the rows for 16x the time, which puts a
+    # 125M-row build into tens of minutes of planning alone. The boundaries this produces are
+    # identical; only the work to find them changes.
+    cum = np.cumsum(byte_per_row)
+    # Row indices where the level changes, so the next change after `lo` is one lookup.
+    changes = np.flatnonzero(level[1:] != level[:-1]) + 1
+
     plan = []
     lo = 0
     while lo < n:
-        take = find_take(level[lo:], byte_per_row[lo:], row_group_size, target_bytes, final=True)
+        # First level change strictly after `lo`; `n` when this is the last level.
+        ci = int(np.searchsorted(changes, lo, side="right"))
+        take = (int(changes[ci]) if ci < len(changes) else n) - lo
+
+        # First row at which the bytes accumulated since `lo` reach the budget, closing AT
+        # that row so a row group is never more than one feature's geometry over budget.
+        base = int(cum[lo - 1]) if lo > 0 else 0
+        over = int(np.searchsorted(cum, base + target_bytes, side="left"))
+        if over < n:
+            take = min(take, over - lo + 1)
+
+        take = min(take, row_group_size)
         plan.append((int(level[lo]), lo, lo + take))
         lo += take
     return plan

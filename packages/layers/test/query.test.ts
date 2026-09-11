@@ -1,18 +1,23 @@
 /**
- * planView / rowGroupsForRanges / coveredFraction sanity checks against the real
- * layout_A.gpqm production manifest (READ-ONLY fixture), using the same viewports
- * viewer/crosscheck.mjs exercises against the JS reference.
+ * `planView` / `rowGroupsForRanges` / `coveredFraction` against a full-size manifest:
+ * `viewer/data/statewide.gpqm`, 5 layers and 201 row groups over a statewide extent, built
+ * by `test/support/gen_statewide.py`. The viewports below sit inside that extent, from the
+ * whole state down to a city block, so each one selects a materially different subset.
  */
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import path from "node:path";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 
 import { decodeManifest, planView, coveredFraction, rowGroupsForRanges, hilbertRanges, SCALE } from "../src/index.js";
 
-const LAYOUT_A_PATH = "/Users/majid/src/geoparquet-tiling/data/layout_A.gpqm";
-const bytes = gunzipSync(readFileSync(LAYOUT_A_PATH));
+const STATEWIDE = path.join(
+  path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../.."),
+  "viewer/data/statewide.gpqm");
+const bytes = gunzipSync(readFileSync(STATEWIDE));
 const manifest = decodeManifest(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
 
 const VIEWS: Record<string, readonly [number, number, number, number]> = {

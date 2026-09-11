@@ -396,28 +396,3 @@ def test_the_gzip_mtime_field_is_zero(tmp_path):
 # 0.1 still reads
 # ---------------------------------------------------------------------------
 
-def test_the_legacy_01_fixture_still_reads():
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[3]
-    m = read_manifest(str(root / "conformance" / "fixtures" / "small_points.gpqm"))
-    assert m.header["fields"] == ["row_start", "byte_offset_x", "byte_length_x",
-                                  "byte_offset_y", "byte_length_y", "row_count"]
-    layer = m.layers[0]
-    assert layer.has_legacy_xy()
-    assert not layer.has_num_values()
-    # A 0.1 layer's span is derivable, which is exactly what a 0.2 reader does
-    # with one: [byte_offset_x, byte_offset_y + byte_length_y).
-    assert np.all(layer.byte_offset_y >= layer.byte_offset_x)
-
-
-def test_a_01_manifest_round_trips_through_read_then_write(tmp_path):
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[3]
-    src = root / "conformance" / "fixtures" / "small_points.gpqm"
-    out = tmp_path / "again.gpqm"
-    m = read_manifest(str(src))
-    write_manifest(m, str(out))
-    got = read_manifest(str(out))
-    assert got.header == m.header
-    for f in m.header["fields"]:
-        assert np.array_equal(getattr(got.layers[0], f), getattr(m.layers[0], f)), f

@@ -3,13 +3,11 @@
 The same files are asserted by packages/layers's JS suite, which is what stops
 the two implementations of GPQM3 drifting apart.
 
-Every fixture in `conformance/fixtures` is checked, whatever its field set:
-`small_points.gpqm` is a legacy `gpq` artifact carrying only the x/y byte-range
-fields, while the fixtures `conformance/generate.py` writes cover WKB
-(`byte_offset_geom`) and `kind: "geometry"` (`max_extent`) too. So the arrays to
-compare come from each fixture's own `header.fields` rather than a list hardcoded
-here - the same rule a reader must follow (docs/FORMAT.md: "A reader must use
-`header.fields` rather than assuming a fixed set").
+Every fixture in `conformance/fixtures` is checked, whatever its field set: they cover
+points and geometry, both encodings, and the optional `max_extent`, `byte_length_verr` and
+attribute field groups. So the arrays to compare come from each fixture's own
+`header.fields` rather than a list hardcoded here - the same rule a reader must follow
+(docs/FORMAT.md: "A reader must use `header.fields` rather than assuming a fixed set").
 """
 import json
 from pathlib import Path

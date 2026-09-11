@@ -315,7 +315,7 @@ plainTest("plain mode: the file is read ONCE -- one range per row group, no over
   const source = openPlainParquet({ parquetUrl: `${server.origin}/plain_big.parquet` });
   try {
     const ready = await source.ready;
-    assert.equal(ready.rowGroupRows.length, 101);
+    assert.equal(ready.rowGroupRows.length, 101);   // see test/support/gen_plain.py
     let rows = 0;
     let groups = 0;
     for await (const item of source.stream()) {
@@ -323,7 +323,7 @@ plainTest("plain mode: the file is read ONCE -- one range per row group, no over
       groups += 1;
     }
     assert.equal(groups, 101);
-    assert.equal(rows, 2_000_000);
+    assert.equal(rows, 101 * 400);
     // The whole file, once, and not a byte more: this is the assertion that proves the
     // per-row-group selection actually selects. parquet-wasm's `rowGroups` option is
     // silently ignored in 0.6.1 (see `plain.ts`'s docstring), so a read that used it would

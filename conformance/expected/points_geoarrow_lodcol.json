@@ -1,5 +1,5 @@
 {
-  "generated_by": "co-geoparquet 0.1.0 via conformance/generate.py",
+  "generated_by": "co-geoparquet 0.1.1 via conformance/generate.py",
   "fixture": "the opt-in lod_level column (lod_column=True): header carries lod_column: true, parquet_schema still declares geometry alone, and the geometry spans shift by the extra column chunk",
   "header": {
     "version": "0.2",

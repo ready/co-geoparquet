@@ -20,7 +20,40 @@ node_modules/
 # and alone accounts for most of Overture's 28.7 B/row, versus 9.5 B/row without it.
 # 45.4 MiB, under GitHub's 50 MiB warning threshold.
 !viewer/data/tx.parquet
+# A 35,000-row slice of real building footprints (5.2 MiB, zstd), 60 of them MultiPolygon:
+# the depth-3 geometry several write-side tests need. Committed so the suite runs anywhere,
+# including CI, rather than against a file that only exists on one machine.
+!packages/write/tests/data/buildings_la_sample.parquet
 !viewer/data/tx.gpqm
+
+# The small artifacts the layers test suite reads directly. `lines`/`polygons` back the
+# footer-free byte-identity tests, the `*_verr` set backs the vertex-importance ones. Under
+# 600 KB together, and committed for the same reason the Python sample fixture is: a suite
+# that only passes on the machine that generated its inputs is a suite nobody can trust.
+!viewer/data/lines.parquet
+!viewer/data/lines.gpqm
+!viewer/data/polygons.parquet
+!viewer/data/polygons.gpqm
+!viewer/data/lines_verr.parquet
+!viewer/data/lines_verr.gpqm
+!viewer/data/polygons_verr.parquet
+!viewer/data/polygons_verr.gpqm
+!viewer/data/polygons_noverr.parquet
+!viewer/data/polygons_noverr.gpqm
+!viewer/data/polygons_verr_lod.parquet
+!viewer/data/polygons_verr_lod.gpqm
+!viewer/data/plain_demo.parquet
+!viewer/data/plain_big.parquet
+!viewer/data/plain_wkb.parquet
+!viewer/data/plain_nogeo.parquet
+# The large-manifest fixture: 5 layers, 201 row groups, hilbert_start values past 2^53,
+# built by packages/layers/test/support/gen_statewide.py. Only the manifest is committed --
+# `layout_A.test.ts` and `query.test.ts` decode it and never open a Parquet.
+!viewer/data/statewide.gpqm
+# The attribute-offsets fixture: a small polygon artifact whose manifest addresses `class`
+# and `height`, so the footer-free attribute read has something real to assert against.
+!viewer/data/attrs.parquet
+!viewer/data/attrs.gpqm
 *.log
 */superpowers/
 *.playwright-mcp/

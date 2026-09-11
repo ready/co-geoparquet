@@ -1,14 +1,11 @@
 /**
- * `manifest.ts`'s 0.2 field set and the one function that hides the difference between the
- * two layouts from every caller: {@link geometrySpan}.
+ * `manifest.ts`'s field set and the one function every caller goes through to get a row
+ * group's bytes: {@link geometrySpan}.
  *
- * The point of the 0.2 change is that a reader stops caring which layout it is looking at.
- * A 0.1 GeoArrow manifest models the geometry column as two adjacent leaf chunks
- * (`byte_offset_x`/`byte_length_x` + `byte_offset_y`/`byte_length_y`), a 0.1 WKB manifest as
- * one (`byte_offset_geom`/`byte_length_geom`), and 0.2 writes the WKB shape for both. All
- * three describe ONE contiguous byte range, which is what every fetch has always used, so
- * these tests pin down that the three decode to the same `[start, end)` and that a manifest
- * carrying neither field set fails loudly rather than fetching byte 0.
+ * One contiguous range per row group serves both encodings: the writer places a GeoArrow
+ * column's `x` and `y` leaf chunks adjacently, and a WKB column is a single binary leaf. So
+ * these tests pin that the range is derived correctly and that a manifest declaring none
+ * fails loudly rather than fetching byte 0.
  *
  * Layers are constructed as plain objects (same as view-plan.test.ts) rather than encoded to
  * GPQM3 bytes: `geometrySpan` reads decoded fields, and the byte-level decode of a declared
@@ -44,46 +41,13 @@ test("geometrySpan: a 0.2 layer reads byte_offset_geom .. +byte_length_geom", ()
   assert.deepEqual(geometrySpan(layer, 1), [113553, 231122]);
 });
 
-test("geometrySpan: a 0.1 GeoArrow layer spans x's first byte to y's last", () => {
-  // The real first two row groups of viewer/data/tx.gpqm (0.1): x then y, adjacent.
-  const layer = layerOf({
-    byte_offset_x: [74, 113553],
-    byte_length_x: [55431, 57050],
-    byte_offset_y: [55505, 170603],
-    byte_length_y: [57978, 60519],
-  }, 2);
-  assert.deepEqual(geometrySpan(layer, 0), [74, 113483]);
-  assert.deepEqual(geometrySpan(layer, 1), [113553, 231122]);
-});
-
-test("geometrySpan: the 0.2 span of a rebuilt artifact equals the 0.1 span of the same bytes", () => {
-  // The whole compatibility claim, stated as a test: 0.2 records the span the 0.1 fields
-  // already implied, so a reader that only knows `geometrySpan` cannot tell them apart.
-  const v01 = layerOf({
-    byte_offset_x: [74], byte_length_x: [55431],
-    byte_offset_y: [55505], byte_length_y: [57978],
-  }, 1);
-  const v02 = layerOf({ byte_offset_geom: [74], byte_length_geom: [113409] }, 1);
-  assert.deepEqual(geometrySpan(v01, 0), geometrySpan(v02, 0));
-});
-
-test("geometrySpan: 0.2 fields win when a manifest carries both field sets", () => {
-  // Not a shape any writer produces, but a reader must be deterministic about it: the
-  // single-range fields are the normative ones from 0.2 on.
-  const layer = layerOf({
-    byte_offset_geom: [1000], byte_length_geom: [500],
-    byte_offset_x: [74], byte_length_x: [10],
-    byte_offset_y: [84], byte_length_y: [10],
-  }, 1);
-  assert.deepEqual(geometrySpan(layer, 0), [1000, 1500]);
-});
-
-test("geometrySpan: a layer with neither field set throws, naming both", () => {
+test("geometrySpan: a layer declaring no geometry range throws, naming what it wanted", () => {
   const layer = layerOf({ row_start: [0], row_count: [10] }, 1);
   assert.throws(() => geometrySpan(layer, 0), (e: unknown) => {
     assert.ok(e instanceof Error);
     assert.match(e.message, /byte_offset_geom/);
-    assert.match(e.message, /byte_offset_x/);
+    // The declared field list is in the message, so a caller can see what it did carry.
+    assert.match(e.message, /row_start/);
     return true;
   });
 });

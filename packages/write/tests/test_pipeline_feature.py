@@ -156,8 +156,10 @@ def test_streaming_flag_selects_the_streaming_builder(tmp_path, ingested):
 
 
 def test_non_streaming_build_does_not_set_the_streaming_header(tmp_path, ingested):
-    """Negative half of the pair - without it, the flag could be ignored undetected."""
-    FeaturePipeline(_config(tmp_path)).build(ingested)
+    """Negative half of the pair - without it, the flag could be ignored undetected.
+
+    `streaming=False` is explicit because it is no longer the default."""
+    FeaturePipeline(_config(tmp_path, streaming=False)).build(ingested)
     m = read_manifest(str(tmp_path / "out.gpqm"))
     assert "streaming" not in m.header
 
@@ -238,9 +240,10 @@ def test_a_failed_build_keeps_the_ingest_intermediate(tmp_path, ingested, monkey
 
     out = tmp_path / "artifact"
     out.mkdir()
+    # `streaming=False` so the monkeypatched in-memory builder is the one that runs.
     cfg = FeatureConfig(out_parquet=out / "out.parquet",
                         out_manifest=out / "out.gpqm",
-                        row_group_size=2_000, targets=TARGETS)
+                        row_group_size=2_000, targets=TARGETS, streaming=False)
     with pytest.raises(RuntimeError, match="builder blew up"):
         FeaturePipeline(cfg).build(ingested)
 

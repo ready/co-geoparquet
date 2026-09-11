@@ -19,8 +19,8 @@ fixtures are the same specification as bytes.
 Run both suites:
 
 ```sh
-.venv/bin/python -m pytest packages/write            # 457 passed, 1 skipped
-cd packages/layers && npm run build && npm test      # 243 tests
+.venv/bin/python -m pytest packages/write            # 525 passed, 2 skipped
+cd packages/layers && npm install && npm run build && npm test   # 343 tests
 ```
 
 The fixtures live in [`conformance/`](https://github.com/ready/co-geoparquet/tree/master/conformance)

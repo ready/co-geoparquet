@@ -82,6 +82,7 @@ cd packages/layers && npm install && npm run build && npm test
 cd docs && npm install && npm run docs:dev
 ```
 
+Every pull request runs both suites and builds the docs site (`.github/workflows/ci.yml`).
 Releases are cut by release-please from conventional commits on `master`; see
 [Installing](docs/guide/installing.md) for how other projects consume them.
 

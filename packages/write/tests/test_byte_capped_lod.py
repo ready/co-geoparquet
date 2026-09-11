@@ -23,7 +23,8 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.build.vertex import _flatten_with_counts, _geoarrow_geometry
+from co_geoparquet.io.prepare import flatten_with_counts
+from co_geoparquet.build.vertex import _geoarrow_geometry
 from co_geoparquet.build.vertex_stream import assign_levels
 from co_geoparquet.io.sidecar import feature_metadata
 from co_geoparquet.lod.feature import BYTES_PER_VERTEX, DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO
@@ -123,7 +124,7 @@ def test_st_npoints_equals_the_geoarrow_vertex_count(multipolygons_with_holes):
     wkb = np.asarray(pq.read_table(multipolygons_with_holes)
                      .column("geometry").to_pylist(), dtype=object)
     geometry, _ = _geoarrow_geometry(wkb)
-    _, want = _flatten_with_counts(geometry)
+    _, want = flatten_with_counts(geometry)
 
     assert np.array_equal(got, want)
     assert got[0] == 20, "fixture: 4 rings x 5 stored vertices"

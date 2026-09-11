@@ -18,7 +18,6 @@ from dataclasses import dataclass
 import numpy as np
 
 MAGIC = b"GPQM3\0\0\0"
-LEGACY_MAGIC = b"GPQM1\0\0\0"
 
 # The manifest is self-describing: the header lists the per-row-group arrays it carries,
 # in order, so adding a field does not need a new magic number.
@@ -64,33 +63,43 @@ _DILATED_FIELDS_02 = _FIELDS_02 + _EXTENT_FIELDS
 # group existed still decodes as a prefix of the newer list, and `header.fields`
 # tells a reader which groups are actually present.
 _VERR_FIELDS = (("byte_length_verr", "<i4"),)
-_FIELDS_02_VERR = _FIELDS_02 + _VERR_FIELDS
 _DILATED_FIELDS_02_VERR = _DILATED_FIELDS_02 + _VERR_FIELDS
 
-# 0.1's GeoArrow field set. READ-ONLY: no writer emits it any more, and it is kept
-# because `header.fields` is self-describing, so 0.1 artifacts (the shipped
-# `conformance/fixtures/small_points.gpqm` among them) must keep decoding. It is also
-# the fallback for GPQM1 and for a header with no `fields` key at all, both of which
-# predate the list.
-_FIELDS_01 = (
-    ("row_start", "<i8"),
-    ("byte_offset_x", "<i8"),
-    ("byte_length_x", "<i4"),
-    ("byte_offset_y", "<i8"),
-    ("byte_length_y", "<i4"),
-    ("row_count", "<i4"),
-)
 # Every name any version has declared, so `read_manifest` narrows each array to the width
 # it was written at whichever version wrote it. A name missing here decodes as int64.
-_DTYPE = dict(_FIELDS_02 + _EXTENT_FIELDS + _VERR_FIELDS + _FIELDS_01)
+_DTYPE = dict(_FIELDS_02 + _EXTENT_FIELDS + _VERR_FIELDS)
+
+
+def attr_field_names(n):
+    """The `(name, dtype)` pairs for `n` addressed attribute columns, in field order.
+
+    Indexed rather than column-named: a column name is arbitrary user data (spaces, dots,
+    non-ASCII) and a field name is a wire contract, so `header.attributes` carries the names
+    and the field carries the position. APPENDED after every other field group, per the
+    prefix-chain rule above, so a fixture written before attributes existed still decodes as
+    a prefix of the newer list.
+    """
+    out = []
+    for i in range(n):
+        out.append((f"byte_offset_attr{i}", "<i8"))
+        out.append((f"byte_length_attr{i}", "<i4"))
+    return tuple(out)
+
+
+def _dtype_for(name):
+    """Wire width for a field name, including the indexed attribute fields `_DTYPE` cannot
+    enumerate. An unknown name falls back to int64, which never loses precision."""
+    if name in _DTYPE:
+        return _DTYPE[name]
+    if name.startswith("byte_offset_attr"):
+        return "<i8"
+    if name.startswith("byte_length_attr"):
+        return "<i4"
+    return "<i8"
 
 
 def _zigzag(a):
     return (a << np.int64(1)) ^ (a >> np.int64(63))
-
-
-def _unzigzag(a):
-    return (a >> np.uint64(1)).astype(np.int64) ^ -(a & np.uint64(1)).astype(np.int64)
 
 
 def encode_varints(values):
@@ -142,23 +151,13 @@ class Layer:
     # 0.2's second optional field group: the `vertex_err` chunk's byte length,
     # present only on an artifact built with `vertex_err=True`.
     byte_length_verr: np.ndarray = None
-    # 0.1's GeoArrow x/y pair. Populated only when reading a 0.1 manifest, so
-    # `co-geoparquet inspect` can still show what such an artifact actually carries; no
-    # writer sets them. A 0.1 layer's 0.2-equivalent span is
-    # [byte_offset_x, byte_offset_y + byte_length_y) - the reader derives it,
-    # rather than this class inventing a byte_offset_geom the file never had.
-    byte_offset_x: np.ndarray = None
-    byte_length_x: np.ndarray = None
-    byte_offset_y: np.ndarray = None
-    byte_length_y: np.ndarray = None
 
     def __post_init__(self):
         """Whichever of these a given build doesn't populate; zeros keep the array
         shapes uniform so every Layer has every attribute regardless of which
         field group its manifest actually serialises."""
         n = len(self.row_count)
-        for f, _ in (_FIELDS_02[2:] + _EXTENT_FIELDS + _VERR_FIELDS
-                      + _FIELDS_01[1:-1]):
+        for f, _ in _FIELDS_02[2:] + _EXTENT_FIELDS + _VERR_FIELDS:
             if getattr(self, f) is None:
                 setattr(self, f, np.zeros(n, dtype=np.int64))
 
@@ -171,17 +170,12 @@ class Layer:
         return bool(np.any(self.byte_length_verr > 0))
 
     def has_geom_field(self):
-        """True when this layer carries a geometry span - every 0.2 layer, and a
-        0.1 WKB one. In 0.1 this told the encodings apart; since 0.2 both write
-        the span, so the header's `encoding` key is what distinguishes them."""
+        """True when this layer carries a geometry span -- one byte range covering the
+        geometry column's chunks, which every layer has."""
         return bool(np.any(self.byte_length_geom > 0))
 
     def has_num_values(self):
         return bool(np.any(self.num_values > 0))
-
-    def has_legacy_xy(self):
-        """True for a 0.1 GeoArrow layer: it carries the x/y pair, not a span."""
-        return bool(np.any(self.byte_length_x > 0))
 
 
 @dataclass
@@ -195,7 +189,7 @@ def _fields_from_header(header):
     names = header.get("fields")
     if not names:
         return None
-    return [(n, _DTYPE.get(n, "<i8")) for n in names]
+    return [(n, _dtype_for(n)) for n in names]
 
 
 def write_manifest(m, path, fields=None):
@@ -240,8 +234,6 @@ def write_manifest(m, path, fields=None):
 def read_manifest(path):
     with gzip.open(path, "rb") as fh:
         raw = fh.read()
-    if raw[:8] == LEGACY_MAGIC:
-        return _read_legacy(raw)
     if raw[:8] != MAGIC:
         raise ValueError("not a gpqm manifest")
     (hdr_len,) = struct.unpack_from("<I", raw, 8)
@@ -249,8 +241,8 @@ def read_manifest(path):
     header = json.loads(raw[pos:pos + hdr_len])
     pos += hdr_len
 
-    names = header.get("fields") or [n for n, _ in _FIELDS_01]
-    fields = [(n, _DTYPE.get(n, "<i8")) for n in names]
+    names = header["fields"]
+    fields = [(n, _dtype_for(n)) for n in names]
 
     layers = []
     while pos < len(raw):
@@ -264,29 +256,16 @@ def read_manifest(path):
             pos += blen
             arrays.append(vals)
         kw = {name: arrays[i + 1].astype(code) for i, (name, code) in enumerate(fields)}
-        layers.append(Layer(hilbert_start=arrays[0], **kw))
+        # `Layer` declares the fixed field set; the indexed attribute arrays are attached
+        # after construction so `write_manifest`'s `getattr(layer, name)` finds them exactly
+        # as it finds the declared ones, and `__post_init__`'s zero-filling stays untouched.
+        declared = {k: v for k, v in kw.items() if k in Layer.__dataclass_fields__}
+        layer = Layer(hilbert_start=arrays[0], **declared)
+        for name, values in kw.items():
+            if name not in declared:
+                setattr(layer, name, values)
+        layers.append(layer)
 
-    return Manifest(header=header, layers=layers)
-
-
-def _read_legacy(raw):
-    """GPQM1: raw fixed-width arrays. Kept so old artifacts still load."""
-    (hdr_len,) = struct.unpack_from("<I", raw, 8)
-    pos = 12
-    header = json.loads(raw[pos:pos + hdr_len])
-    pos += hdr_len
-    layers = []
-    while pos < len(raw):
-        (n,) = struct.unpack_from("<I", raw, pos)
-        pos += 4
-        hs = np.frombuffer(raw, dtype="<i8", count=n + 1, offset=pos).copy()
-        pos += 8 * (n + 1)
-        vals = {}
-        for name, code in _FIELDS_01:
-            width = np.dtype(code).itemsize
-            vals[name] = np.frombuffer(raw, dtype=code, count=n, offset=pos).copy()
-            pos += width * n
-        layers.append(Layer(hilbert_start=hs, **vals))
     return Manifest(header=header, layers=layers)
 
 
@@ -318,11 +297,3 @@ def dilate_bbox(layer, x0, y0, x1, y1):
     return x0 - d, y0 - d, x1 + d, y1 + d
 
 
-def row_groups_for_extent(layer, x0, y0, x1, y1, hilbert_ranges_fn):
-    """Row groups that may hold a feature intersecting the box, via query dilation.
-
-    `hilbert_ranges_fn(x0, y0, x1, y1)` supplies the Hilbert ranges for the dilated box;
-    it is injected rather than imported to keep this module free of co_geoparquet.core.ranges.
-    """
-    dx0, dy0, dx1, dy1 = dilate_bbox(layer, x0, y0, x1, y1)
-    return row_groups_for_ranges(layer, hilbert_ranges_fn(dx0, dy0, dx1, dy1))

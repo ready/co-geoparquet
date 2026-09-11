@@ -14,6 +14,7 @@ real divergence (task-5-report.md, "Fix round 1"): the streaming path did not
 exclude unrenderable features from manifest layers the way the in-memory path
 does, which byte-identity on clean data alone could never have caught.
 """
+from pathlib import Path
 import json
 import struct
 
@@ -26,8 +27,10 @@ import pytest
 from co_geoparquet.manifest.format import read_manifest
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
-#: Real LA building footprints (READ-ONLY -- never written to).
-BUILDINGS_LA = "/Users/majid/src/geoparquet-tiling/data/buildings_la.parquet"
+#: A committed 35,000-row slice of real building footprints (60 of them MultiPolygon, so the
+#: depth-3 path is exercised). Small enough to live in the repo, which is what lets this file
+#: run anywhere -- CI included -- rather than against a path on one machine.
+BUILDINGS_LA = str(Path(__file__).parent / "data" / "buildings_la_sample.parquet")
 
 #: Every field write_manifest's `_DILATED_FIELDS_02` writes for a geometry build,
 #: plus `hilbert_start` (written separately, outside `fields=`) -- see

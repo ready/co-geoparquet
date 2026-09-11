@@ -1,0 +1,95 @@
+# Tests, on every pull request and on master.
+#
+# Both packages build and test independently, so they run as separate jobs: a Python-only
+# change does not wait on `tsc`, and a failure names which side broke without reading logs.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+# Only the newest run per branch matters; a superseded push should not hold a runner.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  layers:
+    name: "@ready/co-geoparquet-layers"
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: packages/layers/package-lock.json
+
+      - name: Install
+        run: npm ci
+        working-directory: packages/layers
+
+      # `npm test` runs the COMPILED tests, so the build is not a separate check -- a type
+      # error fails here before a single test runs.
+      - name: Build and test
+        run: npm run build && npm test
+        working-directory: packages/layers
+
+      # What `npm publish` would ship, checked on every PR rather than discovered at release
+      # time: a missing file in `files` is invisible until someone installs the package.
+      - name: Check the publish tarball
+        run: npm pack --dry-run
+        working-directory: packages/layers
+
+  write:
+    name: co-geoparquet
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip build
+          python -m pip install -e "packages/write[dev]"
+
+      - name: Test
+        run: python -m pytest -q
+        working-directory: packages/write
+
+      - name: Build wheel and sdist
+        run: python -m build --outdir dist
+        working-directory: packages/write
+
+  docs:
+    name: docs site
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            docs/package-lock.json
+            packages/layers/package-lock.json
+
+      # The site embeds the compiled layer, so it has to exist before the docs build. This is
+      # also what catches a dead link or a stale prop table: `ignoreDeadLinks` is off.
+      - name: Build @ready/co-geoparquet-layers
+        run: npm ci && npm run build
+        working-directory: packages/layers
+
+      - name: Build the site
+        run: npm ci && npm run docs:build
+        working-directory: docs

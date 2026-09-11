@@ -6,6 +6,7 @@ Mirrors `tests/test_encodings.py` (the non-streaming point path's WKB tests)
 and `tests/test_vertex_streaming_byte_identity.py` (the streaming/in-memory
 byte-identity contract) rather than inventing a new test style.
 """
+from pathlib import Path
 import json
 
 import duckdb
@@ -17,8 +18,10 @@ import pytest
 from co_geoparquet.manifest.format import _DILATED_FIELDS_02, _FIELDS_02, read_manifest
 from co_geoparquet.pipeline import FeatureConfig, FeaturePipeline, VertexConfig, VertexPipeline
 
-#: Real LA building footprints (READ-ONLY - never written to).
-BUILDINGS_LA = "/Users/majid/src/geoparquet-tiling/data/buildings_la.parquet"
+#: A committed 35,000-row slice of real building footprints (60 of them MultiPolygon, so the
+#: depth-3 path is exercised). Small enough to live in the repo, which is what lets this file
+#: run anywhere -- CI included -- rather than against a path on one machine.
+BUILDINGS_LA = str(Path(__file__).parent / "data" / "buildings_la_sample.parquet")
 
 
 # ---------------------------------------------------------------------------

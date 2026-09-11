@@ -185,12 +185,6 @@ bag of points as a path.
 | Someone else's large file | Build an artifact from it. The plain path will work and will download the whole thing |
 | A `.parquet` URL that *might* have a manifest | `parquetUrl` alone. The probe costs one range request and finds it if it is there |
 
-::: info Newest part of the API
-`missingManifest`, and identifying an artifact by `parquetUrl` alone, are the newest part
-of this API. If your build of `packages/layers` predates them, pass `manifestUrl` or
-`manifest` explicitly.
-:::
-
 ## Next
 
 - [Errors](/guide/errors) — the three named failures.

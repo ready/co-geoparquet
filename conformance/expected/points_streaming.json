@@ -1,5 +1,5 @@
 {
-  "generated_by": "co-geoparquet 0.1.0 via conformance/generate.py",
+  "generated_by": "co-geoparquet 0.1.1 via conformance/generate.py",
   "fixture": "the same input built through build/stream.py: identical arrays, header carries streaming: true",
   "header": {
     "version": "0.2",

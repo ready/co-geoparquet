@@ -25,7 +25,6 @@ docs/MEASUREMENTS.md.
 """
 import numpy as np
 
-WORLD = float(2**31 - 1)
 
 #: Raw geometry bytes per vertex: two float64 (x, y). The same unit
 #: `VertexConfig.target_bytes` and `build/rowgroup.py` already budget in, and the same

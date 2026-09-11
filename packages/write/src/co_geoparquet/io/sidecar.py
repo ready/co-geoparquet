@@ -77,7 +77,8 @@ geoarrow decode path for the coordinates stage 2 actually needs - geoarrow is
 1.5x faster than DuckDB for that. DuckDB's job here is scanning (and, in a later
 stage, its spilling sort), not decoding.
 """
-import json
+
+from .geoparquet import geometry_column_of
 
 import numpy as np
 import pyarrow as pa
@@ -87,29 +88,17 @@ from ..core.quantize import lonlat_to_xy
 from .sources import connect, renderable_expr
 
 
-def _detect_geometry_column(src, geometry_column):
-    """Same precedence as io/geoparquet.py's _find_geometry_column: an explicit
-    override, else GeoParquet's declared primary_column, else a literal
-    'geometry', else 'wkb' for the plain-Parquet fixture convention io/sources.py's
-    own tests use (no `geo` metadata at all)."""
-    if geometry_column is not None:
-        return geometry_column
+def _detect_geometry_column(src, geometry_column=None):
+    """The geometry column of a Parquet file on disk, by `geometry_column_of`'s precedence.
 
+    Reads only the schema, never row data, so a caller planning a DuckDB scan does not
+    materialise coordinates to find out which column to scan. `wkb_fallback` is on: a plain
+    Parquet with a `wkb` column and no `geo` metadata is a convention this package's own
+    inputs use, and it must keep working.
+    """
     schema = pq.ParquetFile(str(src)).schema_arrow
-    names = schema.names
-    meta = schema.metadata or {}
-    if b"geo" in meta:
-        primary = json.loads(meta[b"geo"]).get("primary_column")
-        if primary and primary in names:
-            return primary
-    if "geometry" in names:
-        return "geometry"
-    if "wkb" in names:
-        return "wkb"
-    raise ValueError(
-        "no geometry column found: pass geometry_column explicitly. "
-        f"File has {names}."
-    )
+    return geometry_column_of(schema.names, schema.metadata, geometry_column,
+                              wkb_fallback=True)
 
 
 def feature_metadata(src, *, selector="area", geometry_column=None, class_column=None,

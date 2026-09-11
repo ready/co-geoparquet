@@ -1,0 +1,137 @@
+"""The two point-streaming behaviours that had drifted from the geometry streaming path.
+
+Both were found by auditing the four build paths against each other: the same code written
+four times diverges silently, and these are the two places it had.
+"""
+import json
+import os
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from shapely import Point, to_wkb
+
+from co_geoparquet.build.stream import build_streaming
+
+
+def _ingested(path, n):
+    """A quantized staging file in the shape `build_streaming` expects."""
+    from co_geoparquet.core.hilbert import xy_to_hilbert
+    from co_geoparquet.core.quantize import lonlat_to_xy
+    rng = np.random.default_rng(4)
+    lon = rng.uniform(-122.0, -118.0, n)
+    lat = rng.uniform(33.0, 38.0, n)
+    x, y = lonlat_to_xy(lon, lat)
+    t = pa.table({"__cogp_x": pa.array(x), "__cogp_y": pa.array(y),
+                  "__cogp_hilbert": pa.array(xy_to_hilbert(x, y)),
+                  "__cogp_lon": pa.array(lon), "__cogp_lat": pa.array(lat)})
+    pq.write_table(t, path)
+    return str(path)
+
+
+def test_empty_input_says_so_instead_of_raising_AttributeError(tmp_path):
+    """The geometry streaming path already raised this; the point one crashed on `None`."""
+    src = _ingested(tmp_path / "empty.parquet", 0)
+    with pytest.raises(ValueError, match="input stream was empty"):
+        build_streaming(src, str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm"))
+
+
+def test_the_lod_sidecar_is_removed_even_when_the_build_fails(tmp_path):
+    """`.lod.tmp` used to be removed only on the success path, so any mid-stream failure
+    left it beside the output."""
+    src = _ingested(tmp_path / "src.parquet", 0)
+    out = tmp_path / "o.parquet"
+    with pytest.raises(ValueError):
+        build_streaming(src, str(out), str(tmp_path / "o.gpqm"))
+    assert not os.path.exists(str(out) + ".lod.tmp"), "the sidecar leaked on the failure path"
+
+
+def test_a_real_geoparquet_input_does_not_trip_duckdb_geoparquet_conversion(tmp_path):
+    """`build_streaming` used to build its own DuckDB connection and omit
+    `enable_geoparquet_conversion=false`, which `io/sources.connect` sets for every other
+    connection. It only ever worked because the pipeline strips `geo` from the staging file;
+    a staging file that still carries it must not blow up."""
+    from co_geoparquet.core.hilbert import xy_to_hilbert
+    from co_geoparquet.core.quantize import lonlat_to_xy
+    rng = np.random.default_rng(5)
+    n = 500
+    lon = rng.uniform(-122.0, -118.0, n)
+    lat = rng.uniform(33.0, 38.0, n)
+    x, y = lonlat_to_xy(lon, lat)
+    t = pa.table({"__cogp_x": pa.array(x), "__cogp_y": pa.array(y),
+                  "__cogp_hilbert": pa.array(xy_to_hilbert(x, y)),
+                  "__cogp_lon": pa.array(lon), "__cogp_lat": pa.array(lat),
+                  # Named `geom`, not `geometry`: the writer writes its own `geometry`
+                  # column, and a passthrough of that name is refused outright (see
+                  # `check_geometry_column_free`). What this test needs is `geo` metadata
+                  # present at all, which is what triggers DuckDB's auto-conversion.
+                  "geom": pa.array([to_wkb(Point(a, b)) for a, b in zip(lon, lat)],
+                                   pa.binary())})
+    # A `geo` key with no `geometry_types` is exactly the shape that triggers DuckDB's
+    # auto-conversion error.
+    geo = {"version": "1.1.0", "primary_column": "geom",
+           "columns": {"geom": {"encoding": "WKB"}}}
+    src = tmp_path / "geo.parquet"
+    pq.write_table(t.replace_schema_metadata({"geo": json.dumps(geo)}), src)
+
+    stats = build_streaming(str(src), str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm"),
+                            row_group_size=100)
+    assert stats["rows"] == n
+
+
+def test_a_passthrough_geometry_column_is_refused_not_duplicated(tmp_path):
+    """The writer always writes `geometry`; a passthrough column of that name used to be
+    appended NEXT to it, leaving two columns of one name in the output.
+
+    pyarrow permits that, every reader then picks one arbitrarily, and nothing said so. Both
+    point paths now refuse instead, the same way `lod_level` and `vertex_err` collisions are
+    refused. `FeaturePipeline` drops the input geometry column before staging, so this is
+    reachable only by calling a builder directly.
+    """
+    from co_geoparquet.build.feature import build
+
+    from co_geoparquet.core.hilbert import xy_to_hilbert
+    from co_geoparquet.core.quantize import lonlat_to_xy
+    rng = np.random.default_rng(9)
+    n = 100
+    lon = rng.uniform(-122.0, -118.0, n)
+    lat = rng.uniform(33.0, 38.0, n)
+    x, y = lonlat_to_xy(lon, lat)
+    t = pa.table({"__cogp_x": pa.array(x), "__cogp_y": pa.array(y),
+                  "__cogp_hilbert": pa.array(xy_to_hilbert(x, y)),
+                  "geometry": pa.array([to_wkb(Point(a, b)) for a, b in zip(lon, lat)],
+                                       pa.binary())})
+    src = tmp_path / "dup.parquet"
+    pq.write_table(t, src)
+
+    for builder, args in ((build, (str(src), str(tmp_path / "a.parquet"), str(tmp_path / "a.gpqm"))),
+                          (build_streaming, (str(src), str(tmp_path / "b.parquet"),
+                                             str(tmp_path / "b.gpqm")))):
+        with pytest.raises(ValueError, match="already has a column named 'geometry'"):
+            builder(*args)
+
+
+def test_a_mixed_geometry_file_is_refused_clearly_on_both_paths(tmp_path):
+    """A real-world shape: one file carrying both lines and points.
+
+    GeoArrow leaves such a column as WKB because it cannot resolve one family for it. The
+    in-memory path already said so; the streaming path used to surface GeoArrow's internal
+    fallback as `unsupported geometry type 'geoarrow.wkb'`, which tells a user nothing about
+    their data. Both now name the actual problem.
+    """
+    from shapely import LineString
+
+    geoms = [to_wkb(Point(-93.2 + i * 1e-3, 44.9)) if i % 2 else
+             to_wkb(LineString([(-93.2, 44.9), (-93.1, 45.0)])) for i in range(40)]
+    t = pa.table({"geometry": pa.array(geoms, pa.binary())})
+    meta = {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+    src = tmp_path / "mixed.parquet"
+    pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), src)
+
+    import co_geoparquet
+    for streaming in (True, False):
+        with pytest.raises(TypeError, match="mixes geometry families"):
+            co_geoparquet.build(str(src), str(tmp_path / "o.parquet"),
+                                str(tmp_path / "o.gpqm"), streaming=streaming)

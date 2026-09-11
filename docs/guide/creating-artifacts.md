@@ -44,9 +44,9 @@ COPY (SELECT * REPLACE (ST_Transform(geometry, 'EPSG:3857', 'EPSG:4326') AS geom
   TO 'cities.parquet' (FORMAT parquet);
 ```
 
-Drop the source `lon`/`lat` columns as the first snippet does — the streaming build path
-uses those two names internally and a passthrough column of the same name collides with
-it.
+Passthrough columns called `lon`, `lat`, `x` or `y` are fine to keep. The build carries its
+own coordinates under reserved `__cogp_`-prefixed names, so they cannot collide with
+anything your input calls its columns.
 
 ## Options
 
@@ -69,25 +69,95 @@ it.
 | `--batch-rows N` / `--spill-dir DIR` | `batch_rows=` / `spill_dir=` | `200000` / system temp | `--streaming` only |
 
 The default ladder is `[125000, 500000, 2000000, 8000000]`, with everything left over
-landing in one remainder level.
+landing in one remainder level. Those numbers are not arbitrary, and they are not tuned to
+any particular dataset. They follow from two choices:
+
+- **How many features you are willing to draw at once.** 125,000 is the first rung, because
+  at the coarsest view the whole of level 0 is on screen. This is a rendering limit, not a
+  property of your data.
+- **How fast detail grows per level.** ×4 per rung, because one zoom step doubles linear
+  scale and so quadruples area.
+
+The level count then follows rather than being chosen: enough rungs for the top one to
+reach the dataset. `co_geoparquet.lod.density.derive_targets(n_features)` computes exactly
+that, and for a 10M-point input it reproduces the built-in ladder. Pass `--targets` when
+your rendering budget differs from 125,000; the shape of the ladder should not otherwise
+need changing.
 
 ### Lines and polygons
 
 | CLI | Python | Default | What it does |
 |---|---|---|---|
-| `--selector {area,class}` | `selector=` | `area` | Whether LOD is chosen by feature extent or by a class column |
+| `--selector {area,class}` | `selector=` | `area` | Which feature is more important: the bigger one (`area`), or the one in a more important class (`class`). See below |
 | `--class-order A,B,C` | `class_order=` | — | Class names coarsest first; required with `--selector=class` |
-| `--level-bytes N` | `level_bytes=` | `2097152` | Cumulative geometry-byte budget for LOD level 0 — the first paint every reader fetches. `0`/`none` selects the older count-based ladder |
-| `--level-ratio N` | `level_ratio=` | `4` | Factor between consecutive levels' byte budgets |
-| `--feature-levels N` | `n_feature_levels=` | `4` | Budgeted LOD levels before the remainder level |
-| `--target-bytes N` | `target_bytes=` | `262144` | Byte budget that closes a row group (a different budget from `--level-bytes`) |
+| `--level-bytes N` | `level_bytes=` | `2097152` | How many bytes of geometry level 0 may hold, so how big the first paint is. See below |
+| `--level-ratio N` | `level_ratio=` | `4` | How much bigger each level's budget is than the one before it |
+| `--feature-levels N` | `n_feature_levels=` | `4` | How many budgeted levels there are before the remainder level |
+| `--target-bytes N` | `target_bytes=` | `262144` | How big one row group may get. Nothing to do with `--level-bytes` |
+| `--attribute-offsets A,B\|none` | `attribute_offsets=` | every eligible column | Which passthrough columns the manifest addresses, so a reader can fetch them without the Parquet footer. See below |
 | `--vertex-err` | `vertex_err=True` | off | Also write the per-vertex `vertex_err` column — see [Vertex importance](/BLG_TREE) |
 | `--batch-size N` | `batch_size=` | `100000` | `--streaming` only |
 
-`--level-bytes` is the knob that bounds first paint: level 0 holds features up to that much
-accumulated raw geometry, so it comes out at 1.6–1.9 MB on every geometry artifact
-published from this repo regardless of how big the input was. `--target-bytes` is
-downstream of it and closes individual row groups.
+#### How a feature ends up on a level
+
+Every feature is **ranked**, then the ranking is **cut** into levels. The two flags do those
+two jobs.
+
+`--selector` decides the ranking.
+
+- **`area`** ranks by the area of the feature, largest first. It suits discrete shapes that
+  differ in size, such as buildings or parcels: at a coarse zoom you want the big ones.
+- **`class`** ranks by a `class` column, in the order you give with `--class-order`, then by
+  length within a class. It suits a network, where importance is a category rather than a
+  size: motorways before residential streets, whatever their length.
+
+**Area is zero for lines.** `ST_Area` of a LineString is `0`, so ranking a line dataset by
+`area` gives every feature the same key and the ladder cuts it in essentially arbitrary
+places. Rank lines with `--selector class` instead. `class` is why the length tie-break
+exists: when a budget splits one class across two levels, the segments dropped from the
+coarser level are the short ones, which are sub-pixel at the zoom where that level is the
+finest thing drawn.
+
+`--level-bytes` decides the cut, and it counts **bytes of geometry rather than features**.
+Level 0 takes features down the ranking until it has accumulated that many bytes. Each
+level after it gets `--level-ratio` times the budget of the one before, for
+`--feature-levels` levels; everything still unplaced lands in a final remainder level.
+
+Bytes rather than a feature count, because the reader always fetches the whole of level 0
+for whatever is on screen, so level 0's byte size **is** the first paint. A count is a poor
+proxy for it: a building averages around 25 vertices while a road segment averages 8, so
+"the largest one in every 256 features" produces wildly different first paints for the two.
+Counting bytes puts first paint at roughly the same size whatever the input, which is why
+the artifacts published from this repo all land at 1.6–1.9 MB. Set `--level-bytes 0` (or
+`level_bytes=None`) to get the older count-based ladder back.
+
+`--target-bytes` is a different budget that happens to be measured in the same unit. It
+closes a **row group**, which is the unit a reader fetches, and it runs after levels are
+already decided. Changing one does not affect the other.
+
+#### `--attribute-offsets`
+
+By default the manifest records the byte range of every eligible passthrough column, per row
+group, so a reader that colours by `class` never reads the Parquet footer. Without it, asking
+for a single attribute costs the whole footer at open, which on a large artifact is megabytes
+before the first pixel ([Attribute columns and styling](/guide/attributes#what-it-costs)).
+
+The cost is manifest size. Each addressed column adds two arrays of one value per row group.
+Measured on a four-column artifact, the manifest goes from 1,128 B with nothing addressed to
+1,341 B with one column and 1,852 B with all four — about a fifth larger per column. That is
+cheap for a handful of columns and not cheap for a wide input, where the manifest ends up
+driven by column count rather than by geometry. Narrow the set when that matters:
+
+```sh
+co-geoparquet build in.parquet out.parquet --attribute-offsets class,height
+co-geoparquet build in.parquet out.parquet --attribute-offsets none
+```
+
+Only flat columns are addressed. A nested column's Parquet value count is its leaf count
+rather than its row count, and the manifest carries no per-column value count to tell the two
+apart, so nested columns are skipped and stay on the footer path. `geometry`, `lod_level` and
+`vertex_err` are never addressed as attributes: the manifest already locates the first and
+last, and the layer index *is* the LOD level.
 
 `--vertex-err` is ignored with a warning on a point input — a point has no chord to deviate
 from, so there is no vertex error to record.

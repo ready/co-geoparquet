@@ -89,6 +89,24 @@ in both cases:
 .venv/bin/co-geoparquet build input.parquet output.parquet --encoding geoarrow
 ```
 
+## Two plain `Error`s worth knowing
+
+Neither carries a `name` to switch on, so both are matched by message; both are raised
+before any row group is fetched.
+
+**An artifact these layers cannot draw.** A manifest header declaring `encoding: "wkb"` is
+refused, for the same reason `UnsupportedGeoParquetError` refuses a WKB file. A header with
+no `encoding` key at all is refused as the legacy quantized `x: int32, y: int32` layout,
+which the format's backward-compatibility rule assigns that meaning — but only after the
+header's own `parquet_schema` has been consulted, when it carries one: that key is the
+geometry column's Parquet schema, so a group element there is GeoArrow and a `BYTE_ARRAY`
+leaf is WKB, whichever way the `encoding` key went missing.
+
+**A relative `manifestUrl` with nothing to resolve it against.** In a browser `./data/x.gpqm`
+resolves against the page. Outside one (SSR, a Node test) there is no page, so it is refused
+rather than resolved against an invented base that no fetch could serve. Pass an absolute
+`manifestUrl`, or pass `parquetUrl` explicitly.
+
 ## What is not an error
 
 | Situation | What actually happens |
@@ -97,7 +115,7 @@ in both cases:
 | `simplify` set on an artifact with no `vertex_err` column | Silent no-op |
 | `simplify` set on the [plain path](/guide/plain-geoparquet) | Silent no-op, pinned at `qMin: 0` — no manifest declares the column's quantisation, so it is not read at all ([FORMAT](/FORMAT#reader-recipe)) |
 | `columns` set on the plain path | Ignored — the table *is* the file, so every column comes along anyway |
-| A `412` from `If-Match` on a bucket that forbids the header in CORS | The reader retries once without it, drops it for the session, and records `stats().etagEnforcement === "response-etag"` |
+| A bucket that forbids `If-Match` in CORS (a bare `TypeError` from the refused preflight, or a `403`) | The reader retries that read once without the header, drops it for the session, and records `stats().etagEnforcement === "response-etag"`. A `412` is *not* this case: it is a real precondition failure, and it raises `ObjectChangedError` |
 | A row group selects zero rows after `lod_level` filtering | An empty batch, drawn as nothing |
 | `sublayer` returns `null` | Nothing is drawn, and the fetch/decode path keeps running — which is how you isolate a memory leak |
 

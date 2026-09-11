@@ -228,7 +228,6 @@ def _footer_slice(path):
     LE>PAR1`. Read the tail rather than the whole file - a production artifact is
     gigabytes and the footer is kilobytes.
     """
-    import os
     import struct
     size = os.path.getsize(path)
     with open(path, "rb") as fh:
