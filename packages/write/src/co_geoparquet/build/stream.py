@@ -29,9 +29,12 @@ from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
 from ..io.writer import (GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
                           check_lod_column_free, column_span_single, column_spans,
-                          footer_free_header, geo_metadata, make_layer, resolve_leaf_index)
+                          attribute_schema, attribute_span,
+                          eligible_attribute_columns, footer_free_header,
+                          geo_metadata, make_layer, resolve_leaf_index)
 from ..lod.density import LAYER_TARGETS, assign_lod_levels
-from ..manifest.format import _FIELDS_02, Manifest, write_manifest
+from ..manifest.format import (_FIELDS_02, Manifest, attr_field_names,
+                                write_manifest)
 
 _VALID_ENCODINGS = ("geoarrow", "wkb")
 
@@ -147,7 +150,8 @@ def _to_geoarrow_table(chunk, bbox):
 def build_streaming(ingested_path, out_parquet, out_manifest,
                     targets=None, alpha=0.6, row_group_size=10_000,
                     memory_limit="8GB", threads=10, batch_rows=200_000,
-                    spill_dir=None, encoding="geoarrow", lod_column=False):
+                    spill_dir=None, encoding="geoarrow", lod_column=False,
+                    attribute_offsets=None):
     """Writes GeoParquet, streaming: a `geometry` column - GeoArrow-native
     `struct<x: double, y: double>` by default, or a flat binary WKB leaf when
     `encoding="wkb"` - plus `geo` file metadata, matching `build/feature.py`'s
@@ -304,12 +308,20 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     else:
         gi = resolve_leaf_index(md, "geometry")
 
+    # Addressed attribute columns, resolved from the WRITTEN file -- same rule as the
+    # in-memory point path in build/feature.py.
+    attr_names = eligible_attribute_columns(
+        pq.ParquetFile(out_parquet).schema_arrow, geometry_column="geometry",
+        requested=None if attribute_offsets is None else list(attribute_offsets))
+    attr_indices = [resolve_leaf_index(md, n) for n in attr_names]
+
     layers = []
     for L in range(n_layers):
         idxs = [i for i, g in enumerate(groups) if g[0] == L]
         if not idxs:
             continue
         starts, rs, spans, rc = [], [], [], []
+        attr_spans = [[] for _ in attr_indices]
         for i in idxs:
             _, h0, _h1, row_start, count = groups[i]
             starts.append(h0)
@@ -318,12 +330,15 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
                 spans.append(column_spans(md, i, xi, yi))
             else:
                 spans.append(column_span_single(md, i, gi))
+            for k, ci in enumerate(attr_indices):
+                attr_spans[k].append(attribute_span(md, i, ci))
             rc.append(count)
         # Sentinel bounds the last row group. It must be this layer's largest hilbert
         # plus one - NOT the next layer's first value, since layers restart at low
         # hilbert and that would invert the final range.
         starts.append(groups[idxs[-1]][2] + 1)
-        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc))
+        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc,
+                                  attribute_spans=attr_spans))
 
     # Every key build/feature.py writes plus `streaming: True` - including the
     # footer-free 0.2 keys, whose values are identical because the two paths
@@ -334,10 +349,13 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
               "parquet": os.path.basename(out_parquet), "encoding": encoding,
               # Present only when the column is; see build/feature.py.
               **({"lod_column": True} if lod_column else {}),
+              **({"attributes": [
+                  {"name": n, "parquet_schema": attribute_schema(out_parquet, n)}
+                  for n in attr_names]} if attr_names else {}),
               **footer_free_header(out_parquet, bbox, ["Point"],
                                    write_opts["compression"])}
-    mb = write_manifest(Manifest(header=header, layers=layers),
-                        out_manifest, fields=_FIELDS_02)
+    mb = write_manifest(Manifest(header=header, layers=layers), out_manifest,
+                        fields=_FIELDS_02 + attr_field_names(len(attr_names)))
 
     if encoding == "geoarrow":
         geom = sum(md.row_group(i).column(c).total_compressed_size

@@ -19,10 +19,12 @@ from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
 from ..io.writer import (GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
                           check_lod_column_free, column_span_single, column_spans,
-                          footer_free_header, geo_metadata, make_layer,
-                          resolve_leaf_index)
+                          attribute_schema, attribute_span,
+                          eligible_attribute_columns, footer_free_header,
+                          geo_metadata, make_layer, resolve_leaf_index)
 from ..lod.density import LAYER_TARGETS, assign_lod_levels
-from ..manifest.format import _FIELDS_02, Manifest, write_manifest
+from ..manifest.format import (_FIELDS_02, Manifest, attr_field_names,
+                                write_manifest)
 
 # Same shape as GEOARROW_WRITE_OPTS but with no column_encoding entry: WKB's
 # `geometry` column is a flat binary leaf, not a nested struct with `.x`/`.y`
@@ -90,7 +92,7 @@ def _row_group_plan_a(level_sorted, n_good, row_group_size):
 
 def build(ingested_path, out_parquet, out_manifest,
           row_group_size=10_000, targets=None, alpha=0.6, encoding="geoarrow",
-          lod_column=False):
+          lod_column=False, attribute_offsets=None):
     """Writes GeoParquet.
 
     `encoding="geoarrow"` (default) writes a GeoArrow-native `geometry`
@@ -254,6 +256,13 @@ def build(ingested_path, out_parquet, out_manifest,
     else:
         gi = resolve_leaf_index(md, "geometry")
 
+    # Addressed attribute columns, resolved from the WRITTEN file -- same rule as the
+    # geometry pipelines in build/vertex.py.
+    attr_names = eligible_attribute_columns(
+        pq.ParquetFile(out_parquet).schema_arrow, geometry_column="geometry",
+        requested=None if attribute_offsets is None else list(attribute_offsets))
+    attr_indices = [resolve_leaf_index(md, n) for n in attr_names]
+
     per_layer = {L: [] for L in range(n_layers)}
     for rg_idx, (L, lo, hi) in enumerate(plan):
         per_layer[L].append((rg_idx, lo, hi))
@@ -264,6 +273,7 @@ def build(ingested_path, out_parquet, out_manifest,
         if not entries:          # a target ladder can skip a level entirely
             continue
         starts, rs, spans, rc = [], [], [], []
+        attr_spans = [[] for _ in attr_indices]
         for rg_idx, lo, hi in entries:
             starts.append(int(h_sorted[lo]))
             rs.append(lo)
@@ -271,9 +281,12 @@ def build(ingested_path, out_parquet, out_manifest,
                 spans.append(column_spans(md, rg_idx, xi, yi))
             else:
                 spans.append(column_span_single(md, rg_idx, gi))
+            for k, ci in enumerate(attr_indices):
+                attr_spans[k].append(attribute_span(md, rg_idx, ci))
             rc.append(hi - lo)
         starts.append(int(h_sorted[entries[-1][2] - 1]) + 1)
-        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc))
+        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc,
+                                  attribute_spans=attr_spans))
 
     header = {
         "version": "0.2", "order": ORDER, "row_group_size": row_group_size,
@@ -284,6 +297,9 @@ def build(ingested_path, out_parquet, out_manifest,
         # Only when the column is actually there: absent means absent, never `false`,
         # the same convention `streaming` follows.
         **({"lod_column": True} if lod_column else {}),
+        # Absent when nothing is addressed, the same convention `lod_column` follows.
+        **({"attributes": [{"name": n, "parquet_schema": attribute_schema(out_parquet, n)}
+                           for n in attr_names]} if attr_names else {}),
         # The point pipeline only ever writes points, so `geometry_types` is a
         # constant here - but it is written all the same, because a reader that
         # gets the geometry family from the header must not have to special-case
@@ -291,8 +307,9 @@ def build(ingested_path, out_parquet, out_manifest,
         **footer_free_header(out_parquet, bbox, ["Point"],
                              write_opts["compression"]),
     }
-    manifest_bytes = write_manifest(Manifest(header=header, layers=layers),
-                                    out_manifest, fields=_FIELDS_02)
+    manifest_bytes = write_manifest(
+        Manifest(header=header, layers=layers), out_manifest,
+        fields=_FIELDS_02 + attr_field_names(len(attr_names)))
 
     if encoding == "geoarrow":
         geom_bytes = sum(md.row_group(i).column(c).total_compressed_size

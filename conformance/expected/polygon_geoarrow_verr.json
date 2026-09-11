@@ -1,5 +1,5 @@
 {
-  "generated_by": "co-geoparquet 0.1.0 via conformance/generate.py",
+  "generated_by": "co-geoparquet 0.1.1 via conformance/generate.py",
   "fixture": "the opt-in vertex_err column (vertex_err=True): one MORE per-row-group array, byte_length_verr, appended to the dilated field set, plus the vertex_err header key naming the log2x8/grid quantisation; byte_offset_geom minus byte_length_verr addresses the vertex_err chunk",
   "header": {
     "kind": "geometry",
