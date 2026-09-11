@@ -52,14 +52,11 @@ from ..build.rowgroup import DEFAULT_TARGET_BYTES, find_take as _find_take
 from ..core.hilbert import ORDER, xy_to_hilbert
 from ..io.sidecar import _detect_geometry_column, feature_metadata
 from ..io.sources import connect
-from ..io.footer import geometry_leaf_paths
 from ..io.writer import (LEVEL_COLUMN, LOD_COLUMN, NULL_LEVEL, VALID_ENCODINGS,
                           VERTEX_ERR_COLUMN, WKB_WRITE_OPTS,
                           VERTEX_ERR_HEADER, check_lod_column_free,
-                          check_vertex_err_free, column_span_single, column_spans,
-                          attribute_header, attribute_span,
-                          plan_attribute_columns, footer_free_header,
-                          geo_metadata, make_layer, resolve_leaf_index, verr_length)
+                          check_vertex_err_free, attribute_header, ArtifactSpans, footer_free_header,
+                          geo_metadata, make_layer)
 from ..lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
                             levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
 from ..manifest.format import (_DILATED_FIELDS_02, _DILATED_FIELDS_02_VERR,
@@ -463,20 +460,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     md = pq.ParquetFile(out_parquet).metadata
     assert md.num_row_groups == len(groups), (
         f"writer emitted {md.num_row_groups} row groups, tracked {len(groups)}")
-    # Full dotted leaf paths, not `md.schema.names.index("x")` - see
-    # `build/vertex.py`'s counterpart for why that would prefer a passthrough
-    # attribute column also named "x" over the real coordinate leaf.
-    if encoding == "geoarrow":
-        xpath, ypath = geometry_leaf_paths(out_parquet)
-        xi = resolve_leaf_index(md, xpath)
-        yi = resolve_leaf_index(md, ypath)
-    else:
-        gi = resolve_leaf_index(md, "geometry")
-    if vertex_err:
-        (vpath,) = geometry_leaf_paths(out_parquet, column=VERTEX_ERR_COLUMN)
-        vi = resolve_leaf_index(md, vpath)
-
-    attr_names, attr_indices = plan_attribute_columns(out_parquet, md, attribute_offsets)
+    sp = ArtifactSpans(out_parquet, md, encoding, attribute_offsets, vertex_err=vertex_err)
 
     layers = []
     for L in range(n_layers):
@@ -484,19 +468,16 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         if not idxs:
             continue
         starts, rs, spans, rc, mx, vl = [], [], [], [], [], []
-        attr_spans = [[] for _ in attr_indices]
+        attr_spans = [[] for _ in sp.attr_names]
         for i in idxs:
             _, h0, _h1, row_start, count, ext_max = groups[i]
             starts.append(h0)
             rs.append(row_start)
-            if encoding == "geoarrow":
-                spans.append(column_spans(md, i, xi, yi))
-            else:
-                spans.append(column_span_single(md, i, gi))
+            spans.append(sp.span(i))
             if vertex_err:
-                vl.append(verr_length(md, i, vi, spans[-1]))
-            for k, ci in enumerate(attr_indices):
-                attr_spans[k].append(attribute_span(md, i, ci))
+                vl.append(sp.verr(i, spans[-1]))
+            for k, one in enumerate(sp.attrs(i)):
+                attr_spans[k].append(one)
             rc.append(count)
             mx.append(ext_max)
         starts.append(groups[idxs[-1]][2] + 1)
@@ -520,7 +501,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         # Present only when the column is; see build/feature.py.
         **({"lod_column": True} if lod_column else {}),
         **({VERTEX_ERR_COLUMN: VERTEX_ERR_HEADER} if vertex_err else {}),
-        **attribute_header(out_parquet, attr_names),
+        **attribute_header(out_parquet, sp.attr_names),
         # Every key build/vertex.py writes plus `streaming: True`; the two paths
         # write byte-identical Parquet, so `parquet_schema` and `bbox` match too.
         **footer_free_header(out_parquet, bbox, [geom_type],
@@ -529,14 +510,9 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     manifest_bytes = write_manifest(
         Manifest(header=header, layers=layers), out_manifest,
         fields=((_DILATED_FIELDS_02_VERR if vertex_err else _DILATED_FIELDS_02)
-                + attr_field_names(len(attr_names))))
+                + attr_field_names(len(sp.attr_names))))
 
-    if encoding == "geoarrow":
-        geom_bytes = sum(md.row_group(i).column(c).total_compressed_size
-                         for i in range(md.num_row_groups) for c in (xi, yi))
-    else:
-        geom_bytes = sum(md.row_group(i).column(gi).total_compressed_size
-                         for i in range(md.num_row_groups))
+    geom_bytes = sp.geometry_bytes()
     return {
         "rows": written, "features": written, "renderable_features": n_good,
         "layers": len(layers), "row_groups": md.num_row_groups,

@@ -18,11 +18,9 @@ import pyarrow.parquet as pq
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
 from ..io.writer import (VALID_ENCODINGS, WKB_WRITE_OPTS, GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
-                          check_lod_column_free, column_span_single, column_spans,
-                          COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
-                          attribute_header, attribute_span,
-                          plan_attribute_columns, footer_free_header,
-                          geo_metadata, make_layer, resolve_leaf_index)
+                          check_lod_column_free, COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
+                          attribute_header, ArtifactSpans, footer_free_header,
+                          geo_metadata, make_layer)
 from ..lod.density import assign_lod_levels, resolve_targets
 from ..manifest.format import (_FIELDS_02, Manifest, attr_field_names,
                                 write_manifest)
@@ -233,17 +231,7 @@ def build(ingested_path, out_parquet, out_manifest,
     assert md.num_row_groups == len(plan) + len(tail), (
         f"writer emitted {md.num_row_groups} row groups, plan had {len(plan) + len(tail)}")
 
-    # Resolved by the geometry column's full dotted leaf path (e.g. "geometry.x"),
-    # NOT `md.schema.names.index("x")` - that list drops the parent struct name,
-    # so a passthrough attribute column also named "x" would silently shadow the
-    # real coordinate leaf instead of failing loudly. See resolve_leaf_index.
-    if encoding == "geoarrow":
-        xi = resolve_leaf_index(md, "geometry.x")
-        yi = resolve_leaf_index(md, "geometry.y")
-    else:
-        gi = resolve_leaf_index(md, "geometry")
-
-    attr_names, attr_indices = plan_attribute_columns(out_parquet, md, attribute_offsets)
+    sp = ArtifactSpans(out_parquet, md, encoding, attribute_offsets)
 
     per_layer = {L: [] for L in range(n_layers)}
     for rg_idx, (L, lo, hi) in enumerate(plan):
@@ -255,16 +243,13 @@ def build(ingested_path, out_parquet, out_manifest,
         if not entries:          # a target ladder can skip a level entirely
             continue
         starts, rs, spans, rc = [], [], [], []
-        attr_spans = [[] for _ in attr_indices]
+        attr_spans = [[] for _ in sp.attr_names]
         for rg_idx, lo, hi in entries:
             starts.append(int(h_sorted[lo]))
             rs.append(lo)
-            if encoding == "geoarrow":
-                spans.append(column_spans(md, rg_idx, xi, yi))
-            else:
-                spans.append(column_span_single(md, rg_idx, gi))
-            for k, ci in enumerate(attr_indices):
-                attr_spans[k].append(attribute_span(md, rg_idx, ci))
+            spans.append(sp.span(rg_idx))
+            for k, one in enumerate(sp.attrs(rg_idx)):
+                attr_spans[k].append(one)
             rc.append(hi - lo)
         starts.append(int(h_sorted[entries[-1][2] - 1]) + 1)
         layers.append(make_layer(starts, rs, spans=spans, row_counts=rc,
@@ -279,7 +264,7 @@ def build(ingested_path, out_parquet, out_manifest,
         # Only when the column is actually there: absent means absent, never `false`,
         # the same convention `streaming` follows.
         **({"lod_column": True} if lod_column else {}),
-        **attribute_header(out_parquet, attr_names),
+        **attribute_header(out_parquet, sp.attr_names),
         # The point pipeline only ever writes points, so `geometry_types` is a
         # constant here - but it is written all the same, because a reader that
         # gets the geometry family from the header must not have to special-case
@@ -289,14 +274,9 @@ def build(ingested_path, out_parquet, out_manifest,
     }
     manifest_bytes = write_manifest(
         Manifest(header=header, layers=layers), out_manifest,
-        fields=_FIELDS_02 + attr_field_names(len(attr_names)))
+        fields=_FIELDS_02 + attr_field_names(len(sp.attr_names)))
 
-    if encoding == "geoarrow":
-        geom_bytes = sum(md.row_group(i).column(c).total_compressed_size
-                         for i in range(md.num_row_groups) for c in (xi, yi))
-    else:
-        geom_bytes = sum(md.row_group(i).column(gi).total_compressed_size
-                         for i in range(md.num_row_groups))
+    geom_bytes = sp.geometry_bytes()
     return {
         "rows": int(len(h)), "null_geom_rows": int((~good).sum()), "layers": len(layers),
         "row_groups": md.num_row_groups, "parquet_bytes": os.path.getsize(out_parquet),
