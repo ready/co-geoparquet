@@ -8,10 +8,9 @@
  *
  * ## 64-bit fields: what the wire declares vs. how this reader holds them
  *
- * docs/FORMAT.md's "Types" table declares `hilbert_start`, `row_start`, `byte_offset_x`,
- * `byte_offset_y`, `max_extent`, and `byte_offset_geom` as
- * int64 on the wire — i.e. capable of exceeding 2^53, where JS `number` starts losing
- * integer precision. Only one of them needs a `bigint` in memory.
+ * docs/FORMAT.md's "Types" table declares `hilbert_start`, `row_start`, `max_extent` and
+ * `byte_offset_geom` as int64 on the wire — i.e. capable of exceeding 2^53, where JS
+ * `number` starts losing integer precision. Only one of them needs a `bigint` in memory.
  *
  * `hilbert_start` is a genuine 62-bit curve index with no structural bound — real values run
  * two orders of magnitude past 2^53 — so it must stay `bigint`. Every other int64-declared
@@ -19,11 +18,11 @@
  * narrows each to `number`:
  *
  *   - `row_start` — bounded by the artifact's total row count.
- *   - `byte_offset_x`, `byte_offset_y`, `byte_offset_geom` — bounded by Parquet file size;
- *     a byte offset would need a >9 PB file to reach 2^53.
+ *   - `byte_offset_geom` — bounded by Parquet file size; a byte offset would need a
+ *     >9 PB file to reach 2^53.
  *   - `max_extent` — a quantized extent on the order-31 Hilbert grid (`mercator.ts`'s
  *     `SCALE = 2^31 - 1`, ~2.1e9), not a byte offset; nowhere near 2^53 either way.
- *   - `num_values` (0.2) — a Parquet leaf chunk's value count, bounded by `row_count`
+ *   - `num_values` — a Parquet leaf chunk's value count, bounded by `row_count`
  *     times the vertices per feature; int32 on the wire in the first place.
  *
  * This narrowing follows FORMAT.md's reader-guidance paragraph in "Types" — and it *checks*:
@@ -59,10 +58,9 @@ export function toSafeNumber(v: bigint, field: string): number {
 const MAGIC = "GPQM3\0\0\0";
 
 /**
- * Declared wire width of a manifest field, per docs/FORMAT.md's "Types" table. This is a
- * fixed wire contract only the legacy (GPQM1) fixed-width layer format cares about — it
- * decides whether a value occupies 4 or 8 bytes on disk. It is deliberately *not* what
- * decides in-memory representation; see {@link FieldRepresentation} for that.
+ * Declared wire width of a manifest field, per docs/FORMAT.md's "Types" table. It says how
+ * wide the value is once the varint stream is decoded and narrowed, and is deliberately
+ * *not* what decides in-memory representation; see {@link FieldRepresentation} for that.
  */
 type WireWidth = "int32" | "int64";
 
@@ -160,16 +158,15 @@ export interface ParquetSchemaElement {
  * The keys named below are the ones this reader actually reads; the four added by manifest
  * layout 0.2 (`bbox`, `geometry_types`, `codec`, `parquet_schema`) are exactly what lets it
  * synthesize the Parquet column metadata hyparquet needs and skip the footer entirely (see
- * `hyparquet.ts`). They are declared, not required: a 0.1 manifest has none of them and
- * still decodes, and the fetcher falls back to the footer for it.
+ * `hyparquet.ts`). They are declared, not required: a manifest carrying none of them still
+ * decodes, and the fetcher falls back to the footer for it.
  */
 export interface ManifestHeader {
   readonly fields: readonly string[];
   readonly order?: number;
-  /** Manifest layout version — `"0.2"` for the single-geometry-range layout, `"0.1"` (or
-   *  absent) for the two-leaf one. A reader keys off `fields` and the 0.2 header keys
-   *  rather than off this string, which is why nothing branches on it; it is here to be
-   *  reported. */
+  /** Manifest layout version — `"0.2"` for the single-geometry-range layout every current
+   *  producer writes. A reader keys off `fields` and the 0.2 header keys rather than off
+   *  this string, which is why nothing branches on it; it is here to be reported. */
   readonly version?: string;
   readonly row_group_size?: number;
   readonly rows?: number;
@@ -455,8 +452,8 @@ export function geometrySpan(layer: ManifestLayer, i: number): GeometrySpan {
  * WIDER request rather than a second one.
  *
  * Derived from {@link geometrySpan}'s start rather than from `byte_offset_geom` directly, so
- * it is right for whichever field set the manifest declares -- including the 0.1 GeoArrow
- * two-leaf layout, in the (currently impossible) case a producer combined the two.
+ * it stays right for whichever field set the manifest declares, including field sets a later
+ * layout may add.
  */
 export function vertexErrSpan(layer: ManifestLayer, i: number): GeometrySpan | undefined {
   const length = optionalNumberAt(layer, "byte_length_verr", i);

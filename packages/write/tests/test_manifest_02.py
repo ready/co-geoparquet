@@ -1,13 +1,14 @@
 """Manifest 0.2: one geometry span per row group, `num_values`, footer-free header keys.
 
-0.1 modelled GeoArrow geometry as two byte ranges (`byte_offset_x`/`byte_length_x`
-plus the `_y` pair) and WKB as one (`byte_offset_geom`/`byte_length_geom`) - two
-layouts for what a reader always fetched as a single range, since the `x` and `y`
-leaves are written adjacently. 0.2 collapses both to that one span and adds the
-`num_values` a reader needs to find the x/y boundary inside it by walking page
-headers, plus the header keys (`bbox`, `geometry_types`, `codec`,
-`parquet_schema`) that let a reader synthesize Parquet column metadata without
-reading the footer at all.
+One span (`byte_offset_geom`/`byte_length_geom`) addresses the geometry for both
+encodings, since the `x` and `y` leaves are written adjacently and a reader always
+fetched a single range anyway. `num_values` is what lets a reader find the x/y
+boundary inside that span by walking page headers, and the header keys (`bbox`,
+`geometry_types`, `codec`, `parquet_schema`) let it synthesize Parquet column
+metadata without reading the footer at all.
+
+The `byte_offset_x`-era field names are asserted ABSENT below: they are a
+regression guard, not a layout this reads.
 
 These tests check the arithmetic against real written files - a span that merely
 looks plausible is exactly the failure mode the 0.1 layout hid.

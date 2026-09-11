@@ -5,11 +5,10 @@ records, per row group, which Hilbert range the rows cover and which byte range 
 geometry column — so a reader can turn a viewport into HTTP range requests without
 reading the Parquet footer.
 
-**This document specifies manifest 0.2.** 0.1 is the legacy layout every reader must
-still accept; the differences are called out in place and summarised under
-"Manifest 0.1 — the legacy layout". The container (magic `GPQM3`, the header, the
-delta+varint arrays) is unchanged between them: only the field set and some header keys
-differ, which is exactly what the self-describing `header.fields` list exists for.
+**This document specifies manifest 0.2.** `header.fields` names the per-row-group arrays
+a manifest carries, in order, so a reader learns the field set from the manifest itself
+rather than from a version number, and a later layout can add a field without changing the
+magic.
 
 Numbers quoted below — manifest sizes, footer sizes, what a level holds — are measured on
 the six published artifacts and recorded, with the commands that produce them, in
@@ -38,8 +37,7 @@ layers restart at low Hilbert and that would invert the final range.
 
 The gzip container is written with `MTIME = 0` and no `FNAME`, so a manifest's bytes are a
 pure function of its content: rebuilding identical content produces an identical file,
-whatever it is called and whenever it is written. (Through 0.1 it was not — see
-"Streaming" below for what that used to cost.)
+whatever it is called and whenever it is written.
 
 ## Header
 
@@ -65,7 +63,7 @@ Keys written by `co-geoparquet` 0.2:
 | `alpha`, `targets` | LOD assignment parameters (the point pipeline's density quota; the geometry pipeline ranks by feature area or class and cuts at `level_bytes` instead) | points only |
 | `renderable_rows` | Rows with valid geometry | points only |
 | `kind` | `"geometry"` on vertex-grain artifacts; absent on feature-grain | geometry only |
-| `features` | Features written — one row per feature, so equal to `rows` today; kept because the two were once different (see "Point and vertex output") | geometry only |
+| `features` | Features written. One row per feature, so always equal to `rows`; kept as a distinct key so a consumer never has to assume that | geometry only |
 | `renderable_features` | Features with renderable geometry, i.e. `>= 2` finite vertices | geometry only |
 | `target_bytes` | Geometry-byte budget that closes a row group early (the vertex path's row groups are byte-bounded as well as row-bounded) | geometry only |
 | `level_bytes` | Cumulative geometry-byte budget for LOD level 0 — level L holds features up to `level_bytes * level_ratio**L` of accumulated raw geometry (16 B/vertex). `null` means the older count-based ladder (a fraction of the feature count by area, or whole classes) was used instead | geometry only |
@@ -84,8 +82,8 @@ Added in 0.2, so a reader can decode geometry without the Parquet footer at all:
 
 | Key | Meaning | Written by |
 |---|---|---|
-| `bbox` | `[west, south, east, north]` in lon/lat degrees, bounding the whole artifact's renderable rows. Previously only in the Parquet's `geo` file metadata, i.e. footer-only — so an initial fit-to-artifact needed a footer read for four numbers | both |
-| `geometry_types` | GeoParquet geometry family names present. Was geometry-only in 0.1; the point pipelines now write it too, always `["Point"]`, so a reader never has to special-case its absence | both |
+| `bbox` | `[west, south, east, north]` in lon/lat degrees, bounding the whole artifact's renderable rows. Also in the Parquet's `geo` file metadata, but having it here saves a footer read for four numbers on an initial fit-to-artifact | both |
+| `geometry_types` | GeoParquet geometry family names present. Written by every pipeline, so a reader never has to special-case its absence; always `["Point"]` on a point artifact | both |
 | `codec` | Parquet compression codec of the geometry column chunks, `"zstd"` for every artifact any `co-geoparquet` writer has produced. Recorded rather than assumed. Note the spelling: this is pyarrow's lowercase name, whereas Parquet's own thrift enum — and so `hyparquet`'s `CompressionCodec` — spells it `"ZSTD"` | both |
 | `parquet_schema` | The geometry column's Parquet schema subtree (below) | both |
 
@@ -132,63 +130,30 @@ see "`vertex_err`" below.)
 `build/vertex.py` and `build/vertex_stream.py`. The two streaming paths write exactly their
 in-memory counterpart's keys plus `streaming: true`.
 
-Readers MUST ignore unknown keys. `layout` and `cell_order` were written by the earlier
-`gpq` implementation and are absent from `co-geoparquet` output; nothing reads them.
+Readers MUST ignore unknown keys, such as the `layout` and `cell_order` an earlier
+implementation wrote.
 
-## Manifest 0.1 — the legacy layout
+**A manifest missing any of these keys still works.** `bbox`, `geometry_types`, `codec` and
+`parquet_schema` are what let a reader skip the Parquet footer; a manifest that omits any of
+them is not rejected, it just costs a footer read. The reader reports which key sent it
+there — `packages/layers/src/hyparquet.ts`'s `planManifestGeometry` returns the reason,
+surfaced as `ready.footerReason` and `stats().source`. Renders either way, never silently.
 
-Every reader MUST still decode 0.1, even though no current producer writes it and the
-published S3 artifacts have all been rebuilt as 0.2. It is what
-`conformance/fixtures/small_points.gpqm` carries — the fixture that exists precisely to
-keep both readers honest about it — and what any artifact built before the rebuild still
-carries. `header.fields` is self-describing, so there is nothing to sniff: a 0.1 manifest
-is one whose `fields` list names the 0.1 arrays.
+## A missing `encoding` key is significant
 
-0.1 declared **two** field sets, one per encoding, for what is one fetch either way:
+Every pipeline writes `encoding`. A feature-grain artifact whose header has no `encoding`
+key at all, as opposed to a different value, describes the quantized `x: int32, y: int32`
+column layout rather than the `geometry: struct<x: double, y: double>` layout below, and a
+reader MUST treat it that way.
 
-| Encoding | 0.1 fields (after `row_start`) |
-|---|---|
-| `"geoarrow"` | `byte_offset_x` (int64), `byte_length_x` (int32), `byte_offset_y` (int64), `byte_length_y` (int32), `row_count` |
-| `"wkb"` | `byte_offset_geom` (int64), `byte_length_geom` (int32), `row_count` |
+The exception is `parquet_schema`. It is the geometry column's own schema, so when the
+header carries one a reader MAY take a group element there as GeoArrow and a `BYTE_ARRAY`
+leaf as WKB, whatever the reason the `encoding` key is missing.
+`packages/layers/src/layer-support.ts`'s `assertRenderableEncoding` is the reference
+implementation of both halves.
 
-Reading a 0.1 manifest as 0.2:
-
-- **The span.** For `"geoarrow"`, `[byte_offset_x, byte_offset_y + byte_length_y)` — the
-  x and y leaf chunks are adjacent, which is why one range always sufficed. For `"wkb"`,
-  `byte_offset_geom` and `byte_length_geom` mean exactly what they mean in 0.2.
-- **`num_values` is absent**, so the page walk that splits x from y (below) has no target
-  value count. A reader on a 0.1 GeoArrow artifact must fall back to the Parquet footer
-  for the x/y chunk offsets — which is what every reader did before 0.2 anyway.
-- **`parquet_schema`, `bbox` and `codec` are absent**, so the same footer read supplies
-  the schema, and `bbox` comes from the Parquet's `geo` file metadata.
-- **`geometry_types` is absent on point artifacts** (0.1 wrote it for geometry-grain
-  only). Treat its absence on a feature-grain artifact as `["Point"]`.
-- **`bbox_xmin` / `bbox_ymin` / `bbox_xmax` / `bbox_ymax`** were declared as an optional
-  0.1 field group and **written by nothing**. 0.2 removes them. A reader may drop them
-  entirely; no artifact carries them.
-
-**Backward compatibility — a missing `encoding` key is significant.** Feature-grain
-artifacts written before the `encoding` key existed have no `encoding` key at all, not a
-different value. A reader that finds no `encoding` key in the header MUST treat the
-Parquet's coordinate columns as the older quantized layout — `x: int32, y: int32` — rather
-than the `geometry: struct<x: double, y: double>` layout described below, unless the header
-carries `parquet_schema`: that is the geometry column's own schema, so a reader MAY take a
-group element there as the GeoArrow layout and a `BYTE_ARRAY` leaf as WKB, whatever the
-reason the `encoding` key is missing. The 0.1 x/y
-byte-range pair still addresses the same conceptual x and y coordinate columns in either
-case, so only the decode of the fetched bytes changes, not the fetch mechanism.
-
-**Earlier versions had a gap in that rule; a reader may still meet its output.** The
-streaming point path (`build/stream.py`, `FeatureConfig(streaming=True)`) once wrote the
-`encoding` key only for `encoding="wkb"`, omitting it for the default `"geoarrow"` — so a
-default-encoding streaming point artifact looked exactly like a legacy pre-`encoding` one
-while its Parquet already used the current `geometry: struct<x: double, y: double>` layout.
-That is fixed: `build/stream.py` now writes `"encoding": encoding` unconditionally, as
-`build/feature.py`, `build/vertex.py` and `build/vertex_stream.py` always did. Artifacts
-built before the fix are still out there and are indistinguishable from genuinely legacy
-ones by header alone, so a reader that wants to be sure can check the companion Parquet's
-coordinate column types (`int32` for the legacy quantized layout, `double` for the current
-one) rather than trusting the missing key.
+A reader that wants certainty can check the companion Parquet's coordinate column types
+directly: `int32` for the quantized layout, `double` for the current one.
 
 ## Output encoding
 
@@ -198,8 +163,10 @@ real GeoParquet, in one of two encodings (`co_geoparquet.build(..., encoding=...
 
 - **`"geoarrow"`** (default) — `geometry: struct<x: double, y: double>`, a GeoArrow-native
   point encoding, de-quantized back to lon/lat degrees. Its `x` and `y` leaf columns are
-  written with Parquet's `BYTE_STREAM_SPLIT` encoding. Chosen by default because the
-  renderer (deck.gl via `@geoarrow/deck.gl-layers`) reads it natively and it is smaller.
+  written with Parquet's `BYTE_STREAM_SPLIT` encoding — the point pipelines only; the
+  vertex pipeline never applies it, on either encoding, because it measured byte-identical
+  with and without on nested geometry. Chosen by default because the renderer (deck.gl via
+  `@geoarrow/deck.gl-layers`) reads it natively and it is smaller.
 - **`"wkb"`** — `geometry: binary`, standard WKB. Exists for tooling that only reads plain
   WKB geometry (e.g. DuckDB's core `spatial` extension via `ST_GeometryType`); the
   GeoArrow form needs a GeoArrow-aware reader (e.g. the `duck_geoarrow` community
@@ -251,10 +218,6 @@ group, `byte_offset_geom` (int64) + `byte_length_geom` (int32), plus `num_values
 - `"wkb"` — the span covers the single binary `geometry` leaf chunk, and `num_values`
   equals `row_count`.
 
-0.1 modelled this as two field sets — an x/y pair for GeoArrow, a single geom pair for
-WKB — which was two layouts for one fetch: a reader asked for a single range either way,
-because the leaves are adjacent. 0.2 has one field set and no branch.
-
 **The span deliberately excludes `lod_level`,** on the artifacts that have that column at
 all. It has to: the manifest's layer index *is* the LOD level (a row group never straddles
 a level), so a reader that fetched and decoded `lod_level` would be paying for a constant
@@ -266,9 +229,9 @@ its own fetch, and needs the footer (or its own arithmetic) to place it.
 
 A reader must therefore treat `lod_level` as **absent unless proven present**: on the
 footer-free path it is unreadable by construction, and on the footer path the file may
-simply not declare it. `packages/layers` narrows its own read list per file
-(`hyparquet.ts`'s `readableDefaultColumns`) and fills each batch's level from the layer the
-row group was found in — the same value the column would have carried.
+simply not declare it. `packages/layers` never asks for it on either path — its
+`DEFAULT_COLUMNS` is `["geometry"]` alone — and fills each batch's level from the layer the
+row group was found in, which is the same value the column would have carried.
 
 ### Splitting x from y inside the span
 
@@ -294,31 +257,19 @@ artifact, where x's chunk spans several pages.
 A WKB reader has no split to do: one leaf, one chunk, `num_values == row_count`.
 
 A GeoArrow artifact's Parquet bytes and manifest are unaffected by the `encoding`
-parameter's existence — building with `encoding="geoarrow"` (the default) produces
-byte-identical output to what this pipeline always produced.
+parameter's existence.
 
 Vertex-grain artifacts (`VertexPipeline`, lines and polygons) are also real GeoParquet, in
-either encoding — see "Point and vertex output" below. **This corrects an earlier version
-of this document**, which said `VertexPipeline` only implemented `"geoarrow"` and that
-`encoding="wkb"` and `FeatureConfig(streaming=True)` raised `NotImplementedError`. That is
-no longer true of any of the three (nor, per the code comments, was it ever true for the
-current one-row-per-feature `VertexPipeline` — see below): all were exercised directly
-while updating this document (`co-geoparquet build` on a small polygon fixture with
-`--encoding wkb`, with `--streaming`, and a point fixture with `--streaming --encoding
-wkb`), and all completed and produced valid `geo`-metadata GeoParquet with no error.
+either encoding — see "Point and vertex output" below.
 
 **All four grain x encoding combinations — {point, line/polygon} x {geoarrow, wkb} —
 produce valid GeoParquet, streamed or not.** Streaming and in-memory builds of the same
-input produce byte-identical Parquet (verified directly for this task, and by the test
-suite — see "Streaming" below).
+input produce byte-identical Parquet (see "Streaming" below).
 
 ## Point and vertex output
 
-`co-geoparquet` has two build pipelines, chosen by the input geometry's nesting depth. **As of the
-current code, both write one row per feature and both produce valid GeoParquet** — this is
-a change from an earlier design (see below) that this document previously described as
-current; it is documented here from reading `build/vertex.py` directly and confirmed by
-running `co-geoparquet build` on point and polygon fixtures and inspecting the output.
+`co-geoparquet` has two build pipelines, chosen by the input geometry's nesting depth.
+**Both write one row per feature and both produce valid GeoParquet.**
 
 - **`FeaturePipeline` (points, depth 0)** — one row per feature. Output is the
   `geometry: struct<x, y>` (geoarrow) or `geometry: binary` (wkb) + `geo` metadata layout
@@ -332,31 +283,23 @@ running `co-geoparquet build` on point and polygon fixtures and inspecting the o
   `vertex_err: list<uint8>` if it asked for that (`--vertex-err`; off by default, and
   available on this pipeline only). The `geo` file
   metadata's `columns.geometry.encoding` is the lowercase GeoParquet family name (e.g.
-  `"polygon"`) for the geoarrow case, or `"WKB"` for the wkb case — verified directly:
-  building a small polygon fixture through `co-geoparquet build` produced
-  `{"encoding": "polygon", "geometry_types": ["Polygon"], ...}` in its `geo` metadata for
-  the default encoding, and `{"encoding": "WKB", ...}` with `--encoding wkb`.
+  `"polygon"`) for the geoarrow case, or `"WKB"` for the wkb case. `io/writer.py`'s
+  `geo_metadata` is where both are written.
 
-**This replaces an earlier, no-longer-current design** in which `VertexPipeline` wrote one
-row per `(feature, part, vertex level)` — `feature_id`/`part`/`lod_level` plus `seq`/`xs`/
-`ys` integer list columns chunking each feature's vertices across rows by level of detail,
-carrying no `geo` metadata and not valid GeoParquet at all. `build/vertex.py`'s module
-docstring records the change explicitly: lines and polygons "cannot be chunked across rows
-the way vertex.py used to and stay valid GeoParquet — the format has no way to say 'these
-rows are one polygon at increasing detail'." Per-vertex decimation is gone; only
-feature-level LOD (`lod_level`) remains, selecting which *whole* features render at a given
-zoom, whether or not that level is also written out as a column. `core/simplify.py` and
-`lod/vertex.py` (the vertex-chunking machinery) still exist in
-the tree, kept as tested modules for a possible future per-level simplification feature,
-but neither pipeline calls them today — grep the pipelines for `simplify` or `vertex_levels`
-to confirm nothing does before relying on this claim staying true.
+**LOD selects whole features, never individual vertices.** A level says which features
+render at a given zoom; every feature that appears at a level appears complete. Chunking a
+feature's vertices across rows by detail would cost the artifact its validity, because
+GeoParquet has no way to say "these rows are one polygon at increasing detail".
+
+Per-vertex detail is therefore recorded, not applied. The opt-in `vertex_err` column
+carries each vertex's Douglas-Peucker importance beside the geometry, so a reader picks a
+tolerance at view time while the stored geometry keeps every vertex in drawing order.
 
 The manifest's `kind: "geometry"` header key still distinguishes a line/polygon-grain
 artifact from a point-grain one (row-group planning and the manifest's field set differ —
 byte-bounded row groups and a `max_extent`/dilated-extent field for vertex-grain, described
-below and in "Types"), but that distinction is no longer "GeoParquet vs. not GeoParquet":
-check `kind` to know which column layout to expect, not whether the file is GeoParquet at
-all.
+below and in "Types"). Check `kind` to know which column layout to expect, not whether the
+file is GeoParquet — every artifact is.
 
 ### `max_extent`: readers MUST dilate the query box
 
@@ -507,8 +450,8 @@ reasons, and the second is the one that bites:
   picture, not an error, so it is not self-correcting. A reader that does not recognise the
   `encoding` string must not interpret the column;
 - a reader that asked the file instead would give the same artifact different answers
-  depending on which read path it happened to take — a 0.1 manifest (footer path) reading the
-  column and a 0.2 one (footer-free) not, or the reverse.
+  depending on which read path it happened to take — the footer path reading the column and
+  the footer-free path not, or the reverse.
 
 So: no manifest, no read. A manifest without the key, or with an unrecognised `encoding`,
 also no read. Never a failure, in any of those cases — un-thinned geometry is always a
@@ -570,12 +513,9 @@ implementation strategy for the same build, not a different output format. **Its
 guarantee: streaming and in-memory builds of the same input produce byte-identical Parquet
 and value-identical manifests.** This is enforced by the test suite
 (`packages/write/tests/test_stream_geoarrow_geoparquet.py`,
-`test_vertex_streaming_byte_identity.py`, `test_vertex_array_entry.py`) and was
-re-confirmed directly for this documentation task: building both a point fixture and a
-polygon fixture with and without `--streaming` and comparing the output Parquet files with
-`cmp` showed identical bytes in both cases (manifest headers differ trivially in the
-companion Parquet filename they record, and a streaming-only `streaming: true` header key —
-see the array data below, which matched exactly).
+`test_vertex_streaming_byte_identity.py`, `test_vertex_array_entry.py`). Manifest headers
+differ in two keys only: the companion Parquet filename each build records, and the
+streaming-only `streaming: true`.
 
 **"Value-identical", not "byte-identical", is deliberate for the manifest** — but no
 longer because of the gzip container. Two manifests of the same content are now the same
@@ -586,14 +526,6 @@ only on streaming builds. So compare semantically — decompress, split the 8-by
 the `uint32` header length and the JSON header, compare the header field-by-field
 excluding those two, then the varint body. `packages/write/tests/support/manifest_compare.py` is that comparison; the
 Parquet files themselves have no container fields and *are* compared byte-for-byte.
-
-Through 0.1 a raw byte comparison was not merely imprecise but actively misleading:
-`gzip.open(path, "wb")` set the `FNAME` flag and embedded the output filename, and wrote
-the current clock into the 4-byte `MTIME` field, so identical content differed raw on
-every rebuild — and differed in *size*, since gzip compresses two different filename
-strings to two different lengths. A `byte_identity_report.json` produced during that work
-reported `manifest_bytes_identical: false` for every dataset on exactly that basis while
-every manifest's decompressed content was in fact identical. Both fields are gone.
 
 **Why it exists.** The in-memory path holds the input table and a Hilbert-sorted copy of it
 at once. Measured on real line/polygon data (the geoparquet-tiling research repo's task
@@ -637,19 +569,11 @@ peak memory under an explicit `memory_limit` regardless of input size.
   rows are fixed-width, so `build/rowgroup.py`'s byte-bounded planner is unneeded here and
   is not used by this path.
 
-Every number in this section other than the `cmp`/manifest comparison above comes from this
-project's own prior measurement work (the geoparquet-tiling research repo's task reports
-for this streaming rewrite), not from a command run for this documentation task — building
-a real multi-million-row fixture to remeasure the byte-per-feature curve and the spill
-range was out of scope here.
-
 ## Command line
 
 Installing `packages/write` (`pip install -e "packages/write[dev]"`) installs a `co-geoparquet`
 console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.scripts]` in
-`packages/write/pyproject.toml`). Every option below was read directly from `cli.py`'s
-`argparse` setup and confirmed by running `--help`; the worked example that follows was run
-for this documentation task, not transcribed from a description.
+`packages/write/pyproject.toml`).
 
     co-geoparquet build INPUT.parquet OUTPUT.parquet [options]
     co-geoparquet inspect ARTIFACT.gpqm
@@ -661,7 +585,8 @@ for this documentation task, not transcribed from a description.
                       [--row-group-size N] [--threads N] [--memory-limit SIZE]
                       [--target-bytes N] [--selector {area,class}]
                       [--class-order A,B,C] [--feature-levels N] [--level-bytes N]
-                      [--level-ratio N] [--batch-size N] [--targets N,N,...]
+                      [--level-ratio N] [--attribute-offsets A,B|none]
+                      [--batch-size N] [--targets N,N,...]
                       [--alpha F] [--batch-rows N] [--spill-dir DIR]
                       input output
 
@@ -707,6 +632,12 @@ for this documentation task, not transcribed from a description.
                             count-based ladder instead
       --level-ratio N       [lines/polygons] factor between consecutive LOD
                             levels' byte budgets (default: 4)
+      --attribute-offsets A,B|none
+                            passthrough columns whose byte ranges the manifest
+                            addresses, so a reader can fetch them without reading
+                            the Parquet footer (default: every eligible column;
+                            'none' disables). Each column grows the manifest by
+                            about a fifth, so narrow this on a wide input
       --batch-size N        [lines/polygons, --streaming] rows per streamed batch
                             (default: 100000)
       --targets N,N,...     [points] comma-separated cumulative row-count ladder
@@ -732,9 +663,8 @@ for this documentation task, not transcribed from a description.
 
 ### Worked example
 
-A small GeoParquet file was built for this task (5,000 synthetic points, numpy with a
-fixed seed, WKB geometry plus `geo` file metadata), confirmed to carry valid GeoParquet
-`geo` metadata before building. `co-geoparquet build` on it:
+The input is a small GeoParquet file: 5,000 synthetic points, numpy with a fixed seed, WKB
+geometry plus valid `geo` file metadata. `co-geoparquet build` on it:
 
     $ co-geoparquet build cities.parquet cities.co-geoparquet.parquet
     wrote cities.co-geoparquet.parquet
@@ -779,9 +709,7 @@ fixed seed, WKB geometry plus `geo` file metadata), confirmed to carry valid Geo
 `inspect` prints `parquet_schema` summarised to its leaf columns; the full element list is
 in the JSON header. `geom 70+60,574` is `byte_offset_geom + byte_length_geom` — one span
 over both coordinate leaves — and `values 5,000` is `num_values`, equal to `row_count`
-because each point contributes one coordinate. On a 0.1 manifest the same line shows the
-span derived from the x/y pair and no `values` column, and the layer is tagged
-`0.1 x/y pair`.
+because each point contributes one coordinate.
 
 Building the same input with `--streaming` (`co-geoparquet build cities.parquet cities.stream.parquet
 --streaming --manifest cities.stream.gpqm`) produced a `cities.stream.parquet` that `cmp`
@@ -861,16 +789,13 @@ A reader that wants a column the manifest does not address MUST fall back to the
 Values decode as 64-bit signed integers, then narrow to the declared width. This table is
 a wire contract — a wrong width produces a manifest that fails only at read time.
 
-| Field | Width | Version |
+| Field | Width | Present |
 |---|---|---|
-| `hilbert_start`, `row_start`, `byte_offset_geom`, `max_extent` | int64 | 0.1, 0.2 |
-| `byte_length_geom`, `row_count` | int32 | 0.1, 0.2 |
-| `num_values` | int32 | 0.2 |
-| `byte_length_verr` | int32 | 0.2, `--vertex-err` only |
-| `byte_offset_attrN` | int64 | 0.2, addressed attributes only |
-| `byte_length_attrN` | int32 | 0.2, addressed attributes only |
-| `byte_offset_x`, `byte_offset_y` | int64 | 0.1 only |
-| `byte_length_x`, `byte_length_y` | int32 | 0.1 only |
+| `hilbert_start`, `row_start`, `byte_offset_geom`, `max_extent` | int64 | always |
+| `byte_length_geom`, `row_count`, `num_values` | int32 | always |
+| `byte_length_verr` | int32 | `--vertex-err` only |
+| `byte_offset_attrN` | int64 | addressed attributes only |
+| `byte_length_attrN` | int32 | addressed attributes only |
 
 This table describes the wire format, not what a reader must hold each value in.
 "int64" means the field is encoded and must be *decoded* as a 64-bit signed integer — it
@@ -891,29 +816,26 @@ The int64-declared fields fall into two groups that a reader should treat differ
   a reader that either knows its deployment can't approach the bound, or checks the bound
   at decode time and fails loudly if it's ever violated:
   - `row_start` is bounded by the total row count of the companion Parquet file.
-  - `byte_offset_geom` (and 0.1's `byte_offset_x`/`byte_offset_y`) is bounded by that
-    Parquet file's size — reaching 2^53 needs a file over 9 petabytes.
+  - `byte_offset_geom` is bounded by that Parquet file's size — reaching 2^53 needs a
+    file over 9 petabytes.
   - `max_extent` is a quantized coordinate span on the order-31 grid (see Appendix A),
     whose maximum value is 2^31 - 1 — over 4,000x below 2^53 with no dependence on file
     size or row count at all.
     (`max_extent` is not only a value to decode: a reader MUST dilate its query box by it
     — see "`max_extent`: readers MUST dilate the query box" above.)
 
-  A reader that narrows these fields without checking is taking on real (if currently
-  unrealized) risk, not a free simplification: **the reference implementation,
-  `viewer/gpq.js`, does exactly this** — every field above other than `hilbert_start` is
-  narrowed to a JS `number` unconditionally, with no bound check. That is safe at every
-  scale seen so far (see the per-field bounds above), but the wire format does not
-  guarantee it, and this document does not license it as a general reader strategy: a
-  reader that wants the convenience of narrowing without inheriting `gpq.js`'s silent
-  failure mode should check the bound at decode time (throwing, not rounding, if it's ever
-  violated) rather than assuming it the way `gpq.js` does.
+  Narrowing without a bound check is real risk, not a free simplification, and the wire
+  format does not license it. `packages/layers/src/manifest.ts` is the reference
+  implementation: `hilbert_start` is decoded into a `BigInt64Array` and never narrowed,
+  every other declared field is narrowed through `toSafeNumber`, which throws rather than
+  rounding when a value exceeds `Number.MAX_SAFE_INTEGER`, and a field name the reader does
+  not know falls back to bigint, which cannot lose precision.
 
 ## Other magics
 
 | Magic | Format |
 |---|---|
-| `GPQM1\0\0\0` | Legacy: raw fixed-width arrays, no varints. Read-only. |
+| `GPQM1\0\0\0` | Raw fixed-width arrays, no varints. Accepted by no reader here: `decodeManifest` and `Manifest.read` both reject it. |
 | `GPQM2\0\0\0` | A paged variant explored during design and written by no release. No reader need accept it. |
 | `GPQM3\0\0\0` | This document. |
 
@@ -992,16 +914,14 @@ quantization or Hilbert-indexing ever runs. That is O(N) in RAM. Computing quant
 *inside* the DuckDB query would let the read stream instead of materialising up front. That is
 a capability change, and it is the reason to reopen this.
 
-**Correction — the "125M rows would not fit" ceiling was a bug, not a memory limit.** An
-earlier version of this section, and `RESULTS.md`, recorded that an in-memory build of 125M
-Overture points "would not fit" and cited it as the pipeline's real ceiling. That was wrong,
-and wrong in a way that flattered the streaming path. The failure was
-`ArrowInvalid: offset overflow`, raised from the whole-table `take` in `build/feature.py`:
-`string`/`binary` carry int32 offsets, so no single such array can exceed 2GB, and a 125M-row
-attribute column does. It had nothing to do with available RAM. `build/feature.py` now widens
-those columns to their 64-bit-offset variants for the reorder and casts each row-group-sized
-chunk straight back (see `_WIDE_OFFSETS` there, and
-`tests/test_feature_take_chunking.py`).
+**The in-memory path has no known scale ceiling, and `string`/`binary` offsets are why it
+could look as though it did.** Those types carry int32 offsets, so no single such array can
+exceed 2GB, and a 125M-row attribute column does — which surfaces as `ArrowInvalid: offset
+overflow` from the whole-table `take` in `build/feature.py`, at a size that reads like a
+memory limit and is not one. `build/feature.py` widens those columns to their 64-bit-offset
+variants for the reorder and casts each row-group-sized chunk straight back (see
+`_WIDE_OFFSETS` there, and `tests/test_feature_take_chunking.py`). Anyone touching that
+reorder has to keep the widening.
 
 Re-measured on gx10 (10x Cortex-X925, 121.6 GiB), 125,449,230 Overture points, 3 repeats:
 
@@ -1014,11 +934,11 @@ The in-memory build completes, and is *faster* than streaming at this scale. Bot
 byte-identical (sha256 `6db943a2ebbdf4e6...` for both), which is this document's central
 streaming guarantee verified at the largest scale measured.
 
-So streaming's justification is what it always claimed to be and no more: it bounds peak
-memory under an explicit `memory_limit` regardless of input size, using ~8GB less here. It is
-not a workaround for an in-memory path that cannot reach this scale — that path reaches it.
-Any future claim of a hard scale ceiling for the in-memory path needs a measurement showing
-memory exhaustion specifically, not an exception that merely occurred at large N.
+So streaming buys exactly one thing: it bounds peak memory under an explicit `memory_limit`
+regardless of input size, using ~8GB less here. It is not a workaround for an in-memory path
+that cannot reach this scale. Any claim of a hard scale ceiling for the in-memory path needs
+a measurement showing memory exhaustion specifically, not an exception that merely occurred
+at large N.
 
 ## A.3 GeoArrow decode has no nesting for points
 

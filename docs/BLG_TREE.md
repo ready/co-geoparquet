@@ -67,9 +67,8 @@ Arrow batch: the saving is triangles and decode work, **not bytes on the wire**.
 original position. The coarse line is now a *prefix*: the first four slots are the `≥ 40` line,
 the first eight the `≥ 30` line. A reader fetches only the prefix it needs and sorts by `pos`.
 Bytes now scale with detail — but the vertex list is no longer in drawing order, so the column is
-no longer GeoArrow and no other tool can draw it. This is what `co_geoparquet.lod.vertex`'s `chunk()` /
-`reconstruct()` did before the pipeline went one-row-per-feature; it is kept as a tested module,
-not used.
+no longer GeoArrow and no other tool can draw it. co-geoparquet does not do this: keeping the
+geometry drawable by any GeoParquet reader is worth more than the bytes.
 
 ![Importance-ordered storage](img/blg-importance-order.svg)
 
@@ -89,8 +88,8 @@ field to deck.gl as elevation unless the reader strips it. co-geoparquet uses th
 ## 3. What co-geoparquet writes and reads
 
 **Writer** (`co-geoparquet build --vertex-err`, `VertexConfig.vertex_err=True`; lines and polygons; off by
-default — an artifact built without the flag is byte-identical to one built before the flag
-existed):
+default, and strictly additive: turning it on appends a column and leaves every geometry
+byte unchanged):
 
 - `co_geoparquet.core.simplify.vertex_errors(xs, ys)` per ring or part, on **quantised grid
   coordinates** (`core.quantize.lonlat_to_xy`, the order-31 grid, ≈18.7 mm per unit), so one

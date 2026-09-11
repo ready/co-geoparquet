@@ -135,7 +135,7 @@ def _add_build_args(sub):
              "(default: 4)")
     sub.add_argument(
         "--attribute-offsets", default=None, dest="attribute_offsets", metavar="A,B|none",
-        help="[lines/polygons] passthrough columns whose byte ranges the manifest addresses, "
+        help="passthrough columns whose byte ranges the manifest addresses, "
              "so a reader can fetch them without reading the Parquet footer (default: every "
              "eligible column; 'none' disables). Each column grows the manifest by about "
              "a fifth, so narrow this on a wide input")
