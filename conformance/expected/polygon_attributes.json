@@ -1,0 +1,302 @@
+{
+  "generated_by": "co-geoparquet 0.1.1 via conformance/generate.py",
+  "fixture": "addressed attribute columns: the header gains `attributes` naming `class` and `height` with their schema subtrees, and header.fields gains byte_offset_attrN/byte_length_attrN per column, indexed by position in that array rather than by name",
+  "header": {
+    "kind": "geometry",
+    "version": "0.2",
+    "order": 31,
+    "row_group_size": 64,
+    "target_bytes": 262144,
+    "level_bytes": 320,
+    "level_ratio": 4,
+    "rows": 300,
+    "features": 300,
+    "renderable_features": 300,
+    "parquet": "polygon_attributes.parquet",
+    "encoding": "geoarrow",
+    "attributes": [
+      {
+        "name": "class",
+        "parquet_schema": [
+          {
+            "name": "schema",
+            "repetition_type": "REQUIRED",
+            "num_children": 1
+          },
+          {
+            "name": "class",
+            "type": "BYTE_ARRAY",
+            "repetition_type": "OPTIONAL",
+            "converted_type": "UTF8"
+          }
+        ]
+      },
+      {
+        "name": "height",
+        "parquet_schema": [
+          {
+            "name": "schema",
+            "repetition_type": "REQUIRED",
+            "num_children": 1
+          },
+          {
+            "name": "height",
+            "type": "DOUBLE",
+            "repetition_type": "OPTIONAL"
+          }
+        ]
+      }
+    ],
+    "bbox": [
+      -118.4952173868451,
+      33.80579615173529,
+      -118.10136299712552,
+      34.207112377606165
+    ],
+    "geometry_types": [
+      "Polygon"
+    ],
+    "codec": "zstd",
+    "parquet_schema": [
+      {
+        "name": "schema",
+        "repetition_type": "REQUIRED",
+        "num_children": 1
+      },
+      {
+        "name": "geometry",
+        "repetition_type": "OPTIONAL",
+        "num_children": 1,
+        "converted_type": "LIST",
+        "logical_type": {
+          "type": "LIST"
+        }
+      },
+      {
+        "name": "list",
+        "repetition_type": "REPEATED",
+        "num_children": 1
+      },
+      {
+        "name": "element",
+        "repetition_type": "REQUIRED",
+        "num_children": 1,
+        "converted_type": "LIST",
+        "logical_type": {
+          "type": "LIST"
+        }
+      },
+      {
+        "name": "list",
+        "repetition_type": "REPEATED",
+        "num_children": 1
+      },
+      {
+        "name": "element",
+        "repetition_type": "REQUIRED",
+        "num_children": 2
+      },
+      {
+        "name": "x",
+        "repetition_type": "REQUIRED",
+        "type": "DOUBLE"
+      },
+      {
+        "name": "y",
+        "repetition_type": "REQUIRED",
+        "type": "DOUBLE"
+      }
+    ],
+    "fields": [
+      "row_start",
+      "row_count",
+      "byte_offset_geom",
+      "byte_length_geom",
+      "num_values",
+      "max_extent",
+      "byte_offset_attr0",
+      "byte_length_attr0",
+      "byte_offset_attr1",
+      "byte_length_attr1"
+    ]
+  },
+  "layers": [
+    {
+      "hilbert_start": [
+        916195628288573820,
+        916199107417979448
+      ],
+      "row_start": [
+        0
+      ],
+      "row_count": [
+        4
+      ],
+      "byte_offset_geom": [
+        205
+      ],
+      "byte_length_geom": [
+        339
+      ],
+      "num_values": [
+        20
+      ],
+      "max_extent": [
+        71649
+      ],
+      "byte_offset_attr0": [
+        4
+      ],
+      "byte_length_attr0": [
+        99
+      ],
+      "byte_offset_attr1": [
+        103
+      ],
+      "byte_length_attr1": [
+        102
+      ]
+    },
+    {
+      "hilbert_start": [
+        916191121116469714,
+        916769757875727887
+      ],
+      "row_start": [
+        4
+      ],
+      "row_count": [
+        12
+      ],
+      "byte_offset_geom": [
+        786
+      ],
+      "byte_length_geom": [
+        621
+      ],
+      "num_values": [
+        60
+      ],
+      "max_extent": [
+        68423
+      ],
+      "byte_offset_attr0": [
+        544
+      ],
+      "byte_length_attr0": [
+        110
+      ],
+      "byte_offset_attr1": [
+        654
+      ],
+      "byte_length_attr1": [
+        132
+      ]
+    },
+    {
+      "hilbert_start": [
+        916192175974102257,
+        916769528605995976
+      ],
+      "row_start": [
+        16
+      ],
+      "row_count": [
+        48
+      ],
+      "byte_offset_geom": [
+        1777
+      ],
+      "byte_length_geom": [
+        1667
+      ],
+      "num_values": [
+        240
+      ],
+      "max_extent": [
+        61285
+      ],
+      "byte_offset_attr0": [
+        1407
+      ],
+      "byte_length_attr0": [
+        156
+      ],
+      "byte_offset_attr1": [
+        1563
+      ],
+      "byte_length_attr1": [
+        214
+      ]
+    },
+    {
+      "hilbert_start": [
+        916185272622180932,
+        916193496617911092,
+        916196722553232235,
+        916198354888324125,
+        916769761658988430
+      ],
+      "row_start": [
+        64,
+        128,
+        192,
+        256
+      ],
+      "row_count": [
+        64,
+        64,
+        64,
+        44
+      ],
+      "byte_offset_geom": [
+        3866,
+        6375,
+        8865,
+        11303
+      ],
+      "byte_length_geom": [
+        2089,
+        2071,
+        2093,
+        1502
+      ],
+      "num_values": [
+        320,
+        320,
+        320,
+        220
+      ],
+      "max_extent": [
+        23057,
+        24464,
+        21897,
+        24319
+      ],
+      "byte_offset_attr0": [
+        3444,
+        5955,
+        8446,
+        10958
+      ],
+      "byte_length_attr0": [
+        167,
+        163,
+        165,
+        136
+      ],
+      "byte_offset_attr1": [
+        3611,
+        6118,
+        8611,
+        11094
+      ],
+      "byte_length_attr1": [
+        255,
+        257,
+        254,
+        209
+      ]
+    }
+  ]
+}

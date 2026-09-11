@@ -64,6 +64,13 @@ class BuildConfig:
     encoding: str = "geoarrow"
     lod_column: bool = False
     vertex_err: bool = False
+    #: Passthrough attribute columns whose byte ranges the manifest addresses, so a reader
+    #: can fetch one without reading the Parquet footer. `None` (the default) addresses every
+    #: eligible column; a tuple narrows it; `()` addresses none. Each addressed column adds
+    #: two arrays of one value per row group to the manifest -- measured at about a fifth of
+    #: its size per column -- which is what narrowing is for on a wide input. Both pipelines
+    #: honour it; see docs/FORMAT.md, "Attribute columns".
+    attribute_offsets: tuple[str, ...] | None = None
 
     def __post_init__(self):
         if self.encoding not in _VALID_ENCODINGS:
@@ -235,7 +242,8 @@ class FeaturePipeline:
 
         common = dict(row_group_size=cfg.row_group_size,
                       targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha,
-                      lod_column=cfg.lod_column)
+                      lod_column=cfg.lod_column,
+                      attribute_offsets=cfg.attribute_offsets)
 
         if cfg.streaming:
             stats = _build_stream.build_streaming(
@@ -310,12 +318,6 @@ class VertexConfig(BuildConfig):
     batch_size: int = 100_000
     level_bytes: int | None = DEFAULT_LEVEL_BYTES
     level_ratio: int = DEFAULT_LEVEL_RATIO
-    #: Passthrough attribute columns whose byte ranges the manifest addresses, so a reader
-    #: can fetch one without reading the Parquet footer. `None` (the default) addresses every
-    #: eligible column; a tuple narrows it; `()` addresses none. Each addressed column adds
-    #: two arrays of one value per row group to the manifest -- measured at about a fifth of
-    #: its size per column -- which is what narrowing is for on a wide input.
-    attribute_offsets: tuple[str, ...] | None = None
 
 
 class VertexPipeline:

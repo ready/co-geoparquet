@@ -26,8 +26,9 @@ extends both suites with no test change
 | `points_geoarrow_lodcol` | the opt-in `lod_level` column (`lod_column=True`): `lod_column: true` in the header, a `parquet_schema` still declaring `geometry` alone, and geometry spans shifted by the extra column chunk |
 | `polygon_geoarrow` | `VertexPipeline`: `kind: "geometry"` and the dilated field set, including `max_extent`; `num_values` counts vertices, not rows; and the byte-capped LOD ladder, as `level_bytes` + `level_ratio` in the header (320 B and 4 here, scaled down from the 2 MiB default so 300 small polygons still produce a multi-level ladder) |
 | `polygon_geoarrow_verr` | the opt-in `vertex_err` column (`vertex_err=True`): ONE MORE per-row-group array, `byte_length_verr`, appended after `max_extent`, plus a `vertex_err` header key naming the `log2x8`/`grid` quantisation. `byte_offset_geom - byte_length_verr` addresses the `vertex_err` chunk |
+| `polygon_attributes` | addressed attribute columns (`--attribute-offsets`, on by default): the header gains `attributes`, naming `class` and `height` and carrying each one's `parquet_schema` subtree, and `header.fields` gains TWO arrays per column. The field names are INDEXED (`byte_offset_attr0`, `byte_length_attr0`, `byte_offset_attr1`, …) by position in `header.attributes`, never by column name — a reader keying off the name decodes the right bytes here only by luck |
 
-All six are manifest 0.2 (`version: "0.2"`), which is the point of three of the
+All seven are manifest 0.2 (`version: "0.2"`), which is the point of three of the
 rows above: 0.1 declared two field sets — an x/y byte-range pair for
 GeoArrow and a single geom pair for WKB — and 0.2 declares one for both, plus
 `num_values` and the footer-free header keys (`bbox`, `geometry_types`, `codec`,
