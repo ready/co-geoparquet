@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.2](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.1...co-geoparquet-v0.1.2) (2026-09-11)
+
+
+### Features
+
+* add support for addressed attribute columns in GeoParquet with corresponding tests and fixtures ([17b8269](https://github.com/ready/co-geoparquet/commit/17b8269006413a4626b666386684d9e33cf49f13))
+* update documentation and CI configuration for improved clarity and functionality ([5305d39](https://github.com/ready/co-geoparquet/commit/5305d391315697100a5afcc41d0d1c13104530ff))
+
 ## [0.1.1](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.0...co-geoparquet-v0.1.1) (2026-09-10)
 
 
