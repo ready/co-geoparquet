@@ -61,6 +61,7 @@ Keys written by `co-geoparquet` 0.2:
 | `streaming` | `true` on an artifact built by a streaming path (`--streaming`); absent otherwise, never `false` | both, streaming only |
 | `lod_column` | `true` on an artifact whose companion Parquet carries the optional `lod_level` column (`lod_column=True` / `--lod-column`); absent otherwise, never `false` — same convention as `streaming`. Nothing in the read path needs it: the layer index is the level either way. It exists so a consumer can tell, without the footer, whether `WHERE lod_level <= 1` is available in a plain GeoParquet reader | both, `--lod-column` only |
 | `vertex_err` | Present only on an artifact whose companion Parquet carries the optional `vertex_err` column (`vertex_err=True` / `--vertex-err`); absent otherwise, never `false`. The value is an object describing the quantisation — `{"encoding": "log2x8", "units": "grid"}` is the only form written so far — so a reader can decode the column without knowing which co-geoparquet version wrote it. When present, `fields` also carries `byte_length_verr`. See "`vertex_err`" below | geometry only, `--vertex-err` only |
+| `attributes` | Present only on an artifact whose manifest addresses passthrough attribute columns (`--attribute-offsets`, on by default). A JSON array, one entry per addressed column, in the order their `byte_offset_attrN`/`byte_length_attrN` field pairs appear in `fields`. Each entry is `{"name": <column name>, "parquet_schema": [...]}`, the subtree copied verbatim out of the written file's footer in the same form as the top-level `parquet_schema`. Absent when nothing is addressed. See "Attribute columns" below | both |
 | `alpha`, `targets` | LOD assignment parameters (the point pipeline's density quota; the geometry pipeline ranks by feature area or class and cuts at `level_bytes` instead) | points only |
 | `renderable_rows` | Rows with valid geometry | points only |
 | `kind` | `"geometry"` on vertex-grain artifacts; absent on feature-grain | geometry only |
@@ -797,6 +798,64 @@ Each array is delta-encoded, then zigzag-encoded, then written as LEB128 varints
 
 Decoding accumulates: `acc += (v >> 1) ^ -(v & 1)`.
 
+## Attribute columns
+
+A manifest MAY address passthrough attribute columns, so a reader that wants one does not
+have to read the Parquet footer to find its bytes. This is optional and additive: a manifest
+with no `attributes` key describes exactly what layout 0.2 always described.
+
+`header.attributes` lists the addressed columns in field order:
+
+    "attributes": [
+      {"name": "class",  "parquet_schema": [ ... ]},
+      {"name": "height", "parquet_schema": [ ... ]}
+    ]
+
+Column `N` of that array is addressed by the per-row-group fields `byte_offset_attrN` and
+`byte_length_attrN`. The index, not the name, is what the field carries: a column name is
+arbitrary user data and may hold spaces, dots or non-ASCII, while a field name is a wire
+contract with a fixed width table (see "Types").
+
+Each entry's `parquet_schema` is that column's schema subtree, in the same depth-first form
+as the top-level `parquet_schema` — element 0 is the root with `num_children` rewritten to
+1. It is what makes the read genuinely footer-free: without it a reader has the column's
+bytes but not its shape. It costs ~100–300 B per column, once per artifact, not per row
+group.
+
+### The addressed range is the whole column chunk
+
+    byte_offset_attrN = dictionary_page_offset   (when the chunk has one)
+                        data_page_offset         (otherwise)
+    byte_length_attrN = total_compressed_size    (counts the dictionary page either way)
+
+`data_page_offset` alone would be wrong for a dictionary-encoded column: it points past the
+dictionary page that `total_compressed_size` still counts, so the range would both miss the
+dictionary and overrun the end of the chunk into whatever column follows. Measured on a
+dictionary-encoded string column, the naive range starts 45 bytes late and ends 45 bytes
+long:
+
+    dict_off=4  data_off=49  total=140
+    naive   [49, 189)    misses the dictionary, overruns the chunk
+    correct [4, 144)
+
+Every `co-geoparquet` write path sets `use_dictionary=False`, so its own artifacts decode
+the same either way. The rule is written this way so a producer that enables dictionary
+encoding — which is exactly what a repeated string attribute wants — still produces a
+manifest a reader can trust.
+
+### What is addressed, and what is not
+
+**Only flat columns.** A nested column's Parquet `num_values` is its leaf value count rather
+than its row count, and this manifest carries no per-attribute value count to tell the two
+apart. A reader takes an addressed column's value count from `row_count`.
+
+**Never addressed as attributes:** the geometry column, which `byte_offset_geom` already
+addresses; `vertex_err`, which `byte_length_verr` addresses; and `lod_level`, because the
+manifest's layer index IS the level, so a reader that fetched the column would be paying for
+a constant it already knows.
+
+A reader that wants a column the manifest does not address MUST fall back to the footer.
+
 ## Types
 
 Values decode as 64-bit signed integers, then narrow to the declared width. This table is
@@ -808,6 +867,8 @@ a wire contract — a wrong width produces a manifest that fails only at read ti
 | `byte_length_geom`, `row_count` | int32 | 0.1, 0.2 |
 | `num_values` | int32 | 0.2 |
 | `byte_length_verr` | int32 | 0.2, `--vertex-err` only |
+| `byte_offset_attrN` | int64 | 0.2, addressed attributes only |
+| `byte_length_attrN` | int32 | 0.2, addressed attributes only |
 | `byte_offset_x`, `byte_offset_y` | int64 | 0.1 only |
 | `byte_length_x`, `byte_length_y` | int32 | 0.1 only |
 

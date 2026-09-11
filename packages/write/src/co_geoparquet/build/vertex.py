@@ -41,11 +41,12 @@ from ..io.footer import geometry_leaf_paths
 from ..io.writer import (LOD_COLUMN, NULL_LEVEL, VERTEX_ERR_COLUMN,
                           VERTEX_ERR_HEADER, check_lod_column_free,
                           check_vertex_err_free, column_span_single, column_spans,
-                          footer_free_header, geo_metadata, make_layer,
-                          resolve_leaf_index, verr_length)
+                          attribute_schema, attribute_span,
+                          eligible_attribute_columns, footer_free_header,
+                          geo_metadata, make_layer, resolve_leaf_index, verr_length)
 from ..lod.feature import DEFAULT_LEVEL_RATIO
 from ..manifest.format import (_DILATED_FIELDS_02, _DILATED_FIELDS_02_VERR,
-                                Manifest, write_manifest)
+                                Manifest, attr_field_names, write_manifest)
 
 WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
 
@@ -283,7 +284,7 @@ def build_geometry(source, levels, out_parquet, out_manifest,
                     row_group_size=10_000, oversize_span=2**31 // 64,
                     target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
                     level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
-                    lod_column=False, vertex_err=False):
+                    lod_column=False, vertex_err=False, attribute_offsets=None):
     """Writes GeoParquet: a `geometry` column (whatever line or polygon family
     the input actually is, GeoArrow-native by default or WKB when
     `encoding="wkb"`) plus `geo` file metadata, plus any passthrough attribute
@@ -322,7 +323,8 @@ def build_geometry(source, levels, out_parquet, out_manifest,
                                      out_parquet, out_manifest, row_group_size,
                                      oversize_span, target_bytes, encoding=encoding,
                                      level_bytes=level_bytes, level_ratio=level_ratio,
-                                     lod_column=lod_column, vertex_err=vertex_err)
+                                     lod_column=lod_column, vertex_err=vertex_err,
+                                     attribute_offsets=attribute_offsets)
 
 
 # GeoArrow extension name -> extra list-nesting levels below the per-feature vertex
@@ -375,7 +377,8 @@ def build_geometry_from_arrays(x, y, counts, levels, ids, geom_type, out_parquet
                                 row_group_size=10_000, oversize_span=2**31 // 64,
                                 target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
                                 level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
-                                lod_column=False, vertex_err=False):
+                                lod_column=False, vertex_err=False,
+                                attribute_offsets=None):
     """Array-based entry point: same output as `build_geometry`, without ever
     materialising `io.prepare.features_from_wkb`'s list of per-feature dicts.
 
@@ -412,14 +415,16 @@ def build_geometry_from_arrays(x, y, counts, levels, ids, geom_type, out_parquet
                                      out_parquet, out_manifest, row_group_size,
                                      oversize_span, target_bytes, encoding=encoding,
                                      level_bytes=level_bytes, level_ratio=level_ratio,
-                                     lod_column=lod_column, vertex_err=vertex_err)
+                                     lod_column=lod_column, vertex_err=vertex_err,
+                                     attribute_offsets=attribute_offsets)
 
 
 def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
                               out_parquet, out_manifest, row_group_size, oversize_span,
                               target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
                               level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
-                              lod_column=False, vertex_err=False):
+                              lod_column=False, vertex_err=False,
+                              attribute_offsets=None):
     """Shared tail of `build_geometry` and `build_geometry_from_arrays`: sort,
     row-group, write Parquet + manifest. `attrs` is any passthrough attribute
     table (zero columns is fine); `geometry` is the full-fidelity nested GeoArrow
@@ -557,6 +562,16 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         (vpath,) = geometry_leaf_paths(out_parquet, column=VERTEX_ERR_COLUMN)
         vi = resolve_leaf_index(md, vpath)
 
+    # Addressed attribute columns, resolved once from the WRITTEN file: its schema is what
+    # the artifact actually carries, and the column indices are what `attribute_span`
+    # addresses per row group. A flat top-level column's index in `md.schema.names` is its
+    # leaf index, which is why this needs no dotted-path resolution the way geometry does.
+    schema_arrow = pq.ParquetFile(out_parquet).schema_arrow
+    attr_names = eligible_attribute_columns(
+        schema_arrow, geometry_column="geometry",
+        requested=None if attribute_offsets is None else list(attribute_offsets))
+    attr_indices = [resolve_leaf_index(md, n) for n in attr_names]
+
     per_layer = {L: [] for L in range(n_layers)}
     for rg_idx, (L, lo, hi) in enumerate(plan):
         per_layer[L].append((rg_idx, lo, hi))
@@ -567,6 +582,7 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         if not entries:
             continue
         starts, rs, spans, rc, mx, vl = [], [], [], [], [], []
+        attr_spans = [[] for _ in attr_indices]
         for rg_idx, lo, hi in entries:
             starts.append(int(h_sorted[lo]))
             rs.append(lo)
@@ -576,11 +592,14 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
                 spans.append(column_span_single(md, rg_idx, gi))
             if vertex_err:
                 vl.append(verr_length(md, rg_idx, vi, spans[-1]))
+            for k, ci in enumerate(attr_indices):
+                attr_spans[k].append(attribute_span(md, rg_idx, ci))
             rc.append(hi - lo)
             mx.append(int(ext_sorted[lo:hi].max()))
         starts.append(int(h_sorted[entries[-1][2] - 1]) + 1)
         layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx,
-                                  byte_length_verr=vl if vertex_err else None))
+                                  byte_length_verr=vl if vertex_err else None,
+                                  attribute_spans=attr_spans))
 
     header = {
         "kind": "geometry", "version": "0.2", "order": ORDER,
@@ -597,6 +616,11 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         # Ditto, and it carries the quantisation a reader needs rather than a
         # bare flag - see io/writer.py's VERTEX_ERR_HEADER and docs/FORMAT.md.
         **({VERTEX_ERR_COLUMN: VERTEX_ERR_HEADER} if vertex_err else {}),
+        # Absent when nothing is addressed, the same convention `vertex_err` and
+        # `lod_column` follow -- never a `false` or an empty list. Each entry carries the
+        # column's schema subtree so a reader can decode it without the footer.
+        **({"attributes": [{"name": n, "parquet_schema": attribute_schema(out_parquet, n)}
+                           for n in attr_names]} if attr_names else {}),
         # `geometry_types` was already written here; it now arrives with `bbox`,
         # `codec` and `parquet_schema` from the one helper both pipelines use.
         **footer_free_header(out_parquet, bbox, [geom_type],
@@ -604,7 +628,8 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
     }
     manifest_bytes = write_manifest(
         Manifest(header=header, layers=layers), out_manifest,
-        fields=_DILATED_FIELDS_02_VERR if vertex_err else _DILATED_FIELDS_02)
+        fields=((_DILATED_FIELDS_02_VERR if vertex_err else _DILATED_FIELDS_02)
+                + attr_field_names(len(attr_names))))
 
     if encoding == "geoarrow":
         geom_bytes = sum(md.row_group(i).column(c).total_compressed_size

@@ -46,6 +46,10 @@ node_modules/
 !viewer/data/plain_big.parquet
 !viewer/data/plain_wkb.parquet
 !viewer/data/plain_nogeo.parquet
+# The attribute-offsets fixture: a small polygon artifact whose manifest addresses `class`
+# and `height`, so the footer-free attribute read has something real to assert against.
+!viewer/data/attrs.parquet
+!viewer/data/attrs.gpqm
 *.log
 */superpowers/
 *.playwright-mcp/

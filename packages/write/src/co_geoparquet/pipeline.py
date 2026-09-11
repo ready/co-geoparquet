@@ -310,6 +310,12 @@ class VertexConfig(BuildConfig):
     batch_size: int = 100_000
     level_bytes: int | None = DEFAULT_LEVEL_BYTES
     level_ratio: int = DEFAULT_LEVEL_RATIO
+    #: Passthrough attribute columns whose byte ranges the manifest addresses, so a reader
+    #: can fetch one without reading the Parquet footer. `None` (the default) addresses every
+    #: eligible column; a tuple narrows it; `()` addresses none. Each addressed column adds
+    #: two arrays of one value per row group to the manifest -- measured at about a fifth of
+    #: its size per column -- which is what narrowing is for on a wide input.
+    attribute_offsets: tuple[str, ...] | None = None
 
 
 class VertexPipeline:
@@ -413,7 +419,8 @@ class VertexPipeline:
             row_group_size=cfg.row_group_size, oversize_span=cfg.oversize_span,
             target_bytes=cfg.target_bytes, encoding=cfg.encoding,
             level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio,
-            lod_column=cfg.lod_column, vertex_err=cfg.vertex_err)
+            lod_column=cfg.lod_column, vertex_err=cfg.vertex_err,
+            attribute_offsets=cfg.attribute_offsets)
 
         seconds = time.perf_counter() - t0
         return BuildResult(
@@ -460,7 +467,8 @@ class VertexPipeline:
             target_bytes=cfg.target_bytes, threads=cfg.threads,
             sidecar_memory_limit=cfg.memory_limit, sort_memory_limit=cfg.memory_limit,
             batch_size=cfg.batch_size, encoding=cfg.encoding,
-            lod_column=cfg.lod_column, vertex_err=cfg.vertex_err)
+            lod_column=cfg.lod_column, vertex_err=cfg.vertex_err,
+            attribute_offsets=cfg.attribute_offsets)
         seconds = time.perf_counter() - t0
 
         return BuildResult(
