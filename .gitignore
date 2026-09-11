@@ -46,6 +46,10 @@ node_modules/
 !viewer/data/plain_big.parquet
 !viewer/data/plain_wkb.parquet
 !viewer/data/plain_nogeo.parquet
+# The large-manifest fixture: 5 layers, 201 row groups, hilbert_start values past 2^53,
+# built by packages/layers/test/support/gen_statewide.py. Only the manifest is committed --
+# `layout_A.test.ts` and `query.test.ts` decode it and never open a Parquet.
+!viewer/data/statewide.gpqm
 # The attribute-offsets fixture: a small polygon artifact whose manifest addresses `class`
 # and `height`, so the footer-free attribute read has something real to assert against.
 !viewer/data/attrs.parquet
