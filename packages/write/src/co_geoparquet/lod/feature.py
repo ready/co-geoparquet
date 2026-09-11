@@ -14,12 +14,6 @@ road classes for CA segments (159 row groups) - 15-25x the point pipeline's L0, 
 opt-in lod_level column), for the same shape of ladder. Nothing in the writer saw those
 bytes; `target_bytes` shapes row groups, not levels.
 
-Cutting by bytes instead puts statewide first paint at 1.6-1.9 MB on disk for every
-geometry artifact, in line with points: measured on the rebuilt artifacts, L0 is 8 row
-groups holding 1.70 MB / 4,370 features (CA buildings), 1.87 MB / 5,250 (CA segments),
-1.62 MB / 3,254 (LA buildings) and 1.68 MB / 12,510 (LA segments). See
-docs/superpowers/specs/2026-09-03-byte-capped-lod-ladder-design.md and
-docs/MEASUREMENTS.md.
 """
 from dataclasses import dataclass
 
