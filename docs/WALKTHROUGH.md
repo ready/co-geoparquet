@@ -64,7 +64,7 @@ column out, because the manifest's layer index already is the level (docs/FORMAT
 ### Levels are cumulative and disjoint
 
 Each point is assigned **exactly one** level (`lod/density.py` removes a point from
-`unassigned` once placed). `LAYER_TARGETS` are *cumulative totals*, not per-level
+`unassigned` once placed). The derived targets are *cumulative totals*, not per-level
 sizes: level 1's job is to bring the running total from 2 up to 5, so it holds 3
 points.
 

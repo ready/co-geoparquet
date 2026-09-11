@@ -40,7 +40,7 @@ class TestIgnoresTheGzipContainer:
         assert "parquet" in d.ignored
 
     def test_streaming_and_in_memory_are_equivalent(self, geoparquet_points, tmp_path):
-        a = _build(geoparquet_points, tmp_path, "mem")
+        a = _build(geoparquet_points, tmp_path, "mem", streaming=False)
         b = _build(geoparquet_points, tmp_path, "str", streaming=True)
         d = compare_manifests(a, b)
         assert d.equivalent, d.describe()

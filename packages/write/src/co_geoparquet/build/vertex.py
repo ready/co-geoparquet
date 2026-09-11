@@ -41,8 +41,8 @@ from ..io.footer import geometry_leaf_paths
 from ..io.writer import (LOD_COLUMN, NULL_LEVEL, VERTEX_ERR_COLUMN,
                           VERTEX_ERR_HEADER, check_lod_column_free,
                           check_vertex_err_free, column_span_single, column_spans,
-                          attribute_schema, attribute_span,
-                          eligible_attribute_columns, footer_free_header,
+                          attribute_header, attribute_span,
+                          plan_attribute_columns, footer_free_header,
                           geo_metadata, make_layer, resolve_leaf_index, verr_length)
 from ..lod.feature import DEFAULT_LEVEL_RATIO
 from ..manifest.format import (_DILATED_FIELDS_02, _DILATED_FIELDS_02_VERR,
@@ -562,15 +562,7 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         (vpath,) = geometry_leaf_paths(out_parquet, column=VERTEX_ERR_COLUMN)
         vi = resolve_leaf_index(md, vpath)
 
-    # Addressed attribute columns, resolved once from the WRITTEN file: its schema is what
-    # the artifact actually carries, and the column indices are what `attribute_span`
-    # addresses per row group. A flat top-level column's index in `md.schema.names` is its
-    # leaf index, which is why this needs no dotted-path resolution the way geometry does.
-    schema_arrow = pq.ParquetFile(out_parquet).schema_arrow
-    attr_names = eligible_attribute_columns(
-        schema_arrow, geometry_column="geometry",
-        requested=None if attribute_offsets is None else list(attribute_offsets))
-    attr_indices = [resolve_leaf_index(md, n) for n in attr_names]
+    attr_names, attr_indices = plan_attribute_columns(out_parquet, md, attribute_offsets)
 
     per_layer = {L: [] for L in range(n_layers)}
     for rg_idx, (L, lo, hi) in enumerate(plan):
@@ -616,11 +608,7 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         # Ditto, and it carries the quantisation a reader needs rather than a
         # bare flag - see io/writer.py's VERTEX_ERR_HEADER and docs/FORMAT.md.
         **({VERTEX_ERR_COLUMN: VERTEX_ERR_HEADER} if vertex_err else {}),
-        # Absent when nothing is addressed, the same convention `vertex_err` and
-        # `lod_column` follow -- never a `false` or an empty list. Each entry carries the
-        # column's schema subtree so a reader can decode it without the footer.
-        **({"attributes": [{"name": n, "parquet_schema": attribute_schema(out_parquet, n)}
-                           for n in attr_names]} if attr_names else {}),
+        **attribute_header(out_parquet, attr_names),
         # `geometry_types` was already written here; it now arrives with `bbox`,
         # `codec` and `parquet_schema` from the one helper both pipelines use.
         **footer_free_header(out_parquet, bbox, [geom_type],
