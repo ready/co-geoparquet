@@ -73,9 +73,19 @@ RESERVED_PREFIX = "__cogp_"
 #: which is what makes one tolerance mean the same thing at every latitude.
 VERTEX_ERR_HEADER = {"encoding": "log2x8", "units": "grid"}
 
-GEOM_ENCODING = {"x": "DELTA_BINARY_PACKED", "y": "DELTA_BINARY_PACKED"}
-WRITE_OPTS = dict(compression="zstd", use_dictionary=False,
-                  data_page_version="2.0", column_encoding=GEOM_ENCODING)
+#: Parquet write options for a WKB artifact, and for the geometry pipeline generally: one
+#: binary leaf, so there is no per-leaf `column_encoding` to set. `GEOARROW_WRITE_OPTS`
+#: below adds BYTE_STREAM_SPLIT for the two float64 coordinate leaves. Defined once here
+#: rather than per builder -- three modules used to carry byte-identical copies.
+WKB_WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
+
+#: The two geometry encodings this writer produces. Checked by every entry point, so it
+#: lives in one place rather than being re-spelled in four.
+VALID_ENCODINGS = ("geoarrow", "wkb")
+
+#: Hidden per-row LOD level column carried through a streaming sort and dropped before the
+#: artifact is written. Shared by both streaming builders.
+LEVEL_COLUMN = "_lv"
 
 GEOARROW_WRITE_OPTS = dict(
     compression="zstd", use_dictionary=False, data_page_version="2.0",

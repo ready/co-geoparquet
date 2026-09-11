@@ -6,10 +6,10 @@
  * {@link toSafeNumber}. That narrowing must be loud, not silent, if a manifest ever
  * violates the bound it relies on.
  *
- * No real manifest seen so far carries a value this large (layout_A.gpqm's max
- * byte_offset_x is 218,981,502 — see layout_A.test.ts), so this constructs one
- * synthetically: a minimal hand-encoded GPQM3 buffer whose one declared field
- * (`byte_offset_x`) carries a value one past `Number.MAX_SAFE_INTEGER`.
+ * No real manifest carries a value this large -- a byte offset is bounded by the Parquet
+ * file's own size -- so this constructs one synthetically: a minimal hand-encoded GPQM3
+ * buffer whose one declared field (`byte_offset_geom`) carries a value one past
+ * `Number.MAX_SAFE_INTEGER`.
  */
 
 import { test } from "node:test";
@@ -26,10 +26,10 @@ test("toSafeNumber: values within Number.MAX_SAFE_INTEGER narrow exactly", () =>
 test("toSafeNumber: one past Number.MAX_SAFE_INTEGER throws, naming the field", () => {
   const tooBig = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
   assert.throws(
-    () => toSafeNumber(tooBig, "byte_offset_x"),
+    () => toSafeNumber(tooBig, "byte_offset_geom"),
     (err: unknown) => {
       assert.ok(err instanceof Error);
-      assert.match(err.message, /byte_offset_x/);
+      assert.match(err.message, /byte_offset_geom/);
       assert.match(err.message, /MAX_SAFE_INTEGER/);
       assert.match(err.message, new RegExp(String(tooBig)));
       return true;
@@ -83,15 +83,15 @@ function encodeVarintArray(values: readonly bigint[]): Uint8Array {
 /**
  * Build a minimal valid GPQM3 buffer (uncompressed — `decodeManifest` takes
  * already-decompressed bytes, same as every other test in this package) with a single
- * layer, one row group, declaring only `byte_offset_x`, whose one value is
+ * layer, one row group, declaring only `byte_offset_geom`, whose one value is
  * `rowStartValue`.
  */
-function buildSyntheticManifest(byteOffsetXValue: bigint): ArrayBuffer {
-  const header = { fields: ["byte_offset_x"] };
+function buildSyntheticManifest(byteOffsetGeomValue: bigint): ArrayBuffer {
+  const header = { fields: ["byte_offset_geom"] };
   const headerBytes = new TextEncoder().encode(JSON.stringify(header));
 
   const hilbertBytes = encodeVarintArray([0n, 1n]); // n+1 = 2 values for n = 1 row group
-  const fieldBytes = encodeVarintArray([byteOffsetXValue]); // n = 1 value
+  const fieldBytes = encodeVarintArray([byteOffsetGeomValue]); // n = 1 value
 
   const parts: Uint8Array[] = [];
   const pushU32 = (n: number) => {
@@ -119,20 +119,20 @@ function buildSyntheticManifest(byteOffsetXValue: bigint): ArrayBuffer {
   return out.buffer;
 }
 
-test("decodeManifest: a byte_offset_x value within Number.MAX_SAFE_INTEGER decodes fine", () => {
+test("decodeManifest: a byte_offset_geom value within Number.MAX_SAFE_INTEGER decodes fine", () => {
   const manifest = decodeManifest(buildSyntheticManifest(218_981_502n));
-  const field = manifest.layers[0]!.fields.get("byte_offset_x")!;
+  const field = manifest.layers[0]!.fields.get("byte_offset_geom")!;
   assert.equal(field.representation, "number");
   assert.equal(field.values[0], 218_981_502);
 });
 
-test("decodeManifest: a byte_offset_x value above Number.MAX_SAFE_INTEGER throws, not silently rounds", () => {
+test("decodeManifest: a byte_offset_geom value above Number.MAX_SAFE_INTEGER throws, not silently rounds", () => {
   const tooBig = BigInt(Number.MAX_SAFE_INTEGER) + 1n;
   assert.throws(
     () => decodeManifest(buildSyntheticManifest(tooBig)),
     (err: unknown) => {
       assert.ok(err instanceof Error);
-      assert.match(err.message, /byte_offset_x/);
+      assert.match(err.message, /byte_offset_geom/);
       assert.match(err.message, /MAX_SAFE_INTEGER/);
       return true;
     },

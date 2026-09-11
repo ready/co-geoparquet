@@ -13,7 +13,6 @@ import time
 import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pyarrow as pa
@@ -25,13 +24,12 @@ from .build import vertex as _build_vertex
 from .core.hilbert import xy_to_hilbert
 from .core.quantize import lonlat_to_xy
 from .io import sources as _sources
-from .io.geoparquet import _find_geometry_column
+from .io.sidecar import _detect_geometry_column
 from .io.writer import (COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
-                        RESERVED_PREFIX)
+                        RESERVED_PREFIX, VALID_ENCODINGS)
 from .lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
                           levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
 
-_VALID_ENCODINGS = ("geoarrow", "wkb")
 
 
 @dataclass(frozen=True)
@@ -75,9 +73,9 @@ class BuildConfig:
     attribute_offsets: tuple[str, ...] | None = None
 
     def __post_init__(self):
-        if self.encoding not in _VALID_ENCODINGS:
+        if self.encoding not in VALID_ENCODINGS:
             raise ValueError(
-                f"encoding must be one of {_VALID_ENCODINGS!r}, got {self.encoding!r}")
+                f"encoding must be one of {VALID_ENCODINGS!r}, got {self.encoding!r}")
 
 
 @dataclass(frozen=True)
@@ -120,39 +118,25 @@ def _check_no_reserved_columns(names):
         )
 
 
-def _resolve_geometry_column(src):
-    """The geometry column name for a GeoParquet file, via the same precedence
-    `io/geoparquet.py`'s `_find_geometry_column` already uses for `.build()`
-    (explicit arg, then `geo` metadata's primary_column, then a literal
-    'geometry') - reused rather than duplicated, so `.levels()` (which reads a
-    raw path straight through DuckDB) and `.build()` (which reads via
-    `read_geoparquet`) cannot silently disagree on which column is geometry.
+class _Pipeline:
+    """What both pipelines share: they hold a config, and `run` is an alias for `build`.
 
-    Reads only the Parquet schema, not any row data - `.levels()` stays a cheap
-    DuckDB scan, it does not materialise coordinates the way `.build()` does.
-
-    Falls back to a literal 'wkb' column, if present, when `_find_geometry_column`
-    finds nothing: plain Parquet with a `wkb` column and no `geo` metadata at all
-    is `.levels()`'s own pre-existing convention (matching `areas_from_wkb`'s old
-    hardcoded default, and the convention `io/sources.py`'s own tests use) and
-    must keep working, not just the GeoParquet case this fix adds.
+    `run` existed twice, identically, as a two-line method. It stays as the name callers
+    use; it is just not written out once per subclass any more.
     """
-    schema = pq.ParquetFile(str(src)).schema_arrow
-    table_like = SimpleNamespace(column_names=schema.names,
-                                 schema=SimpleNamespace(metadata=schema.metadata))
-    try:
-        return _find_geometry_column(table_like, None)
-    except ValueError:
-        if "wkb" in schema.names:
-            return "wkb"
-        raise
 
-
-class FeaturePipeline:
-    """build -> write, for data whose features occupy one row each (GeoParquet points)."""
-
-    def __init__(self, config: FeatureConfig):
+    def __init__(self, config: BuildConfig):
         self.config = config
+
+    def build(self, src) -> BuildResult:
+        raise NotImplementedError
+
+    def run(self, src) -> BuildResult:
+        return self.build(src)
+
+
+class FeaturePipeline(_Pipeline):
+    """build -> write, for data whose features occupy one row each (GeoParquet points)."""
 
     def _quantize_and_index(self, source):
         """Quantize lon/lat to the int32 grid and Hilbert-index it.
@@ -265,8 +249,6 @@ class FeaturePipeline:
         from .io.geoparquet import read_geoparquet
         return self.build_from_source(read_geoparquet(src))
 
-    def run(self, src) -> BuildResult:
-        return self.build(src)
 
 
 @dataclass(frozen=True)
@@ -310,11 +292,8 @@ class VertexConfig(BuildConfig):
     level_ratio: int = DEFAULT_LEVEL_RATIO
 
 
-class VertexPipeline:
+class VertexPipeline(_Pipeline):
     """WKB -> feature levels -> one-row-per-feature GeoParquet geometry artifact."""
-
-    def __init__(self, config: VertexConfig):
-        self.config = config
 
     def levels(self, src):
         """One LOD level per feature, in file row order.
@@ -330,7 +309,7 @@ class VertexPipeline:
         self._check_selector()
         if cfg.level_bytes:
             stats = _sources.geometry_stats_from_wkb(
-                src, wkb_col=_resolve_geometry_column(src),
+                src, wkb_col=_detect_geometry_column(src),
                 area=cfg.selector == "area", length=cfg.selector == "class",
                 threads=cfg.threads, memory_limit=cfg.memory_limit)
             classes = (None if cfg.selector == "area" else
@@ -338,7 +317,7 @@ class VertexPipeline:
             return self._levels_from_stats(stats, classes)
 
         if cfg.selector == "area":
-            wkb_col = _resolve_geometry_column(src)
+            wkb_col = _detect_geometry_column(src)
             areas = _sources.areas_from_wkb(
                 src, wkb_col=wkb_col, threads=cfg.threads, memory_limit=cfg.memory_limit)
             return levels_by_area(areas, n_levels=cfg.n_feature_levels)
@@ -470,8 +449,6 @@ class VertexPipeline:
             manifest_bytes=stats["manifest_bytes"],
             seconds=seconds, stages={"build": seconds})
 
-    def run(self, src) -> BuildResult:
-        return self.build(src)
 
 
 def _peek_geometry_depth(src, threads=10, memory_limit="24GB"):
@@ -484,7 +461,6 @@ def _peek_geometry_depth(src, threads=10, memory_limit="24GB"):
     exists to avoid for line/polygon input.
     """
     from .io.prepare import geometry_depth
-    from .io.sidecar import _detect_geometry_column
     from .io.sources import connect
 
     geom_col = _detect_geometry_column(src, None)

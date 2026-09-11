@@ -38,7 +38,8 @@ from ..core.hilbert import ORDER, xy_to_hilbert
 from ..core.quantize import lonlat_to_xy
 from ..core.simplify import VERR_INFINITE, quantize_errors, vertex_errors_ranges
 from ..io.footer import geometry_leaf_paths
-from ..io.writer import (LOD_COLUMN, NULL_LEVEL, VERTEX_ERR_COLUMN,
+from ..io.prepare import flatten_with_counts
+from ..io.writer import (VALID_ENCODINGS, WKB_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL, VERTEX_ERR_COLUMN,
                           VERTEX_ERR_HEADER, check_lod_column_free,
                           check_vertex_err_free, column_span_single, column_spans,
                           attribute_header, attribute_span,
@@ -48,9 +49,7 @@ from ..lod.feature import DEFAULT_LEVEL_RATIO
 from ..manifest.format import (_DILATED_FIELDS_02, _DILATED_FIELDS_02_VERR,
                                 Manifest, attr_field_names, write_manifest)
 
-WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
 
-_VALID_ENCODINGS = ("geoarrow", "wkb")
 
 # GeoArrow extension name -> (GeoParquet geometry_types entry, covering encoding name).
 _GEOM_TYPES = {
@@ -92,17 +91,25 @@ def _wkb_storage(nested_storage, geom_type):
     return wkb_arr.storage if hasattr(wkb_arr, "storage") else wkb_arr
 
 
-def _geoarrow_geometry(wkb):
+def _geoarrow_geometry(wkb, promote_multi=False):
     """Decode WKB to its native nested GeoArrow array, plus its GeoParquet type name.
 
-    Unlike `io/prepare.py`'s `_coords_and_counts`, this keeps the full ring/part
-    nesting intact — it IS the column we write, not an input to further flattening.
+    Unlike `io/prepare.py`'s `_coords_and_counts`, this keeps the full ring/part nesting
+    intact -- it IS the column we write, not an input to further flattening.
+
+    `promote_multi` matters only to the streaming path, which decodes one batch at a time.
+    Forcing it the same way for every batch of one file (see `vertex_stream._geometry_summary`)
+    stops a batch boundary splitting one homogeneous decode into two different Parquet
+    schemas: a batch of only single-part features must still decode to the same GeoArrow type
+    as one that is not, whenever ANY feature in the file is multi-part. Decoding the whole
+    file at once -- what the in-memory path does -- gets that for free by seeing everything,
+    which is why the default is off.
     """
     arr = pa.array(np.asarray(wkb, dtype=object), type=pa.large_binary())
     if isinstance(arr, pa.ChunkedArray):
         arr = arr.combine_chunks()
     wkb_type = ga.large_wkb() if pa.types.is_large_binary(arr.type) else ga.wkb()
-    nat = ga.as_geoarrow(wkb_type.wrap_array(arr))
+    nat = ga.as_geoarrow(wkb_type.wrap_array(arr), promote_multi=promote_multi)
     ext_name = nat.type.extension_name
     if ext_name not in _GEOM_TYPES:
         raise ValueError(f"unsupported geometry type {ext_name!r}")
@@ -110,28 +117,6 @@ def _geoarrow_geometry(wkb):
     return storage, _GEOM_TYPES[ext_name]
 
 
-def _flatten_with_counts(cur):
-    """Walk down list nesting, composing the per-feature vertex count as we go.
-
-    Same cumulative-sum-lookup composition as `io.prepare._coords_from_array` —
-    not `np.add.reduceat`: reduceat's documented behaviour for adjacent equal
-    indices returns the single element at that index rather than an empty sum,
-    which silently invents a feature's worth of vertices out of the FOLLOWING
-    feature whenever a ring, part, or whole geometry is empty or null.
-    """
-    counts = None
-    while pa.types.is_list(cur.type) or pa.types.is_large_list(cur.type):
-        child = np.diff(np.asarray(cur.offsets)).astype(np.int64)
-        if counts is None:
-            counts = child
-        else:
-            csum = np.concatenate([[0], np.cumsum(child)]).astype(np.int64)
-            starts = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
-            counts = np.diff(csum[starts])
-        cur = cur.flatten()
-    if counts is None:
-        counts = np.ones(len(cur), dtype=np.int64)
-    return cur, counts
 
 
 def _ring_bounds(geometry):
@@ -226,7 +211,7 @@ def vertex_err_array(geometry, geom_type=None):
         ring_bad = np.diff(csum[ring_offsets]) > 0
         values[np.repeat(ring_bad, np.diff(ring_offsets))] = VERR_INFINITE
 
-    _leaf, counts = _flatten_with_counts(geometry)
+    _leaf, counts = flatten_with_counts(geometry)
     offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
     if offsets[-1] > np.iinfo(np.int32).max:
         raise ValueError(
@@ -249,7 +234,7 @@ def _feature_stats(geometry, min_vertices=2):
     row, never dropped, just excluded from every manifest layer.
     """
     n_feat = len(geometry)
-    leaf, counts = _flatten_with_counts(geometry)
+    leaf, counts = flatten_with_counts(geometry)
     lon = np.asarray(leaf.field(0))
     lat = np.asarray(leaf.field(1))
 
@@ -307,8 +292,8 @@ def build_geometry(source, levels, out_parquet, out_manifest,
     nothing here re-derives a level from them. `None` means the caller used the
     count ladder.
     """
-    if encoding not in _VALID_ENCODINGS:
-        raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+    if encoding not in VALID_ENCODINGS:
+        raise ValueError(f"encoding must be one of {VALID_ENCODINGS!r}, got {encoding!r}")
 
     table = source.table
     col = source.geometry_column
@@ -399,8 +384,8 @@ def build_geometry_from_arrays(x, y, counts, levels, ids, geom_type, out_parquet
     A plain function over arrays, not a batch API: a later streaming task decides
     how batches are assembled and flushed.
     """
-    if encoding not in _VALID_ENCODINGS:
-        raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+    if encoding not in VALID_ENCODINGS:
+        raise ValueError(f"encoding must be one of {VALID_ENCODINGS!r}, got {encoding!r}")
 
     counts = np.asarray(counts, dtype=np.int64)
     n_feat = len(counts)
@@ -448,8 +433,8 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
     it (`byte_length_verr`), not an offset. Errors are computed from the SORTED
     nested geometry, so the column is aligned with the rows as written.
     """
-    if encoding not in _VALID_ENCODINGS:
-        raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+    if encoding not in VALID_ENCODINGS:
+        raise ValueError(f"encoding must be one of {VALID_ENCODINGS!r}, got {encoding!r}")
     check_lod_column_free(attrs.column_names, lod_column)
     check_vertex_err_free(attrs.column_names, vertex_err)
 
@@ -476,7 +461,7 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
     # the same unit `target_bytes` is compared against on the streaming path.
     # Computed from the NESTED storage regardless of output encoding: this is
     # what decides row-group boundaries, not what gets written to disk.
-    _, counts_sorted = _flatten_with_counts(geom_sorted)
+    _, counts_sorted = flatten_with_counts(geom_sorted)
     byte_per_row = counts_sorted.astype(np.int64) * 16
 
     # The column actually written: the nested GeoArrow storage for
@@ -534,7 +519,7 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         {"geo": json.dumps(geo_metadata(
             bbox, encoding=geo_encoding, geometry_types=[geom_type]))})
 
-    with pq.ParquetWriter(out_parquet, write_table.schema, **WRITE_OPTS) as writer:
+    with pq.ParquetWriter(out_parquet, write_table.schema, **WKB_WRITE_OPTS) as writer:
         for _, lo, hi in plan + tail:
             writer.write_table(write_table.slice(lo, hi - lo), row_group_size=hi - lo)
 
@@ -612,7 +597,7 @@ def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
         # `geometry_types` was already written here; it now arrives with `bbox`,
         # `codec` and `parquet_schema` from the one helper both pipelines use.
         **footer_free_header(out_parquet, bbox, [geom_type],
-                             WRITE_OPTS["compression"]),
+                             WKB_WRITE_OPTS["compression"]),
     }
     manifest_bytes = write_manifest(
         Manifest(header=header, layers=layers), out_manifest,

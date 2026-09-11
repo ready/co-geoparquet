@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.io.writer import (GEOM_ENCODING, NULL_LEVEL, WRITE_OPTS,
+from co_geoparquet.io.writer import (GEOARROW_WRITE_OPTS, NULL_LEVEL, WKB_WRITE_OPTS,
                             column_span_single, column_spans, make_layer)
 from co_geoparquet.manifest.format import _DTYPE
 
@@ -19,15 +19,20 @@ def test_null_level_is_255():
     assert NULL_LEVEL == 255
 
 
-def test_geom_encoding_is_delta_binary_packed_for_both_axes():
-    assert GEOM_ENCODING == {"x": "DELTA_BINARY_PACKED", "y": "DELTA_BINARY_PACKED"}
+def test_geoarrow_opts_split_the_two_coordinate_leaves():
+    """BYTE_STREAM_SPLIT on the two float64 coordinate leaves, which is where it pays."""
+    assert GEOARROW_WRITE_OPTS["column_encoding"] == {
+        "geometry.x": "BYTE_STREAM_SPLIT", "geometry.y": "BYTE_STREAM_SPLIT"}
 
 
 def test_write_opts_carry_zstd_and_v2_pages_without_dictionary():
-    assert WRITE_OPTS["compression"] == "zstd"
-    assert WRITE_OPTS["use_dictionary"] is False
-    assert WRITE_OPTS["data_page_version"] == "2.0"
-    assert WRITE_OPTS["column_encoding"] == GEOM_ENCODING
+    """Dictionary encoding OFF is a correctness requirement, not a size choice: a
+    dictionary page shifts `data_page_offset` away from the chunk start, which is what the
+    manifest's byte ranges address."""
+    for opts in (WKB_WRITE_OPTS, GEOARROW_WRITE_OPTS):
+        assert opts["compression"] == "zstd"
+        assert opts["use_dictionary"] is False
+        assert opts["data_page_version"] == "2.0"
 
 
 def test_make_layer_dtypes_match_the_manifest_field_table():
@@ -84,7 +89,7 @@ def test_make_layer_rejects_a_missing_span_list():
 def _xy_file(path):
     tbl = pa.table({"x": pa.array(np.arange(100, dtype=np.int32)),
                     "y": pa.array(np.arange(100, dtype=np.int32))})
-    with pq.ParquetWriter(path, tbl.schema, **WRITE_OPTS) as w:
+    with pq.ParquetWriter(path, tbl.schema, **WKB_WRITE_OPTS) as w:
         w.write_table(tbl, row_group_size=50)
     return pq.ParquetFile(path).metadata
 

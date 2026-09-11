@@ -17,7 +17,7 @@ import pyarrow.parquet as pq
 
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
-from ..io.writer import (GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
+from ..io.writer import (VALID_ENCODINGS, WKB_WRITE_OPTS, GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
                           check_lod_column_free, column_span_single, column_spans,
                           COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
                           attribute_header, attribute_span,
@@ -31,9 +31,7 @@ from ..manifest.format import (_FIELDS_02, Manifest, attr_field_names,
 # `geometry` column is a flat binary leaf, not a nested struct with `.x`/`.y`
 # children, so BYTE_STREAM_SPLIT (which only applies to fixed-width numeric
 # leaves) has nothing to attach to here.
-WKB_WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
 
-_VALID_ENCODINGS = ("geoarrow", "wkb")
 
 
 def _exact_coord_columns(table):
@@ -100,8 +98,8 @@ def build(ingested_path, out_parquet, out_manifest,
     without going through FeaturePipeline), the bare names. See
     the reserved `__cogp_*` names.
     """
-    if encoding not in _VALID_ENCODINGS:
-        raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+    if encoding not in VALID_ENCODINGS:
+        raise ValueError(f"encoding must be one of {VALID_ENCODINGS!r}, got {encoding!r}")
 
     table = pq.read_table(ingested_path)
     # Derived from the INGESTED row count, not from the renderable subset, so the two point

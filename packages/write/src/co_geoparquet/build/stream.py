@@ -27,7 +27,7 @@ import pyarrow.parquet as pq
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
 from ..io.sources import connect as _connect
-from ..io.writer import (GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
+from ..io.writer import (LEVEL_COLUMN, VALID_ENCODINGS, WKB_WRITE_OPTS, GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
                           check_lod_column_free, column_span_single, column_spans,
                           attribute_header, attribute_span,
                           plan_attribute_columns, footer_free_header,
@@ -36,19 +36,16 @@ from ..lod.density import assign_lod_levels, resolve_targets
 from ..manifest.format import (_FIELDS_02, Manifest, attr_field_names,
                                 write_manifest)
 
-_VALID_ENCODINGS = ("geoarrow", "wkb")
 
 #: The sort's own level column, hidden from the output the way `_h` (hilbert) is.
 #: It is NOT called `lod_level` in the query, because a source column of that name
 #: is a legal passthrough attribute when `lod_column=False` - aliasing the join's
 #: level to the same name would give the projection two `lod_level` columns and
 #: make every `chunk.column("lod_level")` below ambiguous.
-_LEVEL = "_lv"
 
 # Same shape as build/feature.py's WKB_WRITE_OPTS: a flat binary `geometry`
 # leaf has no `.x`/`.y` children for DELTA_BINARY_PACKED/BYTE_STREAM_SPLIT to
 # attach to, so this carries no column_encoding entry.
-WKB_WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
 
 
 def _lod_sidecar(ingested_path, side_path, targets, alpha):
@@ -113,38 +110,25 @@ def _chunk_lonlat(chunk):
             ["_x", "_y"])
 
 
-def _to_wkb_table(chunk, bbox):
-    """Convert a chunk's hidden `_x`/`_y` (quantized int32, aliased from the
-    sort query - see `build_streaming`) columns to a flat binary WKB
-    `geometry` column, dropping them - the same de-quantize-then-`ga.as_wkb`
-    conversion `build/feature.py` does for points, applied per row group here
-    instead of once over the whole table.
-    """
-    lon, lat, drop = _chunk_lonlat(chunk)
-    point_struct = pa.StructArray.from_arrays(
-        [pa.array(lon, pa.float64()), pa.array(lat, pa.float64())], names=["x", "y"])
-    native = ga.point().wrap_array(point_struct)
-    wkb_arr = ga.as_wkb(native)
-    wkb_storage = wkb_arr.storage if hasattr(wkb_arr, "storage") else wkb_arr
-    out = chunk.drop_columns(drop).append_column("geometry", wkb_storage)
-    return out.replace_schema_metadata({"geo": json.dumps(geo_metadata(bbox, encoding="WKB"))})
+def _to_output_chunk(chunk, bbox, encoding):
+    """One chunk's hidden `_x`/`_y` (quantized int32, aliased from the sort query -- see
+    `build_streaming`) converted to the output `geometry` column, and dropped.
 
-
-def _to_geoarrow_table(chunk, bbox):
-    """Convert a chunk's hidden `_x`/`_y` (quantized int32, aliased from the
-    sort query - see `build_streaming`) columns to a GeoArrow-native
-    `geometry` column - `struct<x: double, y: double>` - dropping them.
-
-    The same de-quantize-then-struct conversion `build/feature.py` does for
-    points (GeoParquet 1.1 mandates float64 coordinates), applied per row
-    group here instead of once over the whole table, so the two paths write
-    byte-identical output.
+    The same de-quantize-then-convert that `build/feature.py` does once over a whole table,
+    applied per row group here, so the two paths write byte-identical output. The two
+    encodings share everything up to the last step: GeoParquet 1.1 mandates float64
+    coordinates, so both start from the same `struct<x: double, y: double>`, and `"wkb"`
+    then serialises it.
     """
     lon, lat, drop = _chunk_lonlat(chunk)
     geom = pa.StructArray.from_arrays(
         [pa.array(lon, pa.float64()), pa.array(lat, pa.float64())], names=["x", "y"])
+    if encoding == "wkb":
+        wkb_arr = ga.as_wkb(ga.point().wrap_array(geom))
+        geom = wkb_arr.storage if hasattr(wkb_arr, "storage") else wkb_arr
     out = chunk.drop_columns(drop).append_column("geometry", geom)
-    return out.replace_schema_metadata({"geo": json.dumps(geo_metadata(bbox))})
+    meta = geo_metadata(bbox, encoding="WKB") if encoding == "wkb" else geo_metadata(bbox)
+    return out.replace_schema_metadata({"geo": json.dumps(meta)})
 
 
 def build_streaming(ingested_path, out_parquet, out_manifest,
@@ -168,8 +152,8 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     row groups still never straddle one, so both paths stay byte-identical in
     either mode.
     """
-    if encoding not in _VALID_ENCODINGS:
-        raise ValueError(f"encoding must be one of {_VALID_ENCODINGS!r}, got {encoding!r}")
+    if encoding not in VALID_ENCODINGS:
+        raise ValueError(f"encoding must be one of {VALID_ENCODINGS!r}, got {encoding!r}")
 
     check_lod_column_free(pq.ParquetFile(ingested_path).schema_arrow.names, lod_column)
 
@@ -250,7 +234,8 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
         """).to_arrow_reader(batch_rows)  # not fetch_record_batch: deprecated in duckdb 1.5.5
 
         write_opts = GEOARROW_WRITE_OPTS if encoding == "geoarrow" else WKB_WRITE_OPTS
-        _to_output_table = _to_geoarrow_table if encoding == "geoarrow" else _to_wkb_table
+        def _to_output_table(chunk, bbox):
+            return _to_output_chunk(chunk, bbox, encoding)
 
         schema = None
         writer = None
@@ -262,14 +247,14 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
             `lod_level` at the position `build/feature.py` appends it (after the
             coordinate columns `_to_output_table` then drops, so it lands immediately
             before `geometry`), when the caller asked for it."""
-            out = chunk.drop_columns(["_h", _LEVEL])
+            out = chunk.drop_columns(["_h", LEVEL_COLUMN])
             if lod_column:
-                out = out.append_column(LOD_COLUMN, chunk.column(_LEVEL))
+                out = out.append_column(LOD_COLUMN, chunk.column(LEVEL_COLUMN))
             return out
 
         def flush(chunk):
             nonlocal written
-            lv = chunk.column(_LEVEL).to_numpy(zero_copy_only=False)
+            lv = chunk.column(LEVEL_COLUMN).to_numpy(zero_copy_only=False)
             hh = chunk.column("_h").to_numpy(zero_copy_only=False)
             out = _output_base(chunk)
             out = _to_output_table(out, bbox)
@@ -287,7 +272,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
             while buf_rows >= row_group_size:
                 merged = pa.concat_tables(buf)
                 # never let a row group straddle a level boundary
-                lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
+                lv = merged.column(LEVEL_COLUMN).to_numpy(zero_copy_only=False)
                 take = min(row_group_size, len(lv))
                 edge = np.flatnonzero(lv[:take] != lv[0])
                 if len(edge):
@@ -298,7 +283,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
         if buf_rows:
             merged = pa.concat_tables(buf)
             while merged.num_rows:
-                lv = merged.column(_LEVEL).to_numpy(zero_copy_only=False)
+                lv = merged.column(LEVEL_COLUMN).to_numpy(zero_copy_only=False)
                 take = min(row_group_size, len(lv))
                 edge = np.flatnonzero(lv[:take] != lv[0])
                 if len(edge):

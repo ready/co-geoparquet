@@ -18,7 +18,6 @@ from dataclasses import dataclass
 import numpy as np
 
 MAGIC = b"GPQM3\0\0\0"
-LEGACY_MAGIC = b"GPQM1\0\0\0"
 
 # The manifest is self-describing: the header lists the per-row-group arrays it carries,
 # in order, so adding a field does not need a new magic number.
@@ -66,22 +65,9 @@ _DILATED_FIELDS_02 = _FIELDS_02 + _EXTENT_FIELDS
 _VERR_FIELDS = (("byte_length_verr", "<i4"),)
 _DILATED_FIELDS_02_VERR = _DILATED_FIELDS_02 + _VERR_FIELDS
 
-# 0.1's GeoArrow field set. READ-ONLY: no writer emits it any more, and it is kept
-# because `header.fields` is self-describing, so 0.1 artifacts (the shipped
-# `conformance/fixtures/small_points.gpqm` among them) must keep decoding. It is also
-# the fallback for GPQM1 and for a header with no `fields` key at all, both of which
-# predate the list.
-_FIELDS_01 = (
-    ("row_start", "<i8"),
-    ("byte_offset_x", "<i8"),
-    ("byte_length_x", "<i4"),
-    ("byte_offset_y", "<i8"),
-    ("byte_length_y", "<i4"),
-    ("row_count", "<i4"),
-)
 # Every name any version has declared, so `read_manifest` narrows each array to the width
 # it was written at whichever version wrote it. A name missing here decodes as int64.
-_DTYPE = dict(_FIELDS_02 + _EXTENT_FIELDS + _VERR_FIELDS + _FIELDS_01)
+_DTYPE = dict(_FIELDS_02 + _EXTENT_FIELDS + _VERR_FIELDS)
 
 
 def attr_field_names(n):
@@ -165,23 +151,13 @@ class Layer:
     # 0.2's second optional field group: the `vertex_err` chunk's byte length,
     # present only on an artifact built with `vertex_err=True`.
     byte_length_verr: np.ndarray = None
-    # 0.1's GeoArrow x/y pair. Populated only when reading a 0.1 manifest, so
-    # `co-geoparquet inspect` can still show what such an artifact actually carries; no
-    # writer sets them. A 0.1 layer's 0.2-equivalent span is
-    # [byte_offset_x, byte_offset_y + byte_length_y) - the reader derives it,
-    # rather than this class inventing a byte_offset_geom the file never had.
-    byte_offset_x: np.ndarray = None
-    byte_length_x: np.ndarray = None
-    byte_offset_y: np.ndarray = None
-    byte_length_y: np.ndarray = None
 
     def __post_init__(self):
         """Whichever of these a given build doesn't populate; zeros keep the array
         shapes uniform so every Layer has every attribute regardless of which
         field group its manifest actually serialises."""
         n = len(self.row_count)
-        for f, _ in (_FIELDS_02[2:] + _EXTENT_FIELDS + _VERR_FIELDS
-                      + _FIELDS_01[1:-1]):
+        for f, _ in _FIELDS_02[2:] + _EXTENT_FIELDS + _VERR_FIELDS:
             if getattr(self, f) is None:
                 setattr(self, f, np.zeros(n, dtype=np.int64))
 
@@ -194,17 +170,12 @@ class Layer:
         return bool(np.any(self.byte_length_verr > 0))
 
     def has_geom_field(self):
-        """True when this layer carries a geometry span - every 0.2 layer, and a
-        0.1 WKB one. In 0.1 this told the encodings apart; since 0.2 both write
-        the span, so the header's `encoding` key is what distinguishes them."""
+        """True when this layer carries a geometry span -- one byte range covering the
+        geometry column's chunks, which every layer has."""
         return bool(np.any(self.byte_length_geom > 0))
 
     def has_num_values(self):
         return bool(np.any(self.num_values > 0))
-
-    def has_legacy_xy(self):
-        """True for a 0.1 GeoArrow layer: it carries the x/y pair, not a span."""
-        return bool(np.any(self.byte_length_x > 0))
 
 
 @dataclass
@@ -263,8 +234,6 @@ def write_manifest(m, path, fields=None):
 def read_manifest(path):
     with gzip.open(path, "rb") as fh:
         raw = fh.read()
-    if raw[:8] == LEGACY_MAGIC:
-        return _read_legacy(raw)
     if raw[:8] != MAGIC:
         raise ValueError("not a gpqm manifest")
     (hdr_len,) = struct.unpack_from("<I", raw, 8)
@@ -272,7 +241,7 @@ def read_manifest(path):
     header = json.loads(raw[pos:pos + hdr_len])
     pos += hdr_len
 
-    names = header.get("fields") or [n for n, _ in _FIELDS_01]
+    names = header["fields"]
     fields = [(n, _dtype_for(n)) for n in names]
 
     layers = []
@@ -297,27 +266,6 @@ def read_manifest(path):
                 setattr(layer, name, values)
         layers.append(layer)
 
-    return Manifest(header=header, layers=layers)
-
-
-def _read_legacy(raw):
-    """GPQM1: raw fixed-width arrays. Kept so old artifacts still load."""
-    (hdr_len,) = struct.unpack_from("<I", raw, 8)
-    pos = 12
-    header = json.loads(raw[pos:pos + hdr_len])
-    pos += hdr_len
-    layers = []
-    while pos < len(raw):
-        (n,) = struct.unpack_from("<I", raw, pos)
-        pos += 4
-        hs = np.frombuffer(raw, dtype="<i8", count=n + 1, offset=pos).copy()
-        pos += 8 * (n + 1)
-        vals = {}
-        for name, code in _FIELDS_01:
-            width = np.dtype(code).itemsize
-            vals[name] = np.frombuffer(raw, dtype=code, count=n, offset=pos).copy()
-            pos += width * n
-        layers.append(Layer(hilbert_start=hs, **vals))
     return Manifest(header=header, layers=layers)
 
 

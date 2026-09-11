@@ -1,3 +1,4 @@
+import os
 """DuckDB access to source files.
 
 Areas for the feature-selection ladder come from ST_Area rather than shapely,
@@ -100,6 +101,23 @@ def _stats_arrays(table, *, area, length):
     return out
 
 
+def _wkb_relation(con, source, wkb_col):
+    """`(FROM clause, geometry expression)` for a WKB source.
+
+    The path and array variants of every query below differ in exactly this and nothing
+    else: a file is read with `read_parquet`, an in-memory array is registered as a view
+    because there is no path to hand DuckDB. Splitting that out is what lets each query
+    exist once.
+    """
+    if isinstance(source, (str, os.PathLike)):
+        escaped = str(source).replace("'", "''")
+        return f"read_parquet('{escaped}')", f'ST_GeomFromWKB("{wkb_col}")'
+    import pyarrow as pa
+
+    con.register("_wkb_source", pa.table({"wkb": pa.array(list(source), type=pa.binary())}))
+    return "_wkb_source", 'ST_GeomFromWKB("wkb")'
+
+
 def geometry_stats_from_wkb(src_path, wkb_col="wkb", *, area=True, length=False,
                             threads=10, memory_limit="24GB"):
     """Per-feature ladder inputs, in file row order: `npoints`, `renderable`, and
@@ -115,30 +133,17 @@ def geometry_stats_from_wkb(src_path, wkb_col="wkb", *, area=True, length=False,
     with the rows the build will decode.
     """
     con = connect(threads=threads, memory_limit=memory_limit, spatial=True)
-    src = str(src_path).replace("'", "''")
-    geom = f'ST_GeomFromWKB("{wkb_col}")'
+    rel, geom = _wkb_relation(con, src_path, wkb_col)
     t = con.execute(f"SELECT {_stats_select(geom, area=area, length=length)} "
-                    f"FROM read_parquet('{src}')").to_arrow_table()
+                    f"FROM {rel}").to_arrow_table()
     return _stats_arrays(t, area=area, length=length)
 
 
 def geometry_stats_from_wkb_array(wkb, *, area=True, length=False, threads=10,
                                   memory_limit="24GB"):
-    """Same statistics as `geometry_stats_from_wkb`, for WKB already decoded into
-    memory (a `GeoSource.table` column) rather than a file on disk - the same
-    split `areas_from_wkb`/`areas_from_wkb_array` already has, and for the same
-    reason: there is no path left to hand DuckDB, so the array is registered as a
-    view instead of read with `read_parquet`.
-    """
-    import pyarrow as pa
-
-    con = connect(threads=threads, memory_limit=memory_limit, spatial=True)
-    tbl = pa.table({"wkb": pa.array(list(wkb), type=pa.binary())})
-    con.register("_geometry_stats_from_wkb_array", tbl)
-    geom = 'ST_GeomFromWKB("wkb")'
-    t = con.execute(f"SELECT {_stats_select(geom, area=area, length=length)} "
-                    "FROM _geometry_stats_from_wkb_array").to_arrow_table()
-    return _stats_arrays(t, area=area, length=length)
+    """{@link geometry_stats_from_wkb} for WKB already decoded into memory."""
+    return geometry_stats_from_wkb(wkb, area=area, length=length, threads=threads,
+                                   memory_limit=memory_limit)
 
 
 def areas_from_wkb(src_path, wkb_col="wkb", threads=10, memory_limit="24GB"):
@@ -148,27 +153,11 @@ def areas_from_wkb(src_path, wkb_col="wkb", threads=10, memory_limit="24GB"):
     align with the rows features_from_wkb will decode.
     """
     con = connect(threads=threads, memory_limit=memory_limit, spatial=True)
-    src = str(src_path).replace("'", "''")
-    rows = con.execute(
-        f"SELECT ST_Area(ST_GeomFromWKB({wkb_col})) AS a FROM read_parquet('{src}')"
-    ).fetchnumpy()
+    rel, geom = _wkb_relation(con, src_path, wkb_col)
+    rows = con.execute(f"SELECT ST_Area({geom}) AS a FROM {rel}").fetchnumpy()
     return np.asarray(rows["a"], dtype=np.float64)
 
 
 def areas_from_wkb_array(wkb, threads=10, memory_limit="24GB"):
-    """Planar area per feature, in source coordinate units, in array row order.
-
-    Same ST_Area computation as `areas_from_wkb`, but for WKB already decoded into
-    memory (a `GeoSource.table` column) rather than a file on disk — there is no
-    path left to hand DuckDB, so the array is registered as a view instead of read
-    with `read_parquet`.
-    """
-    import pyarrow as pa
-
-    con = connect(threads=threads, memory_limit=memory_limit, spatial=True)
-    tbl = pa.table({"wkb": pa.array(list(wkb), type=pa.binary())})
-    con.register("_areas_from_wkb_array", tbl)
-    rows = con.execute(
-        "SELECT ST_Area(ST_GeomFromWKB(wkb)) AS a FROM _areas_from_wkb_array"
-    ).fetchnumpy()
-    return np.asarray(rows["a"], dtype=np.float64)
+    """{@link areas_from_wkb} for WKB already decoded into memory."""
+    return areas_from_wkb(wkb, threads=threads, memory_limit=memory_limit)

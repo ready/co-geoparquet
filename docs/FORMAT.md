@@ -584,7 +584,7 @@ differs between a streaming and an in-memory build of the same input is two *hea
 `parquet`, which records each build's own companion filename, and `streaming`, present
 only on streaming builds. So compare semantically — decompress, split the 8-byte magic,
 the `uint32` header length and the JSON header, compare the header field-by-field
-excluding those two, then the varint body. `manifest/compare.py` is that comparison; the
+excluding those two, then the varint body. `packages/write/tests/support/manifest_compare.py` is that comparison; the
 Parquet files themselves have no container fields and *are* compared byte-for-byte.
 
 Through 0.1 a raw byte comparison was not merely imprecise but actively misleading:
@@ -914,7 +914,7 @@ The int64-declared fields fall into two groups that a reader should treat differ
 | Magic | Format |
 |---|---|
 | `GPQM1\0\0\0` | Legacy: raw fixed-width arrays, no varints. Read-only. |
-| `GPQM2\0\0\0` | Paged variant, a separate format. See `manifest/paged.py`. |
+| `GPQM2\0\0\0` | A paged variant explored during design and written by no release. No reader need accept it. |
 | `GPQM3\0\0\0` | This document. |
 
 Conformance fixtures in `../conformance/` are the executable form of this specification.
