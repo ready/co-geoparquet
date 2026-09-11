@@ -15,9 +15,6 @@ every build runs in a temp directory and only the `.gpqm` is copied out. The man
 build uses `<name>.parquet` rather than a random temp name — the header has to stay
 stable across regenerations.
 
-`fixtures/small_points.gpqm` is NOT generated here. It predates co-geoparquet (see README) and is
-kept exactly as it is; this script never touches it.
-
 Determinism: every input is numpy with a fixed seed, and point LOD assignment is keyed on
 coordinates rather than row order (`lod.DensitySelector.uniform`), so re-running this
 reproduces the same header and the same arrays — and, since `Manifest.write` gzips with

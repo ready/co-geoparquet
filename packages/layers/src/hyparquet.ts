@@ -67,9 +67,8 @@
  * entry in Node and mappable to jsdelivr's raw file in a browser -- it imports nothing, so
  * both work), which is why there is no vendored copy of it here.
  *
- * A 0.1 manifest has none of those keys, so an artifact carrying one takes the footer path,
- * chosen per artifact and reported as `stats().source` / `ready.footerReason` rather than
- * silently.
+ * A manifest missing any of those keys takes the footer path instead, chosen per artifact
+ * and reported as `stats().source` / `ready.footerReason` rather than silently.
  */
 import { parquetMetadataAsync, parquetRead, parquetSchema } from "hyparquet";
 import { deserializeTCompactProtocol } from "hyparquet/src/thrift.js";
@@ -671,8 +670,9 @@ export interface ManifestGeometryPlan {
 }
 
 /** Either the Parquet metadata synthesized from a manifest, or the reason a reader has to
- *  fall back to the footer. A fallback is normal -- every 0.1 artifact takes it -- so it is
- *  a value with an explanation, not an error. */
+ *  fall back to the footer. A fallback is normal rather than exceptional -- any manifest
+ *  that does not carry the header keys below takes it -- so it is a value with an
+ *  explanation, not an error. */
 export type ManifestGeometryResult =
   | { readonly kind: "manifest"; readonly plan: ManifestGeometryPlan }
   | { readonly kind: "footer"; readonly reason: string };
@@ -713,8 +713,8 @@ const footerFallback = (reason: string): ManifestGeometryResult => ({ kind: "foo
  *
  * ## Why a fallback rather than a failure
  *
- * A 0.1 manifest is missing all four of 0.2's header keys, and a reader has to keep working
- * for artifacts that carry one. Every check below therefore returns a REASON, which the
+ * A reader has to keep working for an artifact whose manifest does not carry all four
+ * header keys, whoever produced it. Every check below therefore returns a REASON, which the
  * fetcher reports as `ready.footerReason` / `stats().source` -- the artifact still renders,
  * through the footer path. The one exception is a header that CONTRADICTS itself
  * (`geometry_types` disagreeing with the schema subtree's own nesting), which throws:
@@ -742,7 +742,7 @@ export function planManifestGeometry(
     return footerFallback(
       "this manifest has no `parquet_schema` header key, so the Parquet schema hyparquet " +
         "needs to assemble the geometry column can only come from the footer (manifest " +
-        `layout ${header.version ?? "0.1"}; 0.2 and later carry it)`,
+        `layout ${header.version ?? "unversioned"}; 0.2 and later carry it)`,
     );
   }
   if (rawSchema.some((e) => typeof e?.name !== "string")) {
@@ -1234,8 +1234,7 @@ export interface HyparquetReady {
   /** Where the byte offsets came from. `"manifest"` means no footer was read at all. */
   readonly source: GeometrySource;
   /** Why the footer was read, or `null` when it was not. Worth surfacing rather than
-   *  hiding: for a 0.1 artifact it names the missing header key, i.e. exactly what a
-   *  rebuild would fix. */
+   *  hiding: it names the missing header key, i.e. exactly what a rebuild would fix. */
   readonly footerReason: string | null;
 }
 
@@ -1260,10 +1259,10 @@ export interface HyparquetFetcherOptions {
   /**
    * The artifact's decoded manifest, which is what makes footer-free reads possible.
    *
-   * With a manifest layout 0.2 manifest and no attribute `columns`, every byte offset comes
-   * from the manifest and the Parquet footer is never fetched (see the module docstring and
-   * {@link planManifestGeometry}). With a 0.1 manifest, or with none supplied at all, the
-   * footer is read -- `ready.footerReason` says which and why.
+   * With a layout 0.2 manifest and no attribute `columns`, every byte offset comes from the
+   * manifest and the Parquet footer is never fetched (see the module docstring and
+   * {@link planManifestGeometry}). With a manifest that lacks the 0.2 header keys, or with
+   * none supplied at all, the footer is read -- `ready.footerReason` says which and why.
    */
   readonly manifest?: Manifest;
   /** Where {@link manifest} was fetched from, for {@link HyparquetStats.manifestUrl}. Purely
@@ -1301,8 +1300,8 @@ export interface HyparquetFetcherOptions {
    *
    * "Has it" is the MANIFEST's answer, on both read paths and never the Parquet schema's:
    * the header's `vertex_err` key is the only thing that states the quantisation, so a read
-   * with no `manifest`, one whose header lacks the key (a 0.1 artifact, or another
-   * producer's), or one declaring an `encoding` this build does not recognise reads no
+   * with no `manifest`, one whose header lacks the key (another producer's, say), or one
+   * declaring an `encoding` this build does not recognise reads no
    * column -- however the Parquet is shaped, and without failing. See the comment on the
    * footer path in {@link createHyparquetFetcher} for why asking the file instead is worse
    * than useless.
@@ -1555,7 +1554,7 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
     // stated, and thresholding those against `qMinForZoom` drops real geometry at a
     // tolerance nobody chose. It would also make the answer depend on
     // which read path a caller happened to be on, for the same artifact. So: no manifest,
-    // no column; a 0.1 manifest or one without the key, no column; an unrecognised
+    // no column; a manifest without the key, no column; an unrecognised
     // `encoding`, no column -- and never a failure, since un-thinned geometry is always a
     // correct answer.
     //

@@ -196,9 +196,9 @@ factory can serve an artifact whose shape it does not know in advance.
 It is not called when you supplied your own `fetchRowGroup`, since you already hold
 whatever handle it came from.
 
-The type is `COGeoParquetSource` — `ready` / `schema()` / `stats()` / `dispose()` — and not
-the `COGeoParquetFetcher` it used to be, because the two read paths do not share a
-`fetchRowGroup`: a manifest-backed read hands over the hyparquet fetcher, which has one, and
+The type is `COGeoParquetSource` — `ready` / `schema()` / `stats()` / `dispose()`. It
+deliberately exposes no `fetchRowGroup`, because the two read paths do not share one:
+a manifest-backed read hands over the hyparquet fetcher, which has one, and
 a [plain read](/guide/plain-geoparquet) hands over the parquet-wasm source, which has no
 `FeatureBatch` stage to expose one from. Everything an app reads off this handle is common
 to both.

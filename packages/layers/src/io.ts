@@ -9,7 +9,7 @@
 
 import { decodeManifest, type Manifest } from "./manifest.js";
 
-/** Fetch a URL and decode it as a GPQM3 (or legacy GPQM1) manifest. The response body is
+/** Fetch a URL and decode it as a GPQM3 manifest. The response body is
  *  gzip-decompressed via the standard `DecompressionStream` API (Node 18+, all evergreen
  *  browsers) before decoding. */
 export async function readManifest(url: string): Promise<Manifest> {

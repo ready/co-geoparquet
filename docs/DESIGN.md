@@ -363,7 +363,6 @@ have to invent this layer anyway.
 |---|---|---|
 | `lod.py` | `lod/density.py` | Quadtree density quota |
 | `flod.py` | `lod/feature.py` | Feature selection by area / class |
-| `vchunk.py` | `lod/vertex.py` | Vertex chunking across levels |
 | `build.py` | `build/feature.py` | One row per feature |
 | `gbuild.py` | `build/vertex.py` | One row per (feature, part, vertex level) |
 | `manifest.py` | `manifest/format.py` | |

@@ -18,10 +18,9 @@ one row per input feature either way.
 
 `core/simplify.py` is used only by the opt-in `vertex_err` column (off by default,
 `vertex_err=True`), which records each vertex's Douglas-Peucker importance beside
-the geometry instead of acting on it — no vertex is ever dropped here. `lod/vertex.py`
-(vertex-level chunking) is not used at all; it remains a tested, documented module
-for possible future per-level simplification. BYTE_STREAM_SPLIT is not applied to the
-geometry columns: measured
+the geometry instead of acting on it — no vertex is ever dropped here. There is no
+vertex-level chunking anywhere in the writer; `lod/` selects whole features.
+BYTE_STREAM_SPLIT is not applied to the geometry columns: measured
 byte-identical with and without on nested geometry (RESULTS.md in the
 geoparquet-tiling research repo), so it buys nothing here unlike for points.
 """
