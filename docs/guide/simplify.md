@@ -91,7 +91,7 @@ than moving a threshold nothing reads.
 `--vertex-err` is off by default, for lines and polygons only:
 
 ```sh
-.venv/bin/co-geoparquet build roads.parquet out.parquet --streaming --vertex-err
+.venv/bin/co-geoparquet build roads.parquet out.parquet --vertex-err
 ```
 
 It costs ~1.2 B/vertex compressed — +10.4% on a 100k LA-buildings artifact — and the column

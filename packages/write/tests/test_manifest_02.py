@@ -396,3 +396,29 @@ def test_the_gzip_mtime_field_is_zero(tmp_path):
 # 0.1 still reads
 # ---------------------------------------------------------------------------
 
+
+# ---------------------------------------------------------------------------
+# streaming is the only build path: no header key, no config field
+# ---------------------------------------------------------------------------
+
+def test_header_carries_no_streaming_key(tmp_path, geoparquet_points):
+    """Streaming is the only build path, so a key that is always true says nothing.
+
+    Removed rather than pinned to true: `docs/FORMAT.md` documents the header as
+    carrying only keys a reader can act on.
+    """
+    import co_geoparquet
+
+    out = tmp_path / "out.parquet"
+    manifest = tmp_path / "out.gpqm"
+    co_geoparquet.build(geoparquet_points, out, manifest, row_group_size=100)
+    assert "streaming" not in Manifest.read(str(manifest)).header
+
+
+def test_streaming_false_is_rejected_rather_than_ignored(tmp_path, geoparquet_points):
+    import co_geoparquet
+
+    with pytest.raises(TypeError, match="streaming"):
+        co_geoparquet.build(geoparquet_points, tmp_path / "o.parquet",
+                            tmp_path / "o.gpqm", streaming=False)
+

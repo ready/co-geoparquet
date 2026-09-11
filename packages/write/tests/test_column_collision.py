@@ -40,7 +40,6 @@ from shapely import Point, to_wkb
 
 import co_geoparquet
 from co_geoparquet.core.quantize import lonlat_to_xy
-from co_geoparquet.io.geoparquet import read_geoparquet
 from co_geoparquet.pipeline import FeatureConfig, FeaturePipeline
 
 
@@ -157,7 +156,7 @@ def test_a_column_named_with_the_reserved_prefix_raises(tmp_path):
 
     cfg = FeatureConfig(out_parquet=tmp_path / "o.parquet", out_manifest=tmp_path / "o.gpqm")
     with pytest.raises(ValueError, match="__cogp_"):
-        FeaturePipeline(cfg).build_from_source(read_geoparquet(src))
+        FeaturePipeline(cfg).build(src)
 
 
 def _geoparquet_with_lod_level(path, n=300, seed=4):

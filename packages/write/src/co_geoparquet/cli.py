@@ -19,12 +19,12 @@ Option coverage, against the dataclass fields in `pipeline.py`:
                    --lod-column, --vertex-err). `out_parquet` is the positional
                    OUTPUT argument, not a flag.
 
-  FeatureConfig    (points) adds targets, alpha, streaming, batch_rows,
-                   spill_dir — all exposed (--targets, --alpha, --streaming,
+  FeatureConfig    (points) adds targets, alpha, batch_rows,
+                   spill_dir — all exposed (--targets, --alpha,
                    --batch-rows, --spill-dir).
 
   VertexConfig     (lines/polygons) adds n_feature_levels, oversize_span,
-                   selector, class_order, streaming, target_bytes, batch_size,
+                   selector, class_order, target_bytes, batch_size,
                    level_bytes, level_ratio.
                    All exposed EXCEPT `oversize_span`: it is a threshold in
                    the same quantized int32 units core/quantize.py uses
@@ -86,9 +86,6 @@ def _add_build_args(sub):
         "--encoding", choices=("geoarrow", "wkb"), default=None,
         help="geometry encoding to write (default: geoarrow)")
     sub.add_argument(
-        "--streaming", action="store_true", default=None,
-        help="stream the build through disk/DuckDB instead of holding it in memory")
-    sub.add_argument(
         "--lod-column", action="store_true", default=None, dest="lod_column",
         help="also write the per-row lod_level column into the output Parquet "
              "(default: off — the manifest's layer index is the level, so no co-geoparquet "
@@ -141,7 +138,7 @@ def _add_build_args(sub):
              "a fifth, so narrow this on a wide input")
     sub.add_argument(
         "--batch-size", type=int, default=None, dest="batch_size", metavar="N",
-        help="[lines/polygons, --streaming] rows per streamed batch (default: 100000)")
+        help="[lines/polygons] rows per streamed batch (default: 100000)")
     sub.add_argument(
         "--targets", type=_csv_ints, default=None, metavar="N,N,...",
         help="[points] comma-separated cumulative row-count ladder for LOD levels, "
@@ -151,10 +148,10 @@ def _add_build_args(sub):
         help="[points] density/rank blend for LOD assignment, 0..1 (default: 0.6)")
     sub.add_argument(
         "--batch-rows", type=int, default=None, dest="batch_rows", metavar="N",
-        help="[points, --streaming] rows per streamed batch (default: 200000)")
+        help="[points] rows per streamed batch (default: 200000)")
     sub.add_argument(
         "--spill-dir", type=Path, default=None, dest="spill_dir", metavar="DIR",
-        help="[points, --streaming] directory for spill files (default: system temp)")
+        help="[points] directory for spill files (default: system temp)")
 
 
 def _add_inspect_args(sub):
@@ -186,8 +183,6 @@ def _build_kwargs(args):
     FeatureConfig/VertexConfig defaults apply to everything else — the CLI
     never hardcodes a default a dataclass already owns."""
     kw = {}
-    if args.streaming:
-        kw["streaming"] = True
     if args.lod_column:
         kw["lod_column"] = True
     if args.vertex_err:

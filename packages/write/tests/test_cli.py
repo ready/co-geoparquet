@@ -86,16 +86,6 @@ def test_build_encoding_wkb(points_src, tmp_path):
     assert schema.field("geometry").type == pa.binary()
 
 
-def test_build_streaming(points_src, tmp_path, capsys):
-    out = tmp_path / "out_stream.parquet"
-    rc = main(["build", str(points_src), str(out), "--streaming"])
-    captured = capsys.readouterr()
-
-    assert rc == 0
-    assert out.exists()
-    assert "rows" in captured.out
-
-
 def test_inspect_output(points_src, tmp_path, capsys):
     out = tmp_path / "out.parquet"
     main(["build", str(points_src), str(out)])

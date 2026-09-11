@@ -4,7 +4,7 @@
  * (`~/co-geoparquet/packages/write`) and TypeScript implementations are checked against.
  *
  * The fixture set is enumerated, not listed: `conformance/generate.py` adds a fixture per
- * artifact kind co-geoparquet can write (default-encoding points, streaming points, WKB points,
+ * artifact kind co-geoparquet can write (default-encoding points, WKB points,
  * points carrying the opt-in `lod_level` column, `kind: "geometry"` polygons with
  * `max_extent`), and each declares its own `header.fields`. Nothing here may assume a field set
  * — the arrays compared per layer come from that fixture's own `header.fields`, exactly as

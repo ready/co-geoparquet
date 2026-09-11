@@ -98,24 +98,15 @@ def _polygons_source(path):
 
 
 def _points_geoarrow(work, name):
-    # `streaming=False` is explicit, not a default: `points_streaming` below is the same
-    # input through the other path, and the pair only means something if one of them is
-    # pinned to the in-memory builder.
     src = _points_source(work / "points_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
-                      row_group_size=POINT_ROW_GROUP, streaming=False)
-
-
-def _points_streaming(work, name):
-    src = _points_source(work / "points_src.parquet")
-    return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
-                      row_group_size=POINT_ROW_GROUP, streaming=True)
+                      row_group_size=POINT_ROW_GROUP)
 
 
 def _points_wkb(work, name):
     src = _points_source(work / "points_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
-                      row_group_size=POINT_ROW_GROUP, encoding="wkb", streaming=False)
+                      row_group_size=POINT_ROW_GROUP, encoding="wkb")
 
 
 def _points_lod_column(work, name):
@@ -130,7 +121,7 @@ def _points_lod_column(work, name):
     """
     src = _points_source(work / "points_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
-                      row_group_size=POINT_ROW_GROUP, lod_column=True, streaming=False)
+                      row_group_size=POINT_ROW_GROUP, lod_column=True)
 
 
 def _polygons_with_attributes_source(path):
@@ -168,14 +159,14 @@ def _polygon_attributes(work, name):
     src = _polygons_with_attributes_source(work / "polygons_attrs_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
                       n_feature_levels=POLYGON_LEVELS,
-                      level_bytes=POLYGON_LEVEL_BYTES, streaming=False)
+                      level_bytes=POLYGON_LEVEL_BYTES)
 
 
 def _polygon_geoarrow(work, name):
     src = _polygons_source(work / "polygons_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
                       n_feature_levels=POLYGON_LEVELS,
-                      level_bytes=POLYGON_LEVEL_BYTES, streaming=False)
+                      level_bytes=POLYGON_LEVEL_BYTES)
 
 
 def _polygon_vertex_err(work, name):
@@ -200,12 +191,9 @@ def _polygon_vertex_err(work, name):
 #: name -> (builder, one-line description of what this fixture is here to pin down)
 FIXTURES = {
     "points_geoarrow": (_points_geoarrow,
-                        "FeaturePipeline, in-memory, default encoding: manifest 0.2's one "
+                        "FeaturePipeline, default encoding: manifest 0.2's one "
                         "geometry span over the adjacent x/y leaves (the base field set), "
                         "num_values == row_count"),
-    "points_streaming": (_points_streaming,
-                         "the same input built through build/stream.py: identical arrays, "
-                         "header carries streaming: true"),
     "points_wkb": (_points_wkb,
                    "encoding=wkb: the SAME base field set, its span covering the "
                    "single binary geometry leaf"),

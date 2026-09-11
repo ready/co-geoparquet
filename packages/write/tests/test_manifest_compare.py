@@ -4,7 +4,6 @@ The point of these tests is that it must be BOTH forgiving of the gzip
 container's filename/clock fields and strict about content - a comparator that
 only ever answers "equivalent" would pass the happy-path test and be worthless.
 """
-import gzip
 import struct
 
 import numpy as np
@@ -32,21 +31,15 @@ class TestIgnoresTheGzipContainer:
         # Precondition: these are NOT raw-identical, which is the whole point.
         ra, rb = a.read_bytes(), b.read_bytes()
         assert ra != rb
-        assert struct.unpack("<I", ra[4:8])[0] or True   # MTIME field exists
+        # gzip MTIME field: `Manifest.write` zeroes it for reproducibility, so
+        # two manifests written moments apart still carry the same (zero) value.
+        assert struct.unpack("<I", ra[4:8])[0] == 0, \
+            "MTIME should be zeroed for reproducibility"
 
         d = compare_manifests(a, b)
         assert d.equivalent, d.describe()
         # ...and it reports what it chose to overlook, rather than hiding it.
         assert "parquet" in d.ignored
-
-    def test_streaming_and_in_memory_are_equivalent(self, geoparquet_points, tmp_path):
-        a = _build(geoparquet_points, tmp_path, "mem", streaming=False)
-        b = _build(geoparquet_points, tmp_path, "str", streaming=True)
-        d = compare_manifests(a, b)
-        assert d.equivalent, d.describe()
-        # `streaming` is present on one side only and must be the ignored reason,
-        # not a reported difference.
-        assert d.ignored["streaming"] == ("<absent>", True)
 
 
 class TestDetectsRealDifferences:

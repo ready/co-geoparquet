@@ -49,8 +49,8 @@ Hilbert ascends inside every level and resets at each level boundary — look at
 sort is:
 
 ```sql
-ORDER BY lod_level, hilbert, _pos     -- build/stream.py
-np.lexsort((h, level))                -- build/feature.py, level primary
+ORDER BY lod_level, hilbert, _pos           -- build/stream.py (points)
+ORDER BY lod_level, hilbert, feature_index  -- build/vertex_stream.py (lines/polygons)
 ```
 
 That is what makes each level a contiguous block, which is what makes a level's row

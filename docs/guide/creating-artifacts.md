@@ -10,7 +10,7 @@ GeoParquet file plus its `.gpqm` manifest.
 ```python
 import co_geoparquet
 co_geoparquet.build("cities.parquet", "cities.co-geoparquet.parquet")   # -> .parquet + .co-geoparquet.gpqm
-co_geoparquet.build("buildings.parquet", "out.parquet", streaming=True, row_group_size=5000)
+co_geoparquet.build("buildings.parquet", "out.parquet", row_group_size=5000)
 ```
 
 `co_geoparquet.build(src, out_parquet, out_manifest=None, **options)` returns a `BuildResult`
@@ -55,7 +55,6 @@ anything your input calls its columns.
 | CLI | Python | Default | What it does |
 |---|---|---|---|
 | `--encoding {geoarrow,wkb}` | `encoding=` | `geoarrow` | Geometry encoding written to the output |
-| `--streaming` | `streaming=True` | off | Build through disk/DuckDB instead of RAM — see [Streaming builds](/guide/streaming) |
 | `--row-group-size N` | `row_group_size=` | `10000` | Rows per Parquet row group within one LOD level |
 | `--lod-column` | `lod_column=True` | off | Also write the per-row `lod_level` column |
 | `--threads N` / `--memory-limit SIZE` | `threads=` / `memory_limit=` | `10` / `24GB` | DuckDB tuning |
@@ -66,7 +65,7 @@ anything your input calls its columns.
 |---|---|---|---|
 | `--targets N,N,...` | `targets=` | built-in ladder | Cumulative row-count budget per LOD level |
 | `--alpha F` | `alpha=` | `0.6` | Density/rank blend for LOD assignment, 0..1 |
-| `--batch-rows N` / `--spill-dir DIR` | `batch_rows=` / `spill_dir=` | `200000` / system temp | `--streaming` only |
+| `--batch-rows N` / `--spill-dir DIR` | `batch_rows=` / `spill_dir=` | `200000` / system temp | Rows per read batch / where the sort spills to disk |
 
 The default ladder is `[125000, 500000, 2000000, 8000000]`, with everything left over
 landing in one remainder level. Those numbers are not arbitrary, and they are not tuned to
@@ -96,7 +95,7 @@ need changing.
 | `--target-bytes N` | `target_bytes=` | `262144` | How big one row group may get. Nothing to do with `--level-bytes` |
 | `--attribute-offsets A,B\|none` | `attribute_offsets=` | every eligible column | Which passthrough columns the manifest addresses, so a reader can fetch them without the Parquet footer. See below |
 | `--vertex-err` | `vertex_err=True` | off | Also write the per-vertex `vertex_err` column — see [Vertex importance](/BLG_TREE) |
-| `--batch-size N` | `batch_size=` | `100000` | `--streaming` only |
+| `--batch-size N` | `batch_size=` | `100000` | Rows per read batch |
 
 #### How a feature ends up on a level
 
@@ -238,6 +237,6 @@ header:
 
 ## Next
 
-- [Streaming builds](/guide/streaming) — when `--streaming` is the only path that finishes.
+- [How builds use memory](/guide/streaming) — why the marginal cost per feature falls as input grows, even as peak RSS rises with it.
 - [Cloud storage](/guide/cloud-storage) — Range, CORS, and ETag pinning.
 - [Format specification](/FORMAT) — what the writer is held to.
