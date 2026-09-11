@@ -62,15 +62,51 @@ def test_a_real_geoparquet_input_does_not_trip_duckdb_geoparquet_conversion(tmp_
     t = pa.table({"__cogp_x": pa.array(x), "__cogp_y": pa.array(y),
                   "__cogp_hilbert": pa.array(xy_to_hilbert(x, y)),
                   "__cogp_lon": pa.array(lon), "__cogp_lat": pa.array(lat),
-                  "geometry": pa.array([to_wkb(Point(a, b)) for a, b in zip(lon, lat)],
-                                       pa.binary())})
-    # `geometry` + a `geo` key with no `geometry_types` is exactly the shape that triggers
-    # DuckDB's auto-conversion error.
-    geo = {"version": "1.1.0", "primary_column": "geometry",
-           "columns": {"geometry": {"encoding": "WKB"}}}
+                  # Named `geom`, not `geometry`: the writer writes its own `geometry`
+                  # column, and a passthrough of that name is refused outright (see
+                  # `check_geometry_column_free`). What this test needs is `geo` metadata
+                  # present at all, which is what triggers DuckDB's auto-conversion.
+                  "geom": pa.array([to_wkb(Point(a, b)) for a, b in zip(lon, lat)],
+                                   pa.binary())})
+    # A `geo` key with no `geometry_types` is exactly the shape that triggers DuckDB's
+    # auto-conversion error.
+    geo = {"version": "1.1.0", "primary_column": "geom",
+           "columns": {"geom": {"encoding": "WKB"}}}
     src = tmp_path / "geo.parquet"
     pq.write_table(t.replace_schema_metadata({"geo": json.dumps(geo)}), src)
 
     stats = build_streaming(str(src), str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm"),
                             row_group_size=100)
     assert stats["rows"] == n
+
+
+def test_a_passthrough_geometry_column_is_refused_not_duplicated(tmp_path):
+    """The writer always writes `geometry`; a passthrough column of that name used to be
+    appended NEXT to it, leaving two columns of one name in the output.
+
+    pyarrow permits that, every reader then picks one arbitrarily, and nothing said so. Both
+    point paths now refuse instead, the same way `lod_level` and `vertex_err` collisions are
+    refused. `FeaturePipeline` drops the input geometry column before staging, so this is
+    reachable only by calling a builder directly.
+    """
+    from co_geoparquet.build.feature import build
+
+    from co_geoparquet.core.hilbert import xy_to_hilbert
+    from co_geoparquet.core.quantize import lonlat_to_xy
+    rng = np.random.default_rng(9)
+    n = 100
+    lon = rng.uniform(-122.0, -118.0, n)
+    lat = rng.uniform(33.0, 38.0, n)
+    x, y = lonlat_to_xy(lon, lat)
+    t = pa.table({"__cogp_x": pa.array(x), "__cogp_y": pa.array(y),
+                  "__cogp_hilbert": pa.array(xy_to_hilbert(x, y)),
+                  "geometry": pa.array([to_wkb(Point(a, b)) for a, b in zip(lon, lat)],
+                                       pa.binary())})
+    src = tmp_path / "dup.parquet"
+    pq.write_table(t, src)
+
+    for builder, args in ((build, (str(src), str(tmp_path / "a.parquet"), str(tmp_path / "a.gpqm"))),
+                          (build_streaming, (str(src), str(tmp_path / "b.parquet"),
+                                             str(tmp_path / "b.gpqm")))):
+        with pytest.raises(ValueError, match="already has a column named 'geometry'"):
+            builder(*args)

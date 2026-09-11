@@ -18,7 +18,7 @@ import pyarrow.parquet as pq
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
 from ..io.writer import (VALID_ENCODINGS, WKB_WRITE_OPTS, GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
-                          check_lod_column_free, COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
+                          check_geometry_column_free, check_lod_column_free, COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
                           attribute_header, ArtifactSpans, footer_free_header,
                           geo_metadata, make_layer)
 from ..lod.density import assign_lod_levels, resolve_targets
@@ -105,6 +105,7 @@ def build(ingested_path, out_parquet, out_manifest,
     # number before it has assigned a level to anything, and the rung count is insensitive
     # to the handful of null-geometry rows the two figures differ by.
     targets = resolve_targets(targets, table.num_rows)
+    check_geometry_column_free(table.column_names)
     check_lod_column_free(table.column_names, lod_column)
     xcol, ycol, hcol = COGP_X, COGP_Y, COGP_HILBERT
     h = table.column(hcol).to_numpy()

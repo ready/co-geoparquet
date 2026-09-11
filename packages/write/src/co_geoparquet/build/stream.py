@@ -28,7 +28,7 @@ from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
 from ..io.sources import connect as _connect
 from ..io.writer import (LEVEL_COLUMN, VALID_ENCODINGS, WKB_WRITE_OPTS, GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
-                          check_lod_column_free, attribute_header, ArtifactSpans, footer_free_header,
+                          check_geometry_column_free, check_lod_column_free, attribute_header, ArtifactSpans, footer_free_header,
                           geo_metadata, make_layer)
 from ..lod.density import assign_lod_levels, resolve_targets
 from ..manifest.format import (_FIELDS_02, Manifest, attr_field_names,
@@ -153,6 +153,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
     if encoding not in VALID_ENCODINGS:
         raise ValueError(f"encoding must be one of {VALID_ENCODINGS!r}, got {encoding!r}")
 
+    check_geometry_column_free(pq.ParquetFile(ingested_path).schema_arrow.names)
     check_lod_column_free(pq.ParquetFile(ingested_path).schema_arrow.names, lod_column)
 
     # Same derivation as build/feature.py, from the same number, so the streaming and
