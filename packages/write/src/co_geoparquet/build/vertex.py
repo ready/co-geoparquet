@@ -42,7 +42,7 @@ from ..io.writer import (VALID_ENCODINGS, WKB_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL
                           VERTEX_ERR_HEADER, check_lod_column_free,
                           check_vertex_err_free, attribute_header, ArtifactSpans, footer_free_header,
                           geo_metadata, make_layer)
-from ..lod.feature import DEFAULT_LEVEL_RATIO
+from ..lod import Ladder
 from ..manifest.format import FieldSet, Manifest
 
 
@@ -276,7 +276,7 @@ def _feature_stats(geometry, min_vertices=2):
 def build_geometry(source, levels, out_parquet, out_manifest,
                     row_group_size=10_000, oversize_span=2**31 // 64,
                     target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
-                    level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
+                    level_bytes=None, level_ratio=Ladder.DEFAULT_LEVEL_RATIO,
                     lod_column=False, vertex_err=False, attribute_offsets=None):
     """Writes GeoParquet: a `geometry` column (whatever line or polygon family
     the input actually is, GeoArrow-native by default or WKB when
@@ -286,8 +286,7 @@ def build_geometry(source, levels, out_parquet, out_manifest,
     `pipeline.BuildConfig`). One row per feature.
 
     `levels` is the feature-level LOD, one entry per row of `source.table` (from
-    `lod.feature.levels_by_area_bytes`/`levels_by_class_bytes`, or their count-ladder
-    counterparts `levels_by_area`/`levels_by_class`), in file row order.
+    a `lod.FeatureSelector`, byte-capped ladder or count ladder), in file row order.
 
     `target_bytes` bounds each row group's accumulated geometry bytes, in
     addition to `row_group_size` bounding its row count - see
@@ -296,7 +295,7 @@ def build_geometry(source, levels, out_parquet, out_manifest,
     wildly uneven row groups, and the row group is the atomic fetch unit.
 
     `level_bytes`/`level_ratio` describe how the caller cut `levels` (see
-    `lod.feature.levels_by_bytes`) and are recorded in the manifest header;
+    `lod.Ladder.cut_by_bytes`) and are recorded in the manifest header;
     nothing here re-derives a level from them. `None` means the caller used the
     count ladder.
     """
@@ -369,7 +368,7 @@ def _reconstruct_simple_geometry(x, y, counts, geom_type):
 def build_geometry_from_arrays(x, y, counts, levels, ids, geom_type, out_parquet, out_manifest,
                                 row_group_size=10_000, oversize_span=2**31 // 64,
                                 target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
-                                level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
+                                level_bytes=None, level_ratio=Ladder.DEFAULT_LEVEL_RATIO,
                                 lod_column=False, vertex_err=False,
                                 attribute_offsets=None):
     """Array-based entry point: same output as `build_geometry`, without ever
@@ -415,7 +414,7 @@ def build_geometry_from_arrays(x, y, counts, levels, ids, geom_type, out_parquet
 def _write_geometry_artifact(attrs, geometry, geom_type, levels, n_feat,
                               out_parquet, out_manifest, row_group_size, oversize_span,
                               target_bytes=DEFAULT_TARGET_BYTES, encoding="geoarrow",
-                              level_bytes=None, level_ratio=DEFAULT_LEVEL_RATIO,
+                              level_bytes=None, level_ratio=Ladder.DEFAULT_LEVEL_RATIO,
                               lod_column=False, vertex_err=False,
                               attribute_offsets=None):
     """Shared tail of `build_geometry` and `build_geometry_from_arrays`: sort,

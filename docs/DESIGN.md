@@ -284,7 +284,7 @@ class BuildConfig:
 @dataclass(frozen=True)
 class FeatureConfig(BuildConfig):
     """One row per feature. LOD selects which features appear."""
-    targets: tuple[int, ...] | None = None   # None -> lod.density.derive_targets(n)
+    targets: tuple[int, ...] | None = None   # None -> lod.Ladder().point_targets(n)
     alpha: float = 0.6
     streaming: bool = False                  # False -> build.feature, True -> build.stream
     batch_rows: int = 200_000

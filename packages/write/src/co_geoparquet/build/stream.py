@@ -30,7 +30,7 @@ from ..io.sources import connect as _connect
 from ..io.writer import (LEVEL_COLUMN, VALID_ENCODINGS, WKB_WRITE_OPTS, GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
                           check_geometry_column_free, check_lod_column_free, attribute_header, ArtifactSpans, footer_free_header,
                           geo_metadata, make_layer)
-from ..lod.density import assign_lod_levels, resolve_targets
+from ..lod import DensitySelector
 from ..manifest.format import FieldSet, Manifest
 
 
@@ -67,7 +67,7 @@ def _lod_sidecar(ingested_path, side_path, targets, alpha):
     y = t.column("__cogp_y").to_numpy()
     good = h >= 0
     level = np.full(len(h), NULL_LEVEL, dtype=np.uint8)
-    level[good] = assign_lod_levels(x[good], y[good], targets=targets, alpha=alpha)
+    level[good] = DensitySelector(alpha=alpha).levels(x[good], y[good], targets)
     pq.write_table(pa.table({"lod_level": pa.array(level)}), side_path, compression="zstd")
     if good.any():
         # Bbox from the SOURCE coordinates when they are present, so it bounds what is
@@ -164,7 +164,7 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
         # "zero-size array to reduction operation minimum", which says nothing about the
         # input. Same message the geometry streaming path gives.
         raise ValueError("no rows to write: the input stream was empty")
-    targets = resolve_targets(targets, n_rows)
+    targets = DensitySelector().targets(n_rows, targets)
     side = str(out_parquet) + ".lod.tmp"
     n_good, n_null, n_layers, bbox = _lod_sidecar(ingested_path, side, targets, alpha)
     try:

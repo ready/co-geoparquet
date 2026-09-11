@@ -27,8 +27,7 @@ from .io import sources as _sources
 from .io.sidecar import _detect_geometry_column
 from .io.writer import (COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
                         RESERVED_PREFIX, VALID_ENCODINGS)
-from .lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
-                          levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
+from .lod import FeatureSelector, FeatureStats, Ladder
 
 
 
@@ -288,8 +287,8 @@ class VertexConfig(BuildConfig):
     streaming: bool = True
     target_bytes: int = 262_144
     batch_size: int = 100_000
-    level_bytes: int | None = DEFAULT_LEVEL_BYTES
-    level_ratio: int = DEFAULT_LEVEL_RATIO
+    level_bytes: int | None = Ladder.DEFAULT_LEVEL_BYTES
+    level_ratio: int = Ladder.DEFAULT_LEVEL_RATIO
 
 
 class VertexPipeline(_Pipeline):
@@ -306,7 +305,7 @@ class VertexPipeline(_Pipeline):
         queries: ST_Area, or nothing at all but the class column.
         """
         cfg = self.config
-        self._check_selector()
+        selector = self._selector()
         if cfg.level_bytes:
             stats = _sources.geometry_stats_from_wkb(
                 src, wkb_col=_detect_geometry_column(src),
@@ -314,20 +313,20 @@ class VertexPipeline(_Pipeline):
                 threads=cfg.threads, memory_limit=cfg.memory_limit)
             classes = (None if cfg.selector == "area" else
                        pq.read_table(src, columns=["class"]).column("class").to_pylist())
-            return self._levels_from_stats(stats, classes)
+            return selector.levels(self._stats(stats, classes))
 
         if cfg.selector == "area":
             wkb_col = _detect_geometry_column(src)
             areas = _sources.areas_from_wkb(
                 src, wkb_col=wkb_col, threads=cfg.threads, memory_limit=cfg.memory_limit)
-            return levels_by_area(areas, n_levels=cfg.n_feature_levels)
+            return selector.levels(FeatureStats(area=areas))
         classes = pq.read_table(src, columns=["class"]).column("class").to_pylist()
-        return levels_by_class(classes, list(cfg.class_order), cfg.n_feature_levels)
+        return selector.levels(FeatureStats(classes=classes))
 
     def _levels_from_source(self, source):
         """Same as `levels()`, but from an already-decoded `GeoSource` — no file to re-read."""
         cfg = self.config
-        self._check_selector()
+        selector = self._selector()
         if cfg.level_bytes:
             wkb = np.asarray(
                 source.table.column(source.geometry_column).to_pylist(), dtype=object)
@@ -336,48 +335,39 @@ class VertexPipeline(_Pipeline):
                 threads=cfg.threads, memory_limit=cfg.memory_limit)
             classes = (None if cfg.selector == "area"
                        else source.table.column("class").to_pylist())
-            return self._levels_from_stats(stats, classes)
+            return selector.levels(self._stats(stats, classes))
 
         if cfg.selector == "area":
             wkb = np.asarray(
                 source.table.column(source.geometry_column).to_pylist(), dtype=object)
             areas = _sources.areas_from_wkb_array(
                 wkb, threads=cfg.threads, memory_limit=cfg.memory_limit)
-            return levels_by_area(areas, n_levels=cfg.n_feature_levels)
+            return selector.levels(FeatureStats(area=areas))
         classes = source.table.column("class").to_pylist()
-        return levels_by_class(classes, list(cfg.class_order), cfg.n_feature_levels)
+        return selector.levels(FeatureStats(classes=classes))
 
-    def _check_selector(self):
-        """Validate the selector/class_order pair before any scan runs, so both
-        `levels()` and `_levels_from_source()` reject the same inputs the same way."""
+    def _selector(self):
+        """This config's LOD selector, built before any scan runs so that `levels()` and
+        `_levels_from_source()` reject the same inputs with the same message."""
         cfg = self.config
-        if cfg.selector not in ("area", "class"):
-            raise ValueError(
-                f"unknown selector {cfg.selector!r}; expected 'area' or 'class'")
-        if cfg.selector == "class" and cfg.class_order is None:
-            raise ValueError(
-                "selector='class' requires class_order: pass the class names in "
-                "priority order, coarsest first. There is no default taxonomy."
-            )
+        return FeatureSelector.for_name(
+            cfg.selector, class_order=cfg.class_order,
+            ladder=Ladder(level_bytes=cfg.level_bytes, n_levels=cfg.n_feature_levels,
+                          ratio=cfg.level_ratio))
 
-    def _levels_from_stats(self, stats, classes):
-        """Cut the byte ladder over one `io.sources.geometry_stats_from_wkb` result.
+    @staticmethod
+    def _stats(stats, classes):
+        """One `io.sources.geometry_stats_from_wkb` result as a `FeatureStats`.
 
-        Shared by both entry points, and it is the same pair of calls
-        `build/vertex_stream.py`'s `assign_levels` makes over the sidecar's columns
-        - the two paths must cut the identical ladder or the byte-identity
-        guarantee between them breaks.
+        `build/vertex_stream.py`'s `assign_levels` builds the same value object from the
+        sidecar's columns and hands it to the same selector - the two paths must cut the
+        identical ladder or the byte-identity guarantee between them breaks.
         """
-        cfg = self.config
-        if cfg.selector == "area":
-            return levels_by_area_bytes(
-                stats["area"], stats["npoints"], level_bytes=cfg.level_bytes,
-                n_levels=cfg.n_feature_levels, ratio=cfg.level_ratio,
-                renderable=stats["renderable"])
-        return levels_by_class_bytes(
-            classes, list(cfg.class_order), stats["npoints"], lengths=stats["length"],
-            level_bytes=cfg.level_bytes, n_levels=cfg.n_feature_levels,
-            ratio=cfg.level_ratio, renderable=stats["renderable"])
+        # `.get`: the scan computes ST_Area or ST_Length, never both, so the key the
+        # other selector would read is absent rather than None.
+        return FeatureStats(npoints=stats["npoints"], renderable=stats["renderable"],
+                            area=stats.get("area"), length=stats.get("length"),
+                            classes=classes)
 
     def build_from_source(self, source) -> BuildResult:
         """Build from an already-decoded `GeoSource` — no re-read of the GeoParquet file."""

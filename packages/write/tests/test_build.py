@@ -155,7 +155,7 @@ def test_build_does_not_accept_a_layout_argument(tmp_path, ingested):
 
 
 def test_a_skipped_lod_level_does_not_crash(tmp_path, ingested):
-    """assign_lod_levels can leave a level empty; the layer loop must skip it
+    """DensitySelector can leave a level empty; the layer loop must skip it
     rather than index an empty list. build/stream.py and build/vertex.py already do."""
     stats = _build(tmp_path, ingested, targets=[100, 100])
     assert stats["rows"] == 60_500
