@@ -63,7 +63,6 @@ COGP_HILBERT = "__cogp_hilbert"
 # always read source coordinates and is bit-faithful as a result.
 COGP_LON = "__cogp_lon"
 COGP_LAT = "__cogp_lat"
-RESERVED_INTERNAL_COLUMNS = (COGP_X, COGP_Y, COGP_HILBERT, COGP_LON, COGP_LAT)
 RESERVED_PREFIX = "__cogp_"
 
 #: The manifest header value that declares the column's encoding, written

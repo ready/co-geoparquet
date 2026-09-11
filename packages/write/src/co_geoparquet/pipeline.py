@@ -27,7 +27,7 @@ from .core.quantize import lonlat_to_xy
 from .io import sources as _sources
 from .io.geoparquet import _find_geometry_column
 from .io.writer import (COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
-                        RESERVED_INTERNAL_COLUMNS, RESERVED_PREFIX)
+                        RESERVED_PREFIX)
 from .lod.feature import (DEFAULT_LEVEL_BYTES, DEFAULT_LEVEL_RATIO, levels_by_area,
                           levels_by_area_bytes, levels_by_class, levels_by_class_bytes)
 
@@ -108,18 +108,13 @@ class BuildResult:
     stages: dict = field(default_factory=dict)
 
 
-# The reserved internal column names are defined in io/writer.py, the lowest module both
-# this pipeline and every builder already import, so there is exactly one definition of
-# each rather than a constant here and string literals in the builders.
-_RESERVED_INTERNAL_COLUMNS = RESERVED_INTERNAL_COLUMNS
-_RESERVED_PREFIX = RESERVED_PREFIX
 
 
 def _check_no_reserved_columns(names):
-    collisions = [n for n in names if n.startswith(_RESERVED_PREFIX)]
+    collisions = [n for n in names if n.startswith(RESERVED_PREFIX)]
     if collisions:
         raise ValueError(
-            f"input column(s) {collisions} use the {_RESERVED_PREFIX!r} prefix, "
+            f"input column(s) {collisions} use the {RESERVED_PREFIX!r} prefix, "
             "which co-geoparquet reserves for its own internal columns. Rename them in "
             "the input before building."
         )

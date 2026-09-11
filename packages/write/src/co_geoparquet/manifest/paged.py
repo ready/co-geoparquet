@@ -32,7 +32,6 @@ import json
 import struct
 from dataclasses import dataclass
 
-import numpy as np
 
 from .format import _FIELDS_02 as _FIELDS, Layer, decode_varints, encode_varints
 

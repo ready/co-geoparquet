@@ -64,7 +64,6 @@ _DILATED_FIELDS_02 = _FIELDS_02 + _EXTENT_FIELDS
 # group existed still decodes as a prefix of the newer list, and `header.fields`
 # tells a reader which groups are actually present.
 _VERR_FIELDS = (("byte_length_verr", "<i4"),)
-_FIELDS_02_VERR = _FIELDS_02 + _VERR_FIELDS
 _DILATED_FIELDS_02_VERR = _DILATED_FIELDS_02 + _VERR_FIELDS
 
 # 0.1's GeoArrow field set. READ-ONLY: no writer emits it any more, and it is kept
@@ -115,10 +114,6 @@ def _dtype_for(name):
 
 def _zigzag(a):
     return (a << np.int64(1)) ^ (a >> np.int64(63))
-
-
-def _unzigzag(a):
-    return (a >> np.uint64(1)).astype(np.int64) ^ -(a & np.uint64(1)).astype(np.int64)
 
 
 def encode_varints(values):
@@ -354,11 +349,3 @@ def dilate_bbox(layer, x0, y0, x1, y1):
     return x0 - d, y0 - d, x1 + d, y1 + d
 
 
-def row_groups_for_extent(layer, x0, y0, x1, y1, hilbert_ranges_fn):
-    """Row groups that may hold a feature intersecting the box, via query dilation.
-
-    `hilbert_ranges_fn(x0, y0, x1, y1)` supplies the Hilbert ranges for the dilated box;
-    it is injected rather than imported to keep this module free of co_geoparquet.core.ranges.
-    """
-    dx0, dy0, dx1, dy1 = dilate_bbox(layer, x0, y0, x1, y1)
-    return row_groups_for_ranges(layer, hilbert_ranges_fn(dx0, dy0, dx1, dy1))
