@@ -5,7 +5,7 @@ import pytest
 from co_geoparquet.build.feature import build
 from co_geoparquet.core.hilbert import xy_to_hilbert
 from co_geoparquet.core.quantize import lonlat_to_xy
-from co_geoparquet.manifest.format import read_manifest, row_groups_for_ranges
+from co_geoparquet.manifest.format import Manifest
 
 
 @pytest.fixture
@@ -70,7 +70,7 @@ def test_geometry_columns_use_byte_stream_split(tmp_path, ingested):
 
 def test_manifest_byte_ranges_match_parquet_metadata(tmp_path, ingested):
     _build(tmp_path, ingested)
-    m = read_manifest(str(tmp_path / "A.gpqm"))
+    m = Manifest.read(str(tmp_path / "A.gpqm"))
     md = pq.ParquetFile(str(tmp_path / "A.parquet")).metadata
     xi = md.schema.names.index("x")
     yi = md.schema.names.index("y")
@@ -90,7 +90,7 @@ def test_manifest_byte_ranges_match_parquet_metadata(tmp_path, ingested):
 
 def test_layer_hilbert_starts_are_monotone_with_a_sentinel(tmp_path, ingested):
     _build(tmp_path, ingested)
-    m = read_manifest(str(tmp_path / "A.gpqm"))
+    m = Manifest.read(str(tmp_path / "A.gpqm"))
     for layer in m.layers:
         assert len(layer.hilbert_start) == len(layer.row_count) + 1
         assert np.all(np.diff(layer.hilbert_start) >= 0)
@@ -98,7 +98,7 @@ def test_layer_hilbert_starts_are_monotone_with_a_sentinel(tmp_path, ingested):
 
 def test_layer_row_counts_sum_to_the_layer_size(tmp_path, ingested):
     _build(tmp_path, ingested)
-    m = read_manifest(str(tmp_path / "A.gpqm"))
+    m = Manifest.read(str(tmp_path / "A.gpqm"))
     total = sum(int(layer.row_count.sum()) for layer in m.layers)
     assert total == 60_000, "null-geometry rows must not appear in any layer"
 
@@ -107,7 +107,7 @@ def test_manifest_ranges_match_the_actual_data_in_the_file(tmp_path, ingested):
     """End-to-end: follow a manifest byte offset to a real row group and confirm the
     points it holds really do fall in the Hilbert range the manifest advertises."""
     _build(tmp_path, ingested)
-    m = read_manifest(str(tmp_path / "A.gpqm"))
+    m = Manifest.read(str(tmp_path / "A.gpqm"))
     pf = pq.ParquetFile(str(tmp_path / "A.parquet"))
     md = pf.metadata
     xi = md.schema.names.index("x")
@@ -131,18 +131,17 @@ def test_manifest_ranges_match_the_actual_data_in_the_file(tmp_path, ingested):
 
 def test_row_group_lookup_finds_the_group_holding_a_known_range(tmp_path, ingested):
     _build(tmp_path, ingested)
-    m = read_manifest(str(tmp_path / "A.gpqm"))
+    m = Manifest.read(str(tmp_path / "A.gpqm"))
     layer = max(m.layers, key=lambda l: len(l.row_count))
     i = len(layer.row_count) // 2
     lo, hi = int(layer.hilbert_start[i]), int(layer.hilbert_start[i + 1])
-    assert i in set(row_groups_for_ranges(layer, [(lo, hi)]).tolist())
+    assert i in set(layer.row_groups_for_ranges([(lo, hi)]).tolist())
 
 
 def test_header_declares_a_producer_version_and_no_layout(tmp_path, ingested):
     """C6: layout is gone from the parameter surface and from the manifest."""
-    from co_geoparquet.manifest.format import read_manifest
     _build(tmp_path, ingested)
-    m = read_manifest(str(tmp_path / "A.gpqm"))
+    m = Manifest.read(str(tmp_path / "A.gpqm"))
     assert m.header["version"] == "0.2"
     assert "layout" not in m.header
     assert "cell_order" not in m.header

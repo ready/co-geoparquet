@@ -63,7 +63,7 @@ Regenerate them with the repo venv:
 
 Inputs are numpy with fixed seeds and each build runs in a temp directory, so
 the companion Parquet never lands in the repo and the output is reproducible
-down to the compressed bytes: `write_manifest` gzips with `mtime=0` and no
+down to the compressed bytes: `Manifest.write` gzips with `mtime=0` and no
 FNAME, so regenerating with no code change leaves the working tree clean.
 (Through 0.1 it did not — `gzip.open` stamped the current clock into the gzip
 header, so every regeneration showed every fixture as modified.) A fixture that

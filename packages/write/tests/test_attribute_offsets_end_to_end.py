@@ -12,7 +12,7 @@ import pytest
 from shapely import Polygon, to_wkb
 
 from co_geoparquet.io.writer import attribute_span
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import (FeatureConfig, FeaturePipeline, VertexConfig,
                                     VertexPipeline)
 
@@ -42,7 +42,7 @@ def _build(src, out, **kw):
     cfg = VertexConfig(out_parquet=out, out_manifest=manifest,
                        row_group_size=100, **kw)
     VertexPipeline(cfg).run(str(src))
-    return read_manifest(manifest)
+    return Manifest.read(manifest)
 
 
 def test_addressed_offsets_match_the_footer(src, tmp_path):
@@ -119,7 +119,7 @@ def test_point_pipelines_address_attributes(points_src, tmp_path, streaming):
     cfg = FeatureConfig(out_parquet=out, out_manifest=manifest,
                         row_group_size=500, streaming=streaming)
     FeaturePipeline(cfg).run(str(points_src))
-    m = read_manifest(manifest)
+    m = Manifest.read(manifest)
 
     names = [a["name"] for a in m.header["attributes"]]
     assert names == ["class", "height"]
@@ -142,6 +142,6 @@ def test_point_pipeline_honours_none(points_src, tmp_path):
     manifest = out.with_suffix(".gpqm")
     FeaturePipeline(FeatureConfig(out_parquet=out, out_manifest=manifest,
                                   row_group_size=500, attribute_offsets=())).run(str(points_src))
-    m = read_manifest(manifest)
+    m = Manifest.read(manifest)
     assert "attributes" not in m.header
     assert not [f for f in m.header["fields"] if "attr" in f]

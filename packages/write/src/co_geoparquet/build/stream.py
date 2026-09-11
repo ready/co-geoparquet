@@ -31,8 +31,7 @@ from ..io.writer import (LEVEL_COLUMN, VALID_ENCODINGS, WKB_WRITE_OPTS, GEOARROW
                           check_geometry_column_free, check_lod_column_free, attribute_header, ArtifactSpans, footer_free_header,
                           geo_metadata, make_layer)
 from ..lod.density import assign_lod_levels, resolve_targets
-from ..manifest.format import (_FIELDS_02, Manifest, attr_field_names,
-                                write_manifest)
+from ..manifest.format import FieldSet, Manifest
 
 
 #: The sort's own level column, hidden from the output the way `_h` (hilbert) is.
@@ -335,8 +334,8 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
                   **attribute_header(out_parquet, sp.attr_names),
                   **footer_free_header(out_parquet, bbox, ["Point"],
                                        write_opts["compression"])}
-        mb = write_manifest(Manifest(header=header, layers=layers), out_manifest,
-                            fields=_FIELDS_02 + attr_field_names(len(sp.attr_names)))
+        mb = Manifest(header=header, layers=layers).write(
+            out_manifest, fields=FieldSet.for_artifact(attributes=len(sp.attr_names)))
 
         geom = sp.geometry_bytes()
         return {"rows": written, "null_geom_rows": n_null, "layers": len(layers),

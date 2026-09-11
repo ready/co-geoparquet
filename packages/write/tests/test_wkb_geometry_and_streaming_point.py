@@ -15,7 +15,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.manifest.format import _DILATED_FIELDS_02, _FIELDS_02, read_manifest
+from co_geoparquet.manifest.format import FieldSet, Manifest
 from co_geoparquet.pipeline import FeatureConfig, FeaturePipeline, VertexConfig, VertexPipeline
 
 #: A committed 35,000-row slice of real building footprints (60 of them MultiPolygon, so the
@@ -95,8 +95,8 @@ class TestVertexInMemoryWKB:
     def test_manifest_has_the_dilated_02_fields_and_round_trips(self, tmp_path, la_buildings_geoparquet):
         cfg = _vcfg(tmp_path, encoding="wkb")
         result = VertexPipeline(cfg).build(la_buildings_geoparquet)
-        m = read_manifest(str(result.manifest))
-        assert m.header["fields"] == [n for n, _ in _DILATED_FIELDS_02]
+        m = Manifest.read(str(result.manifest))
+        assert m.header["fields"] == FieldSet.for_artifact(extent=True).names
         assert "byte_offset_geom" in m.header["fields"]
         assert "byte_offset_x" not in m.header["fields"]
         assert "byte_offset_y" not in m.header["fields"]
@@ -130,8 +130,8 @@ class TestVertexStreamingWKB:
     def test_manifest_has_the_dilated_02_fields(self, tmp_path, la_buildings_geoparquet):
         cfg = _vcfg(tmp_path, encoding="wkb", streaming=True, batch_size=5_000)
         result = VertexPipeline(cfg).build(la_buildings_geoparquet)
-        m = read_manifest(str(result.manifest))
-        assert m.header["fields"] == [n for n, _ in _DILATED_FIELDS_02]
+        m = Manifest.read(str(result.manifest))
+        assert m.header["fields"] == FieldSet.for_artifact(extent=True).names
         assert "byte_offset_x" not in m.header["fields"]
         for layer in m.layers:
             assert layer.has_geom_field()
@@ -154,8 +154,8 @@ class TestPointStreamingWKB:
     def test_manifest_has_the_base_02_fields(self, tmp_path, geoparquet_points):
         cfg = _fcfg(tmp_path, encoding="wkb", streaming=True)
         result = FeaturePipeline(cfg).build(geoparquet_points)
-        m = read_manifest(str(result.manifest))
-        assert m.header["fields"] == [n for n, _ in _FIELDS_02]
+        m = Manifest.read(str(result.manifest))
+        assert m.header["fields"] == FieldSet.base().names
         assert "byte_offset_x" not in m.header["fields"]
         assert "byte_offset_y" not in m.header["fields"]
         for layer in m.layers:
@@ -201,8 +201,8 @@ class TestVertexWKBStreamingIsByteIdenticalToInMemory:
         assert md_mem.num_row_groups == md_stream.num_row_groups
         assert md_mem.num_row_groups > 5, "fixture too coarse to exercise the byte cap"
 
-        m_mem = read_manifest(str(cfg_mem.out_manifest))
-        m_stream = read_manifest(str(cfg_stream.out_manifest))
+        m_mem = Manifest.read(str(cfg_mem.out_manifest))
+        m_stream = Manifest.read(str(cfg_stream.out_manifest))
         assert len(m_mem.layers) == len(m_stream.layers)
         assert len(m_mem.layers) > 1
 
@@ -222,8 +222,8 @@ class TestVertexWKBStreamingIsByteIdenticalToInMemory:
 def test_vertex_geoarrow_default_still_uses_dilated_fields(tmp_path, la_buildings_geoparquet):
     cfg = _vcfg(tmp_path)
     result = VertexPipeline(cfg).build(la_buildings_geoparquet)
-    m = read_manifest(str(result.manifest))
-    assert m.header["fields"] == [n for n, _ in _DILATED_FIELDS_02]
+    m = Manifest.read(str(result.manifest))
+    assert m.header["fields"] == FieldSet.for_artifact(extent=True).names
     assert m.header["encoding"] == "geoarrow"
 
 
@@ -234,13 +234,13 @@ def test_point_streaming_geoarrow_default_carries_encoding_header(tmp_path, geop
     `encoding` key tells a reader to decode the Parquet's coordinate columns as
     the legacy quantized `x: int32, y: int32` layout, which is not what this
     GeoArrow-native `struct<x: double, y: double>` payload is). The manifest
-    field set - one `_FIELDS_02` set for both encodings since 0.2 - is
+    field set - one `FieldSet.base()` set for both encodings since 0.2 - is
     unaffected by this."""
     cfg = _fcfg(tmp_path, streaming=True)
     result = FeaturePipeline(cfg).build(geoparquet_points)
-    m = read_manifest(str(result.manifest))
+    m = Manifest.read(str(result.manifest))
     assert m.header["encoding"] == "geoarrow"
-    assert m.header["fields"] == [n for n, _ in _FIELDS_02]
+    assert m.header["fields"] == FieldSet.base().names
 
 
 @pytest.mark.parametrize("grain,streaming,encoding", [
@@ -262,7 +262,7 @@ def test_manifest_encoding_header_never_absent(tmp_path, geoparquet_points,
     else:
         cfg = _vcfg(tmp_path, streaming=streaming, encoding=encoding)
         result = VertexPipeline(cfg).build(la_buildings_geoparquet)
-    m = read_manifest(str(result.manifest))
+    m = Manifest.read(str(result.manifest))
     assert "encoding" in m.header, f"{grain}/streaming={streaming}/{encoding}: no encoding key"
     assert m.header["encoding"] == encoding
 
@@ -279,8 +279,8 @@ def test_streaming_and_in_memory_point_manifests_agree_on_shared_header_keys(
     (tmp_path / "stream").mkdir()
     r_stream = FeaturePipeline(cfg_stream).build(str(geoparquet_points))
 
-    m_mem = read_manifest(str(cfg_mem.out_manifest))
-    m_stream = read_manifest(str(cfg_stream.out_manifest))
+    m_mem = Manifest.read(str(cfg_mem.out_manifest))
+    m_stream = Manifest.read(str(cfg_stream.out_manifest))
     shared = set(m_mem.header) & set(m_stream.header)
     assert "encoding" in shared
     for key in shared:
@@ -368,7 +368,7 @@ class TestDegenerateGeometryExcludedInWKBMode:
         cfg = _vcfg(tmp_path, encoding="wkb", row_group_size=100, target_bytes=1 << 30)
         result = VertexPipeline(cfg).build(src)
         assert result.rows == n
-        m = read_manifest(str(result.manifest))
+        m = Manifest.read(str(result.manifest))
         rows_in_layers = sum(int(l.row_count.sum()) for l in m.layers)
         assert rows_in_layers == n - 3
 
@@ -384,8 +384,8 @@ class TestDegenerateGeometryExcludedInWKBMode:
 
         assert r_mem.rows == n
         assert r_stream.rows == n
-        m_mem = read_manifest(str(cfg_mem.out_manifest))
-        m_stream = read_manifest(str(cfg_stream.out_manifest))
+        m_mem = Manifest.read(str(cfg_mem.out_manifest))
+        m_stream = Manifest.read(str(cfg_stream.out_manifest))
         rows_mem = sum(int(l.row_count.sum()) for l in m_mem.layers)
         rows_stream = sum(int(l.row_count.sum()) for l in m_stream.layers)
         assert rows_mem == n - 3

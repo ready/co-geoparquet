@@ -30,7 +30,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from co_geoparquet.io.writer import NULL_LEVEL
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
 
@@ -141,8 +141,8 @@ class TestBothPathsAgreeOnDegenerateGeometry:
             assert levels_mem[f"good-{i}"] != NULL_LEVEL
             assert levels_stream[f"good-{i}"] != NULL_LEVEL
 
-        m_mem = read_manifest(str(cfg_mem.out_manifest))
-        m_stream = read_manifest(str(cfg_stream.out_manifest))
+        m_mem = Manifest.read(str(cfg_mem.out_manifest))
+        m_stream = Manifest.read(str(cfg_stream.out_manifest))
         rows_in_layers_mem = sum(int(l.row_count.sum()) for l in m_mem.layers)
         rows_in_layers_stream = sum(int(l.row_count.sum()) for l in m_stream.layers)
         assert rows_in_layers_mem == 20

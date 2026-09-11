@@ -30,7 +30,7 @@ from shapely import Point, Polygon, to_wkb
 
 import co_geoparquet
 from co_geoparquet.cli import main
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 
 _GEO_META = {"version": "1.1.0", "primary_column": "geometry",
              "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
@@ -97,7 +97,7 @@ class TestPointDefaultOmitsTheColumn:
         src = _points_src(tmp_path / "src.parquet")
         r = _build(src, tmp_path, "out", streaming=streaming, encoding=encoding,
                    **_POINT_KW)
-        assert "lod_column" not in read_manifest(str(r.manifest)).header
+        assert "lod_column" not in Manifest.read(str(r.manifest)).header
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -110,7 +110,7 @@ class TestGeometryDefaultOmitsTheColumn:
     def test_manifest_header_omits_lod_column(self, tmp_path, streaming):
         src = _polygons_src(tmp_path / "src.parquet")
         r = _build(src, tmp_path, "out", streaming=streaming, **_POLYGON_KW)
-        assert "lod_column" not in read_manifest(str(r.manifest)).header
+        assert "lod_column" not in Manifest.read(str(r.manifest)).header
 
     def test_passthrough_attributes_are_still_written(self, tmp_path, streaming):
         """Dropping `lod_level` must not drop the user's own columns with it -
@@ -132,7 +132,7 @@ def test_point_opt_in_writes_a_uint8_column_and_the_header_flag(tmp_path, stream
     schema = pq.ParquetFile(r.parquet).schema_arrow
     assert schema.names == ["lod_level", "geometry"]
     assert schema.field("lod_level").type == pa.uint8()
-    assert read_manifest(str(r.manifest)).header["lod_column"] is True
+    assert Manifest.read(str(r.manifest)).header["lod_column"] is True
 
 
 @pytest.mark.parametrize("streaming", [False, True])
@@ -142,7 +142,7 @@ def test_geometry_opt_in_writes_a_uint8_column_and_the_header_flag(tmp_path, str
     schema = pq.ParquetFile(r.parquet).schema_arrow
     assert schema.names == ["lod_level", "geometry"]
     assert schema.field("lod_level").type == pa.uint8()
-    assert read_manifest(str(r.manifest)).header["lod_column"] is True
+    assert Manifest.read(str(r.manifest)).header["lod_column"] is True
 
 
 @pytest.mark.parametrize("kind,kw", [("points", _POINT_KW), ("polygons", _POLYGON_KW)])
@@ -156,7 +156,7 @@ def test_the_written_level_is_the_manifest_layer_the_row_lands_in(tmp_path, kind
     r = _build(src, tmp_path, "out", streaming=streaming, lod_column=True, **kw)
     written = np.asarray(pq.read_table(r.parquet, columns=["lod_level"])
                          .column("lod_level").to_pylist())
-    for level, layer in enumerate(read_manifest(str(r.manifest)).layers):
+    for level, layer in enumerate(Manifest.read(str(r.manifest)).layers):
         for start, count in zip(layer.row_start.tolist(), layer.row_count.tolist()):
             assert set(written[start:start + count].tolist()) == {level}, (
                 f"rows [{start}, {start + count}) sit in layer L{level} but carry "
@@ -168,7 +168,7 @@ def test_the_written_level_is_the_manifest_layer_the_row_lands_in(tmp_path, kind
 # ---------------------------------------------------------------------------
 
 def _layer_arrays(manifest, fields):
-    m = read_manifest(str(manifest))
+    m = Manifest.read(str(manifest))
     return [{f: getattr(layer, f).tolist() for f in fields} for layer in m.layers]
 
 
@@ -279,4 +279,4 @@ def test_cli_lod_column_flag_writes_it(tmp_path):
     assert main(["build", str(src), str(out), "--row-group-size", "256",
                  "--lod-column"]) == 0
     assert _names(out) == ["lod_level", "geometry"]
-    assert read_manifest(str(out.with_suffix(".gpqm"))).header["lod_column"] is True
+    assert Manifest.read(str(out.with_suffix(".gpqm"))).header["lod_column"] is True

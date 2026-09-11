@@ -5,7 +5,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import BuildResult, VertexConfig, VertexPipeline
 
 # Overture road classes. Defined HERE, in the test, because it is test data —
@@ -96,7 +96,7 @@ def test_build_produces_an_artifact_and_a_versioned_manifest(tmp_path, buildings
     assert result.features == 400
     assert result.parquet.exists()
     assert result.manifest.exists()
-    m = read_manifest(str(result.manifest))
+    m = Manifest.read(str(result.manifest))
     assert m.header["version"] == "0.2"
     assert m.header["kind"] == "geometry"
     assert "layout" not in m.header

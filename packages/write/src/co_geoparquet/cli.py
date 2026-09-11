@@ -8,7 +8,7 @@ only; every option maps straight onto a `BuildConfig`/`FeatureConfig`/
 `VertexConfig` field (see `pipeline.py`) and is forwarded, unmodified, into
 `co_geoparquet.build()` — which already knows how to pick FeaturePipeline vs
 VertexPipeline, validate the config, and run it. `inspect` reads a `.gpqm` via
-`co_geoparquet.manifest.format.read_manifest` and formats what is already there; it
+`co_geoparquet.manifest.format.Manifest.read` and formats what is already there; it
 computes nothing new.
 
 Option coverage, against the dataclass fields in `pipeline.py`:
@@ -45,7 +45,7 @@ import gzip
 import sys
 from pathlib import Path
 
-from .manifest.format import MAGIC, read_manifest
+from .manifest.format import Manifest
 from .pipeline import build as _build
 
 _EXPECTED_ERRORS = (FileNotFoundError, ValueError, TypeError)
@@ -250,7 +250,7 @@ def _cmd_build(args, out=None):
 
 
 def _format_str(fmt_bytes):
-    if fmt_bytes == MAGIC:
+    if fmt_bytes == Manifest.MAGIC:
         return "GPQM3 (delta+varint)"
     return repr(fmt_bytes)
 
@@ -262,7 +262,7 @@ def _cmd_inspect(args, out=None):
 
     with gzip.open(args.manifest, "rb") as fh:
         magic = fh.read(8)
-    m = read_manifest(args.manifest)
+    m = Manifest.read(args.manifest)
     disk_bytes = args.manifest.stat().st_size
     total_rows = sum(int(l.row_count.sum()) for l in m.layers)
 

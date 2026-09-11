@@ -1,6 +1,6 @@
 {
   "generated_by": "co-geoparquet 0.1.1 via conformance/generate.py",
-  "fixture": "FeaturePipeline, in-memory, default encoding: manifest 0.2's one geometry span over the adjacent x/y leaves (_FIELDS_02), num_values == row_count",
+  "fixture": "FeaturePipeline, in-memory, default encoding: manifest 0.2's one geometry span over the adjacent x/y leaves (the base field set), num_values == row_count",
   "header": {
     "version": "0.2",
     "order": 31,

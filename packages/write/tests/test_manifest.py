@@ -1,6 +1,6 @@
 import numpy as np
 import pytest
-from co_geoparquet.manifest.format import Layer, Manifest, read_manifest, row_groups_for_ranges, write_manifest
+from co_geoparquet.manifest.format import Layer, Manifest, Varints
 
 
 def _layer(starts, counts):
@@ -19,8 +19,8 @@ def test_roundtrip_preserves_every_array(tmp_path):
     m = Manifest(header={"scale": 2**31 - 1, "order": 31},
                  layers=[_layer([0, 10, 20, 30], [5, 6, 7]), _layer([0, 100], [9])])
     p = tmp_path / "m.gpqm"
-    write_manifest(m, str(p))
-    got = read_manifest(str(p))
+    m.write(str(p))
+    got = Manifest.read(str(p))
     assert got.header["order"] == 31
     assert len(got.layers) == 2
     for a, b in zip(m.layers, got.layers):
@@ -37,20 +37,20 @@ def test_hilbert_start_carries_a_sentinel(tmp_path):
 
 def test_row_group_lookup_selects_only_intersecting_groups():
     layer = _layer([0, 10, 20, 30, 40], [1, 2, 3, 4])
-    assert list(row_groups_for_ranges(layer, [(10, 20)])) == [1]
-    assert list(row_groups_for_ranges(layer, [(5, 25)])) == [0, 1, 2]
-    assert list(row_groups_for_ranges(layer, [(0, 40)])) == [0, 1, 2, 3]
+    assert list(layer.row_groups_for_ranges([(10, 20)])) == [1]
+    assert list(layer.row_groups_for_ranges([(5, 25)])) == [0, 1, 2]
+    assert list(layer.row_groups_for_ranges([(0, 40)])) == [0, 1, 2, 3]
 
 
 def test_row_group_lookup_handles_multiple_disjoint_ranges():
     layer = _layer([0, 10, 20, 30, 40], [1, 2, 3, 4])
-    assert list(row_groups_for_ranges(layer, [(0, 5), (35, 40)])) == [0, 3]
+    assert list(layer.row_groups_for_ranges([(0, 5), (35, 40)])) == [0, 3]
 
 
 def test_row_group_lookup_on_empty_or_outside_ranges():
     layer = _layer([0, 10, 20], [1, 2])
-    assert list(row_groups_for_ranges(layer, [])) == []
-    assert list(row_groups_for_ranges(layer, [(100, 200)])) == []
+    assert list(layer.row_groups_for_ranges([])) == []
+    assert list(layer.row_groups_for_ranges([(100, 200)])) == []
 
 
 def test_manifest_of_realistic_size_stays_small(tmp_path):
@@ -68,13 +68,12 @@ def test_manifest_of_realistic_size_stays_small(tmp_path):
             row_count=np.full(n, 10_000, dtype=np.int32),
         ))
     p = tmp_path / "m.gpqm"
-    size = write_manifest(Manifest(header={"order": 31}, layers=layers), str(p))
+    size = Manifest(header={"order": 31}, layers=layers).write(str(p))
     assert size < 100_000, f"manifest was {size} bytes"
 
 
 def test_varint_roundtrip_on_hostile_values():
     """Negative, zero, huge, and non-monotone - delta+zigzag must survive all of them."""
-    from co_geoparquet.manifest.format import decode_varints, encode_varints
     cases = [
         np.array([0], dtype=np.int64),
         np.array([-1, 0, 1], dtype=np.int64),
@@ -84,8 +83,8 @@ def test_varint_roundtrip_on_hostile_values():
         np.random.default_rng(1).integers(-(2**40), 2**40, 500).astype(np.int64),
     ]
     for a in cases:
-        blob = encode_varints(a)
-        got, pos = decode_varints(blob, 0, len(a))
+        blob = Varints.encode(a)
+        got, pos = Varints.decode(blob, 0, len(a))
         assert np.array_equal(got, a), f"roundtrip failed for {a[:5]}"
         assert pos == len(blob), "decoder must consume exactly the bytes written"
 
@@ -93,7 +92,6 @@ def test_varint_roundtrip_on_hostile_values():
 def test_new_encoding_is_materially_smaller(tmp_path):
     """Monotone arrays are why this pays: offsets and row starts collapse to tiny deltas."""
     import gzip as _gz
-    from co_geoparquet.manifest.format import MAGIC
     rng = np.random.default_rng(0)
     layers = []
     for n in (13, 38, 150, 600, 207):
@@ -107,10 +105,10 @@ def test_new_encoding_is_materially_smaller(tmp_path):
         ))
     m = Manifest(header={"order": 31}, layers=layers)
     p = tmp_path / "m.gpqm"
-    size = write_manifest(m, str(p))
-    assert _gz.open(p, "rb").read(8) == MAGIC
+    size = m.write(str(p))
+    assert _gz.open(p, "rb").read(8) == Manifest.MAGIC
     assert size < 20_000, f"expected well under 20 KB, got {size}"
-    got = read_manifest(str(p))
+    got = Manifest.read(str(p))
     for a, b in zip(m.layers, got.layers):
         assert np.array_equal(a.hilbert_start, b.hilbert_start)
         assert np.array_equal(a.row_start, b.row_start)

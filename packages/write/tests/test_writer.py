@@ -1,4 +1,4 @@
-"""The dtypes in make_layer are a wire contract with manifest.format._FIELDS_02.
+"""The dtypes in make_layer are a wire contract with manifest.format.FieldSet.
 
 byte_length_geom, num_values and row_count are int32; everything else is int64.
 Written out in four build modules, a single wrong dtype produces a manifest that
@@ -12,7 +12,7 @@ import pytest
 
 from co_geoparquet.io.writer import (GEOARROW_WRITE_OPTS, NULL_LEVEL, WKB_WRITE_OPTS,
                             column_span_single, column_spans, make_layer)
-from co_geoparquet.manifest.format import _DTYPE
+from co_geoparquet.manifest.format import FieldSet
 
 
 def test_null_level_is_255():
@@ -36,15 +36,15 @@ def test_write_opts_carry_zstd_and_v2_pages_without_dictionary():
 
 
 def test_make_layer_dtypes_match_the_manifest_field_table():
-    """The whole point: these dtypes must agree with _DTYPE, not merely be plausible."""
+    """The whole point: these dtypes must agree with the wire widths `FieldSet` declares, not merely be plausible."""
     layer = make_layer(hilbert_starts=[0, 10, 20],
                        row_starts=[0, 5],
                        spans=[(100, 16, 5), (116, 16, 5)],
                        row_counts=[5, 5])
     for field in ("row_start", "byte_offset_geom"):
-        assert getattr(layer, field).dtype == np.dtype(_DTYPE[field]), field
+        assert getattr(layer, field).dtype == np.dtype(FieldSet.dtype_for(field)), field
     for field in ("byte_length_geom", "num_values", "row_count"):
-        assert getattr(layer, field).dtype == np.dtype(_DTYPE[field]), field
+        assert getattr(layer, field).dtype == np.dtype(FieldSet.dtype_for(field)), field
     # hilbert_start is handled separately - it has n+1 entries, not n
     assert layer.hilbert_start.dtype == np.dtype("<i8")
 
@@ -71,14 +71,14 @@ def test_make_layer_omits_max_extent_by_default():
 def test_make_layer_accepts_max_extent_for_vertex_builds():
     layer = make_layer([0, 10], [0], [(1, 2, 5)], [5], max_extent=[9999])
     assert layer.max_extent.tolist() == [9999]
-    assert layer.max_extent.dtype == np.dtype(_DTYPE["max_extent"])
+    assert layer.max_extent.dtype == np.dtype(FieldSet.dtype_for("max_extent"))
     assert layer.has_extent()
 
 
 def test_make_layer_handles_a_single_empty_row_group_list():
     layer = make_layer([0], [], [], [])
     assert len(layer.row_count) == 0
-    assert layer.byte_offset_geom.dtype == np.dtype(_DTYPE["byte_offset_geom"])
+    assert layer.byte_offset_geom.dtype == np.dtype(FieldSet.dtype_for("byte_offset_geom"))
 
 
 def test_make_layer_rejects_a_missing_span_list():

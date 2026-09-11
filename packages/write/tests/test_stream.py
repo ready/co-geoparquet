@@ -5,7 +5,7 @@ import pytest
 
 from co_geoparquet.build.feature import build
 from co_geoparquet.core.hilbert import xy_to_hilbert
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.build.stream import build_streaming
 
 TARGETS = [1_000, 5_000, 20_000]
@@ -70,8 +70,8 @@ def test_streaming_carries_the_attribute_columns(tmp_path, ingested):
 
 def test_the_two_manifests_agree(tmp_path, ingested):
     _run_both(tmp_path, ingested)
-    ma = read_manifest(str(tmp_path / "a.gpqm"))
-    mb = read_manifest(str(tmp_path / "b.gpqm"))
+    ma = Manifest.read(str(tmp_path / "a.gpqm"))
+    mb = Manifest.read(str(tmp_path / "b.gpqm"))
     assert len(ma.layers) == len(mb.layers)
     for la, lb in zip(ma.layers, mb.layers):
         assert np.array_equal(la.row_count, lb.row_count)
@@ -91,7 +91,7 @@ def test_row_groups_never_straddle_a_level_boundary(tmp_path, ingested):
 
 def test_manifest_byte_ranges_point_at_real_column_chunks(tmp_path, ingested):
     _run_both(tmp_path, ingested)
-    m = read_manifest(str(tmp_path / "b.gpqm"))
+    m = Manifest.read(str(tmp_path / "b.gpqm"))
     md = pq.ParquetFile(str(tmp_path / "b.parquet")).metadata
     xi = md.schema.names.index("x")
     yi = md.schema.names.index("y")
@@ -125,7 +125,7 @@ def test_internal_sort_columns_are_dropped_and_lod_level_is_opt_in(tmp_path, ing
 
 def test_null_geometry_lands_in_no_layer(tmp_path, ingested):
     _, b = _run_both(tmp_path, ingested)
-    m = read_manifest(str(tmp_path / "b.gpqm"))
+    m = Manifest.read(str(tmp_path / "b.gpqm"))
     assert b["null_geom_rows"] == 400
     assert sum(int(l.row_count.sum()) for l in m.layers) == 60_000
 
@@ -136,8 +136,8 @@ def test_batch_size_does_not_change_the_output(tmp_path, ingested):
                     targets=TARGETS, row_group_size=2_000, batch_rows=3_000)
     build_streaming(ingested, str(tmp_path / "s2.parquet"), str(tmp_path / "s2.gpqm"),
                     targets=TARGETS, row_group_size=2_000, batch_rows=50_000)
-    m1 = read_manifest(str(tmp_path / "s1.gpqm"))
-    m2 = read_manifest(str(tmp_path / "s2.gpqm"))
+    m1 = Manifest.read(str(tmp_path / "s1.gpqm"))
+    m2 = Manifest.read(str(tmp_path / "s2.gpqm"))
     # the header records which parquet it describes, so compare everything else
     assert {k: v for k, v in m1.header.items() if k != "parquet"} == \
            {k: v for k, v in m2.header.items() if k != "parquet"}

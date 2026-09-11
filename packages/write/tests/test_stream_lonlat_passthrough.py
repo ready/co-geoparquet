@@ -102,7 +102,7 @@ def test_streaming_and_in_memory_outputs_are_byte_identical_with_lonlat_xy_passt
     *header* legitimately differs - the streaming path stamps `"streaming":
     True` into it - so header bytes are not part of the byte-identity
     guarantee; see `build/stream.py`'s `build_streaming` docstring)."""
-    from co_geoparquet.manifest.format import read_manifest
+    from co_geoparquet.manifest.format import Manifest
 
     src = tmp_path / "src.parquet"
     _geoparquet_with_lonlat_xy(src, n=500, seed=2)
@@ -122,8 +122,8 @@ def test_streaming_and_in_memory_outputs_are_byte_identical_with_lonlat_xy_passt
     assert pb_mem == pb_stream, (
         f"Parquet bytes differ: in-memory {len(pb_mem)} B vs streaming {len(pb_stream)} B")
 
-    m_mem = read_manifest(str(mem_manifest))
-    m_stream = read_manifest(str(stream_manifest))
+    m_mem = Manifest.read(str(mem_manifest))
+    m_stream = Manifest.read(str(stream_manifest))
     assert len(m_mem.layers) == len(m_stream.layers)
     assert len(m_mem.layers) >= 1
     fields = ("hilbert_start", "row_start", "row_count",

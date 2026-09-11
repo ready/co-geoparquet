@@ -7,7 +7,7 @@ the width table, which is what a wrong dtype would silently corrupt.
 import numpy as np
 
 from co_geoparquet.manifest.format import (
-    Layer, Manifest, attr_field_names, read_manifest, write_manifest, _FIELDS_02,
+    FieldSet, Layer, Manifest,
 )
 
 
@@ -27,12 +27,12 @@ def _layer(n):
     return layer
 
 
-def test_attr_field_names_pairs_offset_and_length_per_column():
-    assert attr_field_names(2) == (
+def test_for_attributes_pairs_offset_and_length_per_column():
+    assert FieldSet.for_attributes(2) == (
         ("byte_offset_attr0", "<i8"), ("byte_length_attr0", "<i4"),
         ("byte_offset_attr1", "<i8"), ("byte_length_attr1", "<i4"),
     )
-    assert attr_field_names(0) == ()
+    assert FieldSet.for_attributes(0) == ()
 
 
 def test_attribute_arrays_round_trip(tmp_path):
@@ -41,11 +41,11 @@ def test_attribute_arrays_round_trip(tmp_path):
         header={"kind": "geometry", "version": "0.2",
                 "attributes": [{"name": "class"}, {"name": "height"}]},
         layers=[_layer(n)])
-    fields = _FIELDS_02 + attr_field_names(2)
+    fields = FieldSet.base() + FieldSet.for_attributes(2)
     p = tmp_path / "a.gpqm"
-    write_manifest(m, p, fields=fields)
+    m.write(p, fields=fields)
 
-    back = read_manifest(p)
+    back = Manifest.read(p)
     assert back.header["fields"][-4:] == [
         "byte_offset_attr0", "byte_length_attr0",
         "byte_offset_attr1", "byte_length_attr1"]
@@ -61,7 +61,7 @@ def test_attribute_arrays_round_trip(tmp_path):
 def test_a_manifest_with_no_attributes_is_unchanged(tmp_path):
     m = Manifest(header={"kind": "geometry", "version": "0.2"}, layers=[_layer(3)])
     p = tmp_path / "b.gpqm"
-    write_manifest(m, p, fields=_FIELDS_02)
-    back = read_manifest(p)
+    m.write(p, fields=FieldSet.base())
+    back = Manifest.read(p)
     assert "attributes" not in back.header
-    assert back.header["fields"] == [n for n, _ in _FIELDS_02]
+    assert back.header["fields"] == FieldSet.base().names

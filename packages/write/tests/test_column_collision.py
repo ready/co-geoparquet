@@ -115,13 +115,13 @@ def test_passthrough_x_and_y_retain_their_original_values(tmp_path):
 def test_manifest_byte_ranges_still_point_at_the_real_geometry_leaf(tmp_path):
     """The quiet hazard: with a passthrough `x`/`y`, the manifest's byte ranges
     must address `geometry.x`/`geometry.y`, not the passthrough columns."""
-    from co_geoparquet.manifest.format import read_manifest
+    from co_geoparquet.manifest.format import Manifest
 
     src = tmp_path / "src.parquet"
     _geoparquet_with_xyzabc(src, n=2_000, seed=2)
     result = co_geoparquet.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm",
                         row_group_size=200)
-    m = read_manifest(str(result.manifest))
+    m = Manifest.read(str(result.manifest))
     md = pq.ParquetFile(result.parquet).metadata
     paths = [md.schema.column(i).path for i in range(len(md.schema.names))]
     gi_x, gi_y = paths.index("geometry.x"), paths.index("geometry.y")

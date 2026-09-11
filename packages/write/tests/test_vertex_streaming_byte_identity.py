@@ -24,7 +24,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
 #: A committed 35,000-row slice of real building footprints (60 of them MultiPolygon, so the
@@ -32,9 +32,9 @@ from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 #: run anywhere -- CI included -- rather than against a path on one machine.
 BUILDINGS_LA = str(Path(__file__).parent / "data" / "buildings_la_sample.parquet")
 
-#: Every field write_manifest's `_DILATED_FIELDS_02` writes for a geometry build,
+#: Every field `Manifest.write` puts in a geometry build's dilated field set,
 #: plus `hilbert_start` (written separately, outside `fields=`) -- see
-#: manifest/format.py's Layer dataclass and write_manifest().
+#: manifest/format.py's Layer dataclass and Manifest.write().
 _LAYER_FIELDS = ("hilbert_start", "row_start", "row_count", "byte_offset_geom",
                   "byte_length_geom", "num_values", "max_extent")
 #: With `vertex_err=True` the manifest declares one more array, and it has to be
@@ -132,8 +132,8 @@ class TestStreamingIsByteIdenticalToInMemory:
         # this test proves nothing about row-group boundary agreement.
         assert md_mem.num_row_groups > 5, "fixture too coarse to exercise the byte cap"
 
-        m_mem = read_manifest(str(cfg_mem.out_manifest))
-        m_stream = read_manifest(str(cfg_stream.out_manifest))
+        m_mem = Manifest.read(str(cfg_mem.out_manifest))
+        m_stream = Manifest.read(str(cfg_stream.out_manifest))
         assert len(m_mem.layers) == len(m_stream.layers)
         assert len(m_mem.layers) > 1, "fixture too coarse to exercise multiple LOD layers"
 
@@ -224,8 +224,8 @@ class TestStreamingIsByteIdenticalWithDegenerateGeometry:
             f"Parquet bytes differ with degenerate geometry present: "
             f"in-memory {len(pb_mem)} B vs streaming {len(pb_stream)} B")
 
-        m_mem = read_manifest(str(cfg_mem.out_manifest))
-        m_stream = read_manifest(str(cfg_stream.out_manifest))
+        m_mem = Manifest.read(str(cfg_mem.out_manifest))
+        m_stream = Manifest.read(str(cfg_stream.out_manifest))
         rows_in_layers_mem = sum(int(l.row_count.sum()) for l in m_mem.layers)
         rows_in_layers_stream = sum(int(l.row_count.sum()) for l in m_stream.layers)
         assert rows_in_layers_mem == 60, (
@@ -372,8 +372,8 @@ class TestVertexStreamingIsByteIdenticalWithHilbertTies:
             f"{len(pb_mem)} B vs streaming {len(pb_stream)} B, first differing "
             f"byte {first_diff}")
 
-        m_mem = read_manifest(str(cfg_mem.out_manifest))
-        m_stream = read_manifest(str(cfg_stream.out_manifest))
+        m_mem = Manifest.read(str(cfg_mem.out_manifest))
+        m_stream = Manifest.read(str(cfg_stream.out_manifest))
         assert len(m_mem.layers) == len(m_stream.layers)
         for i, (la, lb) in enumerate(zip(m_mem.layers, m_stream.layers)):
             for field in _fields_for(vertex_err):
