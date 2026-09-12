@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.2...co-geoparquet-v0.1.3) (2026-09-12)
+
+
+### Features
+
+* Implement stages 2-4 of the streaming vertex build path for GeoParquet ([1732d40](https://github.com/ready/co-geoparquet/commit/1732d4089d3e8c54163c3c1e2c37bce9af0b29c3))
+
 ## [0.1.2](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.1...co-geoparquet-v0.1.2) (2026-09-11)
 
 
