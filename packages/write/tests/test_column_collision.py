@@ -20,7 +20,7 @@ silently pointing the manifest's byte ranges at the wrong column.
 Both are fixed by (1) renaming the internal columns to the reserved
 `__cogp_x`/`__cogp_y`/`__cogp_hilbert`, dropped before the artifact is written,
 and (2) resolving the manifest's coordinate leaves by full dotted Parquet path
-(`resolve_leaf_index`), not by bare name.
+(`_resolve_leaf_index`), not by bare name.
 
 `lod_level` is the one remaining name co-geoparquet can want for itself, and only when
 asked to (`lod_column=True`, off by default - see `pipeline.BuildConfig`). So it

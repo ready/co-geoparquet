@@ -1,6 +1,6 @@
 """Task 9: `co_geoparquet.build(src, out)` on point input with the default
 `encoding="geoarrow"` used to emit a legacy quantized int32 `x`/`y` grid with
-no `geo` file metadata - not GeoParquet at all. `build/stream.py`'s GeoArrow
+no `geo` file metadata - not GeoParquet at all. `build/density_builder.py`'s GeoArrow
 branch is fixed here to de-quantize back to lon/lat and write a GeoArrow-native
 `struct<x: double, y: double>` `geometry` column plus `geo` metadata.
 
@@ -54,7 +54,7 @@ class TestStreamingPointGeoArrowIsRealGeoParquet:
 # ---------------------------------------------------------------------------
 
 #: Both `lod_column` modes: the level rides through the streaming sort as a hidden
-#: column (`build/stream.py`'s `_LEVEL`) and is only projected into the output when
+#: column (`build/density_builder.py`'s `_LEVEL`) and is only projected into the output when
 #: asked for, so the two modes take different projection paths to the same rows -
 #: reproducibility has to hold in each. Off is the default and therefore the shipped
 #: shape; on is what a consumer opting into `WHERE lod_level <= 1` gets.
@@ -163,7 +163,7 @@ def test_duckdb_core_spatial_reads_streaming_point_wkb(tmp_path, geoparquet_poin
 
 # ---------------------------------------------------------------------------
 # 6. Task 18: Hilbert-tie sort stability. `build/feature.py`'s np.lexsort is
-#    stable (ties keep source order); `build/stream.py`'s DuckDB ORDER BY was
+#    stable (ties keep source order); `build/density_builder.py`'s DuckDB ORDER BY was
 #    not, so two points quantizing to the exact same 31-bit grid cell (see
 #    core/quantize.py's docstring: 18.7mm at the equator) could come out in a
 #    different order between the two paths - byte-identity broken, but only

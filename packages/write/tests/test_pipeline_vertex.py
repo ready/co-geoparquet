@@ -5,18 +5,18 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.build.vertex_stream import assign_levels
+from co_geoparquet.build.feature_builder import assign_levels
 from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import BuildResult, VertexConfig, VertexPipeline
 
 
 def _levels(cfg, src):
     """`VertexPipeline` has no direct level-assignment entry point any more -
-    `assign_levels` (build/vertex_stream.py, Stage 2) is what `.build()` itself
+    `assign_levels` (build/feature_builder.py, Stage 2) is what `.build()` itself
     calls to get one, over the same config fields `pipeline.py`'s
-    `_build_streaming` passes it. That does NOT include `assign_levels`'s
+    `_DensityBuilder` passes it. That does NOT include `assign_levels`'s
     `ratio` parameter (the count ladder's own ratio, distinct from
-    `level_ratio`) - `_build_streaming` never wires `cfg.level_ratio` through
+    `level_ratio`) - `_DensityBuilder` never wires `cfg.level_ratio` through
     to it either, so both leave it at its default."""
     class_column = "class" if cfg.selector == "class" else None
     lut = assign_levels(str(src), selector=cfg.selector, class_column=class_column,

@@ -6,7 +6,7 @@ per-vertex error column.
 `GeoArrowGeometry.from_wkb` decodes once; `.leaf`/`.counts` are computed on
 first use and cached, so a caller wanting several of `coords`, `feature_stats`
 and `extents` together only pays for one pass over the geometry's list
-nesting - what lets `build/vertex_stream.py`'s per-batch prep read that
+nesting - what lets `build/feature_builder.py`'s per-batch prep read that
 nesting once for `counts` and `extents()`. The opt-in `vertex_err` column needs
 RING boundaries, which the feature-level cache cannot supply, so it runs
 `_ring_bounds` of its own - but it takes the cached per-feature `counts` rather
@@ -35,6 +35,7 @@ fallback would hide a 2.4x regression behind correct output.
 the geometry instead of acting on it — no vertex is ever dropped here.
 """
 import geoarrow.pyarrow as ga
+from geoarrow.types import GeometryType
 import numpy as np
 import pyarrow as pa
 
@@ -44,13 +45,18 @@ from ..core.simplify import VERR_INFINITE, quantize_errors, vertex_errors_ranges
 
 
 # GeoArrow extension name -> (GeoParquet geometry_types entry, covering encoding name).
+#: GeoArrow's own `GeometryType` enum -> the GeoParquet spelling the manifest carries.
+#: Keyed on the ENUM rather than on `type.extension_name`'s strings
+#: ("geoarrow.multipolygon"), so a rename inside GeoArrow cannot silently stop matching.
+#: Only the spelling is ours: GeoParquet writes `MultiLineString`, the enum member is
+#: `MULTILINESTRING`, and geoarrow exposes no mixed-case name to derive that from.
 _GEOM_TYPES = {
-    "geoarrow.point": "Point",
-    "geoarrow.linestring": "LineString",
-    "geoarrow.polygon": "Polygon",
-    "geoarrow.multipoint": "MultiPoint",
-    "geoarrow.multilinestring": "MultiLineString",
-    "geoarrow.multipolygon": "MultiPolygon",
+    GeometryType.POINT: "Point",
+    GeometryType.LINESTRING: "LineString",
+    GeometryType.POLYGON: "Polygon",
+    GeometryType.MULTIPOINT: "MultiPoint",
+    GeometryType.MULTILINESTRING: "MultiLineString",
+    GeometryType.MULTIPOLYGON: "MultiPolygon",
 }
 
 # GeoParquet type name -> the geoarrow-pyarrow constructor that re-attaches the
@@ -127,7 +133,7 @@ class GeoArrowGeometry:
     def extents(self):
         """Quantized bbox extent per feature - `max(x1-x0, y1-y0)`.
 
-        The one value `build/vertex_stream.py`'s batch prep wants. Runs the same
+        The one value `build/feature_builder.py`'s batch prep wants. Runs the same
         per-feature loop as `feature_stats` but skips its Hilbert index: the
         streaming batch prep takes `_h` from the sidecar's precomputed `hilbert`
         column instead, so computing one here would be work nothing reads.
@@ -183,8 +189,7 @@ def _decode_wkb(wkb, promote_multi=False):
             "geometry type. This happens when every geometry in the input is empty "
             "or null. Filter those rows out before building."
         ) from exc
-    ext_name = nat.type.extension_name
-    if ext_name == "geoarrow.wkb":
+    if nat.type.extension_name == "geoarrow.wkb":
         # GeoArrow leaves the column as WKB when it cannot resolve ONE family for it, which
         # in practice means the file mixes families -- a real and common shape, e.g. a
         # utility dataset carrying both the lines and the substations. An artifact is one
@@ -196,10 +201,13 @@ def _decode_wkb(wkb, promote_multi=False):
             "and polygons), so GeoArrow could not resolve it to one type. An artifact holds "
             "one family: split the input by geometry type and build each separately."
         )
-    if ext_name not in _GEOM_TYPES:
-        raise ValueError(f"unsupported geometry type {ext_name!r}")
+    # The enum off the resolved type, not `extension_name`'s string: a rename inside
+    # GeoArrow cannot then silently stop matching.
+    geometry_type = nat.type.geometry_type
+    if geometry_type not in _GEOM_TYPES:
+        raise ValueError(f"unsupported geometry type {geometry_type!r}")
     storage = nat.storage if hasattr(nat, "storage") else nat
-    return storage, _GEOM_TYPES[ext_name]
+    return storage, _GEOM_TYPES[geometry_type]
 
 
 def _wkb_storage(nested_storage, geom_type):
@@ -207,7 +215,7 @@ def _wkb_storage(nested_storage, geom_type):
     `vertex_stream._decode_geometry_batch` return it, extension type already
     stripped) back into a flat binary WKB `geometry` leaf.
 
-    Same conversion `build/stream.py` does for points
+    Same conversion `build/density_builder.py` does for points
     (`ga.point().wrap_array(...)` then `ga.as_wkb(...)`), generalised to
     whichever of the six GeoParquet geometry families `geom_type` names -
     including depth-3 MultiPolygon, which real building footprints are.
@@ -334,7 +342,7 @@ def _feature_stats(geom, min_vertices=2, with_hilbert=True):
     """Per-feature centroid, extent and renderability, batched Hilbert index.
 
     A feature with fewer than `min_vertices` coordinates or a non-finite one is
-    unrenderable (mirrors build/stream.py's `good` mask for points) — kept as a
+    unrenderable (mirrors build/density_builder.py's `good` mask for points) — kept as a
     row, never dropped, just excluded from every manifest layer.
 
     `with_hilbert=False` (from `extents()`) skips only the final

@@ -37,7 +37,7 @@ import co_geoparquet
 from co_geoparquet.cli import main
 from co_geoparquet.core.quantize import lonlat_to_xy
 from co_geoparquet.core.simplify import VERR_LOG2_STEPS, quantize_errors, vertex_errors
-from co_geoparquet.io.writer import VERTEX_ERR_COLUMN, resolve_leaf_index
+from co_geoparquet.io.writer import VERTEX_ERR_COLUMN, _resolve_leaf_index
 from co_geoparquet.manifest.format import Manifest
 
 _GEO_META = {"version": "1.1.0", "primary_column": "geometry",
@@ -410,7 +410,7 @@ class TestPlacementAndManifest:
         r = _build(src, tmp_path, "out", vertex_err=True,
                    **_POLYGON_KW)
         md = pq.ParquetFile(r.parquet).metadata
-        vi = resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
+        vi = _resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
         m = Manifest.read(str(r.manifest))
         seen = 0
         for layer in m.layers:
@@ -436,7 +436,7 @@ class TestPlacementAndManifest:
         assert pq.ParquetFile(r.parquet).schema_arrow.names == [
             VERTEX_ERR_COLUMN, "geometry"]
         md = pq.ParquetFile(r.parquet).metadata
-        vi = resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
+        vi = _resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
         m = Manifest.read(str(r.manifest))
         layer = m.layers[0]
         assert int(layer.byte_length_verr[0]) == md.row_group(0).column(vi).total_compressed_size
@@ -453,7 +453,7 @@ class TestPlacementAndManifest:
         r = _build(src, tmp_path, "out", vertex_err=True,
                    **_POLYGON_KW)
         md = pq.ParquetFile(r.parquet).metadata
-        vi = resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
+        vi = _resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
         m = Manifest.read(str(r.manifest))
         seen = 0
         for layer in m.layers:

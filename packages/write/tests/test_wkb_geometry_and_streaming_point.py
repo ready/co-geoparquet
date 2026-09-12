@@ -151,7 +151,7 @@ class TestPointStreamingWKB:
 # 5. The streaming WKB build is deterministic: the same input, built twice,
 #    produces byte-identical Parquet and manifest layers. (There is only one
 #    build path now - `VertexPipeline.build` is an unconditional
-#    `_build_streaming` call - so this is no longer a streaming-vs-in-memory
+#    `_DensityBuilder` call - so this is no longer a streaming-vs-in-memory
 #    comparison; it is a reproducibility check on that one path.)
 # ---------------------------------------------------------------------------
 
@@ -233,7 +233,7 @@ def test_manifest_encoding_header_never_absent(tmp_path, geoparquet_points,
                                                 la_buildings_geoparquet, grain, encoding):
     """Table-driven guard: every grain/encoding combination this package can
     build must carry a non-absent `encoding` header key, so a future path
-    cannot silently omit it the way build_streaming's GeoArrow branch used to
+    cannot silently omit it the way DensityBuilder's GeoArrow branch used to
     (see docs/FORMAT.md's backward-compatibility rule)."""
     if grain == "feature":
         cfg = _fcfg(tmp_path, encoding=encoding)

@@ -4,7 +4,7 @@ columns and keeps them — used to crash `co_geoparquet.build(src, out)`:
 
     KeyError: 'Field "lon" exists 2 times in schema'
 
-`build_streaming`'s sort query (build/stream.py) aliases the pipeline's exact
+`DensityBuilder`'s sort query (build/density_builder.py) aliases the pipeline's exact
 source coordinates as `s.__cogp_lon AS lon, s.__cogp_lat AS lat` (and the grid
 coordinates as `s.__cogp_x AS x, s.__cogp_y AS y`), while a user's own `lon`/
 `lat`/`x`/`y` attribute column rides through unchanged in `s.* EXCLUDE (...)` -

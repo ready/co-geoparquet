@@ -5,7 +5,7 @@ import pytest
 
 from co_geoparquet.core.hilbert import xy_to_hilbert
 from co_geoparquet.manifest.format import Manifest
-from co_geoparquet.build.stream import build_streaming
+from co_geoparquet.build.density_builder import DensityBuilder
 
 TARGETS = [1_000, 5_000, 20_000]
 
@@ -28,10 +28,10 @@ def ingested(tmp_path):
 
 
 def _run(tmp_path, ingested, **kw):
-    return build_streaming(ingested, str(tmp_path / "b.parquet"),
+    return DensityBuilder(str(tmp_path / "b.parquet"),
                            str(tmp_path / "b.gpqm"),
                            targets=TARGETS, row_group_size=2_000,
-                           memory_limit="1GB", batch_rows=5_000, **kw)
+                           memory_limit="1GB", batch_rows=5_000, **kw).build(ingested)
 
 
 def test_streaming_carries_the_attribute_columns(tmp_path, ingested):
@@ -43,7 +43,7 @@ def test_streaming_carries_the_attribute_columns(tmp_path, ingested):
 
     The sort key is public and deterministic - `DensitySelector.levels()`,
     then hilbert, then source position as the final tie-break, exactly
-    `build_streaming`'s `ORDER BY l.lod_level, s.__cogp_hilbert, s._pos` - so
+    `DensityBuilder`'s `ORDER BY l.lod_level, s.__cogp_hilbert, s._pos` - so
     it is reproduced here from the same fixture inputs, independently of the
     build, and used to permute the SOURCE `note` column. The result is
     compared ordered, position for position, against the actual output.
@@ -122,10 +122,10 @@ def test_null_geometry_lands_in_no_layer(tmp_path, ingested):
 
 def test_batch_size_does_not_change_the_output(tmp_path, ingested):
     """Streaming must be independent of how the stream happens to be chunked."""
-    build_streaming(ingested, str(tmp_path / "s1.parquet"), str(tmp_path / "s1.gpqm"),
-                    targets=TARGETS, row_group_size=2_000, batch_rows=3_000)
-    build_streaming(ingested, str(tmp_path / "s2.parquet"), str(tmp_path / "s2.gpqm"),
-                    targets=TARGETS, row_group_size=2_000, batch_rows=50_000)
+    DensityBuilder(str(tmp_path / "s1.parquet"), str(tmp_path / "s1.gpqm"),
+                    targets=TARGETS, row_group_size=2_000, batch_rows=3_000).build(ingested)
+    DensityBuilder(str(tmp_path / "s2.parquet"), str(tmp_path / "s2.gpqm"),
+                    targets=TARGETS, row_group_size=2_000, batch_rows=50_000).build(ingested)
     m1 = Manifest.read(str(tmp_path / "s1.gpqm"))
     m2 = Manifest.read(str(tmp_path / "s2.gpqm"))
     # the header records which parquet it describes, so compare everything else
@@ -143,6 +143,6 @@ def test_batch_size_does_not_change_the_output(tmp_path, ingested):
 
 def test_the_temporary_sidecar_is_cleaned_up(tmp_path, ingested):
     out = tmp_path / "c.parquet"
-    build_streaming(ingested, str(out), str(tmp_path / "c.gpqm"),
-                    targets=TARGETS, row_group_size=2_000)
+    DensityBuilder(str(out), str(tmp_path / "c.gpqm"),
+                    targets=TARGETS, row_group_size=2_000).build(ingested)
     assert not (tmp_path / "c.parquet.lod.tmp").exists()

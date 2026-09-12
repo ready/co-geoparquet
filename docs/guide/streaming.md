@@ -10,7 +10,7 @@ runs.
 
 ## Marginal cost falls as input grows
 
-LOD assignment runs in numpy over coordinates only (`build/stream.py`) — O(N), on a small
+LOD assignment runs in numpy over coordinates only (`build/density_builder.py`) — O(N), on a small
 constant, not tied to the LOD ladder (`lod/ladder.py`), which governs which features
 appear at which level, not how memory scales with input size.
 

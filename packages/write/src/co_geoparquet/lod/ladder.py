@@ -26,7 +26,7 @@ class Ladder:
 
     #: Raw geometry bytes per vertex: two float64 (x, y). The same unit
     #: `VertexConfig.target_bytes` and `build/rowgroup.py` already budget in, and the same
-    #: unit `build/vertex_stream.py`'s writer charges a row group for. It is the
+    #: unit `build/feature_builder.py`'s writer charges a row group for. It is the
     #: RAW size - measured on-disk (zstd + BYTE_STREAM_SPLIT) is 0.76-0.79x raw for both
     #: real CA artifacts, so a byte budget always over-, never under-estimates what is
     #: fetched.

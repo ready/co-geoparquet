@@ -80,7 +80,7 @@ attributable RSS at the same scale (192.9 MB vs 194.4 MB baseline) and stayed
 at 330 MB for the full 2,957,071-row file. Do not reintroduce a per-vertex
 explosion here without re-measuring peak RSS against this baseline.
 
-`assign_levels` (Stage 2, build/vertex_stream.py) forces `lod_level =
+`assign_levels` (Stage 2, build/feature_builder.py) forces `lod_level =
 NULL_LEVEL` for any row this marks unrenderable - the same rule `io/geometry.py`'s
 `GeoArrowGeometry.feature_stats` applies through its own `keep` mask.
 
@@ -101,7 +101,7 @@ Do not "fix" this back to ST_Centroid; there is deliberately no ST_Centroid
 call anywhere in this module.
 
 `ext` is the same quantized bbox extent the `oversize_span` rule in
-`build/vertex_stream.py`'s `assign_levels` needs (`max(x1-x0, y1-y0)`) -
+`build/feature_builder.py`'s `assign_levels` needs (`max(x1-x0, y1-y0)`) -
 computed here from the SAME bbox corners as `cx`/`cy`, so `assign_levels()`
 (Stage 2) needs no second DuckDB pass just for that; it reads `ext` straight
 off this table.
@@ -335,7 +335,7 @@ def feature_metadata(con, src, geom_col, *, selector="area", class_column=None):
     # An empty geometry's bbox corners come back NULL from DuckDB -> NaN here.
     # cx/cy/ext for such a row are never used downstream: `renderable=False`
     # (npoints=0 < 2) forces NULL_LEVEL regardless of any of these values (see
-    # build/vertex_stream.py's assign_levels). Substitute 0.0 here purely to
+    # build/feature_builder.py's assign_levels). Substitute 0.0 here purely to
     # keep lonlat_to_xy's arithmetic finite - not a correctness fix, a no-op
     # for rows whose cx/cy/ext are already dead values.
     if not (np.isfinite(lon_min).all() and np.isfinite(lon_max).all()

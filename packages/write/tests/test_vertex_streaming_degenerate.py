@@ -7,7 +7,7 @@ line/polygon build applies. `io/reader.py`'s `feature_metadata` (Stage 1)
 computes the same determination in SQL (`ST_NPoints >= 2` plus a per-vertex
 `bool_and(isfinite(x) AND isfinite(y))` -- see that module's docstring for why
 DuckDB's own bbox aggregates can't be reused for the finiteness half) and
-`build/vertex_stream.py`'s `assign_levels` (Stage 2) forces `lod_level =
+`build/feature_builder.py`'s `assign_levels` (Stage 2) forces `lod_level =
 io.writer.NULL_LEVEL` (255) from it, before the Stage 3 sort -- so degenerate
 rows land in the tail rather than scattered wherever their (otherwise
 meaningless) area rank would have placed them. The feature is kept as a row

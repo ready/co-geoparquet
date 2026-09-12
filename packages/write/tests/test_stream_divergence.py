@@ -1,7 +1,7 @@
 """Behaviours that had drifted between co-geoparquet's build paths.
 
 Found by auditing the two build paths (point streaming in this module, geometry
-streaming in `build/vertex_stream.py`) against each other: the same logic
+streaming in `build/feature_builder.py`) against each other: the same logic
 written separately drifts silently. The five tests below cover what auditing
 found.
 """
@@ -14,11 +14,11 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Point, to_wkb
 
-from co_geoparquet.build.stream import build_streaming
+from co_geoparquet.build.density_builder import DensityBuilder
 
 
 def _ingested(path, n):
-    """A quantized staging file in the shape `build_streaming` expects."""
+    """A quantized staging file in the shape `DensityBuilder` expects."""
     from co_geoparquet.core.hilbert import xy_to_hilbert
     from co_geoparquet.core.quantize import lonlat_to_xy
     rng = np.random.default_rng(4)
@@ -36,14 +36,14 @@ def test_empty_input_says_so_instead_of_raising_AttributeError(tmp_path):
     """The geometry streaming path already raised this; the point one crashed on `None`."""
     src = _ingested(tmp_path / "empty.parquet", 0)
     with pytest.raises(ValueError, match="input stream was empty"):
-        build_streaming(src, str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm"))
+        DensityBuilder(str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm")).build(src)
 
 
 def test_the_lod_sidecar_is_removed_even_when_the_build_fails(tmp_path, monkeypatch):
     """`.lod.tmp` used to be removed only on the success path, so any mid-stream failure
     left it beside the output.
 
-    A ZERO-row input can't exercise this: `build_streaming` raises "no rows to
+    A ZERO-row input can't exercise this: `DensityBuilder` raises "no rows to
     write" before the sidecar path is even assigned (let alone written) and
     before the `try:` that guards it, so the sidecar is never created and
     "does not exist after the failure" is vacuously true regardless of whether
@@ -55,7 +55,7 @@ def test_the_lod_sidecar_is_removed_even_when_the_build_fails(tmp_path, monkeypa
     out = tmp_path / "o.parquet"
     side = str(out) + ".lod.tmp"
 
-    from co_geoparquet.build import stream as stream_mod
+    from co_geoparquet.build import density_builder as stream_mod
 
     def _boom(**kw):
         assert os.path.exists(side), \
@@ -65,12 +65,12 @@ def test_the_lod_sidecar_is_removed_even_when_the_build_fails(tmp_path, monkeypa
     monkeypatch.setattr(stream_mod, "_connect", _boom)
 
     with pytest.raises(RuntimeError, match="boom: forced failure for the cleanup test"):
-        build_streaming(src, str(out), str(tmp_path / "o.gpqm"))
+        DensityBuilder(str(out), str(tmp_path / "o.gpqm")).build(src)
     assert not os.path.exists(side), "the sidecar leaked on the failure path"
 
 
 def test_a_real_geoparquet_input_does_not_trip_duckdb_geoparquet_conversion(tmp_path):
-    """`build_streaming` used to build its own DuckDB connection and omit
+    """`DensityBuilder` used to build its own DuckDB connection and omit
     `enable_geoparquet_conversion=false`, which `io/duckdb.connect` sets for every other
     connection. It only ever worked because the pipeline strips `geo` from the staging file;
     a staging file that still carries it must not blow up."""
@@ -97,8 +97,8 @@ def test_a_real_geoparquet_input_does_not_trip_duckdb_geoparquet_conversion(tmp_
     src = tmp_path / "geo.parquet"
     pq.write_table(t.replace_schema_metadata({"geo": json.dumps(geo)}), src)
 
-    stats = build_streaming(str(src), str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm"),
-                            row_group_size=100)
+    stats = DensityBuilder(str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm"),
+                            row_group_size=100).build(str(src))
     assert stats["rows"] == n
 
 
@@ -109,7 +109,7 @@ def test_a_passthrough_geometry_column_is_refused_not_duplicated(tmp_path):
     pyarrow permits that, every reader then picks one arbitrarily, and nothing said so. The
     point path refuses instead, the same way `lod_level` and `vertex_err` collisions are
     refused. `FeaturePipeline` drops the input geometry column before staging, so this is
-    reachable only by calling `build_streaming` directly.
+    reachable only by calling `DensityBuilder` directly.
     """
     from co_geoparquet.core.hilbert import xy_to_hilbert
     from co_geoparquet.core.quantize import lonlat_to_xy
@@ -126,7 +126,7 @@ def test_a_passthrough_geometry_column_is_refused_not_duplicated(tmp_path):
     pq.write_table(t, src)
 
     with pytest.raises(ValueError, match="already has a column named 'geometry'"):
-        build_streaming(str(src), str(tmp_path / "b.parquet"), str(tmp_path / "b.gpqm"))
+        DensityBuilder(str(tmp_path / "b.parquet"), str(tmp_path / "b.gpqm")).build(str(src))
 
 
 def test_a_mixed_geometry_file_is_refused_clearly(tmp_path):

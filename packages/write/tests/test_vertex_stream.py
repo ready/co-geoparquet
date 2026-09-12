@@ -6,7 +6,7 @@ so a source column actually named `lod_level` stays a passthrough attribute.
 
 Two of the tests below check Stage 2 (this file, DuckDB-based) against
 `GeoArrowGeometry`'s primitives (`feature_stats()`, still used by Stage 4's
-per-batch write - see `build/vertex_stream.py`'s `_prepare_batch`), since the
+per-batch write - see `build/feature_builder.py`'s `_prepare_batch`), since the
 two independently compute the same quantities (Hilbert key, level
 distribution) and must agree for the sort/write to stay consistent with the
 level assignment that decided it.
@@ -20,7 +20,7 @@ import pytest
 
 from co_geoparquet.io.geometry import GeoArrowGeometry
 from co_geoparquet.io.writer import LEVEL_COLUMN as _LEVEL
-from co_geoparquet.build.vertex_stream import (assign_levels, spilling_sort,
+from co_geoparquet.build.feature_builder import (assign_levels, spilling_sort,
                                                stream_sorted)
 from co_geoparquet.io.reader import feature_metadata
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
