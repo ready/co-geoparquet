@@ -4,8 +4,8 @@ The point pipeline used to write the DE-QUANTIZED grid value: ingest dropped the
 geometry, kept `__cogp_x`/`__cogp_y` as int32, and the writer reconstructed lon/lat from
 them. That snapped every point to the 18.7mm ORDER=31 grid, so the artifact was never
 bit-faithful to its input -- while paying float64 storage for about 31 bits per axis. The
-line and polygon path never had this, because `build/vertex.py` reads source coordinates
-and quantizes only to derive the Hilbert key.
+line and polygon path never had this, because `build/feature_builder.py` reads source
+coordinates and quantizes only to derive the Hilbert key.
 
 These tests fail against that old behaviour: a grid round trip leaves ZERO of 20,000 real
 coordinates bit-identical, so `assert_array_equal` on the output is a sharp discriminator
@@ -55,14 +55,13 @@ def test_the_grid_round_trip_really_does_lose_precision():
     assert np.abs(lon2 - lon).max() > 0
 
 
-@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("encoding", ["geoarrow", "wkb"])
-def test_written_coordinates_are_bit_identical_to_the_source(tmp_path, streaming, encoding):
+def test_written_coordinates_are_bit_identical_to_the_source(tmp_path, encoding):
     src = tmp_path / "src.parquet"
     lon, lat = _source(src)
     out = tmp_path / "out.parquet"
     co_geoparquet.build(str(src), str(out), str(tmp_path / "out.gpqm"),
-               streaming=streaming, encoding=encoding, row_group_size=512)
+               encoding=encoding, row_group_size=512)
 
     if encoding == "wkb":
         from shapely import from_wkb
@@ -109,9 +108,9 @@ def test_a_prequantized_input_still_builds(tmp_path):
     ing = tmp_path / "ing.parquet"
     pq.write_table(t, ing)
 
-    from co_geoparquet.build.feature import build as feature_build
-    r = feature_build(str(ing), str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm"),
-                      row_group_size=128)
+    from co_geoparquet.build.density_builder import DensityBuilder
+    r = DensityBuilder(str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm"),
+                        row_group_size=128).build(str(ing))
     assert r["rows"] == 500
     _, gx, gy = None, *(lambda t: (np.asarray(t.column("geometry").combine_chunks().field("x")),
                                    np.asarray(t.column("geometry").combine_chunks().field("y"))))(

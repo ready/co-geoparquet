@@ -4,10 +4,10 @@ Every number it reports has to come from the primitives it calls, so these tests
 compare its output against calling build() directly.
 
 Input is GeoParquet (a `geometry` column plus `geo` file metadata), not the old
-pre-quantized `x`/`y`/`hilbert` shape: `FeaturePipeline.build()` now reads a
-GeoParquet path via `co_geoparquet.io.geoparquet.read_geoparquet` and does the
-quantize-and-Hilbert-index step itself (`build_from_source`), where it used to
-expect that step already done by `co_geoparquet.io.ingest`.
+pre-quantized `x`/`y`/`hilbert` shape: `FeaturePipeline.build()` reads a
+GeoParquet path in batches and does the quantize-and-Hilbert-index step itself
+(`_write_staging`/`_quantize_batch`), where it used to expect that step already
+done by `co_geoparquet.io.ingest`.
 """
 import dataclasses
 import json
@@ -19,10 +19,10 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Point, to_wkb
 
-from co_geoparquet.build.feature import build
+from co_geoparquet.build.density_builder import DensityBuilder
 from co_geoparquet.core.hilbert import xy_to_hilbert
 from co_geoparquet.core.quantize import lonlat_to_xy
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.io.reader import GeoParquetReader
 from co_geoparquet.pipeline import BuildResult, FeatureConfig, FeaturePipeline
 
 TARGETS = [1_000, 5_000, 20_000]
@@ -61,15 +61,20 @@ def ingested(tmp_path):
 def _ingested_equivalent(tmp_path, ingested_geoparquet):
     """Reproduce the old pre-quantized `x`/`y`/`hilbert` shape by hand.
 
-    Used only to give `co_geoparquet.build.feature.build()` — the low-level primitive,
-    which still expects that shape — a direct point of comparison against
+    Used only to give `co_geoparquet.build.density_builder.DensityBuilder()` — the low-level
+    primitive, which still expects that shape — a direct point of comparison against
     `FeaturePipeline.build()`, which now does this quantize step internally.
     """
-    from co_geoparquet.io.geoparquet import read_geoparquet
+    from co_geoparquet.io.reader import _check_crs, geometry_column_of
+    from co_geoparquet.io.geometry import GeoArrowGeometry
 
-    source = read_geoparquet(ingested_geoparquet)
-    lon = np.asarray(source.x, dtype=np.float64)
-    lat = np.asarray(source.y, dtype=np.float64)
+    table = pq.read_table(ingested_geoparquet)
+    col = geometry_column_of(table.column_names, table.schema.metadata)
+    _check_crs(table.schema.metadata, col)
+    wkb = np.asarray(table.column(col).to_pylist(), dtype=object)
+    lon, lat = GeoArrowGeometry.from_wkb(wkb).coords()
+    lon = np.asarray(lon, dtype=np.float64)
+    lat = np.asarray(lat, dtype=np.float64)
     good = np.isfinite(lon) & np.isfinite(lat)
 
     x = np.zeros(len(lon), dtype=np.int32)
@@ -78,7 +83,7 @@ def _ingested_equivalent(tmp_path, ingested_geoparquet):
     h = np.full(len(lon), -1, dtype=np.int64)
     h[good] = xy_to_hilbert(x[good], y[good])
 
-    table = source.table.drop_columns([source.geometry_column])
+    table = table.drop_columns([col])
     table = table.append_column("__cogp_x", pa.array(x))
     table = table.append_column("__cogp_y", pa.array(y))
     table = table.append_column("__cogp_hilbert", pa.array(h))
@@ -134,34 +139,17 @@ def test_pipeline_output_matches_calling_build_directly(tmp_path, ingested):
 
     `FeaturePipeline.build()` now does the quantize-and-Hilbert-index step itself
     (there is no separate `ingest` primitive any more), so the comparison point is
-    calling `co_geoparquet.build.feature.build()` directly on that same quantized shape,
-    reproduced by hand from the same GeoParquet source.
+    calling `co_geoparquet.build.density_builder.DensityBuilder()` directly on that same
+    quantized shape, reproduced by hand from the same GeoParquet source.
     """
     equiv = _ingested_equivalent(tmp_path, ingested)
-    direct = build(str(equiv), str(tmp_path / "d.parquet"),
-                   str(tmp_path / "d.gpqm"), row_group_size=2_000, targets=TARGETS)
+    direct = DensityBuilder(str(tmp_path / "d.parquet"),
+                             str(tmp_path / "d.gpqm"), row_group_size=2_000, targets=TARGETS).build(str(equiv))
     result = FeaturePipeline(_config(tmp_path)).build(ingested)
 
     assert result.rows == direct["rows"]
     assert result.levels == direct["layers"]
     assert (tmp_path / "out.parquet").read_bytes() == (tmp_path / "d.parquet").read_bytes()
-
-
-def test_streaming_flag_selects_the_streaming_builder(tmp_path, ingested):
-    result = FeaturePipeline(_config(tmp_path, streaming=True)).build(ingested)
-    assert result.rows == 60_500
-    m = read_manifest(str(tmp_path / "out.gpqm"))
-    assert m.header["version"] == "0.2"
-    assert m.header.get("streaming") is True      # only build_streaming sets this
-
-
-def test_non_streaming_build_does_not_set_the_streaming_header(tmp_path, ingested):
-    """Negative half of the pair - without it, the flag could be ignored undetected.
-
-    `streaming=False` is explicit because it is no longer the default."""
-    FeaturePipeline(_config(tmp_path, streaming=False)).build(ingested)
-    m = read_manifest(str(tmp_path / "out.gpqm"))
-    assert "streaming" not in m.header
 
 
 def test_stages_records_timings(tmp_path, ingested):
@@ -186,11 +174,12 @@ def test_non_finite_coordinates_are_marked_unrenderable(tmp_path):
     src = tmp_path / "withnan.parquet"
     pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), src)
 
-    from co_geoparquet.io.geoparquet import read_geoparquet
-
     cfg = _config(tmp_path)
     pipe = FeaturePipeline(cfg)
-    quantized = pipe._quantize_and_index(read_geoparquet(src))
+    staged = tmp_path / "staged.parquet"
+    with GeoParquetReader(src) as reader:
+        pipe._write_staging(reader, "geometry", staged, batch_rows=1000)
+    quantized = pq.read_table(staged)
 
     h = quantized.column("__cogp_hilbert").to_numpy()
     assert h[1] == -1, "the NaN point must be marked unrenderable"
@@ -204,21 +193,19 @@ def test_non_finite_coordinates_are_marked_unrenderable(tmp_path):
     assert quantized.column("name").to_pylist() == ["la", "bad", "sf"]
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_a_successful_build_leaves_no_ingest_intermediate(tmp_path, ingested, streaming):
+def test_a_successful_build_leaves_no_ingest_intermediate(tmp_path, ingested):
     """A successful point build writes TWO files beside each other, and nothing else.
 
     `build_from_source` stages a quantized copy of the input at
     `<out_parquet>.ingested.parquet` for the builder to read, and used never to
     remove it — so every `co-geoparquet build` on a point input left a full second copy of
-    its input beside the artifact (4.5 GB for the Overture US points build). Both
-    point paths stage the same file, hence the parametrization.
+    its input beside the artifact (4.5 GB for the Overture US points build).
     """
     out = tmp_path / "artifact"
     out.mkdir()
     cfg = FeatureConfig(out_parquet=out / "out.parquet",
                         out_manifest=out / "out.gpqm",
-                        row_group_size=2_000, targets=TARGETS, streaming=streaming)
+                        row_group_size=2_000, targets=TARGETS)
     FeaturePipeline(cfg).build(ingested)
 
     assert sorted(p.name for p in out.iterdir()) == ["out.gpqm", "out.parquet"]
@@ -229,21 +216,23 @@ def test_a_failed_build_keeps_the_ingest_intermediate(tmp_path, ingested, monkey
 
     When the builder raises, the staged file is the one artifact of the run worth
     having: it is what the failing call read, so it can be handed straight back to
-    `co_geoparquet.build.feature.build()` to reproduce the failure without re-quantizing.
+    the builder to reproduce the failure without re-quantizing. `FeaturePipeline`
+    always builds through `DensityBuilder` now, and `pipeline.py` imports that name
+    directly - so the patch has to land where the lookup happens, not on the module
+    that defines it.
     """
-    from co_geoparquet.build import feature as _build_feature
+    import co_geoparquet.pipeline as _pipeline
 
     def boom(*a, **kw):
         raise RuntimeError("builder blew up")
 
-    monkeypatch.setattr(_build_feature, "build", boom)
+    monkeypatch.setattr(_pipeline, "DensityBuilder", boom)
 
     out = tmp_path / "artifact"
     out.mkdir()
-    # `streaming=False` so the monkeypatched in-memory builder is the one that runs.
     cfg = FeatureConfig(out_parquet=out / "out.parquet",
                         out_manifest=out / "out.gpqm",
-                        row_group_size=2_000, targets=TARGETS, streaming=False)
+                        row_group_size=2_000, targets=TARGETS)
     with pytest.raises(RuntimeError, match="builder blew up"):
         FeaturePipeline(cfg).build(ingested)
 

@@ -215,12 +215,9 @@ export function rowGroupChain(manifest, level, rg) {
   const at = (wire) => L.fields.get(wire)?.values[rg];
   // Named fields, only where declared -- the point of the field map is that the set is the
   // producer's choice, so a reader reports what is there rather than what it expected.
-  const leaves = at("byte_offset_geom") !== undefined
-    ? [{ name: "geometry", offset: at("byte_offset_geom"), length: at("byte_length_geom") }]
-    : [
-      { name: "x", offset: at("byte_offset_x"), length: at("byte_length_x") },
-      { name: "y", offset: at("byte_offset_y"), length: at("byte_length_y") },
-    ];
+  const leaves = [
+    { name: "geometry", offset: at("byte_offset_geom"), length: at("byte_length_geom") },
+  ];
   return {
     level,
     rg,

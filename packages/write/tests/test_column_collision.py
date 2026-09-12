@@ -20,7 +20,7 @@ silently pointing the manifest's byte ranges at the wrong column.
 Both are fixed by (1) renaming the internal columns to the reserved
 `__cogp_x`/`__cogp_y`/`__cogp_hilbert`, dropped before the artifact is written,
 and (2) resolving the manifest's coordinate leaves by full dotted Parquet path
-(`resolve_leaf_index`), not by bare name.
+(`_resolve_leaf_index`), not by bare name.
 
 `lod_level` is the one remaining name co-geoparquet can want for itself, and only when
 asked to (`lod_column=True`, off by default - see `pipeline.BuildConfig`). So it
@@ -40,7 +40,6 @@ from shapely import Point, to_wkb
 
 import co_geoparquet
 from co_geoparquet.core.quantize import lonlat_to_xy
-from co_geoparquet.io.geoparquet import read_geoparquet
 from co_geoparquet.pipeline import FeatureConfig, FeaturePipeline
 
 
@@ -115,13 +114,13 @@ def test_passthrough_x_and_y_retain_their_original_values(tmp_path):
 def test_manifest_byte_ranges_still_point_at_the_real_geometry_leaf(tmp_path):
     """The quiet hazard: with a passthrough `x`/`y`, the manifest's byte ranges
     must address `geometry.x`/`geometry.y`, not the passthrough columns."""
-    from co_geoparquet.manifest.format import read_manifest
+    from co_geoparquet.manifest.format import Manifest
 
     src = tmp_path / "src.parquet"
     _geoparquet_with_xyzabc(src, n=2_000, seed=2)
     result = co_geoparquet.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm",
                         row_group_size=200)
-    m = read_manifest(str(result.manifest))
+    m = Manifest.read(str(result.manifest))
     md = pq.ParquetFile(result.parquet).metadata
     paths = [md.schema.column(i).path for i in range(len(md.schema.names))]
     gi_x, gi_y = paths.index("geometry.x"), paths.index("geometry.y")
@@ -157,7 +156,7 @@ def test_a_column_named_with_the_reserved_prefix_raises(tmp_path):
 
     cfg = FeatureConfig(out_parquet=tmp_path / "o.parquet", out_manifest=tmp_path / "o.gpqm")
     with pytest.raises(ValueError, match="__cogp_"):
-        FeaturePipeline(cfg).build_from_source(read_geoparquet(src))
+        FeaturePipeline(cfg).build(src)
 
 
 def _geoparquet_with_lod_level(path, n=300, seed=4):

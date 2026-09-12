@@ -7,13 +7,12 @@
  * own footer: `num_values` per geometry leaf chunk, the geometry column's Parquet schema
  * subtree, the compression codec, and the GeoParquet `geo` bbox / geometry type.
  *
- * This exists so the reader side of 0.2 can be tested against REAL artifacts before the
- * writer side lands, and -- more importantly -- so the two paths can be compared on the
- * same bytes: a 0.1 manifest read through the footer and its 0.2 twin read footer-free must
- * produce identical `FeatureBatch`es, which is the only assertion that actually proves the
- * synthesized metadata is right. Every value it copies is one the writer copies too (see
- * the 0.2 design's "New header keys": `parquet_schema` is copied from the written file's
- * footer, NOT reconstructed, precisely so nullability matches).
+ * This exists so the two read paths can be compared on the same bytes: a manifest stripped
+ * of the footer-free header keys, read through the Parquet footer, and its full twin read
+ * footer-free must produce identical `FeatureBatch`es. That is the only assertion which
+ * actually proves the synthesized metadata is right. Every value it copies is one the writer
+ * copies too -- `parquet_schema` is copied from the written file's footer, not
+ * reconstructed, precisely so nullability matches.
  */
 import type { FileMetaData, SchemaElement } from "hyparquet";
 

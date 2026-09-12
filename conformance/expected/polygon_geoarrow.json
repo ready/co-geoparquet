@@ -1,6 +1,6 @@
 {
   "generated_by": "co-geoparquet 0.1.1 via conformance/generate.py",
-  "fixture": "VertexPipeline: kind=geometry and the dilated field set (_DILATED_FIELDS_02), including max_extent; num_values counts vertices, not rows",
+  "fixture": "VertexPipeline: kind=geometry and the dilated field set (base plus max_extent); num_values counts vertices, not rows",
   "header": {
     "kind": "geometry",
     "version": "0.2",

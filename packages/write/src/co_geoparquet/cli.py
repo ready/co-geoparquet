@@ -8,7 +8,7 @@ only; every option maps straight onto a `BuildConfig`/`FeatureConfig`/
 `VertexConfig` field (see `pipeline.py`) and is forwarded, unmodified, into
 `co_geoparquet.build()` — which already knows how to pick FeaturePipeline vs
 VertexPipeline, validate the config, and run it. `inspect` reads a `.gpqm` via
-`co_geoparquet.manifest.format.read_manifest` and formats what is already there; it
+`co_geoparquet.manifest.format.Manifest.read` and formats what is already there; it
 computes nothing new.
 
 Option coverage, against the dataclass fields in `pipeline.py`:
@@ -19,12 +19,12 @@ Option coverage, against the dataclass fields in `pipeline.py`:
                    --lod-column, --vertex-err). `out_parquet` is the positional
                    OUTPUT argument, not a flag.
 
-  FeatureConfig    (points) adds targets, alpha, streaming, batch_rows,
-                   spill_dir — all exposed (--targets, --alpha, --streaming,
+  FeatureConfig    (points) adds targets, alpha, batch_rows,
+                   spill_dir — all exposed (--targets, --alpha,
                    --batch-rows, --spill-dir).
 
   VertexConfig     (lines/polygons) adds n_feature_levels, oversize_span,
-                   selector, class_order, streaming, target_bytes, batch_size,
+                   selector, class_order, target_bytes, batch_size,
                    level_bytes, level_ratio.
                    All exposed EXCEPT `oversize_span`: it is a threshold in
                    the same quantized int32 units core/quantize.py uses
@@ -45,7 +45,7 @@ import gzip
 import sys
 from pathlib import Path
 
-from .manifest.format import MAGIC, read_manifest
+from .manifest.format import Manifest
 from .pipeline import build as _build
 
 _EXPECTED_ERRORS = (FileNotFoundError, ValueError, TypeError)
@@ -85,9 +85,6 @@ def _add_build_args(sub):
     sub.add_argument(
         "--encoding", choices=("geoarrow", "wkb"), default=None,
         help="geometry encoding to write (default: geoarrow)")
-    sub.add_argument(
-        "--streaming", action="store_true", default=None,
-        help="stream the build through disk/DuckDB instead of holding it in memory")
     sub.add_argument(
         "--lod-column", action="store_true", default=None, dest="lod_column",
         help="also write the per-row lod_level column into the output Parquet "
@@ -135,13 +132,13 @@ def _add_build_args(sub):
              "(default: 4)")
     sub.add_argument(
         "--attribute-offsets", default=None, dest="attribute_offsets", metavar="A,B|none",
-        help="[lines/polygons] passthrough columns whose byte ranges the manifest addresses, "
+        help="passthrough columns whose byte ranges the manifest addresses, "
              "so a reader can fetch them without reading the Parquet footer (default: every "
              "eligible column; 'none' disables). Each column grows the manifest by about "
              "a fifth, so narrow this on a wide input")
     sub.add_argument(
         "--batch-size", type=int, default=None, dest="batch_size", metavar="N",
-        help="[lines/polygons, --streaming] rows per streamed batch (default: 100000)")
+        help="[lines/polygons] rows per streamed batch (default: 100000)")
     sub.add_argument(
         "--targets", type=_csv_ints, default=None, metavar="N,N,...",
         help="[points] comma-separated cumulative row-count ladder for LOD levels, "
@@ -151,10 +148,10 @@ def _add_build_args(sub):
         help="[points] density/rank blend for LOD assignment, 0..1 (default: 0.6)")
     sub.add_argument(
         "--batch-rows", type=int, default=None, dest="batch_rows", metavar="N",
-        help="[points, --streaming] rows per streamed batch (default: 200000)")
+        help="[points] rows per streamed batch (default: 200000)")
     sub.add_argument(
         "--spill-dir", type=Path, default=None, dest="spill_dir", metavar="DIR",
-        help="[points, --streaming] directory for spill files (default: system temp)")
+        help="[points] directory for spill files (default: system temp)")
 
 
 def _add_inspect_args(sub):
@@ -186,8 +183,6 @@ def _build_kwargs(args):
     FeatureConfig/VertexConfig defaults apply to everything else — the CLI
     never hardcodes a default a dataclass already owns."""
     kw = {}
-    if args.streaming:
-        kw["streaming"] = True
     if args.lod_column:
         kw["lod_column"] = True
     if args.vertex_err:
@@ -250,7 +245,7 @@ def _cmd_build(args, out=None):
 
 
 def _format_str(fmt_bytes):
-    if fmt_bytes == MAGIC:
+    if fmt_bytes == Manifest.MAGIC:
         return "GPQM3 (delta+varint)"
     return repr(fmt_bytes)
 
@@ -262,7 +257,7 @@ def _cmd_inspect(args, out=None):
 
     with gzip.open(args.manifest, "rb") as fh:
         magic = fh.read(8)
-    m = read_manifest(args.manifest)
+    m = Manifest.read(args.manifest)
     disk_bytes = args.manifest.stat().st_size
     total_rows = sum(int(l.row_count.sum()) for l in m.layers)
 

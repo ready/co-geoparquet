@@ -7,8 +7,7 @@ shipped: one `max_extent` array per layer, with the reader dilating its query bo
 """
 import numpy as np
 import pytest
-from co_geoparquet.manifest.format import (Layer, Manifest, _DILATED_FIELDS_02, _FIELDS_02,
-                                  dilate_bbox, read_manifest, write_manifest)
+from co_geoparquet.manifest.format import FieldSet, Layer, Manifest
 
 
 def _layer(n, seed=0, extent=None):
@@ -27,9 +26,9 @@ def test_the_header_declares_its_own_fields(tmp_path):
     """Self-describing: adding an array must not need a new magic number."""
     m = Manifest(header={"order": 31}, layers=[_layer(10, extent=5)])
     p = tmp_path / "m.gpqm"
-    write_manifest(m, str(p), fields=_DILATED_FIELDS_02)
-    got = read_manifest(str(p))
-    assert got.header["fields"] == [n for n, _ in _DILATED_FIELDS_02]
+    m.write(str(p), fields=FieldSet.for_artifact(extent=True))
+    got = Manifest.read(str(p))
+    assert got.header["fields"] == FieldSet.for_artifact(extent=True).names
     assert "max_extent" in got.header["fields"]
 
 
@@ -37,9 +36,9 @@ def test_a_manifest_written_with_only_the_base_fields_still_reads(tmp_path):
     """Forward/backward compatibility via the declared field list."""
     m = Manifest(header={"order": 31}, layers=[_layer(20)])
     p = tmp_path / "m.gpqm"
-    write_manifest(m, str(p), fields=_FIELDS_02)
-    got = read_manifest(str(p))
-    assert got.header["fields"] == [n for n, _ in _FIELDS_02]
+    m.write(str(p), fields=FieldSet.base())
+    got = Manifest.read(str(p))
+    assert got.header["fields"] == FieldSet.base().names
     assert np.array_equal(got.layers[0].row_count, m.layers[0].row_count)
     assert np.all(got.layers[0].max_extent == 0), "absent max_extent defaults to zeros"
 
@@ -48,8 +47,8 @@ def test_max_extent_survives_a_roundtrip(tmp_path):
     m = Manifest(header={"order": 31}, layers=[_layer(50, extent=777),
                                                _layer(30, seed=1, extent=12)])
     p = tmp_path / "m.gpqm"
-    write_manifest(m, str(p), fields=_DILATED_FIELDS_02)
-    got = read_manifest(str(p))
+    m.write(str(p), fields=FieldSet.for_artifact(extent=True))
+    got = Manifest.read(str(p))
     for a, b in zip(m.layers, got.layers):
         assert np.array_equal(a.max_extent, b.max_extent)
         assert b.max_extent.dtype == np.dtype("<i8")
@@ -57,22 +56,22 @@ def test_max_extent_survives_a_roundtrip(tmp_path):
 
 def test_dilation_expands_the_query_by_the_largest_extent():
     layer = _layer(10, extent=5_000)
-    assert dilate_bbox(layer, 100, 200, 300, 400) == (-4900, -4800, 5300, 5400)
+    assert layer.dilate_bbox(100, 200, 300, 400) == (-4900, -4800, 5300, 5400)
 
 
 def test_zero_extent_leaves_the_query_untouched():
     """Points have no extent, which is why the point pipeline never needed any of this."""
     layer = _layer(10, extent=0)
-    assert dilate_bbox(layer, 100, 200, 300, 400) == (100, 200, 300, 400)
+    assert layer.dilate_bbox(100, 200, 300, 400) == (100, 200, 300, 400)
 
 
 def test_the_extent_array_costs_little(tmp_path):
     """One more near-constant array; delta+varint should keep this nearly free."""
     n = 2000
-    base = write_manifest(Manifest({"o": 31}, [_layer(n)]),
-                          str(tmp_path / "a"), fields=_FIELDS_02)
-    dilated = write_manifest(Manifest({"o": 31}, [_layer(n, extent=500_000)]),
-                             str(tmp_path / "c"), fields=_DILATED_FIELDS_02)
+    base = Manifest({"o": 31}, [_layer(n)]).write(
+        str(tmp_path / "a"), fields=FieldSet.base())
+    dilated = Manifest({"o": 31}, [_layer(n, extent=500_000)]).write(
+        str(tmp_path / "c"), fields=FieldSet.for_artifact(extent=True))
     assert dilated > base, "the array has to cost something"
     assert (dilated - base) < base / 4, (
         f"expected well under +25%: base {base}, dilated {dilated}")

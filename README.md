@@ -53,7 +53,7 @@ the `docs` workflow.
   [How a read works, on ten points](docs/WALKTHROUGH.md)
 - **Building artifacts:** [Concepts](docs/guide/concepts.md) ·
   [Creating artifacts](docs/guide/creating-artifacts.md) ·
-  [Streaming builds](docs/guide/streaming.md) ·
+  [How builds use memory](docs/guide/streaming.md) ·
   [Vertex importance](docs/BLG_TREE.md) ·
   [Cloud storage and CORS](docs/guide/cloud-storage.md)
 - **Rendering:** [deck.gl layer and props](docs/guide/deckgl-layer.md) ·
@@ -64,8 +64,7 @@ the `docs` workflow.
   [Errors](docs/guide/errors.md)
 - **Reference:** [Format specification](docs/FORMAT.md) ·
   [Measurements](docs/MEASUREMENTS.md) ·
-  [Conformance fixtures](docs/reference/conformance.md) ·
-  [Design history](docs/DESIGN.md)
+  [Conformance fixtures](docs/reference/conformance.md)
 
 ## Development
 

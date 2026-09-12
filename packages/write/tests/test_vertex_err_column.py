@@ -3,7 +3,7 @@
 `co_geoparquet.build(..., vertex_err=True)` writes one extra column, `vertex_err:
 list<uint8>`, immediately before `geometry`. Each list holds one value per vertex
 of that feature's geometry, in the geometry's own leaf-vertex order (parts ->
-rings -> vertices, `build/vertex.py`'s `_flatten_with_counts` walk), so a reader
+rings -> vertices, `io/geometry.py`'s `_flatten_with_counts` walk), so a reader
 aligns it against the geometry's existing offsets with no extra structure. The
 value is the vertex's Douglas-Peucker deviation in order-31 grid units,
 log-quantised to a byte (`core/simplify.py`'s `quantize_errors`).
@@ -23,10 +23,6 @@ What this file pins:
 6. the manifest contract - `byte_length_verr` present iff the column is, and
    `byte_offset_geom - byte_length_verr` addressing the column chunk as the
    Parquet footer reports it.
-
-Byte-identity between the in-memory and streaming paths with the column on lives
-in `test_vertex_streaming_byte_identity.py`, which is parametrized on
-`vertex_err` rather than duplicated here.
 """
 import json
 import math
@@ -41,8 +37,8 @@ import co_geoparquet
 from co_geoparquet.cli import main
 from co_geoparquet.core.quantize import lonlat_to_xy
 from co_geoparquet.core.simplify import VERR_LOG2_STEPS, quantize_errors, vertex_errors
-from co_geoparquet.io.writer import VERTEX_ERR_COLUMN, resolve_leaf_index
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.io.writer import VERTEX_ERR_COLUMN, _resolve_leaf_index
+from co_geoparquet.manifest.format import Manifest
 
 _GEO_META = {"version": "1.1.0", "primary_column": "geometry",
              "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
@@ -178,10 +174,9 @@ def _leaf_counts(geometry):
 
 
 @pytest.mark.parametrize("kind", _FAMILIES)
-@pytest.mark.parametrize("streaming", [False, True])
-def test_one_value_per_leaf_vertex(tmp_path, kind, streaming):
+def test_one_value_per_leaf_vertex(tmp_path, kind):
     src = _family_src(tmp_path / "src.parquet", kind)
-    r = _build(src, tmp_path, "out", streaming=streaming, vertex_err=True,
+    r = _build(src, tmp_path, "out", vertex_err=True,
                row_group_size=16, n_feature_levels=2, level_bytes=320)
     t = pq.read_table(r.parquet)
     geom = t.column("geometry").combine_chunks()
@@ -343,7 +338,7 @@ class TestOffByDefault:
         src = _squares_src(tmp_path / "src.parquet")
         r = _build(src, tmp_path, "out", **_POLYGON_KW)
         assert pq.ParquetFile(r.parquet).schema_arrow.names == ["geometry"]
-        header = read_manifest(str(r.manifest)).header
+        header = Manifest.read(str(r.manifest)).header
         assert VERTEX_ERR_COLUMN not in header
         assert "byte_length_verr" not in header["fields"]
 
@@ -351,7 +346,7 @@ class TestOffByDefault:
             self, tmp_path):
         """The strongest available "byte-identical to before this change" pin:
         `conformance/fixtures/polygon_geoarrow.gpqm` is committed, and
-        `write_manifest` gzips deterministically, so a default build of the same
+        `Manifest.write` gzips deterministically, so a default build of the same
         input must reproduce it byte for byte."""
         import sys
         from pathlib import Path
@@ -378,12 +373,11 @@ class TestOffByDefault:
         assert t.schema.field(VERTEX_ERR_COLUMN).type == pa.int64()
         assert sorted(t.column(VERTEX_ERR_COLUMN).to_pylist()) == sorted(values.tolist())
 
-    @pytest.mark.parametrize("streaming", [False, True])
-    def test_the_opt_in_refuses_to_shadow_a_user_column(self, tmp_path, streaming):
+    def test_the_opt_in_refuses_to_shadow_a_user_column(self, tmp_path):
         src = _squares_src(tmp_path / "src.parquet",
                            extra={VERTEX_ERR_COLUMN: pa.array(np.zeros(400, np.int64))})
         with pytest.raises(ValueError, match=VERTEX_ERR_COLUMN):
-            _build(src, tmp_path, "out", streaming=streaming, vertex_err=True,
+            _build(src, tmp_path, "out", vertex_err=True,
                    **_POLYGON_KW)
 
 
@@ -391,34 +385,33 @@ class TestOffByDefault:
 # 6. Placement and the manifest.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("streaming", [False, True])
 class TestPlacementAndManifest:
-    def test_the_column_sits_immediately_before_geometry(self, tmp_path, streaming):
+    def test_the_column_sits_immediately_before_geometry(self, tmp_path):
         src = _squares_src(tmp_path / "src.parquet",
                            extra={"note": pa.array(["n"] * 400)})
-        r = _build(src, tmp_path, "out", streaming=streaming, vertex_err=True,
+        r = _build(src, tmp_path, "out", vertex_err=True,
                    lod_column=True, **_POLYGON_KW)
         assert pq.ParquetFile(r.parquet).schema_arrow.names == [
             "note", "lod_level", VERTEX_ERR_COLUMN, "geometry"]
 
-    def test_the_header_records_the_encoding(self, tmp_path, streaming):
+    def test_the_header_records_the_encoding(self, tmp_path):
         src = _squares_src(tmp_path / "src.parquet")
-        r = _build(src, tmp_path, "out", streaming=streaming, vertex_err=True,
+        r = _build(src, tmp_path, "out", vertex_err=True,
                    **_POLYGON_KW)
-        header = read_manifest(str(r.manifest)).header
+        header = Manifest.read(str(r.manifest)).header
         assert header[VERTEX_ERR_COLUMN] == {"encoding": "log2x8", "units": "grid"}
         assert header["fields"][-1] == "byte_length_verr"
 
     def test_byte_offset_geom_minus_byte_length_verr_addresses_the_chunk(
-            self, tmp_path, streaming):
+            self, tmp_path):
         """The whole reason no offset array is needed. Checked against the
         Parquet footer, which is the authority on where the chunk really is."""
         src = _squares_src(tmp_path / "src.parquet")
-        r = _build(src, tmp_path, "out", streaming=streaming, vertex_err=True,
+        r = _build(src, tmp_path, "out", vertex_err=True,
                    **_POLYGON_KW)
         md = pq.ParquetFile(r.parquet).metadata
-        vi = resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
-        m = read_manifest(str(r.manifest))
+        vi = _resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
+        m = Manifest.read(str(r.manifest))
         seen = 0
         for layer in m.layers:
             for i in range(len(layer.row_count)):
@@ -430,7 +423,7 @@ class TestPlacementAndManifest:
                 seen += 1
         assert seen == md.num_row_groups
 
-    def test_wkb_encoding_carries_the_column_too(self, tmp_path, streaming):
+    def test_wkb_encoding_carries_the_column_too(self, tmp_path):
         """`encoding="wkb"` writes an opaque binary geometry leaf, but the
         alignment rule is about the geometry's VERTICES, which survive the
         encoding - so the column is written, in the same place, and addressed the
@@ -438,13 +431,13 @@ class TestPlacementAndManifest:
         count (one binary value per row), so a WKB reader gets the vertex count
         from the decoded geometry rather than the manifest. FORMAT.md says so."""
         src = _squares_src(tmp_path / "src.parquet")
-        r = _build(src, tmp_path, "out", streaming=streaming, encoding="wkb",
+        r = _build(src, tmp_path, "out", encoding="wkb",
                    vertex_err=True, **_POLYGON_KW)
         assert pq.ParquetFile(r.parquet).schema_arrow.names == [
             VERTEX_ERR_COLUMN, "geometry"]
         md = pq.ParquetFile(r.parquet).metadata
-        vi = resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
-        m = read_manifest(str(r.manifest))
+        vi = _resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
+        m = Manifest.read(str(r.manifest))
         layer = m.layers[0]
         assert int(layer.byte_length_verr[0]) == md.row_group(0).column(vi).total_compressed_size
         assert int(layer.byte_offset_geom[0]) - int(layer.byte_length_verr[0]) == \
@@ -453,15 +446,15 @@ class TestPlacementAndManifest:
             "for WKB, num_values is the row count - not the vertex count, and so "
             "not the vertex_err value count either")
 
-    def test_num_values_is_also_the_vertex_err_value_count(self, tmp_path, streaming):
+    def test_num_values_is_also_the_vertex_err_value_count(self, tmp_path):
         """FORMAT.md leans on this: no separate count array is written because
         the geometry leaf's `num_values` already is the vertex count."""
         src = _squares_src(tmp_path / "src.parquet")
-        r = _build(src, tmp_path, "out", streaming=streaming, vertex_err=True,
+        r = _build(src, tmp_path, "out", vertex_err=True,
                    **_POLYGON_KW)
         md = pq.ParquetFile(r.parquet).metadata
-        vi = resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
-        m = read_manifest(str(r.manifest))
+        vi = _resolve_leaf_index(md, f"{VERTEX_ERR_COLUMN}.list.element")
+        m = Manifest.read(str(r.manifest))
         seen = 0
         for layer in m.layers:
             for i in range(len(layer.row_count)):
@@ -481,9 +474,7 @@ def _points_src(path, n=2_000, seed=7):
     return _write(path, [to_wkb(Point(a, b)) for a, b in zip(lon, lat)])
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_multipoint_is_refused_rather_than_given_a_meaningless_column(tmp_path,
-                                                                     streaming):
+def test_multipoint_is_refused_rather_than_given_a_meaningless_column(tmp_path):
     """A MultiPoint reaches VertexPipeline (nesting depth 1) and has the same
     Arrow shape as a LineString, so nothing structural stops DP from running down
     it - and the result would be a deterministic column of nonsense over an
@@ -493,20 +484,19 @@ def test_multipoint_is_refused_rather_than_given_a_meaningless_column(tmp_path,
                               (-118.2 + 0.01 * i, 33.8)])) for i in range(20)]
     src = _write(tmp_path / "src.parquet", wkb)
     with pytest.raises(ValueError, match="vertex_err is not defined"):
-        _build(src, tmp_path, "out", streaming=streaming, vertex_err=True,
+        _build(src, tmp_path, "out", vertex_err=True,
                row_group_size=8, n_feature_levels=1, level_bytes=None)
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_points_warn_and_ignore_the_flag(tmp_path, streaming):
+def test_points_warn_and_ignore_the_flag(tmp_path):
     """A point has no vertex error to record - there is no chord it could
     deviate from - so the flag is a no-op rather than an error, loudly."""
     src = _points_src(tmp_path / "src.parquet")
     with pytest.warns(UserWarning, match="vertex_err"):
-        r = _build(src, tmp_path, "out", streaming=streaming, vertex_err=True,
+        r = _build(src, tmp_path, "out", vertex_err=True,
                    targets=(600, 1_300), row_group_size=256)
     assert pq.ParquetFile(r.parquet).schema_arrow.names == ["geometry"]
-    header = read_manifest(str(r.manifest)).header
+    header = Manifest.read(str(r.manifest)).header
     assert VERTEX_ERR_COLUMN not in header
     assert "byte_length_verr" not in header["fields"]
 
@@ -522,7 +512,7 @@ def test_cli_vertex_err_flag(tmp_path):
                  "--feature-levels", "3", "--level-bytes", "320",
                  "--vertex-err"]) == 0
     assert pq.ParquetFile(out).schema_arrow.names == [VERTEX_ERR_COLUMN, "geometry"]
-    header = read_manifest(str(out.with_suffix(".gpqm"))).header
+    header = Manifest.read(str(out.with_suffix(".gpqm"))).header
     assert header[VERTEX_ERR_COLUMN] == {"encoding": "log2x8", "units": "grid"}
 
 
@@ -538,17 +528,16 @@ def test_cli_omits_the_column_by_default(tmp_path):
 # 9. Row order and row-group boundaries are unchanged by the flag.
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_the_flag_moves_no_row(tmp_path, streaming):
+def test_the_flag_moves_no_row(tmp_path):
     src = _squares_src(tmp_path / "src.parquet")
-    off = _build(src, tmp_path, "off", streaming=streaming, **_POLYGON_KW)
-    on = _build(src, tmp_path, "on", streaming=streaming, vertex_err=True,
+    off = _build(src, tmp_path, "off", **_POLYGON_KW)
+    on = _build(src, tmp_path, "on", vertex_err=True,
                 **_POLYGON_KW)
     assert (pq.read_table(off.parquet).column("geometry").to_pylist()
             == pq.read_table(on.parquet).column("geometry").to_pylist())
 
     def arrays(manifest):
-        m = read_manifest(str(manifest))
+        m = Manifest.read(str(manifest))
         fields = ("hilbert_start", "row_start", "row_count", "num_values",
                   "max_extent")
         return [{f: getattr(layer, f).tolist() for f in fields} for layer in m.layers]

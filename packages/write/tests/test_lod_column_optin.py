@@ -10,15 +10,11 @@ for a consumer that wants LOD filtering in a plain GeoParquet reader
 (`WHERE lod_level <= 1`).
 
 What must NOT change when the column is off: the row ORDER and the row-group
-boundaries, both still decided by the level internally (the numpy `level` array
-in-memory, the `ORDER BY` key streaming). Pinned here by building the same input
-both ways and comparing the geometry values and every manifest array that is not
-a byte offset - the offsets legitimately move, because a column left out of the
-file is bytes the geometry chunks no longer sit behind.
-
-The streaming/in-memory byte-identity guarantee is exercised in BOTH modes by
-`test_stream_geoarrow_geoparquet.py` and `test_vertex_streaming_byte_identity.py`,
-which are parametrized on `lod_column` rather than duplicated here.
+boundaries, both still decided by the level internally (the `ORDER BY` key in
+the streaming sort). Pinned here by building the same input both ways and
+comparing the geometry values and every manifest array that is not a byte
+offset - the offsets legitimately move, because a column left out of the file
+is bytes the geometry chunks no longer sit behind.
 """
 import json
 
@@ -30,7 +26,7 @@ from shapely import Point, Polygon, to_wkb
 
 import co_geoparquet
 from co_geoparquet.cli import main
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 
 _GEO_META = {"version": "1.1.0", "primary_column": "geometry",
              "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
@@ -83,80 +79,72 @@ def _names(parquet):
 # ---------------------------------------------------------------------------
 # 1. The new default: no `lod_level` column, no `lod_column` header key.
 # ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize("streaming", [False, True])
 @pytest.mark.parametrize("encoding", ["geoarrow", "wkb"])
 class TestPointDefaultOmitsTheColumn:
-    def test_output_schema_is_geometry_only(self, tmp_path, streaming, encoding):
+    def test_output_schema_is_geometry_only(self, tmp_path, encoding):
         src = _points_src(tmp_path / "src.parquet")
-        r = _build(src, tmp_path, "out", streaming=streaming, encoding=encoding,
+        r = _build(src, tmp_path, "out", encoding=encoding,
                    **_POINT_KW)
         assert _names(r.parquet) == ["geometry"]
 
-    def test_manifest_header_omits_lod_column(self, tmp_path, streaming, encoding):
+    def test_manifest_header_omits_lod_column(self, tmp_path, encoding):
         src = _points_src(tmp_path / "src.parquet")
-        r = _build(src, tmp_path, "out", streaming=streaming, encoding=encoding,
+        r = _build(src, tmp_path, "out", encoding=encoding,
                    **_POINT_KW)
-        assert "lod_column" not in read_manifest(str(r.manifest)).header
+        assert "lod_column" not in Manifest.read(str(r.manifest)).header
 
 
-@pytest.mark.parametrize("streaming", [False, True])
 class TestGeometryDefaultOmitsTheColumn:
-    def test_output_schema_is_geometry_only(self, tmp_path, streaming):
+    def test_output_schema_is_geometry_only(self, tmp_path):
         src = _polygons_src(tmp_path / "src.parquet")
-        r = _build(src, tmp_path, "out", streaming=streaming, **_POLYGON_KW)
+        r = _build(src, tmp_path, "out", **_POLYGON_KW)
         assert _names(r.parquet) == ["geometry"]
 
-    def test_manifest_header_omits_lod_column(self, tmp_path, streaming):
+    def test_manifest_header_omits_lod_column(self, tmp_path):
         src = _polygons_src(tmp_path / "src.parquet")
-        r = _build(src, tmp_path, "out", streaming=streaming, **_POLYGON_KW)
-        assert "lod_column" not in read_manifest(str(r.manifest)).header
+        r = _build(src, tmp_path, "out", **_POLYGON_KW)
+        assert "lod_column" not in Manifest.read(str(r.manifest)).header
 
-    def test_passthrough_attributes_are_still_written(self, tmp_path, streaming):
+    def test_passthrough_attributes_are_still_written(self, tmp_path):
         """Dropping `lod_level` must not drop the user's own columns with it -
         `note` is theirs, `lod_level` was ours."""
         src = _polygons_src(tmp_path / "src.parquet",
                             extra={"note": pa.array(["n"] * 400)})
-        r = _build(src, tmp_path, "out", streaming=streaming, **_POLYGON_KW)
+        r = _build(src, tmp_path, "out", **_POLYGON_KW)
         assert _names(r.parquet) == ["note", "geometry"]
 
 
 # ---------------------------------------------------------------------------
 # 2. The opt-in: the column, its type, and the header flag that records it.
 # ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize("streaming", [False, True])
-def test_point_opt_in_writes_a_uint8_column_and_the_header_flag(tmp_path, streaming):
+def test_point_opt_in_writes_a_uint8_column_and_the_header_flag(tmp_path):
     src = _points_src(tmp_path / "src.parquet")
-    r = _build(src, tmp_path, "out", streaming=streaming, lod_column=True, **_POINT_KW)
+    r = _build(src, tmp_path, "out", lod_column=True, **_POINT_KW)
     schema = pq.ParquetFile(r.parquet).schema_arrow
     assert schema.names == ["lod_level", "geometry"]
     assert schema.field("lod_level").type == pa.uint8()
-    assert read_manifest(str(r.manifest)).header["lod_column"] is True
+    assert Manifest.read(str(r.manifest)).header["lod_column"] is True
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_geometry_opt_in_writes_a_uint8_column_and_the_header_flag(tmp_path, streaming):
+def test_geometry_opt_in_writes_a_uint8_column_and_the_header_flag(tmp_path):
     src = _polygons_src(tmp_path / "src.parquet")
-    r = _build(src, tmp_path, "out", streaming=streaming, lod_column=True, **_POLYGON_KW)
+    r = _build(src, tmp_path, "out", lod_column=True, **_POLYGON_KW)
     schema = pq.ParquetFile(r.parquet).schema_arrow
     assert schema.names == ["lod_level", "geometry"]
     assert schema.field("lod_level").type == pa.uint8()
-    assert read_manifest(str(r.manifest)).header["lod_column"] is True
+    assert Manifest.read(str(r.manifest)).header["lod_column"] is True
 
 
 @pytest.mark.parametrize("kind,kw", [("points", _POINT_KW), ("polygons", _POLYGON_KW)])
-@pytest.mark.parametrize("streaming", [False, True])
-def test_the_written_level_is_the_manifest_layer_the_row_lands_in(tmp_path, kind, kw,
-                                                                  streaming):
+def test_the_written_level_is_the_manifest_layer_the_row_lands_in(tmp_path, kind, kw):
     """The opt-in column has to agree with the index that replaced it, or a
     consumer's `WHERE lod_level <= 1` would select different features than the
     reader's own level pick does."""
     src = (_points_src if kind == "points" else _polygons_src)(tmp_path / "src.parquet")
-    r = _build(src, tmp_path, "out", streaming=streaming, lod_column=True, **kw)
+    r = _build(src, tmp_path, "out", lod_column=True, **kw)
     written = np.asarray(pq.read_table(r.parquet, columns=["lod_level"])
                          .column("lod_level").to_pylist())
-    for level, layer in enumerate(read_manifest(str(r.manifest)).layers):
+    for level, layer in enumerate(Manifest.read(str(r.manifest)).layers):
         for start, count in zip(layer.row_start.tolist(), layer.row_count.tolist()):
             assert set(written[start:start + count].tolist()) == {level}, (
                 f"rows [{start}, {start + count}) sit in layer L{level} but carry "
@@ -168,15 +156,14 @@ def test_the_written_level_is_the_manifest_layer_the_row_lands_in(tmp_path, kind
 # ---------------------------------------------------------------------------
 
 def _layer_arrays(manifest, fields):
-    m = read_manifest(str(manifest))
+    m = Manifest.read(str(manifest))
     return [{f: getattr(layer, f).tolist() for f in fields} for layer in m.layers]
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_point_row_order_and_row_groups_are_unchanged_by_the_flag(tmp_path, streaming):
+def test_point_row_order_and_row_groups_are_unchanged_by_the_flag(tmp_path):
     src = _points_src(tmp_path / "src.parquet")
-    off = _build(src, tmp_path, "off", streaming=streaming, **_POINT_KW)
-    on = _build(src, tmp_path, "on", streaming=streaming, lod_column=True, **_POINT_KW)
+    off = _build(src, tmp_path, "off", **_POINT_KW)
+    on = _build(src, tmp_path, "on", lod_column=True, **_POINT_KW)
 
     g_off = pq.read_table(off.parquet, columns=["geometry.x", "geometry.y"])
     g_on = pq.read_table(on.parquet, columns=["geometry.x", "geometry.y"])
@@ -189,11 +176,10 @@ def test_point_row_order_and_row_groups_are_unchanged_by_the_flag(tmp_path, stre
     assert _layer_arrays(off.manifest, fields) == _layer_arrays(on.manifest, fields)
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_geometry_row_order_and_row_groups_are_unchanged_by_the_flag(tmp_path, streaming):
+def test_geometry_row_order_and_row_groups_are_unchanged_by_the_flag(tmp_path):
     src = _polygons_src(tmp_path / "src.parquet")
-    off = _build(src, tmp_path, "off", streaming=streaming, **_POLYGON_KW)
-    on = _build(src, tmp_path, "on", streaming=streaming, lod_column=True, **_POLYGON_KW)
+    off = _build(src, tmp_path, "off", **_POLYGON_KW)
+    on = _build(src, tmp_path, "on", lod_column=True, **_POLYGON_KW)
 
     g_off = pq.read_table(off.parquet).column("geometry").to_pylist()
     g_on = pq.read_table(on.parquet).column("geometry").to_pylist()
@@ -215,15 +201,13 @@ def test_omitting_the_column_makes_the_artifact_smaller(tmp_path):
 # ---------------------------------------------------------------------------
 # 4. A user column of the same name: passthrough when off, refused when on.
 # ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize("streaming", [False, True])
-def test_a_users_own_lod_level_column_passes_through_points(tmp_path, streaming):
+def test_a_users_own_lod_level_column_passes_through_points(tmp_path):
     """With the column off, `lod_level` is just another attribute name: co-geoparquet
     writes nothing of its own there, so the user's values must arrive intact."""
     values = (np.arange(4_000) % 7).astype(np.int64)
     src = _points_src(tmp_path / "src.parquet",
                       extra={"lod_level": pa.array(values)})
-    r = _build(src, tmp_path, "out", streaming=streaming, **_POINT_KW)
+    r = _build(src, tmp_path, "out", **_POINT_KW)
     t = pq.read_table(r.parquet)
     assert t.schema.names == ["lod_level", "geometry"]
     assert t.schema.field("lod_level").type == pa.int64(), "the user's type, not ours"
@@ -231,35 +215,31 @@ def test_a_users_own_lod_level_column_passes_through_points(tmp_path, streaming)
     assert sorted(t.column("lod_level").to_pylist()) == sorted(values.tolist())
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_a_users_own_lod_level_column_passes_through_polygons(tmp_path, streaming):
+def test_a_users_own_lod_level_column_passes_through_polygons(tmp_path):
     values = (np.arange(400) % 7).astype(np.int64)
     src = _polygons_src(tmp_path / "src.parquet",
                         extra={"lod_level": pa.array(values)})
-    r = _build(src, tmp_path, "out", streaming=streaming, **_POLYGON_KW)
+    r = _build(src, tmp_path, "out", **_POLYGON_KW)
     t = pq.read_table(r.parquet)
     assert t.schema.names == ["lod_level", "geometry"]
     assert t.schema.field("lod_level").type == pa.int64()
     assert sorted(t.column("lod_level").to_pylist()) == sorted(values.tolist())
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_the_opt_in_refuses_to_shadow_a_users_lod_level_column_points(tmp_path, streaming):
+def test_the_opt_in_refuses_to_shadow_a_users_lod_level_column_points(tmp_path):
     """Writing our `lod_level` over theirs would either duplicate the name in the
     schema or silently replace their data; both are worse than refusing."""
     src = _points_src(tmp_path / "src.parquet",
                       extra={"lod_level": pa.array(np.zeros(4_000, np.int64))})
     with pytest.raises(ValueError, match="lod_level"):
-        _build(src, tmp_path, "out", streaming=streaming, lod_column=True, **_POINT_KW)
+        _build(src, tmp_path, "out", lod_column=True, **_POINT_KW)
 
 
-@pytest.mark.parametrize("streaming", [False, True])
-def test_the_opt_in_refuses_to_shadow_a_users_lod_level_column_polygons(tmp_path,
-                                                                       streaming):
+def test_the_opt_in_refuses_to_shadow_a_users_lod_level_column_polygons(tmp_path):
     src = _polygons_src(tmp_path / "src.parquet",
                         extra={"lod_level": pa.array(np.zeros(400, np.int64))})
     with pytest.raises(ValueError, match="lod_level"):
-        _build(src, tmp_path, "out", streaming=streaming, lod_column=True, **_POLYGON_KW)
+        _build(src, tmp_path, "out", lod_column=True, **_POLYGON_KW)
 
 
 # ---------------------------------------------------------------------------
@@ -279,4 +259,4 @@ def test_cli_lod_column_flag_writes_it(tmp_path):
     assert main(["build", str(src), str(out), "--row-group-size", "256",
                  "--lod-column"]) == 0
     assert _names(out) == ["lod_level", "geometry"]
-    assert read_manifest(str(out.with_suffix(".gpqm"))).header["lod_column"] is True
+    assert Manifest.read(str(out.with_suffix(".gpqm"))).header["lod_column"] is True

@@ -1,18 +1,11 @@
-"""Byte-bounded row-group planning, shared by `build/vertex.py`'s in-memory
-path and `build/vertex_stream.py`'s streaming path: a row group closes when
-EITHER `row_group_size` rows or `target_bytes` of accumulated geometry bytes
-have been reached, whichever comes first, and never straddles an LOD level.
+"""Byte-bounded row-group planning for `build/feature_builder.py`: a row group
+closes when EITHER `row_group_size` rows or `target_bytes` of accumulated
+geometry bytes have been reached, whichever comes first, and never straddles
+an LOD level.
 
-Both paths must use the SAME closing rule (`find_take`) rather than two
-separate implementations, so they agree row-group-for-row-group whenever
-`target_bytes` doesn't happen to bind differently for reasons other than the
-rule itself (e.g. one path batching rows differently than the other).
-
-`build/feature.py` (the point path) is NOT built on this module. Points are
-fixed-width, so a row-count-only plan (`_row_group_plan_a`/`_chunk_bounds`,
-defined there) is exactly right, and that path's output has a byte-identity
-obligation to `geoparquet-tiling/tests/test_migration_parity.py` - left
-untouched.
+`build/density_builder.py` (the point path) is NOT built on this module. Points are
+fixed-width, so a plain row-count flush (slicing at `row_group_size`) is
+exactly right - there is no geometry-byte budget to plan against.
 """
 import numpy as np
 

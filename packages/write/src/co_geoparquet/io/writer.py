@@ -1,17 +1,14 @@
 """Parquet write options and manifest-layer assembly.
 
-WRITE_OPTS is the quantized int32 x/y encoding, used only by build/stream.py now
-that build/feature.py writes GeoArrow-encoded GeoParquet unconditionally (see
-GEOARROW_WRITE_OPTS). build/vertex.py writes a `seq` column instead of `x`/`y`
-and uses its own encoding.
+`WKB_WRITE_OPTS` and `geoarrow_write_opts()` are the two Parquet write-option sets this
+writer produces, defined once here rather than per builder, since `build/density_builder.py` and
+`build/feature_builder.py` both need identical options for the same encoding.
 
-The dtypes in `make_layer` are a wire contract with `manifest.format._FIELDS_02`:
+The dtypes in `make_layer` are a wire contract with `manifest.format.FieldSet`:
 byte_length_geom, num_values, row_count and byte_length_verr are int32, everything
-else int64. They
-lived in three copies across build/feature.py, build/vertex.py and build/stream.py,
-where one wrong dtype would have produced a manifest that failed only at read time.
+else int64. One wrong dtype here would produce a manifest that failed only at read time.
 
-The three builds still enumerate their own row groups - they differ for real
+The two builders still enumerate their own row groups - they differ for real
 reasons - and each ends with one make_layer() call.
 """
 import numpy as np
@@ -39,18 +36,18 @@ LOD_COLUMN = "lod_level"
 #: (`VertexConfig.vertex_err`, off by default). Written by the two geometry
 #: builders only - a point has no vertex error - and always as the column
 #: IMMEDIATELY BEFORE `geometry`, so its chunk is physically contiguous with the
-#: geometry span and a reader fetches both in one range (see `verr_length` and
+#: geometry span and a reader fetches both in one range (see `_verr_length` and
 #: docs/FORMAT.md's "vertex_err" section).
 VERTEX_ERR_COLUMN = "vertex_err"
 
 #: Internal columns FeaturePipeline appends to carry quantized coordinates and the
-#: Hilbert index into the low-level builder (build/feature.py, build/stream.py).
+#: Hilbert index into the low-level builder (build/density_builder.py).
 #: Reserved so they can never collide with a passthrough attribute column from
 #: the input GeoParquet - `x` and `y` in particular are extremely common
 #: attribute names, and a plain "x"/"y" collision either crashes
 #: (ArrowInvalid: Multiple matches for FieldRef.Name(x)) or, worse, resolves
-#: silently to the wrong column later on. See build/feature.py's
-#: `resolve_leaf_index` for the other half of this fix.
+#: silently to the wrong column later on. See this module's own
+#: `_resolve_leaf_index` for the other half of this fix.
 COGP_X = "__cogp_x"
 COGP_Y = "__cogp_y"
 COGP_HILBERT = "__cogp_hilbert"
@@ -59,8 +56,8 @@ COGP_HILBERT = "__cogp_hilbert"
 # key and the density quota, both of which work in grid space -- and they are lossy by
 # construction (18.7mm). Writing the de-quantized grid value back out made every point
 # artifact unfaithful to its source for no benefit: the output is float64 either way, so it
-# was paying 16 bytes per vertex to store ~31 bits per axis. See build/vertex.py, which has
-# always read source coordinates and is bit-faithful as a result.
+# was paying 16 bytes per vertex to store ~31 bits per axis. See build/feature_builder.py, which
+# reads source coordinates directly and is bit-faithful as a result.
 COGP_LON = "__cogp_lon"
 COGP_LAT = "__cogp_lat"
 RESERVED_PREFIX = "__cogp_"
@@ -74,9 +71,9 @@ RESERVED_PREFIX = "__cogp_"
 VERTEX_ERR_HEADER = {"encoding": "log2x8", "units": "grid"}
 
 #: Parquet write options for a WKB artifact, and for the geometry pipeline generally: one
-#: binary leaf, so there is no per-leaf `column_encoding` to set. `GEOARROW_WRITE_OPTS`
+#: binary leaf, so there is no per-leaf `column_encoding` to set. `geoarrow_write_opts()`
 #: below adds BYTE_STREAM_SPLIT for the two float64 coordinate leaves. Defined once here
-#: rather than per builder -- three modules used to carry byte-identical copies.
+#: rather than per builder, so the two builders can't drift apart on it.
 WKB_WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
 
 #: The two geometry encodings this writer produces. Checked by every entry point, so it
@@ -87,10 +84,53 @@ VALID_ENCODINGS = ("geoarrow", "wkb")
 #: artifact is written. Shared by both streaming builders.
 LEVEL_COLUMN = "_lv"
 
-GEOARROW_WRITE_OPTS = dict(
-    compression="zstd", use_dictionary=False, data_page_version="2.0",
-    column_encoding={"geometry.x": "BYTE_STREAM_SPLIT",
-                     "geometry.y": "BYTE_STREAM_SPLIT"})
+def geoarrow_write_opts(schema, geometry_column="geometry"):
+    """`WKB_WRITE_OPTS` plus BYTE_STREAM_SPLIT on the float64 coordinate leaves.
+
+    The leaf paths are READ FROM `schema` rather than spelled here, because pyarrow
+    SILENTLY IGNORES a `column_encoding` key that matches no leaf - the file still
+    writes, just without the encoding. Measured on a 5,000-row struct column: 839 bytes
+    with the right paths, 2,110 with wrong ones, and no error either way. Hard-coding
+    `geometry.x` would therefore turn any change in GeoArrow's nesting, or any geometry
+    column not called `geometry`, into a silent 2.5x size regression.
+
+    Raises instead, so the failure is a stopped build rather than a bigger artifact.
+    """
+    leaves = [f"{f}" for f in _float_leaf_paths(schema, geometry_column)]
+    if not leaves:
+        raise ValueError(
+            f"no float64 coordinate leaves under {geometry_column!r} in the schema "
+            f"about to be written: {schema.names}. BYTE_STREAM_SPLIT could not be "
+            "applied, and pyarrow would accept that silently - refusing instead.")
+    return dict(WKB_WRITE_OPTS,
+                column_encoding={leaf: "BYTE_STREAM_SPLIT" for leaf in leaves})
+
+
+def _float_leaf_paths(schema, geometry_column):
+    """Dotted paths of the float64 leaves under `geometry_column`, in schema order.
+
+    Walks the arrow type rather than assuming `x`/`y`: a GeoArrow coordinate struct is
+    `x`/`y` today, but the encoding applies to whatever float64 leaves the column has.
+    """
+    try:
+        field = schema.field(geometry_column)
+    except KeyError:
+        return []
+
+    out = []
+
+    def walk(f, path):
+        t = f.type
+        if pa.types.is_struct(t):
+            for i in range(t.num_fields):
+                walk(t.field(i), f"{path}.{t.field(i).name}")
+        elif pa.types.is_list(t) or pa.types.is_large_list(t):
+            walk(t.value_field, f"{path}.{t.value_field.name}")
+        elif pa.types.is_float64(t):
+            out.append(path)
+
+    walk(field, geometry_column)
+    return out
 
 
 def _check_column_free(names, column, flag):
@@ -152,7 +192,7 @@ def check_vertex_err_free(names, vertex_err):
 def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
     """GeoParquet 1.1 `geo` file metadata for a GeoArrow-encoded geometry column.
 
-    Defaults describe the point path unchanged. build/vertex.py passes the real
+    Defaults describe the point path unchanged. build/feature_builder.py passes the real
     covering encoding ("linestring", "polygon", "multipolygon", ...) and
     `geometry_types` for whatever GeoArrow actually produced.
 
@@ -174,8 +214,8 @@ def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
     column that already carries a concrete GeoArrow extension type in its
     schema — our WKB output writes the unwrapped flat-binary storage, so that
     column never has one. Every call site already knows its own `encoding` and
-    `geometry_types` exactly (build/vertex.py and build/vertex_stream.py
-    additionally cross-validate single-geometry-type consistency across the
+    `geometry_types` exactly (build/feature_builder.py additionally cross-validates
+    single-geometry-type consistency across the
     whole file, stricter than what the library infers) and bbox is never
     covered by this path either way — it needs a real aggregate over the
     written data (`_ga.box_agg`), which every build here already computes more
@@ -228,7 +268,7 @@ def column_spans(md, rg_index, xi, yi):
     return (cx.data_page_offset, length, cx.num_values)
 
 
-def column_span_single(md, rg_index, ci):
+def _column_span_single(md, rg_index, ci):
     """(byte_offset_geom, byte_length_geom, num_values) for one row group's single
     leaf column `ci`.
 
@@ -239,15 +279,15 @@ def column_span_single(md, rg_index, ci):
     rg = md.row_group(rg_index)
     c = rg.column(ci)
     assert c.dictionary_page_offset is None, (
-        "column_span_single requires dictionary encoding to be disabled")
+        "_column_span_single requires dictionary encoding to be disabled")
     return (c.data_page_offset, c.total_compressed_size, c.num_values)
 
 
-def verr_length(md, rg_index, vi, span):
+def _verr_length(md, rg_index, vi, span):
     """`byte_length_verr` for one row group: the `vertex_err` leaf chunk's size,
     with the adjacency the manifest relies on ASSERTED rather than assumed.
 
-    `span` is the 3-tuple `column_spans`/`column_span_single` returned for the
+    `span` is the 3-tuple `column_spans`/`_column_span_single` returned for the
     same row group. The manifest stores no offset for this column because it
     does not need one: the chunk ends exactly where the geometry span begins, so
     `byte_offset_geom - byte_length_verr` addresses it, and a reader that wants
@@ -260,7 +300,7 @@ def verr_length(md, rg_index, vi, span):
     byte_offset_geom, _byte_length_geom, _num_values = span
     c = md.row_group(rg_index).column(vi)
     assert c.dictionary_page_offset is None, (
-        "verr_length requires dictionary encoding to be disabled")
+        "_verr_length requires dictionary encoding to be disabled")
     end = c.data_page_offset + c.total_compressed_size
     assert end == byte_offset_geom, (
         f"row group {rg_index}: the {VERTEX_ERR_COLUMN} leaf chunk is not "
@@ -273,10 +313,10 @@ def verr_length(md, rg_index, vi, span):
 #: Columns a manifest never addresses as attributes: the geometry column is addressed by
 #: `byte_offset_geom`, `vertex_err` by `byte_length_verr`, and the layer index IS the LOD
 #: level, so addressing `lod_level` would let a reader pay for a constant it already knows.
-_NEVER_ADDRESSED = (VERTEX_ERR_COLUMN, "lod_level")
+_NEVER_ADDRESSED = (VERTEX_ERR_COLUMN, LOD_COLUMN)
 
 
-def attribute_span(md, rg_index, ci):
+def _attribute_span(md, rg_index, ci):
     """(byte_offset, byte_length) of one row group's chunk for column index `ci`.
 
     The WHOLE chunk, dictionary page included. `data_page_offset` points past a dictionary
@@ -293,7 +333,7 @@ def attribute_span(md, rg_index, ci):
     return (start, c.total_compressed_size)
 
 
-def eligible_attribute_columns(schema_arrow, geometry_column, requested=None):
+def _eligible_attribute_columns(schema_arrow, geometry_column, requested=None):
     """Top-level column names a manifest may address, in schema order.
 
     Excludes the geometry column and the reserved ones, and any NESTED column: a nested
@@ -313,33 +353,22 @@ def eligible_attribute_columns(schema_arrow, geometry_column, requested=None):
     return out
 
 
-def plan_attribute_columns(out_parquet, md, attribute_offsets):
+def _plan_attribute_columns(out_parquet, md, attribute_offsets):
     """`(names, leaf_indices)` for the attribute columns a manifest will address.
 
     Resolved from the WRITTEN file: its schema is what the artifact actually carries, and
-    the indices are what `attribute_span` addresses per row group. One helper because all
+    the indices are what `_attribute_span` addresses per row group. One helper because all
     four build paths need exactly this and had four copies of it.
     """
-    names = eligible_attribute_columns(
-        pq.ParquetFile(out_parquet).schema_arrow, geometry_column="geometry",
+    # `md.schema.to_arrow_schema()` rather than re-opening the file for
+    # `schema_arrow`: they are equal, and the caller already holds `md`.
+    names = _eligible_attribute_columns(
+        md.schema.to_arrow_schema(), geometry_column="geometry",
         requested=None if attribute_offsets is None else list(attribute_offsets))
-    return names, [resolve_leaf_index(md, n) for n in names]
+    return names, [_resolve_leaf_index(md, n) for n in names]
 
 
-def attribute_header(out_parquet, names):
-    """The `attributes` header entry, or `{}` when nothing is addressed.
-
-    Absent rather than empty when there is nothing to say, the same convention `vertex_err`
-    and `lod_column` follow. Each entry carries the column's schema subtree so a reader can
-    decode it without the footer.
-    """
-    if not names:
-        return {}
-    return {"attributes": [{"name": n, "parquet_schema": attribute_schema(out_parquet, column=n)}
-                           for n in names]}
-
-
-def resolve_leaf_index(md, path):
+def _resolve_leaf_index(md, path):
     """The column index whose full dotted leaf path is exactly `path` (e.g.
     "geometry.x"), NOT `md.schema.names.index(...)`.
 
@@ -373,6 +402,9 @@ class ArtifactSpans:
     """
 
     def __init__(self, out_parquet, md, encoding, attribute_offsets=None, vertex_err=False):
+        #: The artifact this describes. Held so the header methods below read the file
+        #: this object was built from rather than taking the path again.
+        self.path = out_parquet
         self.md = md
         self.encoding = encoding
         self.vertex_err = vertex_err
@@ -382,36 +414,36 @@ class ArtifactSpans:
             # that name riding through a build that writes its own -- and taking the first
             # two paths would then pick that one. Suffix-matching selects the coordinates
             # whatever else shares the name.
-            paths = geometry_leaf_paths(out_parquet)
+            paths = geometry_leaf_paths(md)
             xs = [p for p in paths if p.endswith(".x")]
             ys = [p for p in paths if p.endswith(".y")]
             if len(xs) != 1 or len(ys) != 1:
                 raise ValueError(
                     f"expected exactly one x and one y coordinate leaf under the geometry "
                     f"column, found x={xs} y={ys} in {out_parquet}")
-            self._xi = resolve_leaf_index(md, xs[0])
-            self._yi = resolve_leaf_index(md, ys[0])
+            self._xi = _resolve_leaf_index(md, xs[0])
+            self._yi = _resolve_leaf_index(md, ys[0])
         else:
-            self._gi = resolve_leaf_index(md, "geometry")
+            self._gi = _resolve_leaf_index(md, "geometry")
         if vertex_err:
-            (vpath,) = geometry_leaf_paths(out_parquet, column=VERTEX_ERR_COLUMN)
-            self._vi = resolve_leaf_index(md, vpath)
-        self.attr_names, self._attr_indices = plan_attribute_columns(
+            (vpath,) = geometry_leaf_paths(md, column=VERTEX_ERR_COLUMN)
+            self._vi = _resolve_leaf_index(md, vpath)
+        self.attr_names, self._attr_indices = _plan_attribute_columns(
             out_parquet, md, attribute_offsets)
 
     def span(self, rg_index):
         """`(byte_offset_geom, byte_length_geom, num_values)` for one row group."""
         if self.encoding == "geoarrow":
             return column_spans(self.md, rg_index, self._xi, self._yi)
-        return column_span_single(self.md, rg_index, self._gi)
+        return _column_span_single(self.md, rg_index, self._gi)
 
     def verr(self, rg_index, span):
         """`byte_length_verr`, with the adjacency to `span` asserted."""
-        return verr_length(self.md, rg_index, self._vi, span)
+        return _verr_length(self.md, rg_index, self._vi, span)
 
     def attrs(self, rg_index):
         """One `(offset, length)` per addressed attribute column, in header order."""
-        return [attribute_span(self.md, rg_index, ci) for ci in self._attr_indices]
+        return [_attribute_span(self.md, rg_index, ci) for ci in self._attr_indices]
 
     def geometry_bytes(self):
         """Total compressed bytes of the geometry column across every row group."""
@@ -420,19 +452,59 @@ class ArtifactSpans:
                    for i in range(self.md.num_row_groups) for c in cols)
 
 
+    def attribute_header(self):
+        """The `attributes` header entry, or `{}` when nothing is addressed.
+
+        Absent rather than empty when there is nothing to say, the same convention
+        `vertex_err` and `lod_column` follow. Each entry carries the column's schema
+        subtree so a reader can decode it without the footer.
+        """
+        if not self.attr_names:
+            return {}
+        return {"attributes": [
+            {"name": n, "parquet_schema": attribute_schema(self.path, column=n)}
+            for n in self.attr_names]}
+
+    def footer_free_header(self, bbox, geometry_types, codec):
+        """The manifest 0.2 header keys that let a reader decode geometry without
+        ever fetching the Parquet footer.
+
+        `hyparquet` needs a `FileMetaData` to read a column: schema tree, plus per
+        row group a `ColumnMetaData` with `data_page_offset`, `total_compressed_size`,
+        `num_values`, `type`, `path_in_schema` and `codec`. The per-row-group half of
+        that comes from the manifest's own span/`num_values` arrays; these four keys
+        supply the rest, which is otherwise footer-only. Measured motivation: the
+        footer is 10.40 MB for the ca-buildings artifact and 3.42 MB for ca-segments,
+        read and thrift-parsed before the first pixel - for offsets the manifest
+        already had. Over S3 on the same bytes read both ways that is first pixels at
+        699 ms / 10.61 MB against 137 ms / 218 KB (docs/MEASUREMENTS.md).
+
+        `bbox` is the whole artifact's lon/lat extent, previously only in the
+        Parquet's `geo` metadata (so also footer-only, so also unavailable for the
+        initial `fitToArtifact`). `codec` is recorded rather than assumed even though
+        every writer here uses zstd. `parquet_schema` is COPIED from the written
+        file's footer (see `io/footer.py`) rather than reconstructed, so nullability
+        is exactly pyarrow's; ~300 B gzipped.
+        """
+        return {"bbox": [float(v) for v in bbox],
+                "geometry_types": list(geometry_types),
+                "codec": codec,
+                "parquet_schema": geometry_schema_elements(self.path)}
+
+
 def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
               max_extent=None, byte_length_verr=None, attribute_spans=None):
-    """Assemble a Layer with the dtypes manifest.format._FIELDS_02 requires.
+    """Assemble a Layer with the dtypes manifest.format.FieldSet declares.
 
     `hilbert_starts` holds one more entry than `row_counts`: the trailing sentinel
     bounds the last row group. `spans` is an iterable of the 3-tuples
-    `column_spans` (GeoArrow) or `column_span_single` (WKB) returns, one per row
+    `column_spans` (GeoArrow) or `_column_span_single` (WKB) returns, one per row
     group - the same shape for both encodings, since manifest 0.2 declares one
     field set for both.
 
     `max_extent` and `byte_length_verr` are the two optional field groups (see
     `manifest.format`): passed when the build writes them, left None otherwise,
-    and the caller declares the matching `fields=` tuple to `write_manifest`.
+    and the caller declares the matching `FieldSet` to `Manifest.write`.
     """
     if spans is None:
         raise ValueError("make_layer requires spans")
@@ -468,30 +540,3 @@ def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
         setattr(layer, f"byte_offset_attr{i}", np.array(offs, dtype=np.int64))
         setattr(layer, f"byte_length_attr{i}", np.array(lens, dtype=np.int32))
     return layer
-
-
-def footer_free_header(out_parquet, bbox, geometry_types, codec):
-    """The manifest 0.2 header keys that let a reader decode geometry without
-    ever fetching the Parquet footer.
-
-    `hyparquet` needs a `FileMetaData` to read a column: schema tree, plus per
-    row group a `ColumnMetaData` with `data_page_offset`, `total_compressed_size`,
-    `num_values`, `type`, `path_in_schema` and `codec`. The per-row-group half of
-    that comes from the manifest's own span/`num_values` arrays; these four keys
-    supply the rest, which is otherwise footer-only. Measured motivation: the
-    footer is 10.40 MB for the ca-buildings artifact and 3.42 MB for ca-segments,
-    read and thrift-parsed before the first pixel - for offsets the manifest
-    already had. Over S3 on the same bytes read both ways that is first pixels at
-    699 ms / 10.61 MB against 137 ms / 218 KB (docs/MEASUREMENTS.md).
-
-    `bbox` is the whole artifact's lon/lat extent, previously only in the
-    Parquet's `geo` metadata (so also footer-only, so also unavailable for the
-    initial `fitToArtifact`). `codec` is recorded rather than assumed even though
-    every writer here uses zstd. `parquet_schema` is COPIED from the written
-    file's footer (see `io/footer.py`) rather than reconstructed, so nullability
-    is exactly pyarrow's; ~300 B gzipped.
-    """
-    return {"bbox": [float(v) for v in bbox],
-            "geometry_types": list(geometry_types),
-            "codec": codec,
-            "parquet_schema": geometry_schema_elements(out_parquet)}
