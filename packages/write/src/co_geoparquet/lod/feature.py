@@ -26,11 +26,9 @@ from .ladder import Ladder
 class FeatureStats:
     """The per-feature columns a selector reads, whichever path measured them.
 
-    One shape for both paths deliberately: `pipeline.py` fills it from
-    `io.sources.geometry_stats_from_wkb` and `build/vertex_stream.py` from the Stage 1
-    sidecar, and the two MUST cut the identical ladder or the byte-identity guarantee
-    between the in-memory and streaming builds breaks. Sharing the value object is what
-    makes that a single call rather than two hand-kept-in-sync branches.
+    `build/vertex_stream.py` fills it from the Stage 1 sidecar - one DuckDB scan
+    producing `lod_input`, `npoints` and `renderable` per feature - and hands it to a
+    selector, which is the only thing that reads these columns.
 
     Every field is optional because the selectors need different subsets: the area
     selector never looks at `classes`, the class selector never computes `area`, and the

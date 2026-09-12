@@ -9,7 +9,7 @@ import json
 import pyarrow as pa
 import pytest
 
-from co_geoparquet.io.geoparquet import _check_crs, geometry_column_of
+from co_geoparquet.io.reader import _check_crs, geometry_column_of
 
 
 def _meta_with_crs(crs):
@@ -40,7 +40,7 @@ def test_named_geometry_column_is_honoured():
 def test_explicit_override_must_exist_in_the_file():
     # "geom" alone is a substring of "geometry", so it also matches the
     # fallthrough's "no geometry column found" message -- removing the
-    # explicit-override check entirely (io/geoparquet.py:30-34) would still
+    # explicit-override check entirely (io/reader.py's `geometry_column_of`) would still
     # raise (via the fallthrough) and this would keep passing. Anchor on the
     # explicit branch's own wording instead.
     with pytest.raises(ValueError, match="geometry column 'geom' not found"):

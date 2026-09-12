@@ -203,24 +203,26 @@ def _walk_pages(blob, want_values):
     self-describing thrift structs (`PageHeader`, with `compressed_page_size` and
     a per-page value count), so summing header length + compressed size until
     `want_values` values are accounted for lands exactly on the y leaf's
-    `data_page_offset`. Implemented here with the writer's own thrift reader, so
-    the test exercises the contract rather than restating the arithmetic that
-    produced the manifest.
+    `data_page_offset`. Implemented with fastparquet's own thrift reader, so the
+    test exercises the contract a reader would rely on rather than restating the
+    arithmetic that produced the manifest.
     """
-    from co_geoparquet.io.footer import _Reader
+    import numpy as np
+    from fastparquet.cencoding import NumpyIO, from_buffer
 
+    buf = np.frombuffer(blob, dtype="uint8")
     pos, seen, pages = 0, 0, 0
     while seen < want_values:
-        r = _Reader(blob, pos)
-        hdr = r.struct()
-        header_len = r.pos - pos
-        compressed = hdr[3]
-        # field 5 is DataPageHeader (v1), field 8 DataPageHeaderV2; both carry
-        # num_values as their own field 1.
-        page_header = hdr.get(8) or hdr.get(5)
-        assert page_header is not None, f"page at {pos} is not a data page: {sorted(hdr)}"
-        seen += page_header[1]
-        pos += header_len + compressed
+        io = NumpyIO(buf[pos:].copy())
+        hdr = from_buffer(io, "PageHeader")
+        header_len = io.tell()
+        # A v1 data page carries `data_page_header`, a v2 one `data_page_header_v2`;
+        # both expose `num_values`.
+        page = (hdr.data_page_header if hdr.data_page_header is not None
+                else hdr.data_page_header_v2)
+        assert page is not None, f"page at {pos} is not a data page"
+        seen += page.num_values
+        pos += header_len + hdr.compressed_page_size
         pages += 1
         assert pages < 10_000, "page walk did not terminate"
     return pos, pages

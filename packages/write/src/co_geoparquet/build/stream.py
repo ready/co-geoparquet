@@ -45,6 +45,29 @@ from ..manifest.format import FieldSet, Manifest
 # so this carries no column_encoding entry.
 
 
+
+def _batches_with_actionable_overflow(reader, batch_rows):
+    """Yield `reader`'s batches, translating Arrow's 2 GB string-offset overflow into
+    an error that names the workaround.
+
+    DuckDB raises this from its Arrow appender with no indication that `batch_rows` is
+    the lever, so the raw message sends a caller looking in the wrong place.
+    """
+    try:
+        for batch in reader:
+            yield batch
+    except OSError as exc:
+        if "string" not in str(exc) or "2147483647" not in str(exc):
+            raise
+        raise OSError(
+            f"{exc}\n\n"
+            f"This input has a string column whose total bytes exceed Arrow's 2 GB "
+            f"offset limit within a single batch. Rebuild with a smaller batch size - "
+            f"batch_rows={batch_rows} was used here; batch_rows=5000 is known to work "
+            f"for this shape - so DuckDB emits several smaller Arrow batches instead "
+            f"of one oversized one."
+        ) from exc
+
 def _lod_sidecar(ingested_path, side_path, targets, alpha):
     """Pass 1: read coordinates only, assign levels, write a positional sidecar.
 
@@ -224,6 +247,15 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
             POSITIONAL JOIN read_parquet('{sd}') l
             ORDER BY l.lod_level, s.__cogp_hilbert, s._pos
         """).to_arrow_reader(batch_rows)  # not fetch_record_batch: deprecated in duckdb 1.5.5
+
+        # DuckDB hands back ONE Arrow batch per `batch_rows` rows, so an input with
+        # fewer rows than that arrives whole - and a string column whose total bytes
+        # exceed 2 GB then overflows Arrow's int32 string offsets inside DuckDB's own
+        # appender. The failure is parametric, not structural: it is reachable at the
+        # default `batch_rows` and disappears at a smaller one. Raise something a
+        # caller can act on rather than letting DuckDB's message surface alone.
+        # `tests/test_feature_take_chunking.py` pins this as a strict xfail.
+        reader = _batches_with_actionable_overflow(reader, batch_rows)
 
         write_opts = GEOARROW_WRITE_OPTS if encoding == "geoarrow" else WKB_WRITE_OPTS
         def _to_output_table(chunk, bbox):

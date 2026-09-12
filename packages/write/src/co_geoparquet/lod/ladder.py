@@ -71,7 +71,7 @@ class Ladder:
     def geometry_bytes(self, npoints):
         """Raw geometry bytes per feature, from its stored vertex count.
 
-        `npoints` is the sidecar's `ST_NPoints` (`io/sidecar.py`'s `feature_metadata`),
+        `npoints` is the sidecar's `ST_NPoints` (`io/reader.py`'s `feature_metadata`),
         counted independently of the vertex count the written GeoArrow storage itself
         carries (`GeoArrowGeometry.counts`). Those two must agree exactly, ring-closing
         vertices included, or the ladder is charged for different vertices than the

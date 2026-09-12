@@ -1,9 +1,9 @@
 """Stages 2-3 of the streaming vertex build path: assign LOD levels and Hilbert
-order over `io/sidecar.py`'s cheap Stage 1 metadata, then join that assignment
+order over `io/reader.py`'s cheap Stage 1 metadata, then join that assignment
 back to the source and stream it out sorted by `(lod_level, hilbert)` via
 DuckDB's spilling external sort.
 
-Stage 1 (already built, `io/sidecar.py`'s `feature_metadata`) produces one small
+Stage 1 (already built, `io/reader.py`'s `feature_metadata`) produces one small
 row per feature - `feature_index`, `lod_input`, `cx`, `cy`, `ext`, `renderable`,
 `npoints` (and `length` for the class selector) - without
 decoding geometry. `cx`/`cy` are ALREADY the quantized bounding-box center (see
@@ -154,7 +154,7 @@ def assign_levels(src=None, *, selector="area", geometry_column=None, class_colu
     # override (a degenerate feature is never force-promoted to level 0 just
     # because its dead bbox extent happens to look huge), so this must run
     # AFTER the oversize_span line above, not before. `renderable` comes
-    # straight from the sidecar (io/sidecar.py's `feature_metadata`),
+    # straight from the sidecar (io/reader.py's `feature_metadata`),
     # which reproduces `_feature_stats`'s unrenderable rule (< 2 vertices, or
     # any non-finite coordinate) in SQL - no geometry is decoded here to
     # recompute it.
