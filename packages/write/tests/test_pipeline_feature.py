@@ -65,7 +65,7 @@ def _ingested_equivalent(tmp_path, ingested_geoparquet):
     primitive, which still expects that shape — a direct point of comparison against
     `FeaturePipeline.build()`, which now does this quantize step internally.
     """
-    from co_geoparquet.io.geoparquet import _check_crs, geometry_column_of
+    from co_geoparquet.io.reader import _check_crs, geometry_column_of
     from co_geoparquet.io.geometry import GeoArrowGeometry
 
     table = pq.read_table(ingested_geoparquet)

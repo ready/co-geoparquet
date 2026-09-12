@@ -3,7 +3,7 @@ as a row but excluded from every manifest render layer.
 
 `io/geometry.py`'s `GeoArrowGeometry.feature_stats` (min_vertices=2, non-finite
 coordinate check) marks a feature unrenderable via its `keep` mask, the rule every
-line/polygon build applies. `io/sidecar.py`'s `feature_metadata` (Stage 1)
+line/polygon build applies. `io/reader.py`'s `feature_metadata` (Stage 1)
 computes the same determination in SQL (`ST_NPoints >= 2` plus a per-vertex
 `bool_and(isfinite(x) AND isfinite(y))` -- see that module's docstring for why
 DuckDB's own bbox aggregates can't be reused for the finiteness half) and

@@ -163,7 +163,7 @@ def _no_geometry_types_geoparquet(tmp_path, column_name, filename, seed=11, n=20
 
 def test_levels_works_on_geoparquet_without_geometry_types(tmp_path):
     """`geometry_types` is optional GeoParquet metadata. `assign_levels` reads the
-    file straight through DuckDB via `io/sidecar.py`'s `feature_metadata` - a real
+    file straight through DuckDB via `io/reader.py`'s `feature_metadata` - a real
     GeoParquet file with a `wkb`-named column plus `geo` metadata is the shape
     that broke when DuckDB's own GeoParquet auto-conversion collided with our
     explicit ST_GeomFromWKB. Kept as its own case because it guards that

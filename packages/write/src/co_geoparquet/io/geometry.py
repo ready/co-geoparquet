@@ -7,14 +7,13 @@ per-vertex error column.
 first use and cached, so a caller wanting several of `coords`, `feature_stats`
 and `extents` together only pays for one pass over the geometry's list
 nesting - what lets `build/vertex_stream.py`'s per-batch prep read that
-nesting once for `counts` and `extents()`. The opt-in `vertex_err` column does
-NOT share that cache: it calls `_ring_bounds` and then its own
-`_flatten_with_counts`, two full passes on its own (see `GeoArrowGeometry`'s
-docstring below) - so a batch built with `vertex_err=True` reads the nesting
-three times in total (one shared walk for `counts`/`extents()`, plus the two
-inside `vertex_err`; measured by instrumenting both walk functions and
-replaying `_prepare_batch`'s `counts` -> `extents()` -> `vertex_err()`
-sequence).
+nesting once for `counts` and `extents()`. The opt-in `vertex_err` column needs
+RING boundaries, which the feature-level cache cannot supply, so it runs
+`_ring_bounds` of its own - but it takes the cached per-feature `counts` rather
+than walking again for them. A batch built with `vertex_err=True` therefore reads
+the nesting twice in total: one shared walk for `counts`/`extents()`, plus
+`_ring_bounds`. Measured by instrumenting both walk functions and replaying
+`_prepare_batch`'s `counts` -> `extents()` -> `vertex_err()` sequence.
 
 Measured on 400k real California buildings, all three routes producing byte-identical
 coordinates (the geoparquet-tiling research repo's docs/RESULTS.md §24):
@@ -82,11 +81,11 @@ class GeoArrowGeometry:
     a caller wanting several of `feature_stats`/`extents`/`coords` together
     shares one walk instead of repeating it. `wkb_storage` does not touch that
     cache at all - it re-serializes `array` through GeoArrow's own conversion,
-    not a call to either walk function below. `vertex_err` does not share the
-    cache either and costs two walks on its own - `_ring_bounds` then
-    `_flatten_with_counts`, both over the full nesting - so a caller running
-    `counts`/`extents()` and then `vertex_err()`, as `_prepare_batch` does when
-    `vertex_err=True`, reads the nesting three times in total (measured by
+    not a call to either walk function below. `vertex_err` shares the cached
+    `counts` but still runs `_ring_bounds` for the ring boundaries the
+    feature-level cache cannot supply, so it costs one additional walk - a caller
+    running `counts`/`extents()` and then `vertex_err()`, as `_prepare_batch` does
+    when `vertex_err=True`, reads the nesting twice in total (measured by
     instrumenting both walk functions and replaying that exact call sequence).
     """
 
@@ -143,7 +142,13 @@ class GeoArrowGeometry:
         return _wkb_storage(self.array, self.geom_type)
 
     def vertex_err(self):
-        return vertex_err_array(self.array, self.geom_type)
+        """Per-vertex Douglas-Peucker importance, uint8-quantized.
+
+        Passes this instance's cached per-feature `counts` through, so this costs one
+        nesting walk (`_ring_bounds`, which needs ring boundaries the feature-level
+        cache cannot supply) rather than two.
+        """
+        return vertex_err_array(self.array, self.geom_type, counts=self.counts)
 
 
 def _decode_wkb(wkb, promote_multi=False):
@@ -263,7 +268,7 @@ _VERR_FIELD = pa.field("element", pa.uint8(), nullable=False)
 _VERR_UNSUPPORTED = ("Point", "MultiPoint")
 
 
-def vertex_err_array(geometry, geom_type=None):
+def vertex_err_array(geometry, geom_type=None, counts=None):
     """The `vertex_err` column for `geometry`: `list<element: uint8>`, one list
     per feature, one value per leaf vertex, in leaf-vertex order.
 
@@ -305,7 +310,12 @@ def vertex_err_array(geometry, geom_type=None):
         ring_bad = np.diff(csum[ring_offsets]) > 0
         values[np.repeat(ring_bad, np.diff(ring_offsets))] = VERR_INFINITE
 
-    _leaf, counts = _flatten_with_counts(geometry)
+    # `counts` is the per-feature vertex count. A caller holding a decoded
+    # `GeoArrowGeometry` already has it cached, and passing it in is the difference
+    # between this function walking the nesting once (for `_ring_bounds`, which needs
+    # RING boundaries the feature-level cache cannot supply) and twice.
+    if counts is None:
+        _leaf, counts = _flatten_with_counts(geometry)
     offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
     if offsets[-1] > np.iinfo(np.int32).max:
         raise ValueError(
@@ -329,7 +339,7 @@ def _feature_stats(geom, min_vertices=2, with_hilbert=True):
 
     `with_hilbert=False` (from `extents()`) skips only the final
     `xy_to_hilbert` call; the centroid/extent loop above it is untouched, since
-    `io/sidecar.py` computes the same `cx`/`cy`/`ext` in SQL and the two must
+    `io/reader.py`'s `feature_metadata` computes the same `cx`/`cy`/`ext` in SQL and the two must
     agree row for row.
     """
     n_feat = len(geom.array)

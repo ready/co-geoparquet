@@ -22,7 +22,7 @@ from co_geoparquet.io.geometry import GeoArrowGeometry
 from co_geoparquet.io.writer import LEVEL_COLUMN as _LEVEL
 from co_geoparquet.build.vertex_stream import (assign_levels, spilling_sort,
                                                stream_sorted)
-from co_geoparquet.io.sidecar import feature_metadata
+from co_geoparquet.io.reader import feature_metadata
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
 ROAD_CLASSES = ("motorway", "trunk", "primary", "secondary", "tertiary", "residential",
