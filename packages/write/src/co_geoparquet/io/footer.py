@@ -177,14 +177,17 @@ def geometry_schema_elements(path, column="geometry"):
     raise ValueError(f"{path} has no top-level column named {column!r}")
 
 
-def geometry_leaf_paths(path, column="geometry"):
+def geometry_leaf_paths(md, column="geometry"):
     """Dotted leaf paths under `column`, in file order.
 
     The order the manifest's span assumes: for GeoArrow that is the `x` leaf then
     the `y` leaf, written adjacently, which is why one byte range addresses both.
     Used to assert that assumption rather than trust it.
+
+    Takes the already-read `FileMetaData` rather than a path: every caller holds one,
+    and re-opening the artifact to fetch it again parses its footer a second time -
+    which on a production artifact is tens of thousands of row groups.
     """
-    md = pq.ParquetFile(path).metadata
     prefix = column + "."
     return [md.schema.column(i).path for i in range(len(md.schema.names))
             if md.schema.column(i).path == column

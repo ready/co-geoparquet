@@ -52,8 +52,7 @@ from ..io.reader import GeoParquetReader
 from ..io.writer import (LEVEL_COLUMN, LOD_COLUMN, NULL_LEVEL, VALID_ENCODINGS,
                           VERTEX_ERR_COLUMN, WKB_WRITE_OPTS,
                           VERTEX_ERR_HEADER, check_lod_column_free,
-                          check_vertex_err_free, attribute_header, ArtifactSpans, footer_free_header,
-                          geo_metadata, make_layer)
+                          check_vertex_err_free, ArtifactSpans, geo_metadata, make_layer)
 from ..lod import FeatureSelector, FeatureStats, Ladder
 from ..manifest.format import FieldSet, Manifest
 
@@ -498,8 +497,8 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         # Present only when the column is.
         **({"lod_column": True} if lod_column else {}),
         **({VERTEX_ERR_COLUMN: VERTEX_ERR_HEADER} if vertex_err else {}),
-        **attribute_header(out_parquet, sp.attr_names),
-        **footer_free_header(out_parquet, bbox, [geom_type],
+        **sp.attribute_header(),
+        **sp.footer_free_header(bbox, [geom_type],
                              WKB_WRITE_OPTS["compression"]),
     }
     manifest_bytes = Manifest(header=header, layers=layers).write(
