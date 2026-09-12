@@ -99,7 +99,7 @@ def _build(tmp_path, name, src, **extra):
     # each), so the byte ladder spreads these 20 features over several levels instead
     # of dropping the whole fixture into level 0 under the 2 MiB default - and the
     # NaN polygon, which carries 80 B of its own, must not shift that cut (an
-    # unrenderable feature is excluded from the ranking, see lod/feature.py's
+    # unrenderable feature is excluded from the ranking, see lod/feature_selector.py's
     # `AreaSelector.rank`).
     # `lod_column=True`: what this file checks IS the per-row level (including
     # the NULL_LEVEL set), read back off the artifact, and the column is opt-in -

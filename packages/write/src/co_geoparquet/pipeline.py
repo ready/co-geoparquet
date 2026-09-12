@@ -285,7 +285,7 @@ class VertexConfig(BuildConfig):
     budgets: level L holds features up to `level_bytes * level_ratio**L` of
     accumulated raw geometry (16 B/vertex), and `n_feature_levels` of them are
     budgeted before one remainder level. This is what bounds first paint, since
-    the reader always fetches all of level 0 - see `lod.feature` and
+    the reader always fetches all of level 0 - see `lod.feature_selector` and
     docs/superpowers/specs/2026-09-03-byte-capped-lod-ladder-design.md.
     `level_bytes=None` restores the count-based ladder (a fraction of the feature
     count by area, or whole classes), which is what anyone who needs unpunctured

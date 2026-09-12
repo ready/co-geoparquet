@@ -1,6 +1,6 @@
 """Which features appear at which level: rank the features, then cut the ranking.
 
-Points use a density quota (`lod.density`). Lines and polygons are RANKED here - by area
+Points use a density quota (`lod.density_selector`). Lines and polygons are RANKED here - by area
 for discrete polygons, by class then length for networks - and the ranking is cut by
 `lod.ladder.Ladder`.
 
@@ -20,6 +20,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from .ladder import Ladder
+from .selector import Selector
 
 
 @dataclass
@@ -49,16 +50,13 @@ class FeatureStats:
         return 0
 
 
-class FeatureSelector:
+class FeatureSelector(Selector):
     """Assign one LOD level per feature. Rank, then cut.
 
     Template method: `levels()` is the whole algorithm and subclasses do not override it.
     They supply `rank()`, the ordering, and `count_levels()`, the count ladder - which is
     NOT always a cut of the same ranking, see `ClassSelector`.
     """
-
-    def __init__(self, ladder=None):
-        self.ladder = Ladder() if ladder is None else ladder
 
     @staticmethod
     def for_name(name, class_order=None, ladder=None):
