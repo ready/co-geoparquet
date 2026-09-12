@@ -241,7 +241,7 @@ against something that no longer exists to measure. Each is labelled in place.
 
 | number | what it measured | where it is quoted |
 |---|---|---|
-| L0 = 20.2 MB (`ca-buildings`), 31.5 MB (`ca-segments`); 98 / 159 row groups | the count-based LOD ladder these artifacts had before `level_bytes` | `packages/write/src/co_geoparquet/lod/feature.py`, `packages/layers/src/buffer.ts` |
+| L0 = 20.2 MB (`ca-buildings`), 31.5 MB (`ca-segments`); 98 / 159 row groups | the count-based LOD ladder these artifacts had before `level_bytes` | `packages/write/src/co_geoparquet/lod/feature_selector.py`, `packages/layers/src/buffer.ts` |
 | 294 / 477 requests for a statewide L0 | the same artifacts read with `geometry` + `lod_level`, one request per column chunk | `packages/layers/src/buffer.ts` |
 | 22.1 s / 31.5 MB, 42.4 s / 281.6 MB, 42.2 s / 1000.3 MB | three read-ahead strategies tried before span planning, on the 0.1 `ca-segments` artifact | `packages/layers/src/buffer.ts#planSpans` |
 | 5.8 s median duration for a 66 KB chunk; 3042 MB heap of 4192 MB | a browser session against S3 over HTTP/1.1 | `packages/layers/src/buffer.ts`, `viewer/app.js` |

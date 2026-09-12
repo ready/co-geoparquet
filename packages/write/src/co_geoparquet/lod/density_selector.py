@@ -1,7 +1,7 @@
 """Which points appear at which level: nested quadtree grids with a sublinear per-cell
 quota.
 
-Points are not ranked and cut the way shapes are (`lod.feature`) - every point is the same
+Points are not ranked and cut the way shapes are (`lod.feature_selector`) - every point is the same
 size, so there is nothing to rank by. What matters instead is even coverage: level 0 should
 look like the dataset, not like its densest corner. Each level lays a grid over the
 still-unassigned points and admits a sublinear share of every cell, so a dense cell gives
@@ -14,9 +14,10 @@ instead of two.
 import numpy as np
 
 from .ladder import Ladder
+from .selector import Selector
 
 
-class DensitySelector:
+class DensitySelector(Selector):
     """Assign one LOD level per point from a quadtree quota."""
 
     #: Exponent on a cell's population for its quota. Below 1 it is sublinear, so dense
@@ -28,7 +29,7 @@ class DensitySelector:
 
     def __init__(self, ladder=None, alpha=DEFAULT_ALPHA, base_exp=DEFAULT_BASE_EXP,
                  seed=0):
-        self.ladder = Ladder() if ladder is None else ladder
+        super().__init__(ladder)
         self.alpha = float(alpha)
         self.base_exp = int(base_exp)
         self.seed = int(seed)
