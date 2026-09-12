@@ -30,13 +30,6 @@ Every artifact this repo publishes is built this way, from 682k to 125M rows, in
 | `ca-buildings` | MultiPolygon | 16,145,036 | 2,137.94 MB | 139.7 KB | 87.6 s |
 | `overture-us` | points | 125,449,230 | 2,926.53 MB | 128.4 KB | 664.9 s |
 
-::: info Where those RSS figures come from
-The bytes-per-feature numbers above are older measurements, listed with their provenance
-under "Older measurements" in [Measurements](/MEASUREMENTS#older-measurements) —
-including a 403.63 s / 44.21 GB vs 440.12 s / 36.38 GB comparison on the 125M-row Overture
-build, from before the in-memory build path was removed.
-:::
-
 ## Tuning it
 
 | CLI | Python | Default | Applies to |

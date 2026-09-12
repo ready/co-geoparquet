@@ -317,6 +317,5 @@ that once per session; a view that only draws never pays it at all.
 - `docs/FORMAT.md` — normative GPQM3 spec.
 - `docs/MEASUREMENTS.md` — every number quoted here, on the real artifacts, and how to
   re-run it.
-- `docs/DESIGN.md` — why the pyramid, and the layout alternatives measured.
 - `packages/layers/src/query.ts` — `planView`, `coveredFraction`, `rowGroupsForRanges`.
 - `packages/layers/src/hyparquet.ts` — `planManifestGeometry`, `splitGeometrySpan`.
