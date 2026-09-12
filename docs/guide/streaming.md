@@ -1,32 +1,24 @@
-# Streaming builds
+# How builds use memory
 
-`--streaming` (`streaming=True`) routes the sort and the write through disk and DuckDB
-instead of holding the input plus a sorted copy in RAM.
+A build routes the sort and the write through disk and DuckDB rather than holding the
+input plus a sorted copy in RAM. That is not a mode to opt into — it is how every build
+runs.
 
 ```sh
-.venv/bin/co-geoparquet build big.parquet out.parquet --streaming
+.venv/bin/co-geoparquet build big.parquet out.parquet
 ```
 
-## Both paths produce the same artifact
+## Marginal cost falls as input grows
 
-The flag changes **how** an artifact is built, not **what** it is. The two paths produce
-**byte-identical** output, asserted by the test suite
-(`test_stream_geoarrow_geoparquet.py`, `test_vertex_streaming_byte_identity.py`). So the
-choice is purely about whether the build fits in memory.
+LOD assignment runs in numpy over coordinates only (`build/density_builder.py`) — O(N), on a small
+constant, not tied to the LOD ladder (`lod/ladder.py`), which governs which features
+appear at which level, not how memory scales with input size.
 
-## When to use it
+Marginal memory cost per feature *falls* as input size grows: 1,461 → 870 → 638
+bytes/feature at 100k → 400k → 800k features — measured on the streaming
+`VertexPipeline` path (see [Measurements](/MEASUREMENTS#older-measurements)).
 
-The in-memory path holds the whole input plus a sorted copy in RAM, at a measured
-~2,667 bytes/feature marginal cost — which extrapolates to ~43 GB for California's 16.1M
-buildings. `--streaming`'s marginal cost *falls* with input size instead:
-1,461 → 870 → 638 bytes/feature at 100k → 400k → 800k features.
-
-**The crossover is around 150k–200k features.** Below that, streaming's fixed DuckDB
-connection and extension overhead makes its peak RSS slightly *higher* than the in-memory
-path, so it is not the right default for small files. Above it, streaming is the only path
-that finishes.
-
-Every artifact this repo publishes is built with it, from 682k to 125M rows, in 4.4 s to
+Every artifact this repo publishes is built this way, from 682k to 125M rows, in 4.4 s to
 664.9 s ([Measurements §1](/MEASUREMENTS)):
 
 | artifact | kind | rows | Parquet | manifest | build |
@@ -38,22 +30,15 @@ Every artifact this repo publishes is built with it, from 682k to 125M rows, in 
 | `ca-buildings` | MultiPolygon | 16,145,036 | 2,137.94 MB | 139.7 KB | 87.6 s |
 | `overture-us` | points | 125,449,230 | 2,926.53 MB | 128.4 KB | 664.9 s |
 
-::: info Where those RSS figures come from
-The bytes-per-feature numbers above are older build-side measurements of the two
-pipelines, listed with their provenance under "Older measurements" in
-[Measurements](/MEASUREMENTS#older-measurements) — including the 403.63 s / 44.21 GB
-in-memory versus 440.12 s / 36.38 GB streaming comparison on the 125M-row Overture build.
-:::
-
 ## Tuning it
 
 | CLI | Python | Default | Applies to |
 |---|---|---|---|
 | `--threads N` | `threads=` | `10` | DuckDB worker threads |
 | `--memory-limit SIZE` | `memory_limit=` | `24GB` | DuckDB memory limit |
-| `--batch-rows N` | `batch_rows=` | `200000` | points, `--streaming` |
-| `--spill-dir DIR` | `spill_dir=` | system temp | points, `--streaming` |
-| `--batch-size N` | `batch_size=` | `100000` | lines/polygons, `--streaming` |
+| `--batch-rows N` | `batch_rows=` | `200000` | points |
+| `--spill-dir DIR` | `spill_dir=` | system temp | points |
+| `--batch-size N` | `batch_size=` | `100000` | lines/polygons |
 
 `--memory-limit` is a DuckDB limit, not a process limit: DuckDB spills past it rather than
 failing, so lowering it trades wall clock for RSS. `--spill-dir` matters when the system

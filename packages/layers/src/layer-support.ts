@@ -65,8 +65,8 @@ export interface COGeoParquetSource {
     readonly rowGroupRows: readonly number[];
     /** Where the byte offsets came from; `"manifest"` means no footer was read. */
     readonly source: GeometrySource;
-    /** Why the footer was read, or `null` when it was not -- for a 0.1 artifact this names
-     *  the missing manifest header key, i.e. what a rebuild would fix. */
+    /** Why the footer was read, or `null` when it was not -- this names the missing
+     *  manifest header key, i.e. what a rebuild would fix. */
     readonly footerReason: string | null;
     readonly metadata: unknown;
   }>;

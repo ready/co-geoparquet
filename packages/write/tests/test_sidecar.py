@@ -2,14 +2,14 @@
 
 Verifies `feature_metadata` produces one small row per feature - feature_index,
 lod_input, cx, cy, ext - without going through the materialising geoarrow decode
-path, and that its `lod_input` for the area selector agrees with `io/sources.py`'s
-`areas_from_wkb` as an independent cross-check.
+path, and that its `lod_input` for the area selector matches the fixture's known
+areas.
 
-`cx`/`cy` are the quantized bounding-box CENTER (matching `build/vertex.py`'s
-`_feature_stats` sort key), not a true centroid and not lon/lat degrees -- see
-`feature_metadata`'s own docstring for why. `test_vertex_stream.py` has the
-asymmetric-polygon regression test proving the streaming and in-memory paths
-agree on the actual Hilbert value this produces.
+`cx`/`cy` are the quantized bounding-box CENTER (matching `io/geometry.py`'s
+`GeoArrowGeometry.feature_stats` sort key), not a true centroid and not lon/lat
+degrees -- see `feature_metadata`'s own docstring for why. `test_vertex_stream.py`
+has the asymmetric-polygon regression test proving this SQL sidecar and that
+numpy computation agree on the actual Hilbert value each produces.
 """
 import json
 
@@ -18,8 +18,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.io.sidecar import feature_metadata
-from co_geoparquet.io.sources import areas_from_wkb
+from co_geoparquet.io.reader import GeoParquetReader
 
 
 def _square_wkb(cx, cy, size):
@@ -31,7 +30,7 @@ def _square_wkb(cx, cy, size):
 @pytest.fixture
 def polygons(tmp_path):
     """3 squares of increasing size and increasing offset, `wkb`-named column,
-    no `geo` metadata - the plain-Parquet convention io/sources.py's own tests use."""
+    no `geo` metadata - the plain-Parquet convention test_duckdb.py's own tests use."""
     wkb = [_square_wkb(0, 0, 1.0), _square_wkb(10, 10, 2.0), _square_wkb(20, 20, 3.0)]
     p = tmp_path / "polys.parquet"
     pq.write_table(pa.table({"wkb": pa.array(wkb, type=pa.binary())}), p)
@@ -69,26 +68,34 @@ def buildings_with_class(tmp_path):
     return p
 
 
-def test_sidecar_matches_areas_from_wkb_in_source_order(polygons):
-    t = feature_metadata(polygons, selector="area")
+def test_sidecar_area_matches_shapely_in_source_order(polygons):
+    """`lod_input` (DuckDB's ST_Area) against shapely - a genuinely independent
+    oracle, unlike a second DuckDB call - for the fixture's known 1x1, 2x2, 3x3
+    squares, in source row order."""
+    from shapely import area, from_wkb
+
+    with GeoParquetReader(polygons) as r:
+        t = r.sidecar(selector="area")
     assert t.num_rows == 3
     assert t.column("feature_index").to_pylist() == [0, 1, 2]
 
-    want = areas_from_wkb(polygons)
+    wkb = np.asarray(pq.read_table(polygons).column("wkb").to_pylist(), dtype=object)
+    want = area(from_wkb(wkb))
     got = np.asarray(t.column("lod_input").to_pylist(), dtype=np.float64)
     assert np.allclose(got, want)
     assert np.allclose(got, [1.0, 4.0, 9.0])
 
 
 def test_cx_cy_are_the_quantized_bbox_center_not_a_lonlat_centroid(polygons):
-    """cx/cy must be build/vertex.py's `_feature_stats` sort key -- the
-    QUANTIZED bounding-box center, `core.quantize`'s int32 grid -- not lon/lat
+    """cx/cy must be `io/geometry.py`'s `GeoArrowGeometry.feature_stats` sort key
+    -- the QUANTIZED bounding-box center, `core.quantize`'s int32 grid -- not lon/lat
     degrees and not a true centroid. Checked two ways: the values are on the
     quantized grid (order of 1e8-1e9, not small lon/lat-sized numbers), and
     they land inside the independently-quantized bbox for each square."""
     from co_geoparquet.core.quantize import lonlat_to_xy
 
-    t = feature_metadata(polygons, selector="area")
+    with GeoParquetReader(polygons) as r:
+        t = r.sidecar(selector="area")
     cx = np.asarray(t.column("cx").to_pylist())
     cy = np.asarray(t.column("cy").to_pylist())
     assert (np.abs(cx) > 1000).all(), "cx looks like a lon/lat degree, not a quantized int"
@@ -104,13 +111,15 @@ def test_cx_cy_are_the_quantized_bbox_center_not_a_lonlat_centroid(polygons):
 
 
 def test_class_selector_carries_class_column_without_computing_area(buildings_with_class):
-    t = feature_metadata(buildings_with_class, selector="class", class_column="class")
+    with GeoParquetReader(buildings_with_class) as r:
+        t = r.sidecar(selector="class", class_column="class")
     src_classes = pq.read_table(buildings_with_class).column("class").to_pylist()
     assert t.column("lod_input").to_pylist() == src_classes
 
 
 def test_geometry_named_column_works(polygons_geometry_named):
-    t = feature_metadata(polygons_geometry_named, selector="area")
+    with GeoParquetReader(polygons_geometry_named) as r:
+        t = r.sidecar(selector="area")
     assert t.column("feature_index").to_pylist() == [0, 1, 2]
     got = np.asarray(t.column("lod_input").to_pylist(), dtype=np.float64)
     assert np.allclose(got, [1.0, 4.0, 9.0])
@@ -126,7 +135,8 @@ def test_row_order_is_preserved(tmp_path):
     p = tmp_path / "ordered.parquet"
     pq.write_table(pa.table({"wkb": pa.array(wkb, type=pa.binary())}), p)
 
-    t = feature_metadata(p, selector="area")
+    with GeoParquetReader(p) as r:
+        t = r.sidecar(selector="area")
     assert t.column("feature_index").to_pylist() == list(range(10))
     areas = t.column("lod_input").to_pylist()
     assert areas == sorted(areas, reverse=True)

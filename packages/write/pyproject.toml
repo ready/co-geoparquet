@@ -5,7 +5,8 @@ description = "Cloud-optimized GeoParquet: build LOD-pyramid artifacts with a Hi
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = ["numpy>=2.3", "pyarrow>=23", "duckdb>=1.1", "geoarrow-pyarrow>=0.2"]
+dependencies = ["numpy>=2.3", "pyarrow>=23", "duckdb>=1.1", "geoarrow-pyarrow>=0.2",
+                "fastparquet>=2024.2"]
 
 [project.optional-dependencies]
 dev = ["pytest>=9", "shapely>=2.1"]

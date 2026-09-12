@@ -22,7 +22,7 @@ import pyarrow.parquet as pq
 import co_geoparquet
 from co_geoparquet.core.hilbert import xy_to_hilbert
 from co_geoparquet.core.quantize import lonlat_to_xy
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 
 # Six around downtown LA, four around SF, deliberately NOT in Hilbert order.
 PTS = [
@@ -93,7 +93,7 @@ def main():
     print(f"  hilbert ascends across WHOLE file : {bool(np.all(np.diff(h) >= 0))}"
           f"   <- False: LOD is the major sort key")
 
-    m = read_manifest(manifest)
+    m = Manifest.read(manifest)
     print(f"\n=== MANIFEST: one layer per LOD level ===")
     print(f"  levels={len(m.layers)} order={m.header['order']} "
           f"targets={m.header.get('targets')} encoding={m.header.get('encoding')}")

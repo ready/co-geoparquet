@@ -11,8 +11,8 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Polygon, to_wkb
 
-from co_geoparquet.io.writer import attribute_span
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.io.writer import _attribute_span
+from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import (FeatureConfig, FeaturePipeline, VertexConfig,
                                     VertexPipeline)
 
@@ -42,7 +42,7 @@ def _build(src, out, **kw):
     cfg = VertexConfig(out_parquet=out, out_manifest=manifest,
                        row_group_size=100, **kw)
     VertexPipeline(cfg).run(str(src))
-    return read_manifest(manifest)
+    return Manifest.read(manifest)
 
 
 def test_addressed_offsets_match_the_footer(src, tmp_path):
@@ -61,7 +61,7 @@ def test_addressed_offsets_match_the_footer(src, tmp_path):
                              getattr(layer, f"byte_length_attr{i}").tolist()))
         # The layers together must cover every row group of the file exactly once.
         assert len(pairs) == md.num_row_groups
-        want = sorted(attribute_span(md, rg, ci) for rg in range(md.num_row_groups))
+        want = sorted(_attribute_span(md, rg, ci) for rg in range(md.num_row_groups))
         assert sorted(pairs) == want, f"column {name} offsets disagree with the footer"
 
 
@@ -85,12 +85,9 @@ def test_attribute_offsets_can_be_narrowed_and_disabled(src, tmp_path):
     assert not [f for f in m2.header["fields"] if "attr" in f]
 
 
-# ---- the POINT pipelines, in-memory and streaming ------------------------------------
+# ---- the POINT pipeline -----------------------------------------------------------
 #
-# A point artifact carries passthrough columns exactly as a geometry one does, and the two
-# paths write byte-identical Parquet for the same input -- so both must address the same
-# columns at the same offsets, or a reader would get a different answer depending on which
-# path built the file.
+# A point artifact carries passthrough columns exactly as a geometry one does.
 
 
 @pytest.fixture
@@ -112,14 +109,12 @@ def points_src(tmp_path):
     return p
 
 
-@pytest.mark.parametrize("streaming", [False, True], ids=["in-memory", "streaming"])
-def test_point_pipelines_address_attributes(points_src, tmp_path, streaming):
-    out = tmp_path / f"p{int(streaming)}.parquet"
+def test_point_pipeline_addresses_attributes(points_src, tmp_path):
+    out = tmp_path / "p.parquet"
     manifest = out.with_suffix(".gpqm")
-    cfg = FeatureConfig(out_parquet=out, out_manifest=manifest,
-                        row_group_size=500, streaming=streaming)
+    cfg = FeatureConfig(out_parquet=out, out_manifest=manifest, row_group_size=500)
     FeaturePipeline(cfg).run(str(points_src))
-    m = read_manifest(manifest)
+    m = Manifest.read(manifest)
 
     names = [a["name"] for a in m.header["attributes"]]
     assert names == ["class", "height"]
@@ -133,7 +128,7 @@ def test_point_pipelines_address_attributes(points_src, tmp_path, streaming):
             pairs.extend(zip(getattr(layer, f"byte_offset_attr{i}").tolist(),
                              getattr(layer, f"byte_length_attr{i}").tolist()))
         assert len(pairs) == md.num_row_groups
-        want = sorted(attribute_span(md, rg, ci) for rg in range(md.num_row_groups))
+        want = sorted(_attribute_span(md, rg, ci) for rg in range(md.num_row_groups))
         assert sorted(pairs) == want, f"{name} offsets disagree with the footer"
 
 
@@ -142,6 +137,6 @@ def test_point_pipeline_honours_none(points_src, tmp_path):
     manifest = out.with_suffix(".gpqm")
     FeaturePipeline(FeatureConfig(out_parquet=out, out_manifest=manifest,
                                   row_group_size=500, attribute_offsets=())).run(str(points_src))
-    m = read_manifest(manifest)
+    m = Manifest.read(manifest)
     assert "attributes" not in m.header
     assert not [f for f in m.header["fields"] if "attr" in f]

@@ -46,7 +46,7 @@ def main() -> None:
     # is what `planView` needs to exercise level selection, and deriving one from 400k rows
     # would give a single rung.
     cfg = FeatureConfig(out_parquet=out, out_manifest=DATA / "statewide.gpqm",
-                        row_group_size=2_000, streaming=False,
+                        row_group_size=2_000,
                         targets=(5_000, 20_000, 80_000, 320_000))
     FeaturePipeline(cfg).run(str(src))
     src.unlink()
@@ -54,8 +54,8 @@ def main() -> None:
     # Parquet, and a 4.9 MB file nothing reads has no business in the repo.
     out.unlink()
 
-    from co_geoparquet.manifest.format import read_manifest
-    m = read_manifest(str(DATA / "statewide.gpqm"))
+    from co_geoparquet.manifest.format import Manifest
+    m = Manifest.read(str(DATA / "statewide.gpqm"))
     big = max(int(v) for layer in m.layers for v in layer.hilbert_start)
     print(f"wrote statewide: {len(m.layers)} layers, "
           f"{sum(l.rowGroupCount if hasattr(l, 'rowGroupCount') else len(l.row_count) for l in m.layers)}"

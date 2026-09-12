@@ -15,12 +15,9 @@ every build runs in a temp directory and only the `.gpqm` is copied out. The man
 build uses `<name>.parquet` rather than a random temp name — the header has to stay
 stable across regenerations.
 
-`fixtures/small_points.gpqm` is NOT generated here. It predates co-geoparquet (see README) and is
-kept exactly as it is; this script never touches it.
-
 Determinism: every input is numpy with a fixed seed, and point LOD assignment is keyed on
-coordinates rather than row order (`lod/density.py::_stable_uniform`), so re-running this
-reproduces the same header and the same arrays — and, since `write_manifest` gzips with
+coordinates rather than row order (`lod.DensitySelector.uniform`), so re-running this
+reproduces the same header and the same arrays — and, since `Manifest.write` gzips with
 `mtime=0` and no FNAME, the same BYTES. Re-running with no code change leaves the working
 tree clean. (Through 0.1 it did not: `gzip.open` stamped the current clock into the gzip
 header, so every regeneration showed every fixture as modified.)
@@ -37,7 +34,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 import co_geoparquet
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 
 ROOT = Path(__file__).resolve().parent
 FIXTURES_DIR = ROOT / "fixtures"
@@ -101,24 +98,15 @@ def _polygons_source(path):
 
 
 def _points_geoarrow(work, name):
-    # `streaming=False` is explicit, not a default: `points_streaming` below is the same
-    # input through the other path, and the pair only means something if one of them is
-    # pinned to the in-memory builder.
     src = _points_source(work / "points_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
-                      row_group_size=POINT_ROW_GROUP, streaming=False)
-
-
-def _points_streaming(work, name):
-    src = _points_source(work / "points_src.parquet")
-    return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
-                      row_group_size=POINT_ROW_GROUP, streaming=True)
+                      row_group_size=POINT_ROW_GROUP)
 
 
 def _points_wkb(work, name):
     src = _points_source(work / "points_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
-                      row_group_size=POINT_ROW_GROUP, encoding="wkb", streaming=False)
+                      row_group_size=POINT_ROW_GROUP, encoding="wkb")
 
 
 def _points_lod_column(work, name):
@@ -133,7 +121,7 @@ def _points_lod_column(work, name):
     """
     src = _points_source(work / "points_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", targets=POINT_TARGETS,
-                      row_group_size=POINT_ROW_GROUP, lod_column=True, streaming=False)
+                      row_group_size=POINT_ROW_GROUP, lod_column=True)
 
 
 def _polygons_with_attributes_source(path):
@@ -171,14 +159,14 @@ def _polygon_attributes(work, name):
     src = _polygons_with_attributes_source(work / "polygons_attrs_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
                       n_feature_levels=POLYGON_LEVELS,
-                      level_bytes=POLYGON_LEVEL_BYTES, streaming=False)
+                      level_bytes=POLYGON_LEVEL_BYTES)
 
 
 def _polygon_geoarrow(work, name):
     src = _polygons_source(work / "polygons_src.parquet")
     return co_geoparquet.build(src, work / f"{name}.parquet", row_group_size=POLYGON_ROW_GROUP,
                       n_feature_levels=POLYGON_LEVELS,
-                      level_bytes=POLYGON_LEVEL_BYTES, streaming=False)
+                      level_bytes=POLYGON_LEVEL_BYTES)
 
 
 def _polygon_vertex_err(work, name):
@@ -203,14 +191,11 @@ def _polygon_vertex_err(work, name):
 #: name -> (builder, one-line description of what this fixture is here to pin down)
 FIXTURES = {
     "points_geoarrow": (_points_geoarrow,
-                        "FeaturePipeline, in-memory, default encoding: manifest 0.2's one "
-                        "geometry span over the adjacent x/y leaves (_FIELDS_02), "
+                        "FeaturePipeline, default encoding: manifest 0.2's one "
+                        "geometry span over the adjacent x/y leaves (the base field set), "
                         "num_values == row_count"),
-    "points_streaming": (_points_streaming,
-                         "the same input built through build/stream.py: identical arrays, "
-                         "header carries streaming: true"),
     "points_wkb": (_points_wkb,
-                   "encoding=wkb: the SAME field set (_FIELDS_02), its span covering the "
+                   "encoding=wkb: the SAME base field set, its span covering the "
                    "single binary geometry leaf"),
     "points_geoarrow_lodcol": (_points_lod_column,
                                "the opt-in lod_level column (lod_column=True): header "
@@ -219,7 +204,7 @@ FIXTURES = {
                                "column chunk"),
     "polygon_geoarrow": (_polygon_geoarrow,
                          "VertexPipeline: kind=geometry and the dilated field set "
-                         "(_DILATED_FIELDS_02), including max_extent; num_values counts "
+                         "(base plus max_extent); num_values counts "
                          "vertices, not rows"),
     "polygon_geoarrow_verr": (_polygon_vertex_err,
                               "the opt-in vertex_err column (vertex_err=True): one MORE "
@@ -242,7 +227,7 @@ def _expected_doc(manifest_path, name, description):
     arrays the format says a layer carries, in that order, and hardcoding any other set
     here would re-introduce exactly the assumption GPQM3's `fields` list exists to kill.
     """
-    m = read_manifest(str(manifest_path))
+    m = Manifest.read(str(manifest_path))
     layers = []
     for layer in m.layers:
         entry = {"hilbert_start": layer.hilbert_start.tolist()}

@@ -49,8 +49,8 @@ Hilbert ascends inside every level and resets at each level boundary — look at
 sort is:
 
 ```sql
-ORDER BY lod_level, hilbert, _pos     -- build/stream.py
-np.lexsort((h, level))                -- build/feature.py, level primary
+ORDER BY lod_level, hilbert, _pos           -- build/density_builder.py (points)
+ORDER BY lod_level, hilbert, feature_index  -- build/feature_builder.py (lines/polygons)
 ```
 
 That is what makes each level a contiguous block, which is what makes a level's row
@@ -63,7 +63,7 @@ column out, because the manifest's layer index already is the level (docs/FORMAT
 
 ### Levels are cumulative and disjoint
 
-Each point is assigned **exactly one** level (`lod/density.py` removes a point from
+Each point is assigned **exactly one** level (`lod/density_selector.py` removes a point from
 `unassigned` once placed). The derived targets are *cumulative totals*, not per-level
 sizes: level 1's job is to bring the running total from 2 up to 5, so it holds 3
 points.
@@ -180,11 +180,6 @@ solves it without extra bytes: Parquet page headers are self-describing, so it w
 `num_values` worth of pages from the start of the range to find where `x` ends. See
 `packages/layers/src/hyparquet.ts`'s `splitGeometrySpan`.)
 
-Layout 0.1 wrote the two leaves as separate `byte_offset_x`/`byte_length_x` and
-`byte_offset_y`/`byte_length_y` fields; `geometrySpan` reads either layout, so a 0.1
-artifact produces byte-identical ranges — the only difference in this output is that a
-row group used to be labelled `L0rg0.x L0rg0.y` instead of `L0rg0`.
-
 ### SF close-up — same code, same file
 
 ```
@@ -265,13 +260,12 @@ for (const { level, groups } of plan.picked) { ... }   // view-plan.ts, loadView
 Each selected row group is fetched on its own — one `fetchRowGroup` call per row
 group, all of a level's groups in flight at once. A statewide plan on the California
 points file selects 51 row groups at the 500,000-row budget §4 uses, so that is 51
-calls; 13 at the viewer's default 5,000, which stops at level 0. Merging *adjacent* groups into row
-runs to save HTTP requests used to happen here and no longer does: a run's row bounds
-shift with the viewport, which makes them useless as a decode-cache key, and the
-requests are already coalesced a layer lower down — `packages/layers/src/buffer.ts`
-plans one byte range per row group, either from the manifest's own geometry ranges
-(`planSpansFromRanges`, the layout-0.2 path) or from the Parquet footer (`planSpans`,
-for a 0.1 artifact, or for any read that also wants attribute columns).
+calls; 13 at the viewer's default 5,000, which stops at level 0. *Adjacent* groups are
+deliberately not merged into row runs here: a run's row bounds shift with the viewport,
+which makes them useless as a decode-cache key, and the requests are already coalesced a
+layer lower down — `packages/layers/src/buffer.ts` plans one byte range per row group,
+either from the manifest's own geometry ranges (`planSpansFromRanges`) or from the Parquet
+footer (`planSpans`, for any read that also wants attribute columns).
 
 Which of those two it is shows up in `fetcher.stats().source` and in the demo viewer's
 "offsets from" row. Measured on the shipped Texas artifact (47.48 MB, 5M points, 501 row
@@ -323,6 +317,5 @@ that once per session; a view that only draws never pays it at all.
 - `docs/FORMAT.md` — normative GPQM3 spec.
 - `docs/MEASUREMENTS.md` — every number quoted here, on the real artifacts, and how to
   re-run it.
-- `docs/DESIGN.md` — why the pyramid, and the layout alternatives measured.
 - `packages/layers/src/query.ts` — `planView`, `coveredFraction`, `rowGroupsForRanges`.
 - `packages/layers/src/hyparquet.ts` — `planManifestGeometry`, `splitGeometrySpan`.

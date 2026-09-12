@@ -6,7 +6,7 @@ tooling that only understands plain WKB geometry. Both are valid GeoParquet.
 Manifest 0.2 gives both encodings the SAME column model: one geometry span,
 `byte_offset_geom`/`byte_length_geom`, covering GeoArrow's adjacent
 `geometry.x`/`geometry.y` leaf chunks or WKB's single binary leaf. (0.1 declared
-two field sets for that one fetch.) See `manifest.format._FIELDS_02` and
+two field sets for that one fetch.) See `manifest.format.FieldSet` and
 `docs/FORMAT.md`.
 
 DuckDB round-trips of both encodings (WKB via core `spatial`'s
@@ -20,7 +20,7 @@ import json
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.manifest.format import _FIELDS_02, read_manifest
+from co_geoparquet.manifest.format import FieldSet, Manifest
 from co_geoparquet.pipeline import BuildConfig, FeatureConfig, VertexConfig
 
 
@@ -44,7 +44,7 @@ def test_geoarrow_output_carries_geo_file_metadata(tmp_path, geoparquet_points):
 def test_manifest_header_records_the_encoding(tmp_path, geoparquet_points):
     import co_geoparquet
     r = co_geoparquet.build(geoparquet_points, tmp_path / "g.parquet")
-    assert read_manifest(str(r.manifest)).header["encoding"] == "geoarrow"
+    assert Manifest.read(str(r.manifest)).header["encoding"] == "geoarrow"
 
 
 def test_wkb_output_has_a_binary_geometry_column(tmp_path, geoparquet_points):
@@ -79,11 +79,11 @@ def test_both_entry_points_default_to_the_same_encoding(tmp_path, geoparquet_poi
     default to drift - this pins that down."""
     import co_geoparquet
     r = co_geoparquet.build(geoparquet_points, tmp_path / "g.parquet")
-    assert read_manifest(str(r.manifest)).header["encoding"] == "geoarrow"
+    assert Manifest.read(str(r.manifest)).header["encoding"] == "geoarrow"
 
     cfg = FeatureConfig(out_parquet=tmp_path / "d.parquet", out_manifest=tmp_path / "d.gpqm")
     assert cfg.encoding == "geoarrow"
-    assert cfg.encoding == read_manifest(str(r.manifest)).header["encoding"]
+    assert cfg.encoding == Manifest.read(str(r.manifest)).header["encoding"]
 
     assert BuildConfig(out_parquet=tmp_path / "x", out_manifest=tmp_path / "y").encoding \
         == "geoarrow"
@@ -98,8 +98,8 @@ def test_both_encodings_declare_the_one_02_field_set(tmp_path, geoparquet_points
     import co_geoparquet
     for enc in ("geoarrow", "wkb"):
         r = co_geoparquet.build(geoparquet_points, tmp_path / f"{enc}.parquet", encoding=enc)
-        m = read_manifest(str(r.manifest))
-        assert m.header["fields"] == [n for n, _ in _FIELDS_02], enc
+        m = Manifest.read(str(r.manifest))
+        assert m.header["fields"] == FieldSet.base().names, enc
         assert "byte_offset_x" not in m.header["fields"], enc
         assert "byte_offset_y" not in m.header["fields"], enc
         for layer in m.layers:
@@ -113,7 +113,7 @@ def test_a_geoarrow_span_covers_both_coordinate_leaves(tmp_path, geoparquet_poin
     import co_geoparquet
     r = co_geoparquet.build(geoparquet_points, tmp_path / "g.parquet", encoding="geoarrow",
                    row_group_size=500)
-    m = read_manifest(str(r.manifest))
+    m = Manifest.read(str(r.manifest))
     md = pq.ParquetFile(r.parquet).metadata
     paths = [md.schema.column(i).path for i in range(len(md.schema.names))]
     xi, yi = paths.index("geometry.x"), paths.index("geometry.y")
@@ -130,7 +130,7 @@ def test_wkb_manifests_byte_ranges_point_at_the_real_geometry_column(tmp_path, g
     import co_geoparquet
     r = co_geoparquet.build(geoparquet_points, tmp_path / "w.parquet", encoding="wkb",
                    row_group_size=500)
-    m = read_manifest(str(r.manifest))
+    m = Manifest.read(str(r.manifest))
     md = pq.ParquetFile(r.parquet).metadata
     gi = md.schema.names.index("geometry")
     truth = {(md.row_group(i).column(gi).data_page_offset,
@@ -141,11 +141,11 @@ def test_wkb_manifests_byte_ranges_point_at_the_real_geometry_column(tmp_path, g
             assert (o, n) in truth
 
 
-def test_both_encodings_round_trip_through_read_manifest(tmp_path, geoparquet_points):
+def test_both_encodings_round_trip_through_manifest_read(tmp_path, geoparquet_points):
     import co_geoparquet
     for enc in ("geoarrow", "wkb"):
         r = co_geoparquet.build(geoparquet_points, tmp_path / f"{enc}.parquet", encoding=enc)
-        m = read_manifest(str(r.manifest))
+        m = Manifest.read(str(r.manifest))
         assert m.header["encoding"] == enc
         assert len(m.layers) > 0
         for layer in m.layers:
@@ -165,7 +165,7 @@ def test_geoarrow_output_and_manifest_are_unchanged_by_the_encoding_parameter(tm
 
     # The manifests differ only in the `parquet` header key (the companion
     # file's basename) - everything else, including every layer array, agrees.
-    md, me = read_manifest(str(r_default.manifest)), read_manifest(str(r_explicit.manifest))
+    md, me = Manifest.read(str(r_default.manifest)), Manifest.read(str(r_explicit.manifest))
     assert {k: v for k, v in md.header.items() if k != "parquet"} == \
            {k: v for k, v in me.header.items() if k != "parquet"}
     assert len(md.layers) == len(me.layers)

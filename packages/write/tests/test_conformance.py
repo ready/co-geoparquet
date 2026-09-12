@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from co_geoparquet.manifest.format import read_manifest
+from co_geoparquet.manifest.format import Manifest
 
 ROOT = Path(__file__).resolve().parents[3]
 FIXTURES = ROOT / "conformance" / "fixtures"
@@ -25,7 +25,7 @@ CASES = sorted(p.stem for p in FIXTURES.glob("*.gpqm"))
 
 def _case(name):
     doc = json.loads((EXPECTED / f"{name}.json").read_text())
-    return doc, read_manifest(str(FIXTURES / f"{name}.gpqm"))
+    return doc, Manifest.read(str(FIXTURES / f"{name}.gpqm"))
 
 
 def test_there_is_at_least_one_fixture():

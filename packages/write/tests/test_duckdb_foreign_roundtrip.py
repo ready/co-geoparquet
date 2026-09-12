@@ -48,9 +48,9 @@ from co_geoparquet.cli import main as cli_main
 #: the equator. This is the ceiling we assert against for POINT round-trips
 #: (which go through FeaturePipeline's int32 quantize/de-quantize); measured
 #: deviation over the fixtures below tops out around 10-11 mm, comfortably
-#: inside it. Line/polygon vertices are never quantized (build/vertex.py
-#: keeps full double precision - see its `_reconstruct_simple_geometry`
-#: docstring), so those assertions use an exact/near-exact tolerance instead.
+#: inside it. Line/polygon vertices are never quantized - `io/geometry.py`'s
+#: `GeoArrowGeometry.from_wkb` decodes WKB straight to full double-precision
+#: coordinates - so those assertions use an exact/near-exact tolerance instead.
 _POINT_TOLERANCE_MM = 18.7
 _POINT_TOLERANCE_ASSERT_MM = 20.0  # small headroom over the documented bound
 
@@ -124,16 +124,15 @@ def _assert_geo_metadata_well_formed(parquet_path, expect_primary="geometry"):
 
 # ---------------------------------------------------------------------------
 # 1. Points, WKB encoding: real GeoParquet in -> co_geoparquet.build -> DuckDB core
-#    `spatial` reads it back. In-memory and streaming build paths.
+#    `spatial` reads it back.
 # ---------------------------------------------------------------------------
 
 class TestPointRoundTripWKB:
-    @pytest.fixture(params=[False, True], ids=["in_memory", "streaming"])
-    def built(self, request, tmp_path):
+    @pytest.fixture
+    def built(self, tmp_path):
         src, truth = _write_point_geoparquet(tmp_path / "src.parquet")
         out = tmp_path / "out.parquet"
-        r = co_geoparquet.build(src, out, encoding="wkb", row_group_size=64,
-                      streaming=request.param)
+        r = co_geoparquet.build(src, out, encoding="wkb", row_group_size=64)
         return r, truth
 
     def test_row_count_matches_input(self, built):
@@ -148,7 +147,6 @@ class TestPointRoundTripWKB:
             SELECT DISTINCT ST_GeometryType(geometry)::VARCHAR AS t, count(*) AS n
             FROM read_parquet('{r.parquet}') GROUP BY 1 ORDER BY 1
         """).fetchall()
-        print("DuckDB ST_GeometryType (point, WKB):", rows)
         assert rows == [("POINT", len(truth))]
 
     def test_coordinates_round_trip_within_quantization_tolerance(self, built):
@@ -164,8 +162,6 @@ class TestPointRoundTripWKB:
         for rid, x_out, y_out in rows:
             x_in, y_in, _cat = truth[rid]
             max_mm = max(max_mm, _mm_deviation(x_in, y_in, x_out, y_out))
-        print(f"max point coordinate deviation (WKB): {max_mm:.3f} mm "
-              f"(documented tolerance {_POINT_TOLERANCE_MM} mm)")
         assert max_mm < _POINT_TOLERANCE_ASSERT_MM
 
     def test_attribute_column_survives(self, built):
@@ -185,16 +181,15 @@ class TestPointRoundTripWKB:
 # ---------------------------------------------------------------------------
 # 2. Points, GeoArrow encoding (the default): coordinate/attribute/metadata
 #    checks need no extension at all - a struct<x,y> column is read with
-#    plain SQL. In-memory and streaming build paths.
+#    plain SQL.
 # ---------------------------------------------------------------------------
 
 class TestPointRoundTripGeoArrow:
-    @pytest.fixture(params=[False, True], ids=["in_memory", "streaming"])
-    def built(self, request, tmp_path):
+    @pytest.fixture
+    def built(self, tmp_path):
         src, truth = _write_point_geoparquet(tmp_path / "src.parquet")
         out = tmp_path / "out.parquet"
-        r = co_geoparquet.build(src, out, encoding="geoarrow", row_group_size=64,
-                      streaming=request.param)
+        r = co_geoparquet.build(src, out, encoding="geoarrow", row_group_size=64)
         return r, truth
 
     def test_row_count_matches_input(self, built):
@@ -213,8 +208,6 @@ class TestPointRoundTripGeoArrow:
         for rid, x_out, y_out in rows:
             x_in, y_in, _cat = truth[rid]
             max_mm = max(max_mm, _mm_deviation(x_in, y_in, x_out, y_out))
-        print(f"max point coordinate deviation (GeoArrow, plain struct access): "
-              f"{max_mm:.3f} mm (documented tolerance {_POINT_TOLERANCE_MM} mm)")
         assert max_mm < _POINT_TOLERANCE_ASSERT_MM
 
     def test_attribute_column_survives(self, built):
@@ -233,17 +226,15 @@ class TestPointRoundTripGeoArrow:
 
 # ---------------------------------------------------------------------------
 # 3. Polygons, WKB encoding: the line/polygon grain, real GeoParquet in ->
-#    co_geoparquet.build -> DuckDB core `spatial` reads it back. In-memory and
-#    streaming (VertexPipeline) build paths.
+#    co_geoparquet.build -> DuckDB core `spatial` reads it back.
 # ---------------------------------------------------------------------------
 
 class TestPolygonRoundTripWKB:
-    @pytest.fixture(params=[False, True], ids=["in_memory", "streaming"])
-    def built(self, request, tmp_path):
+    @pytest.fixture
+    def built(self, tmp_path):
         src, first_vertex, cat_map = _write_polygon_geoparquet(tmp_path / "src.parquet")
         out = tmp_path / "out.parquet"
-        r = co_geoparquet.build(src, out, encoding="wkb", row_group_size=32,
-                      streaming=request.param)
+        r = co_geoparquet.build(src, out, encoding="wkb", row_group_size=32)
         return r, first_vertex, cat_map
 
     def test_row_count_matches_input(self, built):
@@ -258,7 +249,6 @@ class TestPolygonRoundTripWKB:
             SELECT DISTINCT ST_GeometryType(geometry)::VARCHAR AS t, count(*) AS n
             FROM read_parquet('{r.parquet}') GROUP BY 1 ORDER BY 1
         """).fetchall()
-        print("DuckDB ST_GeometryType (polygon, WKB):", rows)
         assert rows == [("POLYGON", len(first_vertex))]
 
     def test_coordinates_round_trip_exactly(self, built):
@@ -278,7 +268,6 @@ class TestPolygonRoundTripWKB:
         for rid, x_out, y_out in rows:
             x_in, y_in = first_vertex[rid]
             max_mm = max(max_mm, _mm_deviation(x_in, y_in, x_out, y_out))
-        print(f"max polygon vertex deviation (WKB): {max_mm:.6f} mm (expect ~0, unquantized)")
         assert max_mm < 0.001  # sub-micrometer: float64 round-trip noise only
 
     def test_attribute_column_survives(self, built):
@@ -302,12 +291,11 @@ class TestPolygonRoundTripWKB:
 # ---------------------------------------------------------------------------
 
 class TestPolygonRoundTripGeoArrow:
-    @pytest.fixture(params=[False, True], ids=["in_memory", "streaming"])
-    def built(self, request, tmp_path):
+    @pytest.fixture
+    def built(self, tmp_path):
         src, first_vertex, cat_map = _write_polygon_geoparquet(tmp_path / "src.parquet")
         out = tmp_path / "out.parquet"
-        r = co_geoparquet.build(src, out, encoding="geoarrow", row_group_size=32,
-                      streaming=request.param)
+        r = co_geoparquet.build(src, out, encoding="geoarrow", row_group_size=32)
         return r, first_vertex, cat_map
 
     def test_row_count_matches_input(self, built):
@@ -326,8 +314,6 @@ class TestPolygonRoundTripGeoArrow:
         for rid, x_out, y_out in rows:
             x_in, y_in = first_vertex[rid]
             max_mm = max(max_mm, _mm_deviation(x_in, y_in, x_out, y_out))
-        print(f"max polygon vertex deviation (GeoArrow, plain nested access): "
-              f"{max_mm:.6f} mm (expect ~0, unquantized)")
         assert max_mm < 0.001
 
     def test_attribute_column_survives(self, built):
@@ -383,7 +369,6 @@ class TestGeoArrowSemanticTypeViaDuckGeoArrow:
                    count(*) AS n
             FROM read_parquet('{r.parquet}') GROUP BY 1 ORDER BY 1
         """).fetchall()
-        print("duck_geoarrow ST_GeomFromGeoArrowPoint -> ST_GeometryType:", rows)
         assert rows == [("POINT", len(truth))]
 
     def test_polygon_geoarrow_recognized_as_polygon_geometry(self, tmp_path):
@@ -398,7 +383,6 @@ class TestGeoArrowSemanticTypeViaDuckGeoArrow:
                    count(*) AS n
             FROM read_parquet('{r.parquet}') GROUP BY 1 ORDER BY 1
         """).fetchall()
-        print("duck_geoarrow ST_GeomFromGeoArrowPolygon -> ST_GeometryType:", rows)
         assert rows == [("POLYGON", len(first_vertex))]
 
 
@@ -428,7 +412,6 @@ class TestCliBuildRoundTripsThroughDuckDB:
         """).fetchall()
         assert len(coord_rows) == len(truth)
         max_mm = max(_mm_deviation(*truth[rid][:2], x, y) for rid, x, y in coord_rows)
-        print(f"CLI build round-trip max point deviation: {max_mm:.3f} mm")
         assert max_mm < _POINT_TOLERANCE_ASSERT_MM
 
         geo = _assert_geo_metadata_well_formed(out)
