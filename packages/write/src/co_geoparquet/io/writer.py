@@ -317,23 +317,12 @@ def plan_attribute_columns(out_parquet, md, attribute_offsets):
     the indices are what `attribute_span` addresses per row group. One helper because all
     four build paths need exactly this and had four copies of it.
     """
+    # `md.schema.to_arrow_schema()` rather than re-opening the file for
+    # `schema_arrow`: they are equal, and the caller already holds `md`.
     names = eligible_attribute_columns(
-        pq.ParquetFile(out_parquet).schema_arrow, geometry_column="geometry",
+        md.schema.to_arrow_schema(), geometry_column="geometry",
         requested=None if attribute_offsets is None else list(attribute_offsets))
     return names, [resolve_leaf_index(md, n) for n in names]
-
-
-def attribute_header(out_parquet, names):
-    """The `attributes` header entry, or `{}` when nothing is addressed.
-
-    Absent rather than empty when there is nothing to say, the same convention `vertex_err`
-    and `lod_column` follow. Each entry carries the column's schema subtree so a reader can
-    decode it without the footer.
-    """
-    if not names:
-        return {}
-    return {"attributes": [{"name": n, "parquet_schema": attribute_schema(out_parquet, column=n)}
-                           for n in names]}
 
 
 def resolve_leaf_index(md, path):
@@ -370,6 +359,9 @@ class ArtifactSpans:
     """
 
     def __init__(self, out_parquet, md, encoding, attribute_offsets=None, vertex_err=False):
+        #: The artifact this describes. Held so the header methods below read the file
+        #: this object was built from rather than taking the path again.
+        self.path = out_parquet
         self.md = md
         self.encoding = encoding
         self.vertex_err = vertex_err
@@ -379,7 +371,7 @@ class ArtifactSpans:
             # that name riding through a build that writes its own -- and taking the first
             # two paths would then pick that one. Suffix-matching selects the coordinates
             # whatever else shares the name.
-            paths = geometry_leaf_paths(out_parquet)
+            paths = geometry_leaf_paths(md)
             xs = [p for p in paths if p.endswith(".x")]
             ys = [p for p in paths if p.endswith(".y")]
             if len(xs) != 1 or len(ys) != 1:
@@ -391,7 +383,7 @@ class ArtifactSpans:
         else:
             self._gi = resolve_leaf_index(md, "geometry")
         if vertex_err:
-            (vpath,) = geometry_leaf_paths(out_parquet, column=VERTEX_ERR_COLUMN)
+            (vpath,) = geometry_leaf_paths(md, column=VERTEX_ERR_COLUMN)
             self._vi = resolve_leaf_index(md, vpath)
         self.attr_names, self._attr_indices = plan_attribute_columns(
             out_parquet, md, attribute_offsets)
@@ -415,6 +407,46 @@ class ArtifactSpans:
         cols = (self._xi, self._yi) if self.encoding == "geoarrow" else (self._gi,)
         return sum(self.md.row_group(i).column(c).total_compressed_size
                    for i in range(self.md.num_row_groups) for c in cols)
+
+
+    def attribute_header(self):
+        """The `attributes` header entry, or `{}` when nothing is addressed.
+
+        Absent rather than empty when there is nothing to say, the same convention
+        `vertex_err` and `lod_column` follow. Each entry carries the column's schema
+        subtree so a reader can decode it without the footer.
+        """
+        if not self.attr_names:
+            return {}
+        return {"attributes": [
+            {"name": n, "parquet_schema": attribute_schema(self.path, column=n)}
+            for n in self.attr_names]}
+
+    def footer_free_header(self, bbox, geometry_types, codec):
+        """The manifest 0.2 header keys that let a reader decode geometry without
+        ever fetching the Parquet footer.
+
+        `hyparquet` needs a `FileMetaData` to read a column: schema tree, plus per
+        row group a `ColumnMetaData` with `data_page_offset`, `total_compressed_size`,
+        `num_values`, `type`, `path_in_schema` and `codec`. The per-row-group half of
+        that comes from the manifest's own span/`num_values` arrays; these four keys
+        supply the rest, which is otherwise footer-only. Measured motivation: the
+        footer is 10.40 MB for the ca-buildings artifact and 3.42 MB for ca-segments,
+        read and thrift-parsed before the first pixel - for offsets the manifest
+        already had. Over S3 on the same bytes read both ways that is first pixels at
+        699 ms / 10.61 MB against 137 ms / 218 KB (docs/MEASUREMENTS.md).
+
+        `bbox` is the whole artifact's lon/lat extent, previously only in the
+        Parquet's `geo` metadata (so also footer-only, so also unavailable for the
+        initial `fitToArtifact`). `codec` is recorded rather than assumed even though
+        every writer here uses zstd. `parquet_schema` is COPIED from the written
+        file's footer (see `io/footer.py`) rather than reconstructed, so nullability
+        is exactly pyarrow's; ~300 B gzipped.
+        """
+        return {"bbox": [float(v) for v in bbox],
+                "geometry_types": list(geometry_types),
+                "codec": codec,
+                "parquet_schema": geometry_schema_elements(self.path)}
 
 
 def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
@@ -465,30 +497,3 @@ def make_layer(hilbert_starts, row_starts, spans=None, row_counts=None,
         setattr(layer, f"byte_offset_attr{i}", np.array(offs, dtype=np.int64))
         setattr(layer, f"byte_length_attr{i}", np.array(lens, dtype=np.int32))
     return layer
-
-
-def footer_free_header(out_parquet, bbox, geometry_types, codec):
-    """The manifest 0.2 header keys that let a reader decode geometry without
-    ever fetching the Parquet footer.
-
-    `hyparquet` needs a `FileMetaData` to read a column: schema tree, plus per
-    row group a `ColumnMetaData` with `data_page_offset`, `total_compressed_size`,
-    `num_values`, `type`, `path_in_schema` and `codec`. The per-row-group half of
-    that comes from the manifest's own span/`num_values` arrays; these four keys
-    supply the rest, which is otherwise footer-only. Measured motivation: the
-    footer is 10.40 MB for the ca-buildings artifact and 3.42 MB for ca-segments,
-    read and thrift-parsed before the first pixel - for offsets the manifest
-    already had. Over S3 on the same bytes read both ways that is first pixels at
-    699 ms / 10.61 MB against 137 ms / 218 KB (docs/MEASUREMENTS.md).
-
-    `bbox` is the whole artifact's lon/lat extent, previously only in the
-    Parquet's `geo` metadata (so also footer-only, so also unavailable for the
-    initial `fitToArtifact`). `codec` is recorded rather than assumed even though
-    every writer here uses zstd. `parquet_schema` is COPIED from the written
-    file's footer (see `io/footer.py`) rather than reconstructed, so nullability
-    is exactly pyarrow's; ~300 B gzipped.
-    """
-    return {"bbox": [float(v) for v in bbox],
-            "geometry_types": list(geometry_types),
-            "codec": codec,
-            "parquet_schema": geometry_schema_elements(out_parquet)}

@@ -28,8 +28,7 @@ from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
 from ..io.duckdb import connect as _connect
 from ..io.writer import (LEVEL_COLUMN, VALID_ENCODINGS, WKB_WRITE_OPTS, GEOARROW_WRITE_OPTS, LOD_COLUMN, NULL_LEVEL,
-                          check_geometry_column_free, check_lod_column_free, attribute_header, ArtifactSpans, footer_free_header,
-                          geo_metadata, make_layer)
+                          check_geometry_column_free, check_lod_column_free, ArtifactSpans, geo_metadata, make_layer)
 from ..lod import DensitySelector
 from ..manifest.format import FieldSet, Manifest
 
@@ -353,8 +352,8 @@ def build_streaming(ingested_path, out_parquet, out_manifest,
                   "parquet": os.path.basename(out_parquet), "encoding": encoding,
                   # Present only when the column is.
                   **({"lod_column": True} if lod_column else {}),
-                  **attribute_header(out_parquet, sp.attr_names),
-                  **footer_free_header(out_parquet, bbox, ["Point"],
+                  **sp.attribute_header(),
+                  **sp.footer_free_header(bbox, ["Point"],
                                        write_opts["compression"])}
         mb = Manifest(header=header, layers=layers).write(
             out_manifest, fields=FieldSet.for_artifact(attributes=len(sp.attr_names)))
