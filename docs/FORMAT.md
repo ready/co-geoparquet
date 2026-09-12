@@ -514,10 +514,9 @@ California's 16.1M building footprints — well past what fits in memory on an o
 machine. Streaming instead bounds peak memory under an explicit `memory_limit`
 regardless of input size.
 
-Two manifests built from the same input are value-identical, not necessarily
-byte-identical — but no longer because of the gzip container. Two manifests of the same
-content are now the same bytes: `Manifest.write` gzips with `MTIME = 0` and no `FNAME`.
-What legitimately differs between two independent builds of the same input is one
+Two manifests of the same content are the same bytes: `Manifest.write` gzips with
+`MTIME = 0` and no `FNAME`, so the container contributes nothing. What legitimately
+differs between two independent builds of the same input is one
 *header* key, `parquet`, which records each build's own companion filename. So compare
 semantically — decompress, split the 8-byte magic, the `uint32` header length and the
 JSON header, compare the header field-by-field excluding that key, then the varint body.
@@ -527,7 +526,7 @@ themselves have no container fields and *are* compared byte-for-byte.
 **The two pipelines stream differently**, because their per-feature cost differs:
 
 - **Lines and polygons (`VertexPipeline`, `build/feature_builder.py`)** — a four-stage path:
-  1. **Sidecar** (`io/sidecar.py`'s `feature_metadata`, reached as `GeoParquetReader.sidecar()`)
+  1. **Sidecar** (`GeoParquetReader.sidecar()`)
      — a single DuckDB scan producing one small row per feature (`feature_index`, `lod_input`,
      quantized bbox center/extent, `renderable`), computed via `ST_Area`/`ST_XMin`/etc. inside
      the scan, without decoding any feature's full geometry into Python. Roughly 32 bytes/feature.
@@ -885,32 +884,13 @@ Not adopted, for three reasons:
 3. The measured parity above is of *values*, not of the code path; adopting it deserves its own
    verification rather than riding along with an unrelated change.
 
-**Memory was the compelling argument for reopening this, and it is already addressed by a
-different mechanism.** The read side used to materialise the whole input table and its
-decoded lon/lat coordinate arrays in memory before quantization or Hilbert-indexing ever ran
-(`io/geoparquet.py`'s `read_geoparquet`, then `io/prepare.py`'s `_coords_and_counts` decoding
-the WKB geometry column via GeoArrow) — O(N) in RAM, and the in-memory build path it fed.
-Neither exists any more: the build reads through `io/reader.py`'s `GeoParquetReader` in
-batches, decoding each with `io/geometry.py`'s `GeoArrowGeometry.from_wkb` rather than
-materialising the whole file up front, and the line/polygon path computes its LOD-assignment
-inputs from a small per-feature sidecar (`io/sidecar.py`'s `feature_metadata`) rather than
-decoded geometry at all. Reopening lindel for the memory reason is therefore moot; a case for
-it now would have to rest on speed, which (1) above already rules out.
-
-For reference, before the in-memory build path was removed it was benchmarked once against
-streaming at the largest scale published from this repo, on gx10 (10x Cortex-X925, 121.6 GiB),
-125,449,230 Overture points, 3 repeats:
-
-| variant   | median s | peak RSS  | parquet bytes |
-|-----------|----------|-----------|---------------|
-| in-memory | 403.63   | 44.21 GB  | 3,600,260,308 |
-| streaming | 440.12   | 36.38 GB  | 3,600,260,308 |
-
-The in-memory build completed, and was *faster* than streaming at this scale. Both outputs
-were byte-identical (sha256 `6db943a2ebbdf4e6...` for both): the same 125,449,230-point
-input, built two different ways, produced identical Parquet. At that scale, streaming's only
-advantage was ~8GB less peak RSS under an explicit `memory_limit` — it was never a workaround
-for a hard scale ceiling in the in-memory path, which this measurement found no evidence of.
+**Memory is not an argument for it either.** The build never holds the input whole: it reads
+through `io/reader.py`'s `GeoParquetReader` in batches, decoding each with
+`io/geometry.py`'s `GeoArrowGeometry.from_wkb`, and the line/polygon path takes its
+LOD-assignment inputs from a small per-feature sidecar (`GeoParquetReader.sidecar()`)
+rather than from decoded geometry at all. Quantize and Hilbert run over one batch's
+coordinates, so the memory a faster encoder might save is already not being spent. A case
+for `lindel` would have to rest on speed, which (1) above rules out.
 
 ## A.3 GeoArrow decode has no nesting for points
 

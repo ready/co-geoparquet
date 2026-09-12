@@ -64,8 +64,7 @@ the `docs` workflow.
   [Errors](docs/guide/errors.md)
 - **Reference:** [Format specification](docs/FORMAT.md) ·
   [Measurements](docs/MEASUREMENTS.md) ·
-  [Conformance fixtures](docs/reference/conformance.md) ·
-  [Design history](docs/DESIGN.md)
+  [Conformance fixtures](docs/reference/conformance.md)
 
 ## Development
 
