@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Polygon, to_wkb
 
-from co_geoparquet.io.writer import attribute_span
+from co_geoparquet.io.writer import _attribute_span
 from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import (FeatureConfig, FeaturePipeline, VertexConfig,
                                     VertexPipeline)
@@ -61,7 +61,7 @@ def test_addressed_offsets_match_the_footer(src, tmp_path):
                              getattr(layer, f"byte_length_attr{i}").tolist()))
         # The layers together must cover every row group of the file exactly once.
         assert len(pairs) == md.num_row_groups
-        want = sorted(attribute_span(md, rg, ci) for rg in range(md.num_row_groups))
+        want = sorted(_attribute_span(md, rg, ci) for rg in range(md.num_row_groups))
         assert sorted(pairs) == want, f"column {name} offsets disagree with the footer"
 
 
@@ -128,7 +128,7 @@ def test_point_pipeline_addresses_attributes(points_src, tmp_path):
             pairs.extend(zip(getattr(layer, f"byte_offset_attr{i}").tolist(),
                              getattr(layer, f"byte_length_attr{i}").tolist()))
         assert len(pairs) == md.num_row_groups
-        want = sorted(attribute_span(md, rg, ci) for rg in range(md.num_row_groups))
+        want = sorted(_attribute_span(md, rg, ci) for rg in range(md.num_row_groups))
         assert sorted(pairs) == want, f"{name} offsets disagree with the footer"
 
 

@@ -19,7 +19,7 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Point, to_wkb
 
-from co_geoparquet.build.stream import build_streaming
+from co_geoparquet.build.density_builder import DensityBuilder
 from co_geoparquet.core.hilbert import xy_to_hilbert
 from co_geoparquet.core.quantize import lonlat_to_xy
 from co_geoparquet.io.reader import GeoParquetReader
@@ -61,7 +61,7 @@ def ingested(tmp_path):
 def _ingested_equivalent(tmp_path, ingested_geoparquet):
     """Reproduce the old pre-quantized `x`/`y`/`hilbert` shape by hand.
 
-    Used only to give `co_geoparquet.build.stream.build_streaming()` — the low-level
+    Used only to give `co_geoparquet.build.density_builder.DensityBuilder()` — the low-level
     primitive, which still expects that shape — a direct point of comparison against
     `FeaturePipeline.build()`, which now does this quantize step internally.
     """
@@ -139,12 +139,12 @@ def test_pipeline_output_matches_calling_build_directly(tmp_path, ingested):
 
     `FeaturePipeline.build()` now does the quantize-and-Hilbert-index step itself
     (there is no separate `ingest` primitive any more), so the comparison point is
-    calling `co_geoparquet.build.stream.build_streaming()` directly on that same
+    calling `co_geoparquet.build.density_builder.DensityBuilder()` directly on that same
     quantized shape, reproduced by hand from the same GeoParquet source.
     """
     equiv = _ingested_equivalent(tmp_path, ingested)
-    direct = build_streaming(str(equiv), str(tmp_path / "d.parquet"),
-                             str(tmp_path / "d.gpqm"), row_group_size=2_000, targets=TARGETS)
+    direct = DensityBuilder(str(tmp_path / "d.parquet"),
+                             str(tmp_path / "d.gpqm"), row_group_size=2_000, targets=TARGETS).build(str(equiv))
     result = FeaturePipeline(_config(tmp_path)).build(ingested)
 
     assert result.rows == direct["rows"]
@@ -217,14 +217,16 @@ def test_a_failed_build_keeps_the_ingest_intermediate(tmp_path, ingested, monkey
     When the builder raises, the staged file is the one artifact of the run worth
     having: it is what the failing call read, so it can be handed straight back to
     the builder to reproduce the failure without re-quantizing. `FeaturePipeline`
-    always builds through `build/stream.py` now, so that is what gets monkeypatched.
+    always builds through `DensityBuilder` now, and `pipeline.py` imports that name
+    directly - so the patch has to land where the lookup happens, not on the module
+    that defines it.
     """
-    from co_geoparquet.build import stream as _build_stream
+    import co_geoparquet.pipeline as _pipeline
 
     def boom(*a, **kw):
         raise RuntimeError("builder blew up")
 
-    monkeypatch.setattr(_build_stream, "build_streaming", boom)
+    monkeypatch.setattr(_pipeline, "DensityBuilder", boom)
 
     out = tmp_path / "artifact"
     out.mkdir()

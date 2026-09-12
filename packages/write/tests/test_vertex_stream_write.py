@@ -17,7 +17,7 @@ import pytest
 
 from co_geoparquet.core.quantize import lonlat_to_xy
 from co_geoparquet.io.geometry import _flatten_with_counts
-from co_geoparquet.build.vertex_stream import build_geometry_streaming
+from co_geoparquet.build.feature_builder import FeatureBuilder
 from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
@@ -60,7 +60,7 @@ def _uneven_dataset(tmp_path, n=1500, seed=0, name="uneven.parquet"):
 def _build(tmp_path, src, **kw):
     tmp_path.mkdir(parents=True, exist_ok=True)
     out_p, out_m = tmp_path / "g.parquet", tmp_path / "g.gpqm"
-    stats = build_geometry_streaming(str(src), str(out_p), str(out_m), **kw)
+    stats = FeatureBuilder(str(out_p), str(out_m), **kw).build(str(src))
     return out_p, out_m, stats
 
 

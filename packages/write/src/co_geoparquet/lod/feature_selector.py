@@ -27,7 +27,7 @@ from .selector import Selector
 class FeatureStats:
     """The per-feature columns a selector reads, whichever path measured them.
 
-    `build/vertex_stream.py` fills it from the Stage 1 sidecar - one DuckDB scan
+    `build/feature_builder.py` fills it from the Stage 1 sidecar - one DuckDB scan
     producing `lod_input`, `npoints` and `renderable` per feature - and hands it to a
     selector, which is the only thing that reads these columns.
 

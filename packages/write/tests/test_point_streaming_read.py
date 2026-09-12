@@ -111,7 +111,7 @@ def test_empty_point_input_through_the_real_entry_point_raises_a_clean_error(
     """`co_geoparquet.build()` on an empty point file must fail the way it did
     before the batched read: a `ValueError` naming the problem, not an
     `AttributeError` from GeoArrow trying to infer a type with no geometry to
-    look at, and not a `FileNotFoundError` from `build_streaming` being handed
+    look at, and not a `FileNotFoundError` from `DensityBuilder` being handed
     a staging path `_write_staging` never created.
 
     This goes through the actual public entry point rather than
@@ -124,7 +124,7 @@ def test_empty_point_input_through_the_real_entry_point_raises_a_clean_error(
     """
     # Not just "empty": that word alone also appears in the unrelated "every
     # geometry in the input is empty or null" message `_decode_wkb` raises for
-    # an all-empty-geometry column, and in build_streaming's "input stream was
+    # an all-empty-geometry column, and in DensityBuilder's "input stream was
     # empty". Anchoring on `GeoParquetReader.depth`'s own wording pins WHICH of
     # the two regressions this test guards against actually fired.
     with pytest.raises(ValueError, match="geometry column 'geometry' is empty"):
@@ -135,7 +135,7 @@ def test_empty_point_input_through_the_real_entry_point_raises_a_clean_error(
 def test_staging_of_an_empty_source_is_a_valid_zero_row_parquet(
         empty_points_src, tmp_path):
     """`_write_staging` must still create `path` for a 0-row source, with the
-    post-quantize schema and no `geo` metadata - so `build_streaming` reaches
+    post-quantize schema and no `geo` metadata - so `DensityBuilder` reaches
     its own "input stream was empty" guard instead of failing on a missing
     file."""
     t = _staging(empty_points_src, tmp_path, batch_rows=1000)

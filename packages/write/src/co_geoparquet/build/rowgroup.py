@@ -1,9 +1,9 @@
-"""Byte-bounded row-group planning for `build/vertex_stream.py`: a row group
+"""Byte-bounded row-group planning for `build/feature_builder.py`: a row group
 closes when EITHER `row_group_size` rows or `target_bytes` of accumulated
 geometry bytes have been reached, whichever comes first, and never straddles
 an LOD level.
 
-`build/stream.py` (the point path) is NOT built on this module. Points are
+`build/density_builder.py` (the point path) is NOT built on this module. Points are
 fixed-width, so a plain row-count flush (slicing at `row_group_size`) is
 exactly right - there is no geometry-byte budget to plan against.
 """

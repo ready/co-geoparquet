@@ -125,7 +125,7 @@ byte span follows — see "Output encoding" below. (`vertex_err` is the one colu
 that wants to decode it needs the footer for its schema subtree, or a hand-written one —
 see "`vertex_err`" below.)
 
-"points" is `build/stream.py`; "geometry" is `build/vertex_stream.py`.
+"points" is `build/density_builder.py`; "geometry" is `build/feature_builder.py`.
 
 Readers MUST ignore unknown keys, such as the `layout` and `cell_order` an earlier
 implementation wrote.
@@ -526,7 +526,7 @@ themselves have no container fields and *are* compared byte-for-byte.
 
 **The two pipelines stream differently**, because their per-feature cost differs:
 
-- **Lines and polygons (`VertexPipeline`, `build/vertex_stream.py`)** — a four-stage path:
+- **Lines and polygons (`VertexPipeline`, `build/feature_builder.py`)** — a four-stage path:
   1. **Sidecar** (`io/sidecar.py`'s `feature_metadata`, reached as `GeoParquetReader.sidecar()`)
      — a single DuckDB scan producing one small row per feature (`feature_index`, `lod_input`,
      quantized bbox center/extent, `renderable`), computed via `ST_Area`/`ST_XMin`/etc. inside
@@ -546,10 +546,10 @@ themselves have no container fields and *are* compared byte-for-byte.
   itself was verified on the full 2,957,071-row LA buildings file: it spills 300-660 MB
   of temp files under a 600 MB-1 GB `memory_limit` and completes.
 
-- **Points (`FeaturePipeline`, `build/stream.py`)** — simpler, because a point's cost is
+- **Points (`FeaturePipeline`, `build/density_builder.py`)** — simpler, because a point's cost is
   fixed-width and small. The ingest step already quantizes lon/lat and computes each row's
   Hilbert index eagerly (16 bytes/row: `x`, `y`, `hilbert`) as part of ingest, before batching
-  begins. `build_streaming` then runs LOD assignment in numpy over just those
+  begins. `DensityBuilder` then runs LOD assignment in numpy over just those
   three small columns, and DuckDB performs the same spilling `ORDER BY` as above, streamed
   out via `to_arrow_reader` and row-grouped by row count alone (`row_group_size`) — point
   rows are fixed-width, so `build/rowgroup.py`'s byte-bounded planner is unneeded here and

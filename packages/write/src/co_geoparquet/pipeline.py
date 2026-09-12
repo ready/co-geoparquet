@@ -18,7 +18,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .build import stream as _build_stream
+from .build import DensityBuilder
 from .core.hilbert import xy_to_hilbert
 from .core.quantize import lonlat_to_xy
 from .io.geometry import GeoArrowGeometry
@@ -167,7 +167,7 @@ class FeaturePipeline(_Pipeline):
         """Quantize `src` (a `GeoParquetReader`) batch by batch into the staging
         Parquet at `path`.
 
-        The staging file is what `build/stream.py` reads back through DuckDB, so
+        The staging file is what `build/density_builder.py` reads back through DuckDB, so
         it carries no `geo` metadata: that key still names the source's geometry
         column, which this file does not have, and DuckDB's Parquet reader
         errors on the dangling reference.
@@ -190,7 +190,7 @@ class FeaturePipeline(_Pipeline):
                 # `_quantize_batch` either: GeoArrow's own type inference fails
                 # on an empty WKB array the same way `GeoParquetReader.depth`'s
                 # own empty-column guard does. Build the post-quantize schema by
-                # hand instead and write zero rows, so `build_streaming` reaches
+                # hand instead and write zero rows, so `DensityBuilder` reaches
                 # its own "input stream was empty" guard rather than being
                 # handed a staging path that was never created.
                 schema = src.schema.remove(
@@ -238,19 +238,20 @@ class FeaturePipeline(_Pipeline):
 
         geometry_column = src.geometry_column
         # A staging file, not an output: the quantized rows written where
-        # build/stream.py can read them back through DuckDB, which needs a path
+        # build/density_builder.py can read them back through DuckDB, which needs a path
         # rather than an in-memory table. Removed after a successful build.
         ingested = Path(str(cfg.out_parquet) + ".ingested.parquet")
         self._write_staging(src, geometry_column, ingested,
                             batch_rows=cfg.batch_rows)
 
-        stats = _build_stream.build_streaming(
-            str(ingested), str(cfg.out_parquet), str(cfg.out_manifest),
+        stats = DensityBuilder(
+            cfg.out_parquet, cfg.out_manifest,
             memory_limit=cfg.memory_limit, threads=cfg.threads,
             batch_rows=cfg.batch_rows, spill_dir=cfg.spill_dir,
             encoding=cfg.encoding, row_group_size=cfg.row_group_size,
             targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha,
-            lod_column=cfg.lod_column, attribute_offsets=cfg.attribute_offsets)
+            lod_column=cfg.lod_column,
+            attribute_offsets=cfg.attribute_offsets).build(str(ingested))
 
         # Deliberately AFTER the builder returned rather than in a `finally`, so
         # a failed build keeps it - it is what the failing call read, and it can
@@ -315,7 +316,7 @@ class VertexPipeline(_Pipeline):
     def build(self, src) -> BuildResult:
         """Build from a GeoParquet path or an open `GeoParquetReader`, streaming.
 
-        The source is never decoded whole: `build/vertex_stream.py` reads it in
+        The source is never decoded whole: `build/feature_builder.py` reads it in
         batches, which is what keeps a line/polygon input tractable (a road
         segment reaches 4,057 vertices).
         """
@@ -323,16 +324,16 @@ class VertexPipeline(_Pipeline):
             with GeoParquetReader(src, threads=self.config.threads,
                                  memory_limit=self.config.memory_limit) as reader:
                 return self.build(reader)
-        return self._build_streaming(src)
+        return self._DensityBuilder(src)
 
-    def _build_streaming(self, src) -> BuildResult:
+    def _DensityBuilder(self, src) -> BuildResult:
         cfg = self.config
-        from .build import vertex_stream as _build_vertex_stream
+        from .build import FeatureBuilder
 
         t0 = time.perf_counter()
         class_column = "class" if cfg.selector == "class" else None
-        stats = _build_vertex_stream.build_geometry_streaming(
-            src, str(cfg.out_parquet), str(cfg.out_manifest),
+        stats = FeatureBuilder(
+            cfg.out_parquet, cfg.out_manifest,
             selector=cfg.selector, class_column=class_column,
             n_levels=cfg.n_feature_levels, class_order=cfg.class_order,
             level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio,
@@ -341,7 +342,7 @@ class VertexPipeline(_Pipeline):
             sidecar_memory_limit=cfg.memory_limit, sort_memory_limit=cfg.memory_limit,
             batch_size=cfg.batch_size, encoding=cfg.encoding,
             lod_column=cfg.lod_column, vertex_err=cfg.vertex_err,
-            attribute_offsets=cfg.attribute_offsets)
+            attribute_offsets=cfg.attribute_offsets).build(src)
         seconds = time.perf_counter() - t0
 
         return BuildResult(

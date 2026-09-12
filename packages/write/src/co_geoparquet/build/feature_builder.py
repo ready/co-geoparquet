@@ -54,6 +54,7 @@ from ..io.writer import (LEVEL_COLUMN, LOD_COLUMN, NULL_LEVEL, VALID_ENCODINGS,
                           VERTEX_ERR_HEADER, check_lod_column_free,
                           check_vertex_err_free, ArtifactSpans, geo_metadata, make_layer)
 from ..lod import FeatureSelector, FeatureStats, Ladder
+from .builder import ArtifactBuilder
 from ..manifest.format import FieldSet, Manifest
 
 #: Same default as `VertexConfig.oversize_span`.
@@ -81,7 +82,7 @@ def assign_levels(src=None, *, selector="area", geometry_column=None, class_colu
     function's own CRS check entirely; the caller that computed the sidecar is
     responsible for having validated it. `src` and `geometry_column` are then
     unused - they only matter for opening the fallback reader above - so a
-    caller that always supplies `sidecar` (`build_geometry_streaming` does)
+    caller that always supplies `sidecar` (`FeatureBuilder` does)
     passes neither.
 
     `level_bytes` (default 2 MiB) cuts the ladder at cumulative geometry-byte
@@ -106,7 +107,7 @@ def assign_levels(src=None, *, selector="area", geometry_column=None, class_colu
 
     if sidecar is None:
         # No caller-supplied sidecar: open a reader over `src` just for this one
-        # scan. `build_geometry_streaming` (the production path) never reaches
+        # scan. `FeatureBuilder` (the production path) never reaches
         # this branch - it always passes a reader-backed sidecar, sharing that
         # reader's connection with the rest of the build. This branch is what
         # `spilling_sort`'s convenience entry point and a direct call with a
@@ -379,7 +380,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     `vertex_err=True` carries the per-vertex error column through from
     `_prepare_batch` (which computes it per batch, from that batch's decoded
     geometry) and records each row group's chunk length as `byte_length_verr` -
-    see `io/writer.py`'s `verr_length` for why no offset is stored.
+    see `io/writer.py`'s `_verr_length` for why no offset is stored.
     """
     writer = None
     groups = []       # (level, hilbert_first, hilbert_last, row_start, row_count, max_extent)
@@ -515,17 +516,7 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     }
 
 
-def build_geometry_streaming(src, out_parquet, out_manifest, *,
-                             selector="area", geometry_column=None, class_column=None,
-                             n_levels=4, ratio=4, targets=None, class_order=None,
-                             level_bytes=Ladder.DEFAULT_LEVEL_BYTES,
-                             level_ratio=Ladder.DEFAULT_LEVEL_RATIO,
-                             oversize_span=DEFAULT_OVERSIZE_SPAN,
-                             row_group_size=10_000, target_bytes=DEFAULT_TARGET_BYTES,
-                             threads=10, sidecar_memory_limit="24GB",
-                             sort_memory_limit="8GB", temp_directory=None,
-                             batch_size=100_000, encoding="geoarrow", lod_column=False,
-                             vertex_err=False, attribute_offsets=None):
+class FeatureBuilder(ArtifactBuilder):
     """Stages 1-4 wired together: the cheap sidecar, level/hilbert assignment,
     the spilling sort, and finally the byte-bounded-row-group write - the
     build entry point for a line/polygon GeoParquet source.
@@ -553,46 +544,96 @@ def build_geometry_streaming(src, out_parquet, out_manifest, *,
     `encoding="wkb"` writes a flat binary `geometry` leaf instead of the
     nested GeoArrow struct - see `_write_geometry_stream`.
     """
-    if encoding not in VALID_ENCODINGS:
-        raise ValueError(f"encoding must be one of {VALID_ENCODINGS!r}, got {encoding!r}")
 
-    reader = src if isinstance(src, GeoParquetReader) else GeoParquetReader(
-        src, geometry_column=geometry_column, threads=threads,
-        memory_limit=sidecar_memory_limit)
-    try:
-        src_names = reader.schema.names
-        check_lod_column_free(src_names, lod_column)
-        check_vertex_err_free(src_names, vertex_err)
+    def __init__(self, out_parquet, out_manifest, *, selector="area",
+                 geometry_column=None, class_column=None, n_levels=4, ratio=4,
+                 targets=None, class_order=None,
+                 level_bytes=Ladder.DEFAULT_LEVEL_BYTES,
+                 level_ratio=Ladder.DEFAULT_LEVEL_RATIO,
+                 oversize_span=DEFAULT_OVERSIZE_SPAN, row_group_size=10_000,
+                 target_bytes=DEFAULT_TARGET_BYTES, threads=10,
+                 sidecar_memory_limit="24GB", sort_memory_limit="8GB",
+                 temp_directory=None, batch_size=100_000, encoding="geoarrow",
+                 lod_column=False, vertex_err=False, attribute_offsets=None):
+        super().__init__(out_parquet, out_manifest, encoding=encoding,
+                         row_group_size=row_group_size, lod_column=lod_column,
+                         attribute_offsets=attribute_offsets, threads=threads)
+        #: Which ranking `lod.FeatureSelector.for_name` builds - "area" or "class".
+        self.selector = selector
+        self.geometry_column = geometry_column
+        self.class_column = class_column
+        self.n_levels = n_levels
+        self.ratio = ratio
+        self.targets = targets
+        self.class_order = class_order
+        self.level_bytes = level_bytes
+        self.level_ratio = level_ratio
+        self.oversize_span = oversize_span
+        self.target_bytes = target_bytes
+        #: The two scans have separate budgets: the Stage-1 sidecar is one pass over
+        #: every feature, the Stage-3 sort spills.
+        self.sidecar_memory_limit = sidecar_memory_limit
+        self.sort_memory_limit = sort_memory_limit
+        self.temp_directory = temp_directory
+        self.batch_size = batch_size
+        #: Opt-in per-vertex Douglas-Peucker importance column.
+        self.vertex_err = vertex_err
 
-        lut = assign_levels(selector=selector,
-                            class_column=class_column, n_levels=n_levels, ratio=ratio,
-                            targets=targets, class_order=class_order,
-                            level_bytes=level_bytes, level_ratio=level_ratio,
-                            oversize_span=oversize_span, threads=threads,
-                            memory_limit=sidecar_memory_limit,
-                            sidecar=reader.sidecar(selector=selector, class_column=class_column))
-        # NULL_LEVEL (255) rows are excluded from this max: taking it over ALL
-        # rows would otherwise read n_layers as 256 the moment any feature is
-        # unrenderable.
-        lut_levels = np.asarray(lut.column("lod_level").to_pylist(), dtype=np.int64)
-        real_levels = lut_levels[lut_levels != NULL_LEVEL]
-        n_layers = int(real_levels.max()) + 1 if len(real_levels) else 0
+    def build(self, src):
+        """Write the artifact from a GeoParquet source (path or `GeoParquetReader`)."""
+        out_parquet, out_manifest = self.out_parquet, self.out_manifest
+        selector, geometry_column = self.selector, self.geometry_column
+        class_column, n_levels, ratio = self.class_column, self.n_levels, self.ratio
+        targets, class_order = self.targets, self.class_order
+        level_bytes, level_ratio = self.level_bytes, self.level_ratio
+        oversize_span, row_group_size = self.oversize_span, self.row_group_size
+        target_bytes, threads = self.target_bytes, self.threads
+        sidecar_memory_limit = self.sidecar_memory_limit
+        sort_memory_limit, temp_directory = self.sort_memory_limit, self.temp_directory
+        batch_size, encoding = self.batch_size, self.encoding
+        lod_column, vertex_err = self.lod_column, self.vertex_err
+        attribute_offsets = self.attribute_offsets
 
-        geom_col = reader.geometry_column
-        bbox, has_multi = _geometry_summary(reader.path, geom_col, threads, sidecar_memory_limit)
+        if encoding not in VALID_ENCODINGS:
+            raise ValueError(f"encoding must be one of {VALID_ENCODINGS!r}, got {encoding!r}")
 
-        batches = stream_sorted(reader.path, lut, geometry_column=geometry_column,
-                                batch_size=batch_size, threads=threads,
-                                memory_limit=sort_memory_limit,
-                                temp_directory=temp_directory)
+        reader = src if isinstance(src, GeoParquetReader) else GeoParquetReader(
+            src, geometry_column=geometry_column, threads=threads,
+            memory_limit=sidecar_memory_limit)
+        try:
+            src_names = reader.schema.names
+            check_lod_column_free(src_names, lod_column)
+            check_vertex_err_free(src_names, vertex_err)
 
-        return _write_geometry_stream(batches, geom_col, out_parquet, out_manifest,
-                                      row_group_size=row_group_size, target_bytes=target_bytes,
-                                      promote_multi=has_multi, bbox=bbox, n_layers=n_layers,
-                                      level_bytes=level_bytes, level_ratio=level_ratio,
-                                      encoding=encoding, lod_column=lod_column,
-                                      vertex_err=vertex_err,
-                                      attribute_offsets=attribute_offsets)
-    finally:
-        if reader is not src:
-            reader.close()
+            lut = assign_levels(selector=selector,
+                                class_column=class_column, n_levels=n_levels, ratio=ratio,
+                                targets=targets, class_order=class_order,
+                                level_bytes=level_bytes, level_ratio=level_ratio,
+                                oversize_span=oversize_span, threads=threads,
+                                memory_limit=sidecar_memory_limit,
+                                sidecar=reader.sidecar(selector=selector, class_column=class_column))
+            # NULL_LEVEL (255) rows are excluded from this max: taking it over ALL
+            # rows would otherwise read n_layers as 256 the moment any feature is
+            # unrenderable.
+            lut_levels = np.asarray(lut.column("lod_level").to_pylist(), dtype=np.int64)
+            real_levels = lut_levels[lut_levels != NULL_LEVEL]
+            n_layers = int(real_levels.max()) + 1 if len(real_levels) else 0
+
+            geom_col = reader.geometry_column
+            bbox, has_multi = _geometry_summary(reader.path, geom_col, threads, sidecar_memory_limit)
+
+            batches = stream_sorted(reader.path, lut, geometry_column=geometry_column,
+                                    batch_size=batch_size, threads=threads,
+                                    memory_limit=sort_memory_limit,
+                                    temp_directory=temp_directory)
+
+            return _write_geometry_stream(batches, geom_col, out_parquet, out_manifest,
+                                          row_group_size=row_group_size, target_bytes=target_bytes,
+                                          promote_multi=has_multi, bbox=bbox, n_layers=n_layers,
+                                          level_bytes=level_bytes, level_ratio=level_ratio,
+                                          encoding=encoding, lod_column=lod_column,
+                                          vertex_err=vertex_err,
+                                          attribute_offsets=attribute_offsets)
+        finally:
+            if reader is not src:
+                reader.close()

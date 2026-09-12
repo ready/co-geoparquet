@@ -178,7 +178,7 @@ def test_close_releases_the_connection(polygons):
 
 def test_a_whole_build_opens_one_connection(tmp_path, monkeypatch):
     """Four footer reads and four DuckDB connections per streaming build was
-    the thing the reader exists to fix. `build/vertex_stream.py` still opens
+    the thing the reader exists to fix. `build/feature_builder.py` still opens
     its own two - a documented follow-up - so this pins the read side only,
     through a REAL `co_geoparquet.build()` rather than the reader in
     isolation: that is also what lets it pin the connection's parameters, not
