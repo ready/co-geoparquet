@@ -196,10 +196,41 @@ manifest apart from the byte offsets the extra column chunk shifts. Measured on 
 built both ways, and pin exactly that difference.
 
 The file also carries GeoParquet 1.1 `geo` file metadata (`version: "1.1.0"`,
-`primary_column: "geometry"`, `columns.geometry.encoding: "point"` or `"WKB"`), which is
-what makes the output readable as GeoParquet by DuckDB, GDAL and geopandas — not just by
-`co-geoparquet`. There is no `crs` key in this metadata: per the GeoParquet spec an absent `crs`
-defaults to OGC:CRS84, which matches what the pipeline actually produces.
+`primary_column: "geometry"`, `columns.geometry.encoding: "point"`/`"linestring"`/`"polygon"`
+for GeoArrow, or `"WKB"`), which is what makes the output readable as GeoParquet by other
+tools and not just by `co-geoparquet`. There is no `crs` key in this metadata: per the
+GeoParquet spec an absent `crs` defaults to OGC:CRS84, which matches what the pipeline
+actually produces.
+
+### What reads which encoding
+
+`encoding="geoarrow"` is the default. It is GeoParquet 1.1's **native** encoding, and reader
+support for it is not yet universal — GeoParquet 1.0 defined only WKB, so a reader that
+predates 1.1's optional native encodings sees the coordinate struct as an ordinary column.
+Measured directly, on artifacts this writer produced:
+
+| reader | `encoding="geoarrow"` (default) | `encoding="wkb"` |
+|---|---|---|
+| geopandas 1.1.4 | reads as geometry | reads as geometry |
+| DuckDB 1.5.5 + [`duck_geoarrow`](https://duckdb.org/community_extensions/extensions/duck_geoarrow) | reads via `st_geomfromgeoarrow('polygon', geometry)` | reads as geometry |
+| DuckDB 1.5.5 + `spatial` only | geometry arrives as `STRUCT(x, y)` | reads as geometry |
+| GDAL 3.12.4 | rows read; `geometry` is listed as a plain field | reads as geometry |
+
+Values are identical whichever path reads them: 3,000 polygons total `0.002267500` in area
+and 2,000 linestrings total `39.350972734` in length through DuckDB, both matching shapely
+over the same source.
+
+GDAL's behaviour here is not specific to this writer — a file geopandas itself writes with
+`geometry_encoding="geoarrow"` reports the same `geometry_type=None` through GDAL 3.12.4, so
+it is that driver's support for the native encodings, not the file.
+
+Build with `--encoding wkb` when the artifact must be opened by whatever a consumer already
+has; the manifest, the LOD ladder and the byte ranges are identical either way, and
+`conformance/fixtures/points_wkb` pins that the field set does not change with the encoding.
+`packages/write/tests/test_third_party_readers.py` is this table, as tests: each row builds an
+artifact and reads it back with that reader, checking the values rather than only that the read
+succeeded. The DuckDB rows always run; geopandas and GDAL skip when the package is absent, and
+the GDAL check runs in a child process (its Parquet driver and `duckdb` cannot share one).
 
 ### One geometry span, both encodings
 
