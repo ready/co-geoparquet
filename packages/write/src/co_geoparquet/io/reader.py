@@ -35,8 +35,8 @@ Stage 1 of the streaming build: a cheap per-feature metadata pass.
 A naive line/polygon build would materialise everything - decoded coordinates,
 the whole geometry - just to decide which LOD level each feature lands in and
 what order it goes in. That whole-table approach measured ~2,667 B/feature
-marginal, extrapolating to ~43 GB for California's 16.1M buildings (the
-geoparquet-tiling research repo's task brief for this stage). `feature_metadata`
+marginal, extrapolating to ~43 GB for California's 16.1M buildings
+(docs/MEASUREMENTS.md, "Older measurements"). `feature_metadata`
 avoids it: it produces one small row per feature instead - `feature_index`, `lod_input`, `cx`,
 `cy`, `ext`, `renderable`, `npoints` (plus `length` for the class selector) - without
 decoding geometry into Python at all: DuckDB's

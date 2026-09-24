@@ -2,8 +2,8 @@
 
 A whole-table build - read everything, then permute it into sorted order - holds the whole
 table twice: `pq.read_table` plus the copy `take()` makes, so peak RSS is ~2x the table plus
-the permutation. Measured at 10.9 GB for a 10M-row California build (the geoparquet-tiling
-research repo's docs/RESULTS.md §15), and that is with 28 attribute columns; the same
+the permutation. Measured at 10.9 GB for a 10M-row California build during prototyping,
+and that is with 28 attribute columns; the same
 approach cannot carry attributes at 125M.
 
 Here DuckDB does the ORDER BY with its spilling external sort under an explicit

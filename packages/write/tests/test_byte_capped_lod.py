@@ -1,5 +1,5 @@
 """The line/polygon LOD ladder is cut by cumulative geometry BYTES, not by
-feature counts (docs/superpowers/specs/2026-09-03-byte-capped-lod-ladder-design.md).
+feature counts (docs/MEASUREMENTS.md section 2).
 
 The reader always fetches all of level 0 for whatever is on screen, so L0's byte
 size IS the first paint. The count ladder chose L0 as a fraction of the feature

@@ -42,8 +42,10 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 
 import { DataType } from "apache-arrow";
+import type { RecordBatch } from "apache-arrow";
 
-import { openPlainParquet, plainGeometry } from "../src/plain.js";
+import { openPlainParquet, plainGeometry, tagGeometry } from "../src/plain.js";
+import { buildRecordBatch } from "../src/geoarrow.js";
 import { UnsupportedGeoParquetError, familyForRecordBatch } from "../src/layer-support.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -394,4 +396,43 @@ plainTest("plain mode: a Parquet with no `geo` metadata fails with encoding null
     await quiesce(source);
     await server.close();
   }
+});
+
+/**
+ * `tagGeometry` writes the file's declared GeoArrow encoding onto a column parquet-wasm
+ * handed back untagged. Until it checked, it would write ANY name onto ANY shape -- so a
+ * third-party file whose `geo` metadata disagrees with its own Arrow schema was stamped
+ * "correct" here and only failed later, inside `@geoarrow/deck.gl-geoarrow`, with a message
+ * naming nothing the user could act on.
+ *
+ * These need no fixture and no server: the input is a RecordBatch built by hand in exactly
+ * the state parquet-wasm produces (right shape, empty field metadata), so unlike the reads
+ * above they run on a fresh clone.
+ */
+function untaggedPolygonBatch(): RecordBatch {
+  // Nesting 2 -- `list<list<struct<x,y>>>`, a Polygon -- with the extension tag removed,
+  // which is the shape and metadata state parquet-wasm 0.6 hands back.
+  const batch = buildRecordBatch(2, {
+    lodLevel: Uint8Array.from([0]),
+    x: Float64Array.from([0, 1, 1, 0]),
+    y: Float64Array.from([0, 0, 1, 1]),
+    offsets: [Int32Array.from([0, 1]), Int32Array.from([0, 4])],
+  });
+  batch.schema.fields.find((f) => f.name === "geometry")?.metadata.delete("ARROW:extension:name");
+  return batch;
+}
+
+test("tagGeometry: writes the declared encoding onto the geometry column", () => {
+  const tagged = tagGeometry(untaggedPolygonBatch(), "geometry", "geoarrow.polygon");
+  const field = tagged.schema.fields.find((f) => f.name === "geometry");
+  assert.equal(field?.metadata.get("ARROW:extension:name"), "geoarrow.polygon");
+});
+
+test("tagGeometry: refuses an encoding the column's Arrow type cannot be", () => {
+  // The file's `geo` says MultiPolygon; its schema is a Polygon. Rejected here, naming the
+  // column and both readings, rather than inside the deck.gl layer.
+  assert.throws(
+    () => tagGeometry(untaggedPolygonBatch(), "geometry", "geoarrow.multipolygon"),
+    /geometry.*geoarrow\.multipolygon/s,
+  );
 });

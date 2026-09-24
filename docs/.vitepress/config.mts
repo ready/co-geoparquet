@@ -29,6 +29,13 @@ const isDev = process.argv.includes("dev");
 const viewerDataAvailable =
   Boolean(viewerBase) || isDev || process.env.DOCS_VIEWER_DATA === "1";
 
+// Base URL of the bucket holding the published demo artifacts, without a trailing slash.
+// Deliberately NOT hardcoded: a bucket hostname names whoever owns it, and this repository
+// is public, so the deploy supplies it and a fork gets a viewer with no remote presets
+// rather than a dead link into someone else's account. Unset -> only the bundled local
+// artifact is offered.
+const artifactBase = (process.env.COGP_ARTIFACT_BASE ?? "").replace(/\/+$/, "");
+
 export default defineConfig({
   base,
   srcDir: ".",
@@ -141,6 +148,7 @@ export default defineConfig({
     // values are visible in the page data rather than substituted into a bundle.
     viewerBase,
     viewerDataAvailable,
+    artifactBase,
   },
 
   vite: {

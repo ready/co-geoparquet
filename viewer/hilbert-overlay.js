@@ -1,9 +1,8 @@
 /**
  * HilbertOverlay — draws the Hilbert curve itself over the map.
  *
- * Ported from `geoparquet-tiling/viewer/hilbert-overlay.js` (frozen reference) to
- * `@ready/co-geoparquet-layers`'s exports. Self-contained, like `manifest-inspector.js`: it builds deck.gl
- * layers from the current bounds and returns them. Delete this file and its call site and
+ * Self-contained, like `manifest-inspector.js`: it builds deck.gl layers from the current
+ * bounds and returns them. Delete this file and its call site and
  * nothing else changes.
  *
  * The only real change from the original: the original took a single `deck` UMD global and

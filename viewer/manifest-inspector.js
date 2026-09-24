@@ -1,9 +1,8 @@
 /**
  * ManifestInspector — shows what the manifest is asked, and what it answers.
  *
- * Ported from `geoparquet-tiling/viewer/manifest-inspector.js` (frozen reference) to
- * `@ready/co-geoparquet-layers`'s current manifest/query shapes. Deliberately self-contained and
- * side-effect free, same as the original: it observes through an `onPlan`-shaped callback
+ * Deliberately self-contained and side-effect free: it observes through an
+ * `onPlan`-shaped callback
  * (`{ bbox, plan, manifest }` — exactly `COGeoParquetLayer`'s own `onPlan` prop shape,
  * `layers.ts`'s `COGeoParquetPlanInfo`) and owns its own DOM. Delete this file and the one
  * `new ManifestInspector(...)` line plus its `observe` call site, and nothing else changes.
@@ -91,9 +90,9 @@ export class ManifestInspector {
     const head = m
       ? `
       <div class="mi-head">
-        <b>${m.layers.length}</b> layers ·
-        <b>${fmt(m.layers.reduce((a, l) => a + rowCountOf(l).length, 0))}</b> row groups ·
-        order <b>${m.header.order ?? "–"}</b>
+        <b>${m.layers.length}</b> layers holding
+        <b>${fmt(m.layers.reduce((a, l) => a + rowCountOf(l).length, 0))}</b> row groups,
+        indexed at order <b>${m.header.order ?? "–"}</b>
       </div>`
       : "";
 
@@ -114,16 +113,16 @@ export class ManifestInspector {
     const last = this.log[0];
     const q = last
       ? `
-      <div class="mi-step"><span>1 · bbox → grid</span>
+      <div class="mi-step"><span>1. bbox → grid</span>
         <code>x ${fmt(last.box[0])}‥${fmt(last.box[2])}<br>y ${fmt(last.box[1])}‥${fmt(last.box[3])}</code></div>
-      <div class="mi-step"><span>2 · grid → hilbert ranges (${last.ranges.length})</span>
+      <div class="mi-step"><span>2. grid → hilbert ranges (${last.ranges.length})</span>
         <code>${
           last.ranges
             .slice(0, 3)
             .map(([a, b]) => `[${short(a)}, ${short(b)})`)
             .join("<br>") || "—"
         }${last.ranges.length > 3 ? `<br>+${last.ranges.length - 3} more` : ""}</code></div>
-      <div class="mi-step"><span>3 · budget → level L${last.level}</span>
+      <div class="mi-step"><span>3. budget → level L${last.level}</span>
         <code>fetched (row_count sum): ${fmt(last.plannedRows)} rows<br>
           budget charged against (row_count × covered fraction): ${fmt(last.estimatedRows)} rows
           <span class="mi-d">— planView gates the LOD climb on THIS number, not the fetched
@@ -136,7 +135,7 @@ export class ManifestInspector {
       this.log.length > 1
         ? `<div class="mi-log">${this.log
             .slice(1)
-            .map((e) => `<div>▭ L${e.level} · ${e.ranges.length} ranges · ${fmt(e.perLevel.reduce((a, p) => a + p.n, 0))} rg</div>`)
+            .map((e) => `<div>L${e.level} from ${e.ranges.length} ranges, ${fmt(e.perLevel.reduce((a, p) => a + p.n, 0))} rg</div>`)
             .join("")}</div>`
         : "";
 
@@ -145,7 +144,7 @@ export class ManifestInspector {
       layers +
       q +
       recent +
-      `<div class="mi-tot">${fmt(this.totals.plans)} plans · ${fmt(this.totals.ranges)} ranges · ${fmt(this.totals.rowGroups)} row-group hits</div>`;
+      `<div class="mi-tot">${fmt(this.totals.plans)} plans, ${fmt(this.totals.ranges)} ranges, ${fmt(this.totals.rowGroups)} row-group hits</div>`;
   }
 
   reset() {
@@ -155,32 +154,6 @@ export class ManifestInspector {
   }
 }
 
-export const INSPECTOR_CSS = `
-  .mi-head{color:#7d8797;font-size:11px;margin-bottom:6px}
-  .mi-head b{color:#b8c0cd;font-weight:400}
-  .mi-layers{margin-bottom:8px}
-  .mi-lv{display:flex;align-items:center;gap:6px;font-size:10.5px;margin:2px 0}
-  .mi-lv b{font-weight:400;color:#7d8797;width:18px}
-  .mi-lv u{text-decoration:none;flex:1;height:4px;background:#232a36;border-radius:2px;overflow:hidden}
-  .mi-lv u s{display:block;height:100%;background:#47b3f0;text-decoration:none;min-width:1px}
-  .mi-lv em{font-style:normal;color:#8fa0b8;min-width:74px;text-align:right;
-            font-variant-numeric:tabular-nums}
-  .mi-step{margin:7px 0}
-  .mi-step span{display:block;color:#5d6675;font-size:10px;text-transform:uppercase;
-                letter-spacing:.05em}
-  .mi-step code{display:block;color:#8fa0b8;font-size:10.5px;line-height:1.45;margin-top:2px}
-  .mi-log{margin-top:8px;padding-top:6px;border-top:1px solid #232a36;
-          color:#5d6675;font-size:10px;line-height:1.5}
-  .mi-tot{margin-top:7px;color:#5d6675;font-size:10px}
-  .mi-chain{margin-top:10px;border-top:1px solid #1e2530;padding-top:8px}
-  .mi-chain-h{font-weight:700;color:#e8eefc;margin-bottom:6px;font-size:11px}
-  .mi-chain ol{margin:0;padding-left:18px}
-  .mi-chain li{margin:0 0 6px;color:#c6cfdd;line-height:1.45;font-size:11px}
-  .mi-chain b{color:#7aa2f7;font-weight:600}
-  .mi-chain code{color:#ffd23f;font-size:10.5px;word-break:break-all}
-  .mi-d{display:block;color:#5d6675;font-size:10.5px}
-  .mi-empty{color:#5d6675;font-size:11px}
-`;
 
 /**
  * The chain from a row-group id to actual rows and bytes.
@@ -252,7 +225,7 @@ export function rowGroupChainHTML(manifest, level, rg) {
           <span class="mi-d">${n(c.rowCount)} rows, level ${level}</span></li>
       <li><b>bytes</b><br>${c.leaves.map((l) => `${l.name}: ${n(l.offset)} +${n(l.length)}`).join("<br>")}
           <span class="mi-d">${n(c.totalBytes)} B total${
-            c.numValues === undefined ? "" : ` · num_values ${n(c.numValues)} per leaf`}</span></li>
+            c.numValues === undefined ? "" : `, num_values ${n(c.numValues)} per leaf`}</span></li>
       <li><b>the request</b><br>
           <code>Range: bytes=${n(c.span.offset)}-${n(c.span.offset + c.span.length - 1)}</code>
           <span class="mi-d">the only step that touches the network${

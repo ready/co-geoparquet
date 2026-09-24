@@ -88,8 +88,8 @@ interface FieldSpec {
   readonly representation: FieldRepresentation;
 }
 
-// Every field named in the format's Types table, plus its
-// Each field's wire width and the in-memory representation this reader chooses for it. A
+// Every field named in the format's Types table, with its wire width and the in-memory
+// representation this reader chooses for it. A
 // field not in this table (a future format extension) falls back to int64/bigint in
 // `fieldSpecFor` below — bigint never loses precision, so that is the safe default when a
 // field's structural bound is unknown.

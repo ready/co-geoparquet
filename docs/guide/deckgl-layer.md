@@ -1,7 +1,7 @@
 # The deck.gl layer
 
 `@ready/co-geoparquet-layers` is a TypeScript package: a manifest decoder, a
-viewport-to-byte-range query planner, and a deck.gl layer integration (strict mode, 343
+viewport-to-byte-range query planner, and a deck.gl layer integration (strict mode, 345
 tests).
 
 ## Install and import
@@ -27,8 +27,9 @@ npm test          # node --test dist/test/*.test.js
 from it, and the docs site and the demo viewer both read it from there.
 
 Peer dependencies: **`@deck.gl/core` 9.3**, **`@geoarrow/deck.gl-geoarrow` 0.4** (which
-brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`), and **`apache-arrow`
-15+**. `hyparquet` and `hyparquet-compressors` are *optional*
+brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`), **`apache-arrow`
+15+**, and **`@loaders.gl/geoarrow` 4.4** — the last one required even for a barrel-only
+import, since `layer-support.ts` reaches its `getGeoArrowGeometryInfo` statically. `hyparquet` and `hyparquet-compressors` are *optional*
 peers: the layer reaches them through a dynamic `import()` of the package's `./hyparquet`
 export, so a consumer who passes [their own `fetchRowGroup`](/guide/byo-reader) never
 installs them. **`parquet-wasm` 0.6** is optional for the same reason and by the same

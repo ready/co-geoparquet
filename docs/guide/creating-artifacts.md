@@ -57,31 +57,35 @@ anything your input calls its columns.
 | `--encoding {geoarrow,wkb}` | `encoding=` | `geoarrow` | Geometry encoding written to the output |
 | `--row-group-size N` | `row_group_size=` | `10000` | Rows per Parquet row group within one LOD level |
 | `--lod-column` | `lod_column=True` | off | Also write the per-row `lod_level` column |
+| `--attribute-offsets A,B\|none` | `attribute_offsets=` | every eligible column | Which passthrough columns the manifest addresses, so a reader can fetch them without the Parquet footer. See below |
 | `--threads N` / `--memory-limit SIZE` | `threads=` / `memory_limit=` | `10` / `24GB` | DuckDB tuning |
 
 ### Points
 
 | CLI | Python | Default | What it does |
 |---|---|---|---|
-| `--targets N,N,...` | `targets=` | built-in ladder | Cumulative row-count budget per LOD level |
+| `--targets N,N,...` | `targets=` | derived from the row count | Cumulative row-count budget per LOD level |
 | `--alpha F` | `alpha=` | `0.6` | Density/rank blend for LOD assignment, 0..1 |
 | `--batch-rows N` / `--spill-dir DIR` | `batch_rows=` / `spill_dir=` | `200000` / system temp | Rows per read batch / where the sort spills to disk |
 
-The default ladder is `[125000, 500000, 2000000, 8000000]`, with everything left over
-landing in one remainder level. Those numbers are not arbitrary, and they are not tuned to
-any particular dataset. They follow from two choices:
+The ladder is derived from the input's row count rather than fixed, by
+`co_geoparquet.lod.Ladder().point_targets(n_features)`. For a 10M-point input it comes out as
+`[131072, 524288, 2097152, 8388608]`, with everything left over landing in one remainder
+level. Those numbers are not arbitrary, and they are not tuned to any particular dataset.
+They follow from two choices:
 
-- **How many features you are willing to draw at once.** 125,000 is the first rung, because
-  at the coarsest view the whole of level 0 is on screen. This is a rendering limit, not a
-  property of your data.
-- **How fast detail grows per level.** ×4 per rung, because one zoom step doubles linear
-  scale and so quadruples area.
+- **How many features you are willing to draw at once.** 131,072 is the first rung, because
+  at the coarsest view the whole of level 0 is on screen. It is the same level-0 budget the
+  geometry pipeline cuts by, converted to a count: `level_bytes / 16`, a point being two
+  float64. This is a rendering limit, not a property of your data.
+- **How fast detail grows per level.** ×4 per rung (`--level-ratio`), because one zoom step
+  doubles linear scale and so quadruples area.
 
 The level count then follows rather than being chosen: enough rungs for the top one to
-reach the dataset. `co_geoparquet.lod.Ladder().point_targets(n_features)` computes exactly
-that, and for a 10M-point input it reproduces the built-in ladder. Pass `--targets` when
-your rendering budget differs from 131,072; the shape of the ladder should not otherwise
-need changing.
+reach the dataset. An input at or below the first rung gets `[]` — one level holds
+everything, and a ladder over a file that fits on screen whole is four levels of ceremony.
+Pass `--targets` when your rendering budget differs from 131,072; the shape of the ladder
+should not otherwise need changing.
 
 ### Lines and polygons
 
@@ -93,7 +97,6 @@ need changing.
 | `--level-ratio N` | `level_ratio=` | `4` | How much bigger each level's budget is than the one before it |
 | `--feature-levels N` | `n_feature_levels=` | `4` | How many budgeted levels there are before the remainder level |
 | `--target-bytes N` | `target_bytes=` | `262144` | How big one row group may get. Nothing to do with `--level-bytes` |
-| `--attribute-offsets A,B\|none` | `attribute_offsets=` | every eligible column | Which passthrough columns the manifest addresses, so a reader can fetch them without the Parquet footer. See below |
 | `--vertex-err` | `vertex_err=True` | off | Also write the per-vertex `vertex_err` column — see [Vertex importance](/BLG_TREE) |
 | `--batch-size N` | `batch_size=` | `100000` | Rows per read batch |
 
@@ -134,7 +137,10 @@ the artifacts published from this repo all land at 1.6–1.9 MB. Set `--level-by
 closes a **row group**, which is the unit a reader fetches, and it runs after levels are
 already decided. Changing one does not affect the other.
 
-#### `--attribute-offsets`
+`--vertex-err` is ignored with a warning on a point input — a point has no chord to deviate
+from, so there is no vertex error to record.
+
+### `--attribute-offsets`
 
 By default the manifest records the byte range of every eligible passthrough column, per row
 group, so a reader that colours by `class` never reads the Parquet footer. Without it, asking
@@ -158,9 +164,6 @@ apart, so nested columns are skipped and stay on the footer path. `geometry`, `l
 `vertex_err` are never addressed as attributes: the manifest already locates the first and
 last, and the layer index *is* the LOD level.
 
-`--vertex-err` is ignored with a warning on a point input — a point has no chord to deviate
-from, so there is no vertex error to record.
-
 ## What gets written
 
 Two files.
@@ -172,6 +175,13 @@ GeoParquet reader. With `--encoding geoarrow` (the default) it declares a native
 GeoParquet 1.1 encoding (`"encoding": "point"` for points, the matching nested GeoArrow
 encoding for lines and polygons); with `--encoding wkb` the column is WKB, which is the
 safer choice for readers that predate GeoParquet 1.1. One row per feature in both cases.
+
+::: warning `--encoding wkb` is not renderable by this repo's layer
+`COGeoParquetLayer` refuses a manifest declaring `encoding: "wkb"` outright, because
+`@geoarrow/deck.gl-geoarrow` has no WKB support anywhere — see
+[Errors](/guide/errors#two-plain-errors-worth-knowing). Build WKB for a consumer that
+needs it, and GeoArrow for anything you intend to draw with these layers.
+:::
 
 Your own columns are carried through unchanged, and **co-geoparquet adds no column of its own**: the
 LOD level a row was assigned lives in the manifest, since its layer index *is* the level

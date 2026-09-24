@@ -26,31 +26,43 @@ const viewerHtml = computed(() =>
  *  and a probe would put a 404 in every visitor's console to learn it. */
 const texasAvailable = computed(() => theme.value.viewerDataAvailable !== false);
 
-const S3 = "https://data.example.com/cogp";
+/** Base URL of the bucket holding the published demo artifacts, from `COGP_ARTIFACT_BASE`
+ *  at build time (see `config.mts`). Empty in a fork, or in any build that does not set it:
+ *  a bucket hostname identifies its owner, so this repository does not carry one, and a
+ *  viewer without it simply offers the bundled artifact. */
+const artifactBase = computed(() => String(theme.value.artifactBase ?? "").replace(/\/+$/, ""));
 
-/** The six public artifacts every number in MEASUREMENTS.md is taken against, the LA
- *  buildings and LA road segments rebuilt with `--vertex-err` (the two presets where the
- *  simplify control does anything), plus the bundled local one. Row counts are from
- *  docs/MEASUREMENTS.md §1. */
-const presets = [
-  { id: "ca-buildings", label: "CA buildings", detail: "16.1M MultiPolygon", url: `${S3}/ca-buildings.gpqm` },
-  { id: "ca-segments", label: "CA road segments", detail: "5.2M LineString", url: `${S3}/ca-segments.gpqm` },
-  { id: "ca-fabric", label: "CA fabric", detail: "10.1M points", url: `${S3}/ca-fabric.gpqm` },
-  { id: "la-buildings", label: "LA buildings", detail: "3.0M MultiPolygon", url: `${S3}/la-buildings.gpqm` },
-  { id: "la-buildings-verr", label: "LA buildings + vertex_err", detail: "3.0M MultiPolygon, simplify", url: `${S3}/la-buildings-verr.gpqm` },
-  { id: "la-segments", label: "LA road segments", detail: "682k LineString", url: `${S3}/la-segments.gpqm` },
-  { id: "la-segments-verr", label: "LA road segments + vertex_err", detail: "682k LineString, simplify", url: `${S3}/la-segments-verr.gpqm` },
-  { id: "overture-us", label: "Overture US places", detail: "125.4M points", url: `${S3}/overture-us.gpqm` },
-  // No `url`: the viewer with no `?url=` loads its own bundled `data/tx.gpqm`. Its
-  // `?url=` handler only accepts absolute http(s) URLs, so this is how a same-origin
-  // relative artifact is selected — by not overriding the default.
-  { id: "tx", label: "Texas (bundled)", detail: "5M Overture points, local", url: null },
+/** The remote artifacts every number in MEASUREMENTS.md is taken against, the LA buildings
+ *  and LA road segments rebuilt with `--vertex-err` (the two presets where the simplify
+ *  control does anything), plus the bundled local one. Row counts are from
+ *  docs/MEASUREMENTS.md §1. The remote entries appear only when `artifactBase` is set. */
+const REMOTE = [
+  { id: "ca-buildings", label: "CA buildings", detail: "16.1M MultiPolygon", file: "ca-buildings.gpqm" },
+  { id: "ca-segments", label: "CA road segments", detail: "5.2M LineString", file: "ca-segments.gpqm" },
+  { id: "ca-fabric", label: "CA fabric", detail: "10.1M points", file: "ca-fabric.gpqm" },
+  { id: "la-buildings", label: "LA buildings", detail: "3.0M MultiPolygon", file: "la-buildings.gpqm" },
+  { id: "la-buildings-verr", label: "LA buildings + vertex_err", detail: "3.0M MultiPolygon, simplify", file: "la-buildings-verr.gpqm" },
+  { id: "la-segments", label: "LA road segments", detail: "682k LineString", file: "la-segments.gpqm" },
+  { id: "la-segments-verr", label: "LA road segments + vertex_err", detail: "682k LineString, simplify", file: "la-segments-verr.gpqm" },
+  { id: "overture-us", label: "Overture US places", detail: "125.4M points", file: "overture-us.gpqm" },
 ];
 
-const selected = ref(presets[0]!.id);
+/** No `url`: the viewer with no `?url=` loads its own bundled `data/tx.gpqm`. Its `?url=`
+ *  handler only accepts absolute http(s) URLs, so this is how a same-origin relative
+ *  artifact is selected — by not overriding the default. */
+const LOCAL = { id: "tx", label: "Texas (bundled)", detail: "5M Overture points, local", url: null };
+
+const presets = computed(() => [
+  ...(artifactBase.value
+    ? REMOTE.map((p) => ({ ...p, url: `${artifactBase.value}/${p.file}` }))
+    : []),
+  LOCAL,
+]);
+
+const selected = ref(presets.value[0]!.id);
 
 const src = computed(() => {
-  const preset = presets.find((p) => p.id === selected.value) ?? presets[0]!;
+  const preset = presets.value.find((p) => p.id === selected.value) ?? presets.value[0]!;
   const query = new URLSearchParams();
   if (preset.url) query.set("url", preset.url);
   // The viewer's own default, set explicitly so a shared link is unambiguous.
@@ -124,9 +136,7 @@ function choose(id: string) {
 }
 
 .viewer-bar-label {
-  font-size: 11px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
+  font-size: 12px;
   color: var(--vp-c-text-3);
   margin-right: 2px;
 }

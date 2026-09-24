@@ -2,9 +2,9 @@
 
 co-geoparquet ships two packages from one repository:
 
-| Package | Registry today (private repo) | Registry later (public) |
+| Package | Where it is published today | Planned |
 |---|---|---|
-| `@ready/co-geoparquet-layers` (deck.gl layers, manifest decoder, query planner) | GitHub Packages, npm registry | npmjs.com |
+| `@ready/co-geoparquet-layers` (deck.gl layers, manifest decoder, query planner) | GitHub Packages | npmjs.com |
 | `co-geoparquet` (Python writer and CLI) | Wheel and sdist attached to each GitHub Release | PyPI |
 
 Releases are cut by [release-please](https://github.com/googleapis/release-please) from
@@ -33,27 +33,26 @@ npm install @ready/co-geoparquet-layers
 - **Locally:** a classic personal access token with `read:packages`, exported in your
   shell. Never commit the token; the `${NODE_AUTH_TOKEN}` form reads it from the
   environment.
-- **GitHub Actions in a Ready repo:** `secrets.GITHUB_TOKEN` works once the package
-  grants that repository access (package page, *Package settings*, *Manage Actions
-  access*) or the org sets the package's visibility to *internal*. Pass the workflow's
-  `GITHUB_TOKEN` secret to the install step as `NODE_AUTH_TOKEN`, and give the job
-  `permissions: packages: read`.
+- **GitHub Actions:** `secrets.GITHUB_TOKEN` works once the package grants that
+  repository access (package page, *Package settings*, *Manage Actions access*). Pass the
+  workflow's `GITHUB_TOKEN` secret to the install step as `NODE_AUTH_TOKEN`, and give the
+  job `permissions: packages: read`.
 
 The package declares deck.gl, GeoArrow, and Arrow as peer dependencies; install the ones
 your app uses. See [deck.gl layer](./deckgl-layer.md).
 
 ## Python: `co-geoparquet`
 
-While the repository is private, `pip` cannot authenticate to a release asset URL, so
-depend on the git tag instead. Both forms build the package from `packages/write` inside
-the repo.
+`pip` cannot authenticate to a release asset URL on a private repository, so depend on the
+git tag instead. Both forms build the package from `packages/write` inside the repo; once
+the repository is public, the wheel URL further down works directly.
 
 `pyproject.toml` with pip or any PEP 621 tool:
 
 ```toml
 [project]
 dependencies = [
-  "co-geoparquet @ git+https://github.com/ready/co-geoparquet@co-geoparquet-v0.1.1#subdirectory=packages/write",
+  "co-geoparquet @ git+https://github.com/ready/co-geoparquet@co-geoparquet-v0.1.3#subdirectory=packages/write",
 ]
 ```
 
@@ -64,7 +63,7 @@ dependencies = [
 dependencies = ["co-geoparquet"]
 
 [tool.uv.sources]
-co-geoparquet = { git = "https://github.com/ready/co-geoparquet", subdirectory = "packages/write", tag = "co-geoparquet-v0.1.1" }
+co-geoparquet = { git = "https://github.com/ready/co-geoparquet", subdirectory = "packages/write", tag = "co-geoparquet-v0.1.3" }
 ```
 
 Authentication goes through git, not the URL:
@@ -77,9 +76,9 @@ Authentication goes through git, not the URL:
   git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
   ```
 
-  In GitHub Actions within the Ready org, the workflow's own `GITHUB_TOKEN` works only
-  for the same repository; for a different repo use a fine-grained PAT or a GitHub
-  App token scoped to `ready/co-geoparquet` with *Contents: read*.
+  In GitHub Actions the workflow's own `GITHUB_TOKEN` works only for the same
+  repository; from a different repo use a fine-grained PAT or a GitHub App token scoped to
+  `ready/co-geoparquet` with *Contents: read*.
 
 Import name and CLI:
 
@@ -98,7 +97,7 @@ The wheel attached to each release becomes directly installable, no git or token
 
 ```toml
 dependencies = [
-  "co-geoparquet @ https://github.com/ready/co-geoparquet/releases/download/co-geoparquet-v0.1.1/co_geoparquet-0.1.1-py3-none-any.whl",
+  "co-geoparquet @ https://github.com/ready/co-geoparquet/releases/download/co-geoparquet-v0.1.3/co_geoparquet-0.1.3-py3-none-any.whl",
 ]
 ```
 
@@ -108,8 +107,8 @@ Nothing about names, tags, or release-please changes. Two jobs get added to
 `.github/workflows/release-please.yml`:
 
 - **npmjs:** a second `npm publish` with `registry-url: https://registry.npmjs.org` and an
-  `NPM_TOKEN` secret, or npm trusted publishing (OIDC). Requires that Ready controls the
-  `ready` organisation on npmjs.com.
+  `NPM_TOKEN` secret, or npm trusted publishing (OIDC). Requires control of the `ready`
+  scope on npmjs.com.
 - **PyPI:** `pypa/gh-action-pypi-publish` with PyPI trusted publishing configured for this
   repo and workflow; no long-lived secret. Register the `co-geoparquet` project name on
   PyPI first.

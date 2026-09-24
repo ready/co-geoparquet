@@ -43,8 +43,9 @@ so on until adding the next level would exceed it.
 How features are assigned differs by geometry:
 
 - **Points** get a cumulative row-count ladder, blended with density
-  (`--targets`, `--alpha`). The default is `[125000, 500000, 2000000, 8000000]`, with
-  everything left over landing in one remainder level.
+  (`--targets`, `--alpha`). It is derived from the input's row count and the same level-0
+  byte budget the geometry pipeline uses — `[131072, 524288, 2097152, 8388608]` for a
+  10M-point input — with everything left over landing in one remainder level.
 - **Lines and polygons** get a *byte* budget: `--level-bytes` (2 MiB by default) is the
   cumulative raw-geometry budget for level 0, and each level above gets `--level-ratio`
   (4x) more. Which features are coarse is decided by extent, or by a class column
@@ -82,8 +83,9 @@ then one delta+varint-encoded array group per LOD layer. Per row group each laye
 - `num_values` — the vertex count, and `max_extent` for lines and polygons,
 
 with a self-describing `header.fields` list saying which arrays a given manifest actually
-carries. That list is what lets a reader accept both layout 0.2 and the legacy 0.1 without
-version sniffing.
+carries. That list is what lets the format gain a field — `max_extent`, `byte_length_verr`,
+the addressed-attribute pairs — without a new magic number, and what a reader drives its
+per-layer decode off instead of a hardcoded field set.
 
 The header is the other half of the trick. Manifest **0.2** carries the `bbox`,
 `geometry_types`, `codec` and `parquet_schema` in the header, which is exactly the set of
@@ -104,8 +106,7 @@ Read one with `co-geoparquet inspect`:
 .venv/bin/co-geoparquet inspect out.gpqm --rows 2
 ```
 
-The full normative description, including where 0.1 differs, is
-[the format specification](/FORMAT).
+The full normative description is [the format specification](/FORMAT).
 
 ## Putting it together
 
