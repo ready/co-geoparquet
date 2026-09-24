@@ -1,15 +1,13 @@
 /* co-geoparquet demo viewer.
  *
- * The panel is drafting film laid over the map, not a glass slab floating on it: opaque warm
- * grey, one hairline edge, square corners. That is a deliberate inversion -- a translucent
- * dark HUD is what every map demo reaches for, and it makes numbers hard to read over
- * whatever the basemap happens to be doing underneath. Opaque film reads the same over
- * vector, raster and no basemap at all, which are three of this viewer's own controls.
+ * A dark panel over a dark map, so the chrome recedes and the data carries the page. Two
+ * colours do the explaining, and they come from plan drawings rather than a UI palette:
+ * blue is what the INDEX says (levels, row groups, Hilbert ranges -- answered from the
+ * manifest, no network), rust is what actually went over the WIRE. Anything that is neither
+ * is one of two greys.
  *
- * Two colours carry the argument the whole page exists to make, and they come from plan
- * drawings rather than from a UI palette: prussian blue is what the INDEX says (levels, row
- * groups, Hilbert ranges -- answered from the manifest, no network), madder red is what
- * actually went over the WIRE. Anything that is neither is ink or one of two greys.
+ * Both accents are lifted from their print values to clear 4.5:1 on the panel ground; the
+ * map keeps the darker originals, which sit on a different background.
  */
 
 @font-face {
@@ -23,22 +21,22 @@
 }
 
 :root {
-  --film: #e9e6de;
-  --film-sunk: #dedacf;
-  --film-edge: #c6c1b3;
-  --ink: #171a1c;
-  --ink-soft: #62665f;
-  --index: #1f4470;
-  --wire: #9a3b2b;
-  --live: #3f6b44;
-  --alarm: #a32a1e;
+  --panel: #16191c;
+  --panel-sunk: #22262a;
+  --panel-edge: #333a40;
+  --ink: #e6e3da;
+  --ink-soft: #949a95;
+  --index: #7aa6d4;
+  --wire: #dd7357;
+  --live: #85b78a;
+  --alarm: #ef7a62;
 
   --panel-w: 310px;
   --pad: 14px;
 
   --sans: "Instrument Sans", "Instrument Fallback", system-ui, sans-serif;
 
-  color-scheme: light;
+  color-scheme: dark;
 }
 
 * { box-sizing: border-box; }
@@ -46,7 +44,15 @@
 html, body {
   margin: 0;
   height: 100%;
-  background: var(--ink);
+  /* The document itself must never scroll. deck.gl sizes its own absolutely-positioned
+     wrapper from a measurement that can land a subpixel over the viewport (754.5 -> 755),
+     which is enough to raise a scrollbar; the scrollbar then shrinks the initial containing
+     block, which resizes `#map` (inset: 0) and deck with it, which removes the overflow and
+     the scrollbar -- and it starts again, several times a second. Clipping here removes the
+     feedback path rather than trying to keep the content under the boundary. The panels do
+     their own scrolling, so nothing is lost. */
+  overflow: hidden;
+  background: #0b0d0f;
   color: var(--ink);
   font: 400 12.5px/1.5 var(--sans);
   font-variant-numeric: tabular-nums;
@@ -65,13 +71,13 @@ html, body {
   width: var(--panel-w);
   overflow-y: auto;
   overscroll-behavior: contain;
-  background: var(--film);
+  background: var(--panel);
   padding: var(--pad);
   scrollbar-width: thin;
-  scrollbar-color: var(--film-edge) transparent;
+  scrollbar-color: var(--panel-edge) transparent;
 }
-#hud { left: 0; border-right: 1px solid var(--film-edge); }
-#insp { right: 0; width: 272px; border-left: 1px solid var(--film-edge); }
+#hud { left: 0; border-right: 1px solid var(--panel-edge); }
+#insp { right: 0; width: 272px; border-left: 1px solid var(--panel-edge); }
 
 /* The masthead is the only place the product names itself, so it gets the one piece of
    type treatment on the page: tight, dark, and sitting directly on the rule under it. */
@@ -82,7 +88,7 @@ html, body {
   gap: 8px;
   margin: 0 0 12px;
   padding-bottom: 9px;
-  border-bottom: 1.5px solid var(--ink);
+  border-bottom: 1.5px solid var(--ink-soft);
 }
 .masthead h1 {
   margin: 0;
@@ -106,7 +112,7 @@ h2::after {
   display: block;
   height: 1px;
   margin-top: 6px;
-  background: var(--film-edge);
+  background: var(--panel-edge);
 }
 
 /* ---- the headline: what this view cost ----------------------------------------------- */
@@ -138,7 +144,7 @@ h2::after {
 .meter {
   height: 3px;
   margin-top: 9px;
-  background: var(--film-sunk);
+  background: var(--panel-sunk);
   overflow: hidden;
 }
 .meter i {
@@ -179,20 +185,21 @@ button, .row select {
   font: inherit;
   font-size: 11.5px;
   padding: 3px 8px;
-  border: 1px solid var(--film-edge);
+  border: 1px solid var(--panel-edge);
   border-radius: 0;
   background: transparent;
   color: var(--ink);
   cursor: pointer;
 }
-button:hover { background: var(--film-sunk); }
+button:hover { background: var(--panel-sunk); }
 button.sel {
   background: var(--index);
   border-color: var(--index);
-  color: var(--film);
+  color: #101315;
+  font-weight: 500;
 }
-button.guard { border-color: color-mix(in srgb, var(--wire) 45%, var(--film-edge)); }
-button.guard.sel { background: var(--wire); border-color: var(--wire); color: var(--film); }
+button.guard { border-color: color-mix(in srgb, var(--wire) 45%, var(--panel-edge)); }
+button.guard.sel { background: var(--wire); border-color: var(--wire); color: #101315; font-weight: 500; }
 button.dim, #attrCols button.dim { opacity: 0.4; cursor: not-allowed; }
 button:disabled { cursor: not-allowed; }
 :where(button, a, input, summary, [tabindex]):focus-visible {
@@ -206,9 +213,9 @@ input[type="url"], input[type="number"] {
   font: inherit;
   font-size: 11.5px;
   padding: 4px 7px;
-  border: 1px solid var(--film-edge);
+  border: 1px solid var(--panel-edge);
   border-radius: 0;
-  background: #f4f2ec;
+  background: #0f1215;
   color: var(--ink);
 }
 input:focus { outline: none; border-color: var(--index); }
@@ -216,12 +223,12 @@ input:focus { outline: none; border-color: var(--index); }
 /* ---- LOD levels ----------------------------------------------------------------------- */
 
 .bar { display: flex; gap: 2px; margin: 8px 0 4px; }
-.bar i { flex: 1; height: 4px; background: var(--film-sunk); }
+.bar i { flex: 1; height: 4px; background: var(--panel-sunk); }
 .bar i.on { background: var(--index); }  /* app.js overrides with the per-level LOD colour */
 
 .lv { display: flex; align-items: center; gap: 6px; margin: 3px 0; font-size: 11px; }
 .lv b { width: 18px; font-weight: 600; color: var(--ink-soft); }
-.lv u { flex: 1; height: 3px; background: var(--film-sunk); text-decoration: none; overflow: hidden; }
+.lv u { flex: 1; height: 3px; background: var(--panel-sunk); text-decoration: none; overflow: hidden; }
 .lv u s { display: block; height: 100%; background: var(--index); text-decoration: none; }
 .lv em {
   min-width: 112px;
@@ -235,7 +242,7 @@ input:focus { outline: none; border-color: var(--index); }
 
 details {
   margin-top: 8px;
-  border-top: 1px solid var(--film-edge);
+  border-top: 1px solid var(--panel-edge);
   padding-top: 8px;
 }
 details > summary {
@@ -294,15 +301,15 @@ details[open] > summary::before { content: "\2212"; }
   max-width: 260px;
   margin: 0;
   padding: 8px 10px;
-  border: 1px solid var(--ink);
+  border: 0;
   border-radius: 0;
   background: var(--ink);
-  color: var(--film);
+  color: #16191c;
   font: 400 11.5px/1.5 var(--sans);
-  box-shadow: 3px 3px 0 rgb(23 26 28 / 0.18);
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.5);
 }
 .tip:not(:popover-open):not([popover]) { display: none; }
-[data-tip] { cursor: help; text-decoration: underline dotted var(--film-edge) 1px; text-underline-offset: 3px; }
+[data-tip] { cursor: help; text-decoration: underline dotted var(--ink-soft) 1px; text-underline-offset: 3px; }
 [data-tip]:is(button, summary) { cursor: pointer; text-decoration: none; }
 /* A control whose LABEL carries the tip keeps the dotted hint on the label alone. */
 .row span.lbl[data-tip] { cursor: help; }
@@ -314,7 +321,7 @@ details[open] > summary::before { content: "\2212"; }
 .mi-layers { margin-bottom: 9px; }
 .mi-lv { display: flex; align-items: center; gap: 6px; margin: 3px 0; font-size: 11px; }
 .mi-lv b { width: 18px; font-weight: 600; color: var(--ink-soft); }
-.mi-lv u { flex: 1; height: 3px; background: var(--film-sunk); text-decoration: none; overflow: hidden; }
+.mi-lv u { flex: 1; height: 3px; background: var(--panel-sunk); text-decoration: none; overflow: hidden; }
 .mi-lv u s { display: block; height: 100%; min-width: 1px; background: var(--index); text-decoration: none; }
 .mi-lv em {
   min-width: 74px;
@@ -336,13 +343,13 @@ details[open] > summary::before { content: "\2212"; }
 .mi-log {
   margin-top: 9px;
   padding-top: 7px;
-  border-top: 1px solid var(--film-edge);
+  border-top: 1px solid var(--panel-edge);
   font-size: 10.5px;
   line-height: 1.5;
   color: var(--ink-soft);
 }
 .mi-tot { margin-top: 7px; font-size: 10.5px; color: var(--ink-soft); }
-.mi-chain { margin-top: 10px; border-top: 1px solid var(--film-edge); padding-top: 9px; }
+.mi-chain { margin-top: 10px; border-top: 1px solid var(--panel-edge); padding-top: 9px; }
 .mi-chain-h { margin-bottom: 7px; font-size: 11.5px; font-weight: 600; color: var(--ink); }
 .mi-chain ol { margin: 0; padding-left: 17px; }
 .mi-chain li { margin: 0 0 7px; font-size: 11px; line-height: 1.45; color: var(--ink); }
@@ -364,7 +371,7 @@ details[open] > summary::before { content: "\2212"; }
     inset: auto 0 0 0;
     top: 55vh;
     border-right: 0;
-    border-top: 1px solid var(--film-edge);
+    border-top: 1px solid var(--panel-edge);
   }
 }
 

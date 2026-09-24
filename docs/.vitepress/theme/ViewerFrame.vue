@@ -61,6 +61,13 @@ const presets = computed(() => [
 
 const selected = ref(presets.value[0]!.id);
 
+/** True when this build has nothing the viewer could draw: no remote base configured, and
+ *  the bundled artifact not staged. Pointing the iframe at the bundled artifact anyway just
+ *  produces a 404 and an empty map, so the frame says what is missing instead. */
+const nothingToShow = computed(
+  () => !artifactBase.value && !texasAvailable.value,
+);
+
 const src = computed(() => {
   const preset = presets.value.find((p) => p.id === selected.value) ?? presets.value[0]!;
   const query = new URLSearchParams();
@@ -96,7 +103,16 @@ function choose(id: string) {
       </button>
       <a class="viewer-newtab" :href="src" target="_blank" rel="noreferrer">open in a new tab ↗</a>
     </div>
+    <p v-if="nothingToShow" class="viewer-empty">
+      This build has no artifact to show. The bundled Texas file is not staged
+      (<code>DOCS_VIEWER_DATA=1</code> stages it, at 47&nbsp;MB, and only on a host that
+      serves it uncompressed), and no remote bucket is configured — set
+      <code>COGP_ARTIFACT_BASE</code> to one serving the artifacts listed below. Running
+      <code>npm run docs:dev</code> from <code>docs/</code> serves the bundled file and the
+      viewer works straight away.
+    </p>
     <iframe
+      v-else
       class="viewer-frame"
       :src="src"
       title="co-geoparquet demo viewer"
@@ -133,6 +149,16 @@ function choose(id: string) {
   padding: 8px 16px;
   background: var(--vp-c-bg-soft);
   border-bottom: 1px solid var(--vp-c-divider);
+}
+
+.viewer-empty {
+  margin: 0;
+  padding: 24px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-2);
+  font-size: 14px;
+  line-height: 1.6;
 }
 
 .viewer-bar-label {

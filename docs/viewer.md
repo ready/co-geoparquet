@@ -126,6 +126,20 @@ node viewer/devserver.mjs [port] [logfile]
 # then open http://127.0.0.1:5199/viewer/index.html
 ```
 
+The standalone viewer ships with one dataset button, the bundled Texas artifact. To get a
+row of them, copy `viewer/datasets.local.example.js` to `viewer/datasets.local.js` and put
+your own bucket in it:
+
+```sh
+cp viewer/datasets.local.example.js viewer/datasets.local.js
+# then edit BASE in that file
+```
+
+It is gitignored for the same reason `COGP_ARTIFACT_BASE` is not hardcoded — a bucket
+hostname names whoever owns it. `app.js` imports it if it is there and falls back to the
+bundled artifact alone when it is not, so a fresh clone still works; `devserver.mjs` answers
+with an empty module so its absence is not even a console line.
+
 `?url=` loads an artifact directly, so a link can point at one without the recipient
 pasting anything:
 

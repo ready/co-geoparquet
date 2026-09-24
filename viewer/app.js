@@ -137,6 +137,31 @@ const DATASETS = {
   },
 };
 
+/**
+ * Merge in the local dataset list, if there is one.
+ *
+ * `datasets.local.js` is gitignored: it names a bucket, and a bucket hostname names whoever
+ * owns it, which does not belong in a public repository. Absent -- a fresh clone, a fork,
+ * the deployed docs site -- this resolves to nothing and the viewer offers the bundled
+ * artifact plus the `load by URL` box, exactly as before. The 404 the dynamic import logs in
+ * that case is expected and harmless; `viewer/devserver.mjs` answers with an empty module so
+ * it does not appear during local development.
+ *
+ * Awaited before the first render so the buttons appear in one pass rather than shifting
+ * under the pointer.
+ */
+async function loadLocalDatasets() {
+  try {
+    const mod = await import("./datasets.local.js");
+    for (const d of mod.default ?? []) {
+      if (!d?.id || !d?.manifest) continue;
+      DATASETS[d.id] = { label: d.label ?? d.id, manifest: d.manifest };
+    }
+  } catch {
+    /* no local list; the bundled artifact is the whole menu */
+  }
+}
+
 /** Key under which a URL-loaded artifact is registered, replacing any previous one. */
 const REMOTE_ID = "remote";
 
@@ -175,24 +200,25 @@ const LOD_COLORS = [
 ];
 
 /**
- * The same LOD colour, darkened enough to read as ink or as a bar on the HUD's light panel.
+ * The same LOD colour, lifted where it is too dark to read on the HUD's panel.
  *
- * The map's ramp is built to sit on a dark basemap, so its light end (L0 is near-white sand)
- * is invisible against the film the HUD is drawn on -- and L0 is the level the HUD talks
- * about most. Blending the light stops toward ink keeps the hue, so a reader still pairs the
- * swatch with what is on the map, without asking them to find pale sand on pale grey.
+ * The map's ramp spans near-white sand to a deep madder, and it is drawn on a basemap, not
+ * on the panel. The panel is darker still, so the ramp's dark end loses contrast against it
+ * exactly where the HUD needs to name a level. Blending those stops toward the panel's text
+ * colour keeps the hue -- a reader still pairs the swatch with what is on the map -- without
+ * asking them to find deep rust on near-black.
  *
- * Applied only above a luminance threshold: the dark stops already read, and darkening them
+ * Applied only below a luminance threshold: the light stops already read, and lifting them
  * further would flatten the ramp's own ordering.
  */
 function lodInk(level) {
   const [r, g, b] = LOD_COLORS[Math.max(0, level) % LOD_COLORS.length];
   const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
-  if (lum <= 0.45) return `rgb(${r},${g},${b})`;
-  // Toward `--ink` (#171a1c), by more the lighter the stop is.
-  const k = Math.min(0.72, (lum - 0.45) * 1.5);
+  if (lum >= 0.42) return `rgb(${r},${g},${b})`;
+  // Toward `--ink` (#e6e3da), by more the darker the stop is.
+  const k = Math.min(0.55, (0.42 - lum) * 1.6);
   const mix = (c, t) => Math.round(c + (t - c) * k);
-  return `rgb(${mix(r, 23)},${mix(g, 26)},${mix(b, 28)})`;
+  return `rgb(${mix(r, 230)},${mix(g, 227)},${mix(b, 218)})`;
 }
 
 /** Palette for a CATEGORICAL attribute column, indexed by a hash of the value -- so the
@@ -1213,7 +1239,7 @@ function updateHud({ level, features }) {
     .map((_, i) => {
       const on = i <= level;
       return `<i class="${on ? "on" : ""}" title="L${i}${on ? "" : " (not in this plan)"}"
-                 style="background:${on ? lodInk(i) : "var(--film-sunk)"}"></i>`;
+                 style="background:${on ? lodInk(i) : "var(--panel-sunk)"}"></i>`;
     })
     .join("");
 
@@ -1735,5 +1761,9 @@ if (_q) {
   $("remoteUrl").value = _q;
   loadRemote(_q);
 } else {
+  // The local list only adds BUTTONS; `tx` stays the one that opens, so the viewer still
+  // draws something without reaching the network.
+  await loadLocalDatasets();
+  renderDatasetButtons();
   loadDataset("tx");
 }

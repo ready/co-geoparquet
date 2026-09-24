@@ -42,6 +42,7 @@ import {
   MissingManifestError,
   companionManifestUrl,
   planParquetSource,
+  plainModeNotice,
   plainManifest,
   plainPlan,
   resolveManifestSource,
@@ -216,16 +217,27 @@ test("planParquetSource: a 403 with an explicit 'plain' opt-in is treated as abs
   assert.equal(plan.status, 403);
 });
 
-test("planParquetSource: with no missingManifest given, a missing manifest is an error", async () => {
-  // The default is "error": the plain path downloads the whole file, which is never what a
-  // caller who did not ask for it meant. "plain" is the opt-in.
+test("planParquetSource: with no missingManifest given, a missing manifest falls back to plain", async () => {
+  // The default is "plain": handed a bare `.parquet`, the layer uses the manifest beside it
+  // when there is one and reads the file normally when there is not. `"error"` is the
+  // opt-in, for a caller who wants a missing manifest reported rather than worked around.
+  const { impl } = fakeFetch(404);
+  const plan = await planParquetSource("https://host/a/x.parquet", { fetchImpl: impl });
+  assert.deepEqual(plan, {
+    kind: "plain",
+    parquetUrl: "https://host/a/x.parquet",
+    manifestUrl: "https://host/a/x.gpqm",
+    status: 404,
+  });
+});
+
+test("planParquetSource: an explicit 'error' still refuses a missing manifest", async () => {
   const { impl } = fakeFetch(404);
   await assert.rejects(
-    () => planParquetSource("https://host/a/x.parquet", { fetchImpl: impl }),
+    () => planParquetSource("https://host/a/x.parquet", { fetchImpl: impl, missingManifest: "error" }),
     (err: unknown) => {
       assert.ok(err instanceof MissingManifestError);
       assert.equal(err.status, 404);
-      assert.doesNotMatch(err.message, /403/);
       return true;
     });
 });
@@ -356,4 +368,22 @@ test("plain mode: stats().manifestUrl records the manifest a manifest-backed rea
   } finally {
     fetcher.dispose();
   }
+});
+
+// ---- the notice plain mode prints ------------------------------------------------------
+
+test("plainModeNotice: names the file and the path taken", () => {
+  const notice = plainModeNotice("https://host/a/x.parquet");
+  assert.match(notice, /https:\/\/host\/a\/x\.parquet/);
+  assert.match(notice, /plain GeoParquet/);
+});
+
+test("plainModeNotice: carries no size, byte or row-group figures", () => {
+  // Reading a manifest-less file normally is the DEFAULT path, not an incident, so the
+  // notice says which route was taken and stops. It used to quote the file's size and row
+  // group count, which made an ordinary load read like a warning about a 2 GB download.
+  const notice = plainModeNotice("https://host/a/x.parquet");
+  assert.doesNotMatch(notice, /\bMB\b|\bGB\b|\bbytes?\b|row groups?/i);
+  // No bare numbers either -- the digits in the URL are the only ones allowed through.
+  assert.doesNotMatch(notice.replace("https://host/a/x.parquet", ""), /[0-9]/);
 });

@@ -88,6 +88,70 @@ range coalescing, byte cache, concurrency gate, abortable reads, per-row-group d
 — and it picks its own sublayer (Scatterplot / Path / Polygon) from the geometry family the
 data turns out to contain, read off the batch's `ARROW:extension:name`.
 
+## Coming from a regular deck.gl layer
+
+It *is* an ordinary `CompositeLayer`, so everything on `CompositeLayerProps` behaves
+normally: `id`, `visible`, `opacity`, `pickable`, `autoHighlight`, `coordinateSystem`,
+`updateTriggers`, the lifecycle, the prop diffing. The nearest thing in deck.gl proper is
+`TileLayer` / `MVTLayer` — self-fetching, composite, with a `renderSubLayers`-shaped escape
+hatch.
+
+Three things are genuinely different.
+
+**There is no `data` prop.** Exactly one of `manifestUrl` / `manifest` / `parquetUrl` names
+the artifact and the layer owns the fetching. `fetchRowGroup` swaps the reader out; nothing
+hands it rows.
+
+**Accessors are nested per geometry family, not top-level.** A regular layer takes
+`getFillColor` directly. Here the family is discovered from the data — it is read off the
+batch's `ARROW:extension:name`, never declared — so accessors go in the bucket that matches
+the geometry the artifact turns out to hold, and the other buckets are ignored:
+
+```js
+new COGeoParquetLayer({
+  id: "mixed",
+  manifestUrl: "https://…/whatever.gpqm",
+  pointProps:   { getRadius: 4 },                 // used if it is Point
+  lineProps:    { getWidth: 2 },                  // used if it is LineString
+  polygonProps: { getFillColor: [110, 118, 132] } // used if it is Polygon/MultiPolygon
+})
+```
+
+`id` and `data` are `Omit`ted from all three — the layer owns them, because the id is what
+makes a pan cheap and the data is one row group's batch.
+
+**Accessor functions take `{ index, data }`, not `(d)`.** This is the one that bites. The
+batch is columnar, so there is no per-row object to hand you:
+
+```js
+// ✗ the reflex from every other deck.gl layer — `d` is undefined
+polygonProps: { getFillColor: (d) => palette[d.properties.class] }
+
+// ✓ index into the batch yourself
+polygonProps: {
+  getFillColor: ({ index, data }) => {
+    const column = data.data.getChild("class");
+    return column ? palette[column.get(index)] : [110, 118, 132];
+  },
+  updateTriggers: { getFillColor: "class" },
+}
+```
+
+`data.data` is the row group's Arrow `RecordBatch`. Any column you asked for through
+[`columns`](/guide/attributes) is a field on it, and `lod_level` is always there.
+
+A third form exists that has no deck.gl analogue: these accessors also accept an **Arrow
+column directly** (`FloatAccessor` is `arrow.Data<arrow.Float> | …`, `ColorAccessor` is
+`arrow.Data<FixedSizeList<Uint8>> | …`), which is uploaded to the GPU without a per-row
+callback. It needs the batch in hand, so it is reachable from the
+[`sublayer` factory](#drawing) — where `props.data` is that batch — and not from the static
+`pointProps` / `lineProps` / `polygonProps` objects.
+
+**And two prop groups have no deck.gl equivalent at all:** read planning (`budget`,
+`maxRanges`, `simplify`, `maxDilation`, `concurrency`, `cacheBytes`, `columns`,
+`debounceMs`, `missingManifest`) and streaming callbacks (`onPlan`, `onRowGroup`,
+`onLodLoad`, `onFetcher`).
+
 ## What happens on load
 
 On a manifest 0.2 artifact the open reads **no Parquet footer at all**: the manifest's
@@ -117,7 +181,7 @@ one, the first row group is drawn at 181 ms against 321 ms for the last (§3).
 | `manifestUrl` | `string` | Fetched and gzip-decoded once when the layer initializes |
 | `manifest` | `Manifest` | A manifest you already have in hand — for tests, SSR, or sharing one fetch across several layers |
 | `parquetUrl` | `string` | **Alone:** names the artifact by its Parquet file, and the manifest is looked for beside it. **Alongside a manifest:** the companion-Parquet override — normally unnecessary, but required when the manifest is passed inline, or when the Parquet lives somewhere the manifest does not name (a mirror, a signed URL) |
-| `missingManifest` | `"error" \| "plain"` | What to do when a `.parquet` URL has no manifest beside it. Default `"error"` — see [Plain GeoParquet](/guide/plain-geoparquet) |
+| `missingManifest` | `"error" \| "plain"` | What to do when a `.parquet` URL has no manifest beside it. Default `"plain"` — see [Plain GeoParquet](/guide/plain-geoparquet) |
 | `fetchRowGroup` | `RowGroupFetcher` | [Bring your own Parquet reader](/guide/byo-reader) |
 
 Exactly one of `manifestUrl` / `manifest` / `parquetUrl` identifies the artifact: passing
@@ -171,6 +235,76 @@ keeping the fetch/decode path running, which is how you isolate a memory leak.
 
 `family` comes from the data's own `ARROW:extension:name`, never from a prop, so one
 factory can serve an artifact whose shape it does not know in advance.
+
+#### By geometry type
+
+The bucket that applies is decided by the artifact, so these are three independent
+examples, not three layers. Each shows the two accessor forms reachable from a static
+props object: a constant, and a `{ index, data }` function.
+
+**Point** — forwarded to `GeoArrowScatterplotLayer`:
+
+```js
+new COGeoParquetLayer({
+  id: "sensors",
+  manifestUrl: "https://…/sensors.gpqm",
+  columns: ["reading"],
+  pointProps: {
+    radiusUnits: "pixels",
+    getRadius: 3,
+    radiusMinPixels: 1.5,
+    radiusMaxPixels: 6,
+    getFillColor: ({ index, data }) => {
+      const column = data.data.getChild("reading");
+      const value = column ? column.get(index) : null;
+      return value == null ? [130, 130, 130] : ramp(value);
+    },
+    updateTriggers: { getFillColor: "reading" },
+  },
+})
+```
+
+**LineString** — forwarded to `GeoArrowPathLayer`:
+
+```js
+new COGeoParquetLayer({
+  id: "roads",
+  manifestUrl: "https://…/roads.gpqm",
+  lineProps: {
+    widthUnits: "pixels",
+    getWidth: 2,
+    widthMinPixels: 1,
+    getColor: [90, 140, 200],
+  },
+})
+```
+
+**Polygon / MultiPolygon** — forwarded to `GeoArrowPolygonLayer`:
+
+```js
+new COGeoParquetLayer({
+  id: "buildings",
+  manifestUrl: "https://…/ca-buildings.gpqm",
+  polygonProps: {
+    filled: true,
+    stroked: false,
+    getFillColor: [110, 118, 132],
+  },
+})
+```
+
+Colouring any of them by an attribute column is the same shape in each case — request the
+column with `columns`, read it with `data.data.getChild(name).get(index)`, and set an
+`updateTriggers` entry. [Attribute columns and styling](/guide/attributes) covers the rules
+and what carrying a column costs.
+
+Colouring by LOD level needs no `columns` at all, since every batch carries `lod_level`:
+
+```js
+polygonProps: {
+  getFillColor: ({ index, data }) => LOD_PALETTE[data.data.getChild("lod_level").get(index)],
+}
+```
 
 ### Callbacks
 

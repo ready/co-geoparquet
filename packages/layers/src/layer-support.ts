@@ -374,10 +374,10 @@ export class UnsupportedGeoParquetError extends Error {
   }
 }
 
-/** What to do when a `parquetUrl` has no manifest beside it: fail with a
- *  {@link MissingManifestError} (the default -- a manifest-less read is a very different,
- *  much more expensive thing than the caller probably meant to ask for), or read the file
- *  as ordinary GeoParquet. */
+/** What to do when a `parquetUrl` has no manifest beside it: read the file as ordinary
+ *  GeoParquet (`"plain"`, the default -- a bare `.parquet` should draw), or fail with a
+ *  {@link MissingManifestError} (`"error"`, for a caller to whom a missing manifest means
+ *  a misbuilt artifact rather than a file to read anyway). */
 export type MissingManifestMode = "error" | "plain";
 
 /** How a `parquetUrl` will be read: through the manifest found beside it, or as plain
@@ -403,21 +403,28 @@ export type ParquetSourcePlan = {
  * different outcomes a missing manifest produces -- so it is the piece worth having tests
  * for.
  *
- * `"error"` is the default. The plain path is NOT a graceful degradation of the manifest
- * path -- it downloads the entire file (see `COGeoParquetLayer`'s `missingManifest`
- * docstring), and the files this format exists for are large -- so a missing manifest is
- * reported rather than silently turned into a whole-file download. A caller who wants a bare
- * `.parquet` link drawn anyway opts in with `"plain"`, and the layer `console.warn`s the real
- * size once before the download starts.
+ * `"plain"` is the default: handed a bare `.parquet`, the layer reads it through the
+ * manifest beside it when there is one and as ordinary GeoParquet when there is not, which
+ * is what a caller who passed a Parquet URL and nothing else is asking for. A caller who
+ * would rather hear about it -- because a missing manifest means a misbuilt artifact in
+ * their pipeline, not a file to read anyway -- opts into `"error"` and gets
+ * {@link MissingManifestError}.
+ *
+ * The two paths are not equivalent, and the difference is worth knowing even though it is
+ * no longer an error: plain mode reads the WHOLE file, with no LOD ladder, no viewport
+ * planning and no geometry simplification (see `COGeoParquetLayer`'s `missingManifest`
+ * docstring for the full list). The layer says which route it took, once
+ * ({@link plainModeNotice}).
  *
  * Only a 404 or 410 says "absent" on its own. A 403 is ambiguous -- on most hosts it is a
  * permissions or CORS failure on a manifest that exists, while an S3 bucket without public
- * ListBucket answers 403 for a missing object -- so in `"error"` mode it is reported with
- * that explanation, and only a caller who has opted into `"plain"` has it treated as absent.
+ * ListBucket answers 403 for a missing object. It is treated as absent, so under the
+ * default a manifest that IS there but unreadable falls back to reading the whole file
+ * rather than failing; `"error"` mode is what surfaces it, with that ambiguity spelled out.
  */
 export async function planParquetSource(
   parquetUrl: string,
-  { missingManifest = "error", fetchImpl, signal }: {
+  { missingManifest = "plain", fetchImpl, signal }: {
     readonly missingManifest?: MissingManifestMode;
     readonly fetchImpl?: FetchLike | undefined;
     readonly signal?: AbortSignal | undefined;
@@ -431,6 +438,31 @@ export async function planParquetSource(
   if (present) return { kind: "manifest", parquetUrl, manifestUrl, status };
   if (missingManifest === "plain") return { kind: "plain", parquetUrl, manifestUrl, status };
   throw new MissingManifestError(parquetUrl, manifestUrl, status);
+}
+
+/**
+ * What the layer prints, once, when it reads a manifest-less file as ordinary GeoParquet.
+ *
+ * Deliberately free of figures. An earlier version quoted the file's size in MB and its row
+ * group count, which was written when plain mode was an opt-in exception and read as a
+ * warning about a large download. Now that falling back is the DEFAULT route for a bare
+ * `.parquet`, an ordinary successful load must not announce itself like an incident -- so
+ * this names the file and the route and stops. An app that wants to show the size has it on
+ * the source handle (`ready.byteLength`, via `onFetcher`) and can present it in its own UI,
+ * where a number belongs.
+ *
+ * A pure function, and exported, so that "no sizes in the notice" is a property with a test
+ * rather than a convention: the string is built inside `layers.ts`'s `_openPlain`, which
+ * cannot be imported under plain Node at all (see that module's docstring), so a message
+ * composed inline there could never be checked.
+ */
+export function plainModeNotice(parquetUrl: string): string {
+  return (
+    `COGeoParquetLayer: no co-geoparquet manifest beside ${parquetUrl}, so it is being read as ` +
+    "plain GeoParquet -- the whole file, with no LOD ladder, no viewport planning, no " +
+    "geometry simplification and no ETag pin. Build an artifact with " +
+    "`co-geoparquet build <input> <output>` to read only what is on screen."
+  );
 }
 
 /**
