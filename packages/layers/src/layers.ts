@@ -51,12 +51,12 @@
  * one-byte Range GET. Found, the read proceeds exactly as if that URL had been passed as
  * `manifestUrl`.
  *
- * Not found, `missingManifest` decides between the only two honest answers. `"error"` (the
- * default) raises `MissingManifestError` through `onError`, naming what was probed and how
- * to build one. `"plain"` reads the file as ordinary GeoParquet instead -- whole file, every
- * row group, no LOD ladder and no viewport planning -- which is how a bare `.parquet` can be
- * drawn at all, and which for a large file means downloading all of it (the layer warns
- * with the real size).
+ * Not found, `missingManifest` decides between the only two honest answers. `"plain"` (the
+ * default) reads the file as ordinary GeoParquet -- whole file, every row group, no LOD
+ * ladder and no viewport planning -- which is how a bare `.parquet` gets drawn at all, and
+ * which for a large file means downloading all of it. `"error"` raises
+ * `MissingManifestError` through `onError` instead, naming what was probed and how to build
+ * one, for a caller who would rather hear about it than work around it.
  *
  * That path does NOT go through this package's read stack: a manifest-less file has nothing
  * to plan byte ranges from, so it is read on the route every other GeoArrow tool uses --
@@ -113,11 +113,11 @@ import { readManifest } from "./io.js";
 import type { Bbox, ViewPlan } from "./query.js";
 import { planView } from "./query.js";
 import type { GeometryFamily, VertexListKind } from "./geoarrow.js";
-import { qMinForZoom, vertexListKindFromTypes } from "./geoarrow.js";
+import { qMinForZoom, thinningLicensed, vertexListKindFromTypes } from "./geoarrow.js";
 import type { DrawableRowGroup, RowGroupFetcher } from "./view-plan.js";
 import { buildRowGroupBatch, streamViewPlan } from "./view-plan.js";
 import type { COGeoParquetLoadStats, COGeoParquetSource, MissingManifestMode } from "./layer-support.js";
-import { assertRenderableEncoding, familyForRecordBatch, planKeys, planParquetSource, plainManifest, plainPlan, resolveManifestSource, resolveParquetUrl, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
+import { assertRenderableEncoding, familyForRecordBatch, planKeys, planParquetSource, plainManifest, plainModeNotice, plainPlan, resolveManifestSource, resolveParquetUrl, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
 
 /** Info handed to `onPlan`, right after `planView` runs for the current viewport and
  *  before any fetch. */
@@ -188,13 +188,9 @@ type _COGeoParquetLayerProps = {
   parquetUrl?: string | null;
   /**
    * What to do when `parquetUrl` was given alone and there is no manifest beside the file.
-   * Default `"error"`.
+   * Default `"plain"`.
    *
-   * `"error"` (the default): fail with a `MissingManifestError` (routed through `onError`,
-   * leaving the layer empty), naming the URL that was probed, the status the probe got, and
-   * how to build a manifest. A whole-file download is never started on a mistyped URL.
-   *
-   * `"plain"` (opt-in): read the file as ORDINARY GeoParquet -- the whole thing, on the standard
+   * `"plain"` (the default): read the file as ORDINARY GeoParquet -- the whole thing, on the standard
    * GeoArrow route (**parquet-wasm** -> Arrow record batches -> these same per-row-group
    * GeoArrow sublayers; see `plain.ts`, whose `parquet-wasm` peer dependency is optional and
    * dynamically imported only here). One read per row group, `{offset, limit}`-selected so
@@ -220,13 +216,20 @@ type _COGeoParquetLayerProps = {
    *   - **`fetchRowGroup` is ignored**: a caller-supplied fetcher reads a manifest's plan,
    *     and there is no plan to read.
    *
-   * The trade-off, stated plainly: **a 2 GB file WILL be downloaded in its entirety**, on
-   * the first load, regardless of where the camera is (the layer `console.warn`s once with
-   * the actual size). This mode exists so a plain GeoParquet shows up at all rather than
-   * failing -- which is what a user who was handed a `.parquet` link needs -- and is not a
-   * substitute for building an artifact. For anything that does not comfortably fit in a
-   * browser tab, `co-geoparquet build <input> <output>` is the answer, and the layer says so in the
-   * `"error"` case's message and in the whole-file warning.
+   * `"error"` (opt-in): fail with a `MissingManifestError` (routed through `onError`,
+   * leaving the layer empty), naming the URL that was probed, the status the probe got, and
+   * how to build a manifest. No whole-file download is started. This is the mode for a
+   * pipeline where every `.parquet` is supposed to have been built into an artifact, and a
+   * missing manifest means something upstream went wrong rather than a file to read anyway.
+   *
+   * The trade-off, stated plainly: the file is downloaded in its entirety on the first
+   * load, regardless of where the camera is. This is the DEFAULT for a bare `.parquet`, so
+   * that a plain GeoParquet shows up at all rather than failing -- which is what a user who
+   * was handed a `.parquet` link needs -- and it is not a substitute for building an
+   * artifact. For anything that does not comfortably fit in a browser tab,
+   * `co-geoparquet build <input> <output>` is the answer, and the layer says so both in the
+   * notice it prints here and in the `"error"` case's message. A caller who would rather
+   * hear about a missing manifest than work around it passes `"error"`.
    *
    * A file whose geometry these layers cannot draw fails either way: no GeoParquet `geo`
    * metadata, or WKB geometry, throws `UnsupportedGeoParquetError` (they render
@@ -435,7 +438,7 @@ const defaultProps: DefaultProps<COGeoParquetLayerProps> = {
   // default here has to be "unset" so the underlying module's own default applies rather
   // than being duplicated in this file.
   parquetUrl: { type: "object", value: null, optional: true },
-  missingManifest: "error",
+  missingManifest: "plain",
   concurrency: { type: "object", value: null, optional: true },
   cacheBytes: { type: "object", value: null, optional: true },
   columns: { type: "object", value: null, optional: true, compare: true },
@@ -696,6 +699,18 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     // every held batch is drawn whole, `_applyQMin` never rebuilds, and `onLodLoad`
     // reports `qMin: 0` with `verticesDrawn === verticesDecoded`.
     if (this.state.plainStream !== null) return 0;
+    // Same rule, one step further out: an artifact whose manifest header carries no
+    // `vertex_err` key has no per-vertex error to threshold, and docs/FORMAT.md's reader
+    // recipe makes the header the ONLY thing that licenses reading the column. Thinning
+    // there is already a documented no-op -- but answering a non-zero threshold made it an
+    // EXPENSIVE no-op: `qMinForZoom` moves about 8 codes per zoom level, so every zoom
+    // gesture changed it, and `_applyQMin` then rebuilt every held row group's Arrow batch
+    // and re-uploaded its GPU buffers to drop exactly nothing. Measured on the 125M-point
+    // Overture artifact at a 500,000-row budget: 190 ms of blocking main-thread work per
+    // zoom settle, across 51 held batches, for an identical picture.
+    if (this.state.manifest !== null && !thinningLicensed(this.state.manifest.header)) {
+      return 0;
+    }
     const simplify = this._live.props.simplify;
     if (simplify === false || simplify === null || !(simplify > 0)) return 0;
     const zoom = this.context.viewport?.zoom;
@@ -881,10 +896,12 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
    * for it to plan; `columns` has nothing to select, because in this mode the table IS the
    * file and every column comes along.
    *
-   * The `console.warn` is not decoration. A caller who passed `missingManifest: "plain"`
-   * asked for this in the abstract; the warning is where the actual size of what is about
-   * to be downloaded appears, once, with the file it applies to -- the difference between
-   * "no manifest, reading it plain" and "no manifest, reading all 2.1 GB of it".
+   * The notice (`layer-support.ts`'s {@link plainModeNotice}) names the file and the route
+   * and carries no figures -- not the file's size, not its row group count. Reading a
+   * manifest-less file this way is the DEFAULT for a bare `.parquet` now, so an ordinary
+   * successful load must not announce itself like an incident. An app that wants to show
+   * the size has it on the source handle (`ready.byteLength`), reported through `onFetcher`
+   * above before `ready` is even awaited.
    */
   private async _openPlain(parquetUrl: string): Promise<void> {
     const props = this._live.props;
@@ -903,13 +920,7 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     // camera on the file's bbox) rather than racing the layer's first load.
     this._live.props.onFetcher?.(source);
     const ready = await source.ready;
-    console.warn(
-      `COGeoParquetLayer: no co-geoparquet manifest beside ${parquetUrl}, so it is being read as plain ` +
-        `GeoParquet -- the WHOLE file (${(ready.byteLength / 1e6).toFixed(2)} MB, ` +
-        `${ready.rowGroupRows.length} row groups) will be downloaded, with no LOD ladder, no ` +
-        "viewport planning, no geometry simplification and no ETag pin. Build an artifact " +
-        "with `co-geoparquet build <input> <output>` to read only what is on screen.",
-    );
+    console.warn(plainModeNotice(parquetUrl));
     const manifest = plainManifest(ready.rowGroupRows);
     this.state.plainPlan = plainPlan(manifest);
     this.state.plainStream = (signal) => source.stream(signal);

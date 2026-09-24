@@ -25,8 +25,8 @@ smoke/run-npm.sh 0.1.1                 # a version, asserted to be the one that 
 smoke/run-npm.sh dist/pkg.tgz          # a local `npm pack`, before publishing
 
 smoke/run-python.sh                    # the newest co-geoparquet-v* release's wheel
-smoke/run-python.sh git v0.1.2         # the documented git install at that tag
-smoke/run-python.sh dist/x.whl 0.1.2   # a local wheel, before publishing
+smoke/run-python.sh git v0.1.3         # the documented git install at that tag
+smoke/run-python.sh dist/x.whl 0.1.3   # a local wheel, before publishing
 ```
 
 Registry installs need `NODE_AUTH_TOKEN` with `read:packages`; release assets need `gh` to be

@@ -387,6 +387,28 @@ export function concatFeatureBatches(parts: readonly FeatureBatch[]): FeatureBat
  * the top, 255 is the reserved "never drop" code, so a threshold above it would drop even
  * the mandatory vertices and tear every ring open -- 255 IS maximum thinning.
  */
+/**
+ * Whether an artifact's manifest licenses thinning at all.
+ *
+ * docs/FORMAT.md's reader recipe: "The manifest is what licenses reading this column --
+ * nothing else." A header with no `vertex_err` key describes a companion Parquet with no
+ * per-vertex error to threshold, so the honest threshold there is `0` -- draw everything.
+ *
+ * Stated as a predicate rather than left inline in the layer because getting it wrong is
+ * not a rendering bug, it is a PERFORMANCE one, and so invisible in a screenshot: a
+ * non-zero threshold on an artifact that cannot use it still moves with the camera
+ * (`qMinForZoom` shifts about 8 codes per zoom level), and every move rebuilds every held
+ * row group's Arrow batch and re-uploads its GPU buffers to produce an identical picture.
+ *
+ * `undefined` header -- a manifest-less read -- is also unlicensed, for the same reason and
+ * as `plain.ts` documents.
+ */
+export function thinningLicensed(
+  header: { readonly vertex_err?: unknown } | null | undefined,
+): boolean {
+  return header != null && header.vertex_err !== undefined;
+}
+
 export function qMinForZoom(zoom: number, pixels: number): number {
   const tGrid = (pixels * 2 ** ORDER) / (256 * 2 ** zoom);
   if (!Number.isFinite(tGrid)) return VERTEX_ERR_KEEP;

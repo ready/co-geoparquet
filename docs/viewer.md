@@ -21,9 +21,15 @@ import map — driving `COGeoParquetLayer` against artifacts read straight from 
 storage.
 
 Pick an artifact from the row above the map, or paste a URL into the viewer's own **load
-by URL** box (it accepts a `.gpqm` manifest or a `.parquet` file). Everything else in the
+by URL** box (give it a `.parquet`, or the `.gpqm` directly). Any host that serves
+Range requests with CORS will do — see [Cloud storage](/guide/cloud-storage). Everything else in the
 HUD is live: the LOD level bars, the plan, the request and byte counters, the simplify
 control, and the column picker.
+
+The panel leads with what the current view cost and what the manifest answered. The rest —
+attribute columns, the view controls (simplify, budget, basemap) and the Hilbert overlay —
+is collapsed until you open it, and the explanation of any label is on the label: hover or
+tab to one with a dotted underline and it says what the number means.
 
 ## What to look at
 
@@ -38,8 +44,11 @@ control, and the column picker.
 - **Raising the budget changes everything.** Statewide CA buildings is 8 row groups /
   1.70 MB at a 5,000-row budget and 512 row groups / 103.90 MB at 500,000
   ([Measurements §6](/MEASUREMENTS)).
-- **Asking for a column costs the footer once.** Use "list columns" and then colour by one:
-  the "offsets from" row in the HUD flips from `manifest` to `footer`.
+- **Asking for a column costs the footer once — on these presets.** Use "list columns" and
+  then colour by one: the "offsets from" row in the HUD flips from `manifest` to `footer`,
+  because none of the published artifacts addresses its attribute columns. Build with
+  `--attribute-offsets` (the default) and the row stays on `manifest`
+  ([Attribute columns](/guide/attributes#what-it-costs)).
 - **`simplify` costs no requests.** Moving the tolerance rebuilds the Arrow batches from
   the decode cache. On an artifact built with `--vertex-err` you can watch
   `verticesDrawn / verticesDecoded` move without a single byte on the wire.
@@ -50,8 +59,17 @@ manifest, the footer, or a plain manifest-less read.
 
 ## The presets
 
-The six S3 artifacts are the ones every number in [Measurements](/MEASUREMENTS) is taken
-against. They are public, CORS-enabled and Range-enabled, so they load from anywhere:
+The preset row is driven by `COGP_ARTIFACT_BASE`, the bucket a deploy of this site points
+at. This repository carries no bucket of its own — a hostname names whoever owns it — so a
+checkout or a fork shows only the bundled Texas artifact, and setting the variable to a host
+serving the files below restores the rest:
+
+```sh
+cd docs && COGP_ARTIFACT_BASE=https://data.example.com/cogp npm run docs:build
+```
+
+The eight remote entries are the artifacts every number in [Measurements](/MEASUREMENTS) is
+taken against, by filename (`<base>/ca-buildings.gpqm` and so on):
 
 | preset | kind | rows | Parquet | manifest |
 |---|---|---|---|---|
@@ -62,11 +80,12 @@ against. They are public, CORS-enabled and Range-enabled, so they load from anyw
 | LA road segments | LineString | 682,066 | 68.40 MB | 5.6 KB |
 | Overture US places | points | 125,449,230 | 2,926.53 MB | 128.4 KB |
 
-Two more presets are the same data rebuilt with `co-geoparquet build --vertex-err`: **LA buildings +
-vertex_err** (2,957,071 MultiPolygons, 515.01 MB Parquet, 37.2 KB manifest, 5 levels) and
-**LA road segments + vertex_err** (682,066 lines, 73.27 MB Parquet, 6.0 KB manifest). They are
-the two presets where the **simplify** control does anything: the other six were built without
-the column, so the control is greyed out on them. Neither is part of the Measurements numbers.
+Two more are the same data rebuilt with `co-geoparquet build --vertex-err`
+(`la-buildings-verr.gpqm`, `la-segments-verr.gpqm`): **LA buildings + vertex_err**
+(2,957,071 MultiPolygons, 515.01 MB Parquet, 37.2 KB manifest, 5 levels) and **LA road
+segments + vertex_err** (682,066 lines, 73.27 MB Parquet, 6.0 KB manifest). They are the two
+presets where the **simplify** control does anything: the other six carry no `vertex_err`
+column, so the control is greyed out on them. Neither is part of the Measurements numbers.
 
 **Texas (bundled)** is different: 5M Overture points that ship *with the repo*, in
 `viewer/data/tx.parquet`, so the viewer works with no external storage. It is loaded by a
@@ -107,15 +126,30 @@ node viewer/devserver.mjs [port] [logfile]
 # then open http://127.0.0.1:5199/viewer/index.html
 ```
 
+The standalone viewer ships with one dataset button, the bundled Texas artifact. To get a
+row of them, copy `viewer/datasets.local.example.js` to `viewer/datasets.local.js` and put
+your own bucket in it:
+
+```sh
+cp viewer/datasets.local.example.js viewer/datasets.local.js
+# then edit BASE in that file
+```
+
+It is gitignored for the same reason `COGP_ARTIFACT_BASE` is not hardcoded — a bucket
+hostname names whoever owns it. `app.js` imports it if it is there and falls back to the
+bundled artifact alone when it is not, so a fresh clone still works; `devserver.mjs` answers
+with an empty module so its absence is not even a console line.
+
 `?url=` loads an artifact directly, so a link can point at one without the recipient
 pasting anything:
 
 ```
-?url=https://463002504035-maptiler-engine.s3.amazonaws.com/cogp/ca-buildings.gpqm
-?url=https://463002504035-maptiler-engine.s3.amazonaws.com/cogp/la-segments.parquet
+?url=https://data.example.com/cogp/ca-buildings.parquet
+?url=https://data.example.com/cogp/ca-buildings.gpqm
 ```
 
-Point it at the `.parquet` and the page finds the manifest beside it. A `.parquet` with no
+Either form works: point it at the `.parquet` and the page finds the manifest beside it
+(same name, `.gpqm`), or name the `.gpqm` directly and skip that probe. A `.parquet` with no
 manifest beside it is governed by the page's **missing manifest** toggle under the URL box
 (`plain` by default, which downloads the file whole; `error` to refuse instead);
 [`?missingManifest=error`](/guide/plain-geoparquet) presets the strict mode, and on the plain

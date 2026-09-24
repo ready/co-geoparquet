@@ -15,9 +15,9 @@ node   examples/ten-points/plan_demo.mjs /tmp/co-geoparquet-ten-points/out.gpqm
 ## The input
 
 Ten points — six around downtown LA, four around SF — written in that order, which
-is deliberately not Hilbert order. Built with cumulative targets `[2, 5, 10]` (the
-production ladder is `[125_000, 500_000, 2_000_000, 8_000_000]`) and
-`row_group_size=3`.
+is deliberately not Hilbert order. Built with cumulative targets `[2, 5, 10]` (a real build
+derives its ladder from the row count — `[131_072, 524_288, 2_097_152, 8_388_608]` for 10M
+points) and `row_group_size=3`.
 
 ## 1. What is stored
 
@@ -264,8 +264,8 @@ calls; 13 at the viewer's default 5,000, which stops at level 0. *Adjacent* grou
 deliberately not merged into row runs here: a run's row bounds shift with the viewport,
 which makes them useless as a decode-cache key, and the requests are already coalesced a
 layer lower down — `packages/layers/src/buffer.ts` plans one byte range per row group,
-either from the manifest's own geometry ranges (`planSpansFromRanges`) or from the Parquet
-footer (`planSpans`, for any read that also wants attribute columns).
+either from the ranges the manifest itself carries (`planSpansFromRanges`) or from the
+Parquet footer (`planSpans`, for a requested column the manifest does not address).
 
 Which of those two it is shows up in `fetcher.stats().source` and in the demo viewer's
 "offsets from" row. Measured on the shipped Texas artifact (47.48 MB, 5M points, 501 row
@@ -294,12 +294,18 @@ more. `createHyparquetFetcher({ columns: ["class", "height"] })`
 carries any top-level Parquet column through to each row group's Arrow batch, so a
 deck.gl accessor can read it (`data.data.getChild("height").get(index)`).
 
-That is the one read that still needs the Parquet footer, because nothing else says
-where an attribute column's chunks are. The columns themselves are close to free — the
-chunks sit inside row groups the read already fetches, so each row group's span simply
-widens — but asking for any of them puts the whole read back on the footer path, and
-that footer is the real price. On the California buildings statewide L0 (8 row groups,
-4,370 features, 131,192 vertices):
+Where those chunks are is the question, and the manifest usually answers it. A build
+addresses every eligible passthrough column by default (`--attribute-offsets`), recording
+each one's byte range per row group, so the fetcher plans an attribute span exactly the way
+it plans a geometry span — through `planSpansFromRanges`, coalesced with the geometry
+ranges it already asked for, and with no footer read at all. `stats().source` stays
+`"manifest"` and `stats().footerBytes` stays `0`.
+
+The footer is the fallback, for a column the manifest does not address: one built with
+`--attribute-offsets none`, or a column narrowed out of the set. `planManifestGeometry`
+names the offending column in `ready.footerReason` rather than quietly dropping to the slow
+path. On the California buildings statewide L0 (8 row groups, 4,370 features, 131,192
+vertices), whose manifest addresses nothing:
 
 | columns carried | offsets from | open | whole L0 | payload past the footer |
 |---|---|---|---|---|
@@ -307,9 +313,12 @@ that footer is the real price. On the California buildings statewide L0 (8 row g
 | `["class", "height"]` | footer | 2 req · 10.40 MB | 10 req · 12.17 MB | 1.77 MB (+4.1%) |
 | all 4 (`id`, `class`, `subtype`, `height`) | footer | 2 req · 10.40 MB | 10 req · 12.26 MB | 1.86 MB (+9.4%) |
 
-So two attribute columns cost 4% more geometry-path bytes and all four cost 9%, against
-a one-off 10.40 MB for the footer that locates them. A view that styles by the data pays
-that once per session; a view that only draws never pays it at all.
+The columns themselves are close to free either way — their chunks sit inside row groups
+the read already fetches, so two cost 4% more payload and all four cost 9%. What the
+unaddressed case adds is the one-off 10.40 MB for the footer that locates them. Addressing
+them at build time is what removes that line from the table; the price moves to the
+manifest, which grows by about a fifth per addressed column
+([Attribute columns](guide/attributes.md)).
 
 
 ## See also

@@ -48,7 +48,9 @@ const STAGE_VIEWER_DATA = process.env.DOCS_VIEWER_DATA === "1";
  *  so it is not staged. */
 const VIEWER_FILES = [
   "index.html",
+  "viewer.css",
   "app.js",
+  "tooltip.js",
   "hilbert-overlay.js",
   "manifest-inspector.js",
 ];

@@ -31,6 +31,7 @@ import {
   qMinForZoom,
   selectLevel,
   simplifyBatch,
+  thinningLicensed,
   vertexListKindFor,
   vertexListKindFromTypes,
   VERTEX_ERR_KEEP,
@@ -575,4 +576,46 @@ test("concatFeatureBatches: batches that disagree about vertexErr drop it rather
   };
   assert.equal(concatFeatureBatches([withErr, without]).vertexErr, undefined);
   assert.equal(concatFeatureBatches([without, withErr]).vertexErr, undefined);
+});
+
+// ---------------------------------------------------------------------------
+// What licenses thinning in the first place.
+//
+// A regression guard with a performance bug behind it rather than a visual one. The layer
+// used to derive a threshold from the camera on ANY manifest-backed artifact, including the
+// ones with no `vertex_err` column to threshold. The picture was correct -- nothing can be
+// dropped without the column -- but `qMinForZoom` moves about 8 codes per zoom level, so
+// every zoom changed the threshold, and changing it rebuilds every held row group's Arrow
+// batch and re-uploads its GPU buffers. Measured on the 125M-point Overture artifact at a
+// 500,000-row budget: ~190 ms of blocking main-thread work per zoom settle, for an
+// identical frame. Nothing on screen says it is happening, which is why it needs a test.
+// ---------------------------------------------------------------------------
+
+test("thinningLicensed: only a header that declares vertex_err licenses a threshold", () => {
+  assert.equal(thinningLicensed({ vertex_err: { encoding: "log2x8", units: "grid" } }), true);
+  // The key's mere presence is what licenses it; a reader that does not recognise the
+  // encoding refuses later, in `simplifyBatch`, not here.
+  assert.equal(thinningLicensed({ vertex_err: {} }), true);
+
+  assert.equal(thinningLicensed({}), false, "no key: no column to threshold");
+  assert.equal(thinningLicensed({ vertex_err: undefined }), false);
+  assert.equal(thinningLicensed(null), false, "manifest-less read");
+  assert.equal(thinningLicensed(undefined), false);
+});
+
+test("thinningLicensed gates qMinForZoom, so an unlicensed artifact never re-thins", () => {
+  // The camera-derived threshold is non-zero across the zooms a viewer actually uses, and
+  // it MOVES -- which is what made the wasted rebuild fire on every gesture.
+  const z13 = qMinForZoom(13, 1);
+  const z14 = qMinForZoom(14, 1);
+  assert.ok(z13 > 0 && z14 > 0);
+  assert.notEqual(z13, z14, "threshold moves with zoom; that is the cost driver");
+
+  // The layer's rule: unlicensed -> 0, regardless of what the camera says.
+  const effective = (header: { vertex_err?: unknown } | null, zoom: number) =>
+    thinningLicensed(header) ? qMinForZoom(zoom, 1) : 0;
+
+  assert.equal(effective({}, 13), 0);
+  assert.equal(effective({}, 14), 0, "and it does not move, so nothing rebuilds");
+  assert.equal(effective({ vertex_err: {} }, 13), z13);
 });

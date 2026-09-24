@@ -278,7 +278,7 @@ def _geometry_summary(src, geom_col, threads, memory_limit):
     metadata - unknown until every batch is seen, so it must be precomputed
     rather than accumulated, since a `pq.ParquetWriter`'s schema, metadata
     included, is fixed at construction) and whether ANY feature is a
-    Multi*/GeometryCollection type (see `_decode_geometry_batch`).
+    Multi*/GeometryCollection type (see `_prepare_batch`'s `promote_multi`).
 
     Same cost class as Stage 1/2's own `ST_Area`/`ST_Centroid`/`ST_XMin` passes
     - scanning and simple per-row spatial functions, never a coordinate or

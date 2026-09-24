@@ -153,9 +153,9 @@ def test_both_encodings_round_trip_through_manifest_read(tmp_path, geoparquet_po
 
 
 def test_geoarrow_output_and_manifest_are_unchanged_by_the_encoding_parameter(tmp_path, geoparquet_points):
-    """The default path must stay byte-identical to what it produced before
-    the `encoding` parameter existed - this is what keeps the migration-parity
-    test (geoparquet-tiling repo) valid."""
+    """The default path must stay byte-identical whether or not `encoding` is
+    passed explicitly: `build()` forwards it into the config whose own default is
+    the same "geoarrow", so there is no second resolution path to drift."""
     import co_geoparquet
     r_default = co_geoparquet.build(geoparquet_points, tmp_path / "default.parquet")
     r_explicit = co_geoparquet.build(geoparquet_points, tmp_path / "explicit.parquet",
