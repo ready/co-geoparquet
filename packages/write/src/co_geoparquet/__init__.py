@@ -4,7 +4,7 @@ Builds a Hilbert-sorted, LOD-levelled Parquet artifact plus a GPQM3 manifest tha
 lets a reader fetch only the byte ranges a viewport needs. Reading and rendering
 live in the sibling `@ready/co-geoparquet-layers` package (`packages/layers`).
 """
-__version__ = "0.1.3"  # x-release-please-version
+__version__ = "0.1.4"  # x-release-please-version
 
 from .pipeline import (BuildConfig, BuildResult, FeatureConfig,  # noqa: E402
                        FeaturePipeline, VertexConfig, VertexPipeline, build)
