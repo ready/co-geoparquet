@@ -1,4 +1,5 @@
-import { defineConfig, loadEnv } from "vitepress";
+import { defineConfig } from "vitepress";
+import { artifactBase as resolveArtifactBase } from "./artifact-base.mts";
 import { stageViewer, viewerDevServer } from "./stage-viewer.mts";
 
 // Where the site will be served from. `/` for a custom domain or a user/org Pages site,
@@ -37,11 +38,7 @@ const viewerDataAvailable =
 //   * the `COGP_ARTIFACT_BASE` repository variable, which `.github/workflows/docs.yml`
 //     passes to the deploy build.
 // Unset -> only the bundled local artifact is offered.
-const artifactBase = (
-  process.env.COGP_ARTIFACT_BASE ??
-  loadEnv("", __dirname + "/..", "COGP_").COGP_ARTIFACT_BASE ??
-  ""
-).replace(/\/+$/, "");
+const artifactBase = resolveArtifactBase();
 
 export default defineConfig({
   base,
