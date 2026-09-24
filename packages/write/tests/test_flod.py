@@ -85,8 +85,8 @@ def test_empty_class_order_sends_everything_to_the_finest_level():
 
 
 # ---------------------------------------------------------------------------
-# The byte-capped ladder (docs/superpowers/specs/2026-09-03-byte-capped-lod-
-# ladder-design.md). The count ladder above cuts at a fraction of the FEATURE
+# The byte-capped ladder (docs/guide/creating-artifacts.md, "How a feature ends up
+# on a level"). The count ladder above cuts at a fraction of the FEATURE
 # COUNT; what the reader actually pays for is BYTES, and a building averages
 # 25 vertices against a road segment's 8, so the two ladders differ by 15-25x
 # in first-paint bytes for the same shape of cut.

@@ -72,10 +72,10 @@ What that ladder produces, measured on the published artifacts (`docs/MEASUREMEN
 §2): **LOD level 0 is 8 row groups and 1.6–1.9 MB of geometry** on every geometry-grain
 artifact — 4,370 California buildings, 5,250 California road segments, 12,510 LA road
 segments — because the cut is by bytes, not by count. On a point artifact, where the
-ladder is `targets` and the unit is rows, L0 is the first 125,000 rows: 13 row groups,
-1.16 MB for 10.1M California addresses and 0.67 MB for 125M Overture places. L0 is what
-a reader fetches for any view of the whole extent, so it is the number that decides a
-first paint.
+ladder is `targets` and the unit is rows, L0 is the first `level_bytes / 16` rows —
+131,072 at the default budget, a point being two float64 — which is 1.16 MB for 10.1M
+California addresses and 0.67 MB for 125M Overture places. L0 is what a reader fetches for
+any view of the whole extent, so it is the number that decides a first paint.
 
 Added in 0.2, so a reader can decode geometry without the Parquet footer at all:
 
@@ -224,9 +224,16 @@ GDAL's behaviour here is not specific to this writer — a file geopandas itself
 `geometry_encoding="geoarrow"` reports the same `geometry_type=None` through GDAL 3.12.4, so
 it is that driver's support for the native encodings, not the file.
 
+Not in that table, because it is this repository's own reader rather than a third party:
+`@ready/co-geoparquet-layers` reads **`"geoarrow"` only**. `layer-support.ts`'s
+`assertRenderableEncoding` refuses a `"wkb"` header rather than fetching bytes it would
+render as nothing, since `@geoarrow/deck.gl-geoarrow` recognises the six `geoarrow.*`
+extension names and has no WKB path.
+
 Build with `--encoding wkb` when the artifact must be opened by whatever a consumer already
-has; the manifest, the LOD ladder and the byte ranges are identical either way, and
-`conformance/fixtures/points_wkb` pins that the field set does not change with the encoding.
+has, and GeoArrow for anything those layers will draw; the manifest, the LOD ladder and the
+byte ranges are identical either way, and `conformance/fixtures/points_wkb` pins that the
+field set does not change with the encoding.
 `packages/write/tests/test_third_party_readers.py` is this table, as tests: each row builds an
 artifact and reads it back with that reader, checking the values rather than only that the read
 succeeded. The DuckDB rows always run; geopandas and GDAL skip when the package is absent, and
@@ -455,7 +462,7 @@ exactly where the geometry span begins. That is why the manifest stores only a l
 
 One contiguous range fetches the geometry and its per-vertex errors together. The writer
 asserts the adjacency for every row group in every manifest layer rather than trusting it
-(`io/writer.py`'s `verr_length`), the same way it asserts that the `x` and `y` leaf chunks
+(`io/writer.py`'s `_verr_length`), the same way it asserts that the `x` and `y` leaf chunks
 are adjacent.
 
 The column is **outside** `parquet_schema`, which declares the geometry subtree alone. A
@@ -538,9 +545,9 @@ difference.
 
 Every build streams: `co_geoparquet.build()` reads the source in batches and orders it
 through DuckDB's spilling external sort, never holding the whole input table (or a
-Hilbert-sorted copy of it) in memory at once. Measured on real line/polygon data (the
-geoparquet-tiling research repo's task reports for this work): a naive whole-table
-approach costs ~2,667 bytes/feature marginal, which extrapolates to ~43 GB for
+Hilbert-sorted copy of it) in memory at once. Measured on real line/polygon data during
+this pipeline's prototyping (docs/MEASUREMENTS.md, "Older measurements"): a naive
+whole-table approach costs ~2,667 bytes/feature marginal, which extrapolates to ~43 GB for
 California's 16.1M building footprints — well past what fits in memory on an ordinary
 machine. Streaming instead bounds peak memory under an explicit `memory_limit`
 regardless of input size.
@@ -705,7 +712,7 @@ geometry plus valid `geo` file metadata. `co-geoparquet build` on it:
       order              31
       row_group_size     10000
       alpha              0.6
-      targets            [125000, 500000, 2000000, 8000000]
+      targets            []
       rows               5000
       renderable_rows    5000
       parquet            cities.co-geoparquet.parquet
@@ -721,7 +728,8 @@ geometry plus valid `geo` file metadata. `co-geoparquet build` on it:
        end        hilbert_start 918,056,136,625,595,138  <- sentinel
 
 `inspect` prints `parquet_schema` summarised to its leaf columns; the full element list is
-in the JSON header. `geom 70+60,574` is `byte_offset_geom + byte_length_geom` — one span
+in the JSON header. `targets []` is the empty ladder: 5,000 points is under the first rung
+(`level_bytes / 16` = 131,072), so one level holds everything and there is nothing to cut. `geom 70+60,574` is `byte_offset_geom + byte_length_geom` — one span
 over both coordinate leaves — and `values 5,000` is `num_values`, equal to `row_count`
 because each point contributes one coordinate.
 
@@ -800,8 +808,9 @@ a wire contract — a wrong width produces a manifest that fails only at read ti
 
 | Field | Width | Present |
 |---|---|---|
-| `hilbert_start`, `row_start`, `byte_offset_geom`, `max_extent` | int64 | always |
+| `hilbert_start`, `row_start`, `byte_offset_geom` | int64 | always |
 | `byte_length_geom`, `row_count`, `num_values` | int32 | always |
+| `max_extent` | int64 | vertex-grain (line/polygon) artifacts only |
 | `byte_length_verr` | int32 | `--vertex-err` only |
 | `byte_offset_attrN` | int64 | addressed attributes only |
 | `byte_length_attrN` | int32 | addressed attributes only |

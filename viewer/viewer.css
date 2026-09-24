@@ -1,0 +1,373 @@
+/* co-geoparquet demo viewer.
+ *
+ * The panel is drafting film laid over the map, not a glass slab floating on it: opaque warm
+ * grey, one hairline edge, square corners. That is a deliberate inversion -- a translucent
+ * dark HUD is what every map demo reaches for, and it makes numbers hard to read over
+ * whatever the basemap happens to be doing underneath. Opaque film reads the same over
+ * vector, raster and no basemap at all, which are three of this viewer's own controls.
+ *
+ * Two colours carry the argument the whole page exists to make, and they come from plan
+ * drawings rather than from a UI palette: prussian blue is what the INDEX says (levels, row
+ * groups, Hilbert ranges -- answered from the manifest, no network), madder red is what
+ * actually went over the WIRE. Anything that is neither is ink or one of two greys.
+ */
+
+@font-face {
+  /* Fallback metrics close to Instrument Sans, so a blocked or slow font swap does not
+     reflow the HUD's numbers. */
+  font-family: "Instrument Fallback";
+  src: local("Helvetica Neue"), local("Arial");
+  size-adjust: 97%;
+  ascent-override: 92%;
+  descent-override: 24%;
+}
+
+:root {
+  --film: #e9e6de;
+  --film-sunk: #dedacf;
+  --film-edge: #c6c1b3;
+  --ink: #171a1c;
+  --ink-soft: #62665f;
+  --index: #1f4470;
+  --wire: #9a3b2b;
+  --live: #3f6b44;
+  --alarm: #a32a1e;
+
+  --panel-w: 310px;
+  --pad: 14px;
+
+  --sans: "Instrument Sans", "Instrument Fallback", system-ui, sans-serif;
+
+  color-scheme: light;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--ink);
+  color: var(--ink);
+  font: 400 12.5px/1.5 var(--sans);
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+#map { position: absolute; inset: 0; }
+
+/* ---- panels ------------------------------------------------------------------------- */
+
+#hud, #insp {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 10;
+  width: var(--panel-w);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--film);
+  padding: var(--pad);
+  scrollbar-width: thin;
+  scrollbar-color: var(--film-edge) transparent;
+}
+#hud { left: 0; border-right: 1px solid var(--film-edge); }
+#insp { right: 0; width: 272px; border-left: 1px solid var(--film-edge); }
+
+/* The masthead is the only place the product names itself, so it gets the one piece of
+   type treatment on the page: tight, dark, and sitting directly on the rule under it. */
+.masthead {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 12px;
+  padding-bottom: 9px;
+  border-bottom: 1.5px solid var(--ink);
+}
+.masthead h1 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+.masthead span { font-size: 11px; color: var(--ink-soft); }
+
+h2 {
+  margin: 18px 0 7px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+}
+h2::after {
+  /* A rule that starts where the heading ends: it groups what follows without drawing a
+     full-width line the eye has to cross. */
+  content: "";
+  display: block;
+  height: 1px;
+  margin-top: 6px;
+  background: var(--film-edge);
+}
+
+/* ---- the headline: what this view cost ----------------------------------------------- */
+
+.transfer { margin: 12px 0 2px; }
+.transfer #bytes {
+  display: block;
+  font-size: 30px;
+  font-weight: 600;
+  line-height: 1.05;
+  letter-spacing: -0.035em;
+  color: var(--wire);
+}
+/* Before an artifact opens there is no byte count to show. At 30px in madder a placeholder
+   reads as a stray mark rather than as "nothing yet", so the empty state drops to body size
+   (app.js toggles `.idle`). */
+.transfer #bytes.idle {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--ink-soft);
+}
+.transfer-sub {
+  margin-top: 3px;
+  font-size: 11.5px;
+  color: var(--ink-soft);
+}
+.transfer-sub b { font-weight: 600; color: var(--ink); }
+
+.meter {
+  height: 3px;
+  margin-top: 9px;
+  background: var(--film-sunk);
+  overflow: hidden;
+}
+.meter i {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--wire);
+  transition: width 0.25s ease;
+}
+#dlpct { margin-top: 5px; font-size: 11px; color: var(--ink-soft); }
+
+/* ---- readout tables ------------------------------------------------------------------ */
+
+table { width: 100%; border-collapse: collapse; }
+td { padding: 2px 0; font-size: 12px; }
+td.k { color: var(--ink-soft); }
+td.v { text-align: right; font-variant-numeric: tabular-nums; }
+.hi { color: var(--index); font-weight: 600; }
+.warn { color: var(--wire); }
+
+/* ---- controls ------------------------------------------------------------------------ */
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 7px;
+  flex-wrap: wrap;
+}
+.row span.lbl {
+  flex: 0 0 auto;
+  margin-right: 2px;
+  font-size: 11.5px;
+  color: var(--ink-soft);
+}
+
+button, .row select {
+  font: inherit;
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border: 1px solid var(--film-edge);
+  border-radius: 0;
+  background: transparent;
+  color: var(--ink);
+  cursor: pointer;
+}
+button:hover { background: var(--film-sunk); }
+button.sel {
+  background: var(--index);
+  border-color: var(--index);
+  color: var(--film);
+}
+button.guard { border-color: color-mix(in srgb, var(--wire) 45%, var(--film-edge)); }
+button.guard.sel { background: var(--wire); border-color: var(--wire); color: var(--film); }
+button.dim, #attrCols button.dim { opacity: 0.4; cursor: not-allowed; }
+button:disabled { cursor: not-allowed; }
+:where(button, a, input, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--index);
+  outline-offset: 1px;
+}
+
+input[type="url"], input[type="number"] {
+  flex: 1 1 auto;
+  min-width: 0;
+  font: inherit;
+  font-size: 11.5px;
+  padding: 4px 7px;
+  border: 1px solid var(--film-edge);
+  border-radius: 0;
+  background: #f4f2ec;
+  color: var(--ink);
+}
+input:focus { outline: none; border-color: var(--index); }
+
+/* ---- LOD levels ----------------------------------------------------------------------- */
+
+.bar { display: flex; gap: 2px; margin: 8px 0 4px; }
+.bar i { flex: 1; height: 4px; background: var(--film-sunk); }
+.bar i.on { background: var(--index); }  /* app.js overrides with the per-level LOD colour */
+
+.lv { display: flex; align-items: center; gap: 6px; margin: 3px 0; font-size: 11px; }
+.lv b { width: 18px; font-weight: 600; color: var(--ink-soft); }
+.lv u { flex: 1; height: 3px; background: var(--film-sunk); text-decoration: none; overflow: hidden; }
+.lv u s { display: block; height: 100%; background: var(--index); text-decoration: none; }
+.lv em {
+  min-width: 112px;
+  font-style: normal;
+  text-align: right;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ---- progressive disclosure ------------------------------------------------------------ */
+
+details {
+  margin-top: 8px;
+  border-top: 1px solid var(--film-edge);
+  padding-top: 8px;
+}
+details > summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+details > summary::-webkit-details-marker { display: none; }
+details > summary::before {
+  content: "+";
+  width: 11px;
+  font-weight: 400;
+  color: var(--ink-soft);
+}
+details[open] > summary::before { content: "\2212"; }
+
+/* ---- messages -------------------------------------------------------------------------- */
+
+#err {
+  margin-top: 10px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--alarm);
+  white-space: pre-wrap;
+}
+#err:not(:empty) { border-left: 2px solid var(--alarm); padding-left: 8px; }
+#layerNote, #simplifyNote, #attrState {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-soft);
+}
+#layerNote:not(:empty), #simplifyNote:not(:empty) { margin-top: 6px; }
+#hinfo { min-width: 88px; text-align: right; font-size: 11px; color: var(--ink-soft); }
+
+#attrLegend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px 8px;
+  margin-top: 7px;
+  font-size: 10.5px;
+  color: var(--ink-soft);
+}
+#attrLegend span { display: flex; align-items: center; gap: 4px; }
+#attrLegend i { display: inline-block; width: 9px; height: 9px; }
+#attrLegend u { display: inline-block; width: 74px; height: 8px; text-decoration: none; }
+
+/* ---- tooltips (see tooltip.js) ---------------------------------------------------------- */
+
+.tip {
+  position: fixed;
+  max-width: 260px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--ink);
+  border-radius: 0;
+  background: var(--ink);
+  color: var(--film);
+  font: 400 11.5px/1.5 var(--sans);
+  box-shadow: 3px 3px 0 rgb(23 26 28 / 0.18);
+}
+.tip:not(:popover-open):not([popover]) { display: none; }
+[data-tip] { cursor: help; text-decoration: underline dotted var(--film-edge) 1px; text-underline-offset: 3px; }
+[data-tip]:is(button, summary) { cursor: pointer; text-decoration: none; }
+/* A control whose LABEL carries the tip keeps the dotted hint on the label alone. */
+.row span.lbl[data-tip] { cursor: help; }
+
+/* ---- manifest inspector (markup from manifest-inspector.js) ------------------------------ */
+
+.mi-head { margin-bottom: 7px; font-size: 11.5px; color: var(--ink-soft); }
+.mi-head b { font-weight: 600; color: var(--ink); }
+.mi-layers { margin-bottom: 9px; }
+.mi-lv { display: flex; align-items: center; gap: 6px; margin: 3px 0; font-size: 11px; }
+.mi-lv b { width: 18px; font-weight: 600; color: var(--ink-soft); }
+.mi-lv u { flex: 1; height: 3px; background: var(--film-sunk); text-decoration: none; overflow: hidden; }
+.mi-lv u s { display: block; height: 100%; min-width: 1px; background: var(--index); text-decoration: none; }
+.mi-lv em {
+  min-width: 74px;
+  font-style: normal;
+  text-align: right;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+.mi-step { margin: 9px 0; }
+.mi-step span { display: block; font-size: 11px; font-weight: 600; color: var(--ink); }
+.mi-step code {
+  display: block;
+  margin-top: 2px;
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--ink-soft);
+}
+.mi-log {
+  margin-top: 9px;
+  padding-top: 7px;
+  border-top: 1px solid var(--film-edge);
+  font-size: 10.5px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+}
+.mi-tot { margin-top: 7px; font-size: 10.5px; color: var(--ink-soft); }
+.mi-chain { margin-top: 10px; border-top: 1px solid var(--film-edge); padding-top: 9px; }
+.mi-chain-h { margin-bottom: 7px; font-size: 11.5px; font-weight: 600; color: var(--ink); }
+.mi-chain ol { margin: 0; padding-left: 17px; }
+.mi-chain li { margin: 0 0 7px; font-size: 11px; line-height: 1.45; color: var(--ink); }
+.mi-chain b { font-weight: 600; color: var(--index); }
+.mi-chain code { font-family: inherit; font-size: 11px; color: var(--wire); word-break: break-all; }
+.mi-d { display: block; font-size: 11px; color: var(--ink-soft); }
+.mi-empty { font-size: 11.5px; color: var(--ink-soft); }
+
+/* ---- narrow viewports -------------------------------------------------------------------- */
+
+/* Below two panels' worth of width the inspector is the one to go: it is a drill-down, and
+   the map is what a phone-sized screen has least of. */
+@media (max-width: 900px) {
+  #insp { display: none; }
+}
+@media (max-width: 640px) {
+  :root { --panel-w: 100%; }
+  #hud {
+    inset: auto 0 0 0;
+    top: 55vh;
+    border-right: 0;
+    border-top: 1px solid var(--film-edge);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * { transition-duration: 0.01ms !important; }
+}

@@ -16,7 +16,7 @@ the nesting twice in total: one shared walk for `counts`/`extents()`, plus
 `_prepare_batch`'s `counts` -> `extents()` -> `vertex_err()` sequence.
 
 Measured on 400k real California buildings, all three routes producing byte-identical
-coordinates (the geoparquet-tiling research repo's docs/RESULTS.md §24):
+coordinates:
 
     geoarrow-pyarrow            0.08 s     2.36x
     shapely, batched            0.19 s     baseline
@@ -163,13 +163,14 @@ def _decode_wkb(wkb, promote_multi=False):
     This keeps the full ring/part nesting intact -- it IS the column we write,
     not an input to further flattening.
 
-    `promote_multi` matters because `vertex_stream.py` decodes one batch at a time.
-    Forcing it the same way for every batch of one file (see `vertex_stream._geometry_summary`)
+    `promote_multi` matters because `build/feature_builder.py` decodes one batch at a
+    time. Forcing it the same way for every batch of one file (see that module's
+    `_geometry_summary`)
     stops a batch boundary splitting one homogeneous decode into two different Parquet
     schemas: a batch of only single-part features must still decode to the same GeoArrow type
     as one that is not, whenever ANY feature in the file is multi-part. The default is off
     because a single batch, decoded on its own, has no way to know whether some other batch
-    in the same file is multi-part; `vertex_stream.py` pre-scans the file for that and passes
+    in the same file is multi-part; `feature_builder.py` pre-scans the file for that and passes
     `promote_multi=True` down when it finds one.
     """
     arr = pa.array(np.asarray(wkb, dtype=object), type=pa.large_binary())
@@ -211,9 +212,10 @@ def _decode_wkb(wkb, promote_multi=False):
 
 
 def _wkb_storage(nested_storage, geom_type):
-    """Convert a nested GeoArrow storage array (as `_decode_wkb`/
-    `vertex_stream._decode_geometry_batch` return it, extension type already
-    stripped) back into a flat binary WKB `geometry` leaf.
+    """Convert a nested GeoArrow storage array (as `_decode_wkb` returns it, and
+    as `build/feature_builder.py`'s `_prepare_batch` obtains it through
+    `GeoArrowGeometry.from_wkb`, extension type already stripped) back into a flat
+    binary WKB `geometry` leaf.
 
     Same conversion `build/density_builder.py` does for points
     (`ga.point().wrap_array(...)` then `ga.as_wkb(...)`), generalised to
@@ -271,7 +273,7 @@ _VERR_FIELD = pa.field("element", pa.uint8(), nullable=False)
 #: a LineString (`list<struct<x, y>>`), so nothing about the array says which it is -
 #: and running Douglas-Peucker down a bag of unordered points would produce a
 #: perfectly deterministic column of nonsense. Refused explicitly instead, on the
-#: geometry TYPE, which `vertex_stream.py` knows before it writes anything. Plain
+#: geometry TYPE, which `build/feature_builder.py` knows before it writes anything. Plain
 #: Point never reaches here at all (FeaturePipeline handles depth 0, and warns).
 _VERR_UNSUPPORTED = ("Point", "MultiPoint")
 

@@ -2,20 +2,26 @@
 
 Every number quoted in this repo's prose and code comments comes from a run recorded
 here, or is marked in place as an older measurement kept for its reasoning. Dated
-**2026-09-03**, against the six artifacts published under
-`https://463002504035-maptiler-engine.s3.amazonaws.com/cogp/`, all of which were rebuilt
-that day with the current writer: **manifest layout 0.2**, the **byte-capped LOD ladder**
+**2026-09-03**, against six artifacts built from public source data (Overture places,
+California and Los Angeles buildings and road segments) and served from a bucket over HTTP
+Range — `https://data.example.com/cogp/` below stands in for wherever you host yours. All
+six were rebuilt that day with the current writer: **manifest layout 0.2**, the **byte-capped LOD ladder**
 (`level_bytes = 2 MiB`), and **no `lod_level` column**.
 
-Read this page as "what the current writer and reader actually do". Every number here was
-measured against the code as it stands; where a figure is the evidence for a specific
-decision, it is quoted in the code comment that rests on it.
+Read this page as "what these six objects, as published, actually cost". Every number here
+was measured against a real run rather than derived; where a figure is the evidence for a
+specific decision, it is quoted in the code comment that rests on it.
+
+One figure the current writer would not reproduce: the point pipeline's first rung is
+`level_bytes / 16` = **131,072** rows, while the two point artifacts here were published at
+a 125,000-row rung. Only the point rows in §2 and §3 move with it, by about 5%; the
+geometry artifacts, every byte figure, and everything the reader does are unaffected.
 
 ## 1. The six artifacts
 
 Built with `co-geoparquet build` and otherwise stock defaults (`row_group_size` 10000;
 for the geometry pipeline `target_bytes` 262144, `level_bytes` 2097152, `level_ratio` 4;
-for the point pipeline `alpha` 0.6 and the built-in `targets` ladder, except `overture-us`
+for the point pipeline `alpha` 0.6 and a derived `targets` ladder, except `overture-us`
 whose ladder carries two extra rungs). Rows, levels, bytes and seconds are from the build
 logs; row groups and footer bytes were measured against the published objects.
 
@@ -187,6 +193,27 @@ further keeps cutting requests but never beat `runBytes = 0` on wall clock, and 
 it adds land exactly where a viewer spends its time: `ca-fabric`'s city view pays 11x the
 bytes at 1 MB and 23x at 2 MB **for no reduction in requests at all** (2 either way).
 
+## Older measurements
+
+Figures from earlier runs that the prose and the code comments still rest on. They are not
+re-measured against the six artifacts above, which is why they are collected here rather
+than quoted as current.
+
+**Marginal build memory, streaming `VertexPipeline`.** 1,461 → 870 → 638 bytes/feature at
+100k → 400k → 800k features, against a flat ~2,667 bytes/feature for a naive whole-table
+build — which extrapolates to ~43 GB for California's 16.1M building footprints. Spilling
+was verified separately on the full 2,957,071-row LA buildings file: 300–660 MB of temp
+files under a 600 MB–1 GB `memory_limit`, completing. From this pipeline's prototyping,
+before the streaming path was settled.
+
+**Transport compression on GitHub Pages.** The 47,558,256 B Texas artifact
+(`viewer/data/tx.parquet`) was served as a 46,661,322 B response, i.e. gzipped in transit
+with a compressed `Content-Length`. Every byte offset in a manifest points at the wrong
+place under that, which is why
+[Cloud storage](/guide/cloud-storage#_2-serve-the-bytes-uncompressed) makes serving the
+Parquet uncompressed a requirement and why the bundled artifact is not staged into the
+deployed docs site by default.
+
 ## Reproducing all of it
 
 Prerequisites: `pip install -e "packages/write[dev]"`, and `cd packages/layers && npm
@@ -205,11 +232,12 @@ build record for §1 is the JSON in the rebuild logs (one object per artifact, `
 
 **Reader measurements** (§3–§8) run in Node against the published objects. Each harness
 imports `packages/layers/dist/src/{manifest,query,hyparquet,buffer}.js` and needs only
-`hyparquet` + `hyparquet-compressors` installed, plus the six `.gpqm` files (fetch them
-next to the harness — they are 5–140 KB):
+`hyparquet` + `hyparquet-compressors` installed, plus the six `.gpqm` files beside the
+harness (they are 5–140 KB). Point `BASE` at wherever the artifacts are hosted:
 
+    BASE=https://data.example.com/cogp
     for n in ca-fabric ca-buildings ca-segments la-buildings la-segments overture-us; do
-      curl -sO "https://463002504035-maptiler-engine.s3.amazonaws.com/cogp/$n.gpqm"
+      curl -sO "$BASE/$n.gpqm"
     done
 
 - **§3 first paint, §4 manifest sizes, §5 attributes, §1 footers.** Open a fetcher with

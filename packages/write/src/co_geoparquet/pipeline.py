@@ -287,7 +287,8 @@ class VertexConfig(BuildConfig):
     accumulated raw geometry (16 B/vertex), and `n_feature_levels` of them are
     budgeted before one remainder level. This is what bounds first paint, since
     the reader always fetches all of level 0 - see `lod.feature_selector` and
-    docs/superpowers/specs/2026-09-03-byte-capped-lod-ladder-design.md.
+    docs/MEASUREMENTS.md section 2, which records what the ladder produces on the
+    published artifacts.
     `level_bytes=None` restores the count-based ladder (a fraction of the feature
     count by area, or whole classes), which is what anyone who needs unpunctured
     road classes wants.

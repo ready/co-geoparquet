@@ -90,8 +90,10 @@ the layer's `maxDilation` prop passes through.
 The plan comes back as `{ level, picked, ranges, plannedRows, estimatedRows }` — `picked`
 being one `{ level, groups }` entry per selected LOD level. Turning a selected row group
 into a byte span is `geometrySpan(layer, group)`, also from the barrel, which returns
-`[start, end)` and reads layout 0.2's single geometry span or 0.1's split x/y leaves so a
-caller needs only one code path.
+`[start, end)` from the layer's `byte_offset_geom`/`byte_length_geom` — one span whatever
+the encoding, since the writer puts the GeoArrow `x` and `y` leaf chunks adjacently. It
+throws rather than returning a sentinel when a layer declares no geometry range, so a
+manifest this reader cannot address fails at the manifest rather than at a decode.
 
 `examples/ten-points/plan_demo.mjs` is a worked example built from these same shipped
 primitives rather than a reimplementation of them. Its output is traced line by line in
