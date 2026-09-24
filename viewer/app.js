@@ -157,9 +157,25 @@ async function loadLocalDatasets() {
       if (!d?.id || !d?.manifest) continue;
       DATASETS[d.id] = { label: d.label ?? d.id, manifest: d.manifest };
     }
+    // Only a GENERATED list says this (see docs/.vitepress/stage-viewer.mts): the staged
+    // site knows whether `data/tx.*` was actually staged, and the viewer cannot. A
+    // hand-written list exports nothing here, which leaves the bundled default alone --
+    // the right answer in a checkout, where the file is present and costs no network.
+    return mod.bundledAvailable;
   } catch {
     /* no local list; the bundled artifact is the whole menu */
+    return undefined;
   }
+}
+
+/** The dataset to open when no `?url=` named one: the bundled artifact, unless the build
+ *  that produced this page told us it is not there, in which case the first one that is. */
+function defaultDatasetId(bundledAvailable) {
+  if (bundledAvailable === false) {
+    const first = Object.keys(DATASETS).find((id) => id !== "tx");
+    if (first) return first;
+  }
+  return "tx";
 }
 
 /** Key under which a URL-loaded artifact is registered, replacing any previous one. */
@@ -1788,9 +1804,7 @@ const _q = new URLSearchParams(location.search).get("url");
 if (_q) {
   loadRemote(_q);
 } else {
-  // The local list only adds BUTTONS; `tx` stays the one that opens, so the viewer still
-  // draws something without reaching the network.
-  await loadLocalDatasets();
+  const bundledAvailable = await loadLocalDatasets();
   renderDatasetButtons();
-  loadDataset("tx");
+  loadDataset(defaultDatasetId(bundledAvailable));
 }
