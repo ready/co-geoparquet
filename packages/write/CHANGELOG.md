@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.4](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.3...co-geoparquet-v0.1.4) (2026-09-24)
+
+
+### Features
+
+* **layers:** add tests for GeoArrow layout validation ([f4a966f](https://github.com/ready/co-geoparquet/commit/f4a966f2daca5ffa660b84687ce24cbc632c0831))
+* **viewer:** implement tooltips for HUD and enhance manifest inspector ([f4a966f](https://github.com/ready/co-geoparquet/commit/f4a966f2daca5ffa660b84687ce24cbc632c0831))
+
 ## [0.1.3](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.2...co-geoparquet-v0.1.3) (2026-09-12)
 
 
