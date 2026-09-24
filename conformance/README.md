@@ -49,8 +49,8 @@ set that happens to have been right until now. `row_start`, `row_count`,
 `num_values`, `byte_length_geom` and `max_extent` are identical across the pair;
 only the geometry offsets move, and `byte_length_verr` is exactly what they move
 by (cumulatively, one chunk per row group). `packages/layers` decodes
-`byte_length_verr` through its unknown-field fallback (int64/bigint, always
-lossless) with no change to `manifest.ts`.
+`byte_length_verr` as a declared int32 field (`manifest.ts`'s `KNOWN_FIELDS`), and
+`vertexErrSpan` derives the chunk's offset from the geometry span it sits before.
 
 Regenerate them with the repo venv:
 

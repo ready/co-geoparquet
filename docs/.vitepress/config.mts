@@ -1,4 +1,4 @@
-import { defineConfig } from "vitepress";
+import { defineConfig, loadEnv } from "vitepress";
 import { stageViewer, viewerDevServer } from "./stage-viewer.mts";
 
 // Where the site will be served from. `/` for a custom domain or a user/org Pages site,
@@ -28,6 +28,20 @@ const viewerBase = process.env.VIEWER_DEV_URL ?? "";
 const isDev = process.argv.includes("dev");
 const viewerDataAvailable =
   Boolean(viewerBase) || isDev || process.env.DOCS_VIEWER_DATA === "1";
+
+// Base URL of the bucket holding the published demo artifacts, without a trailing slash.
+// Deliberately NOT hardcoded: a bucket hostname names whoever owns it, and this repository
+// is public, so a fork gets a viewer with no remote presets rather than a dead link into
+// someone else's account. Two ways to supply it, neither of which commits the hostname:
+//   * `docs/.env.local` (gitignored) for working locally;
+//   * the `COGP_ARTIFACT_BASE` repository variable, which `.github/workflows/docs.yml`
+//     passes to the deploy build.
+// Unset -> only the bundled local artifact is offered.
+const artifactBase = (
+  process.env.COGP_ARTIFACT_BASE ??
+  loadEnv("", __dirname + "/..", "COGP_").COGP_ARTIFACT_BASE ??
+  ""
+).replace(/\/+$/, "");
 
 export default defineConfig({
   base,
@@ -141,6 +155,7 @@ export default defineConfig({
     // values are visible in the page data rather than substituted into a bundle.
     viewerBase,
     viewerDataAvailable,
+    artifactBase,
   },
 
   vite: {

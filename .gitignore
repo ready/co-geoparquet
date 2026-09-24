@@ -62,3 +62,12 @@ node_modules/
 # dependency and markdown cache, `dist/` is the built site the Pages workflow uploads.
 docs/.vitepress/cache/
 docs/.vitepress/dist/
+
+# Local-only deploy config. `docs/.env.local` holds COGP_ARTIFACT_BASE -- the bucket the
+# demo artifacts are served from. A bucket hostname names whoever owns it, so it stays out
+# of the repository; CI supplies it from a repository variable instead.
+.env
+.env.local
+
+# Local-only dataset list for the standalone viewer (see viewer/datasets.local.example.js).
+viewer/datasets.local.js

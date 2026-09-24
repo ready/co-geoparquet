@@ -23,7 +23,7 @@ Installing the package also installs a `co-geoparquet` command:
 
 ```sh
 .venv/bin/co-geoparquet build --help
-.venv/bin/python -m pytest packages/write     # 525 passed, 2 skipped
+.venv/bin/python -m pytest packages/write     # 460 passed, 6 skipped
 ```
 
 ## Build an artifact
@@ -51,13 +51,13 @@ and geometry byte span.
 cd packages/layers
 npm install
 npm run build     # tsc -p tsconfig.json -> dist/
-npm test          # node --test dist/test/*.test.js — 343 tests
+npm test          # node --test dist/test/*.test.js — 345 tests
 ```
 
 `npm run build` is not optional: `dist/` is gitignored, and the layer is imported from
 it. Peer dependencies are **`@deck.gl/core` 9.3**, **`@geoarrow/deck.gl-geoarrow` 0.4**
-(which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`) and
-**`apache-arrow` 15+**; `hyparquet` and `hyparquet-compressors` are *optional*
+(which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`),
+**`apache-arrow` 15+** and **`@loaders.gl/geoarrow` 4.4**; `hyparquet` and `hyparquet-compressors` are *optional*
 peers, needed only if you use the built-in fetcher rather than
 [your own](/guide/byo-reader).
 
@@ -68,7 +68,7 @@ import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
 
 new COGeoParquetLayer({
   id: "buildings",
-  manifestUrl: "https://data.example.com/cogp/ca-buildings.gpqm",
+  manifestUrl: "https://data.example.com/cogp/ca-buildings.gpqm",  // wherever you put it
 })
 ```
 
@@ -96,10 +96,10 @@ fastest path to a picture is the demo viewer:
   # then open http://127.0.0.1:5199/viewer/index.html
   ```
 
-  `?url=` loads an artifact directly — a `.gpqm` manifest, or the `.parquet` itself:
+  `?url=` loads an artifact directly — the `.parquet` itself, or its `.gpqm` manifest:
 
   ```
-  ?url=https://data.example.com/cogp/ca-buildings.gpqm
+  ?url=https://data.example.com/cogp/ca-buildings.parquet
   ```
 
 ## Next

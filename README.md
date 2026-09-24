@@ -11,6 +11,18 @@ from S3, GCS or any static host, with no tile server, no request-time work, and 
 footer read. The Parquet file stays an ordinary GeoParquet file that DuckDB, GDAL and
 geopandas open unchanged; the manifest is the only thing that is new.
 
+**This is an opinionated format, and not the only attempt at the problem.** Sorting rows
+along a Hilbert curve, baking an LOD ladder into row groups, and putting the byte offsets
+in a sidecar rather than reading them from the Parquet footer are choices, not the only way
+to do this. Serving large vector data from static storage and fetching only what a viewport
+needs is being worked on from several directions in parallel — GeoParquet 1.1's own bbox
+`covering` metadata, which lets a reader prune row groups with no sidecar at all;
+[FlatGeobuf](https://flatgeobuf.org/), which packs a Hilbert R-tree into the file itself;
+[PMTiles](https://protomaps.com/docs/pmtiles), which reaches the same static-hosting story
+through tiles; and ordinary vector tiles, still the default answer. co-geoparquet trades a
+second file for a footer-free open and a level-of-detail ladder the reader can stop at; if
+neither of those is what you are short of, one of the others may suit you better.
+
 Two packages ship from this repository:
 
 | Package | What it does |
@@ -38,8 +50,20 @@ new COGeoParquetLayer({ id: "mine", manifestUrl: "https://…/out.gpqm" });
 ```
 
 The layer resolves the companion Parquet from the manifest, plans the view, fetches the
-row groups, and picks its own deck.gl sublayer from the geometry it finds. To see it work
-before writing any code, open the demo viewer with a preset: the
+row groups, and picks its own deck.gl sublayer from the geometry it finds.
+
+A bare Parquet URL works too — handed one, the layer looks for the manifest beside it and
+uses it if it is there, and otherwise reads the file as ordinary GeoParquet:
+
+```js
+new COGeoParquetLayer({ id: "theirs", parquetUrl: "https://…/buildings.parquet" });
+```
+
+That second path reads the file whole, with no viewport planning, so it is a way to open
+someone else's `.parquet` rather than a substitute for building an artifact. See
+[Plain GeoParquet](docs/guide/plain-geoparquet.md).
+
+To see it work before writing any code, open the demo viewer with a preset: the
 [viewer guide](docs/viewer.md) explains how.
 
 ## Documentation

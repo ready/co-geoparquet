@@ -84,7 +84,7 @@ import initWasm, { ParquetFile } from "parquet-wasm";
 import { DEFAULT_CONCURRENCY, limiter, probeObject } from "./buffer.js";
 import type { FetchLike, FetchStats } from "./buffer.js";
 import { createFetchStats } from "./buffer.js";
-import { UnsupportedGeoParquetError } from "./layer-support.js";
+import { UnsupportedGeoParquetError, assertGeoArrowLayout } from "./layer-support.js";
 import type { COGeoParquetColumn, COGeoParquetFetchStats, COGeoParquetSource } from "./layer-support.js";
 import type { GeometryDepth, GeometryFamily } from "./geoarrow.js";
 import { geoArrowType } from "./geometry-types.js";
@@ -226,8 +226,17 @@ function coordCount(data: Data): number {
  * encoding -- the same source deck.gl would have got it from had parquet-wasm applied it.
  *
  * Fields are rebuilt, the column data is not: this is O(columns) and copies no values.
+ *
+ * The tag is then CHECKED against the column's physical Arrow type
+ * (`layer-support.ts`'s {@link assertGeoArrowLayout}), because on this path the two come
+ * from independent places: the shape from the file's Parquet schema, the name from its
+ * `geo` metadata, and a file whose producer disagreed with itself would otherwise be
+ * stamped consistent here and fail deep inside a deck.gl layer instead.
+ *
+ * Exported for its own test: the refusal is worth pinning down without a fixture or an
+ * HTTP listener, which everything else on this path needs.
  */
-function tagGeometry(batch: RecordBatch, column: string, extensionName: string): RecordBatch {
+export function tagGeometry(batch: RecordBatch, column: string, extensionName: string): RecordBatch {
   const fields = batch.schema.fields.map((field) => field.name !== column
     ? field
     : Field.new({
@@ -241,7 +250,9 @@ function tagGeometry(batch: RecordBatch, column: string, extensionName: string):
     length: batch.numRows,
     children: batch.data.children,
   });
-  return new RecordBatch(new Schema(fields, batch.schema.metadata), data);
+  const tagged = new RecordBatch(new Schema(fields, batch.schema.metadata), data);
+  assertGeoArrowLayout(tagged);
+  return tagged;
 }
 
 /** One top-level column of the table, for a column picker. `type` is the ARROW type here

@@ -15,8 +15,8 @@ linear scale and so quadruples area.
 * `point_targets` - the same budget expressed as point counts, which is all the density
   selector needs, since a point is fixed width.
 
-See docs/superpowers/specs/2026-09-03-byte-capped-lod-ladder-design.md and
-docs/MEASUREMENTS.md.
+See docs/MEASUREMENTS.md section 2 (what the ladder produces on the published
+artifacts) and docs/guide/creating-artifacts.md (how the two cuts are chosen).
 """
 import numpy as np
 
@@ -138,8 +138,7 @@ class Ladder:
         real Los Angeles building footprints that demanded a feature span ~0.4% of the
         earth width to reach level 0 - a threshold 3.2e7x larger than a median building -
         so every one of 2.96M features fell through to the finest level and a low-zoom
-        view rendered nothing (the geoparquet-tiling research repo's docs/RESULTS.md
-        section 21). LOD levels are not world zoom levels: level 0 is the coarsest view of
+        view rendered nothing. LOD levels are not world zoom levels: level 0 is the coarsest view of
         *this* dataset, so the thresholds have to come from its own distribution.
         """
         targets = self.count_targets(n)

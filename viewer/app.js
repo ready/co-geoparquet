@@ -103,10 +103,13 @@ import {
 // `manifest-inspector.js` / `hilbert-overlay.js` (see those files' own docstrings for what
 // changed in the port). Neither imports anything deck.gl/GeoArrow-specific except the three
 // plain layer classes `hilbertLayers` draws with -- passed in below, not read off a global.
-import { ManifestInspector, INSPECTOR_CSS, rowGroupChainHTML } from "./manifest-inspector.js";
+import { ManifestInspector, rowGroupChainHTML } from "./manifest-inspector.js";
 import { hilbertLayers } from "./hilbert-overlay.js";
 
-document.head.appendChild(Object.assign(document.createElement("style"), { textContent: INSPECTOR_CSS }));
+// HUD explanations live on `data-tip` attributes in index.html and open on hover or focus.
+// `initTooltips` is idempotent, so the panels that rebuild part of themselves call it again
+// rather than tracking which triggers they have already bound.
+import { initTooltips } from "./tooltip.js";
 
 const $ = (id) => document.getElementById(id);
 const fmtB = (b) => (b > 1e6 ? (b / 1e6).toFixed(2) + " MB" : (b / 1e3).toFixed(1) + " KB");
@@ -134,6 +137,31 @@ const DATASETS = {
   },
 };
 
+/**
+ * Merge in the local dataset list, if there is one.
+ *
+ * `datasets.local.js` is gitignored: it names a bucket, and a bucket hostname names whoever
+ * owns it, which does not belong in a public repository. Absent -- a fresh clone, a fork,
+ * the deployed docs site -- this resolves to nothing and the viewer offers the bundled
+ * artifact plus the `load by URL` box, exactly as before. The 404 the dynamic import logs in
+ * that case is expected and harmless; `viewer/devserver.mjs` answers with an empty module so
+ * it does not appear during local development.
+ *
+ * Awaited before the first render so the buttons appear in one pass rather than shifting
+ * under the pointer.
+ */
+async function loadLocalDatasets() {
+  try {
+    const mod = await import("./datasets.local.js");
+    for (const d of mod.default ?? []) {
+      if (!d?.id || !d?.manifest) continue;
+      DATASETS[d.id] = { label: d.label ?? d.id, manifest: d.manifest };
+    }
+  } catch {
+    /* no local list; the bundled artifact is the whole menu */
+  }
+}
+
 /** Key under which a URL-loaded artifact is registered, replacing any previous one. */
 const REMOTE_ID = "remote";
 
@@ -160,17 +188,37 @@ const REMOTE_ID = "remote";
 // `arrow.Data<arrow.Utf8>` -- a materialized Arrow Utf8 column, not an accessor function.
 // Wiring it would mean building that column by hand (Utf8 offset + UTF-8 byte buffers)
 // purely for this demo; skipped as out of scope, noted here rather than silently dropped.
+// Ordinal, coarsest first, and monotonic in lightness so the levels read in order rather
+// than as six unrelated hues: pale sand for L0 (the level every view fetches, so the one
+// that should carry) down through ember to madder, then two blues for the deep levels only a
+// close zoom reaches. The two ends are the HUD's own accents -- madder is `--wire`, the last
+// blue is `--index` lightened to stay legible on a dark basemap -- so the map and the panel
+// are one palette rather than two.
 const LOD_COLORS = [
-  [253, 231, 37], [144, 215, 67], [53, 183, 121],
-  [33, 145, 140], [59, 82, 139], [124, 96, 190],
+  [244, 234, 213], [235, 179, 78], [209, 106, 60],
+  [154, 59, 43], [110, 106, 140], [74, 123, 168],
 ];
 
-/** The same palette as a CSS colour, so the HUD's level indicators can be read against
- *  the map instead of against a legend. A flat accent colour here meant "level 2" in the
- *  breakdown had no visual connection to the teal points actually on screen. */
-function lodCss(level, alpha = 1) {
+/**
+ * The same LOD colour, lifted where it is too dark to read on the HUD's panel.
+ *
+ * The map's ramp spans near-white sand to a deep madder, and it is drawn on a basemap, not
+ * on the panel. The panel is darker still, so the ramp's dark end loses contrast against it
+ * exactly where the HUD needs to name a level. Blending those stops toward the panel's text
+ * colour keeps the hue -- a reader still pairs the swatch with what is on the map -- without
+ * asking them to find deep rust on near-black.
+ *
+ * Applied only below a luminance threshold: the light stops already read, and lifting them
+ * further would flatten the ramp's own ordering.
+ */
+function lodInk(level) {
   const [r, g, b] = LOD_COLORS[Math.max(0, level) % LOD_COLORS.length];
-  return alpha === 1 ? `rgb(${r},${g},${b})` : `rgba(${r},${g},${b},${alpha})`;
+  const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  if (lum >= 0.42) return `rgb(${r},${g},${b})`;
+  // Toward `--ink` (#e6e3da), by more the darker the stop is.
+  const k = Math.min(0.55, (0.42 - lum) * 1.6);
+  const mix = (c, t) => Math.round(c + (t - c) * k);
+  return `rgb(${mix(r, 230)},${mix(g, 227)},${mix(b, 218)})`;
 }
 
 /** Palette for a CATEGORICAL attribute column, indexed by a hash of the value -- so the
@@ -182,9 +230,12 @@ const CATEGORY_COLORS = [
   [0, 114, 178], [213, 94, 0], [204, 121, 167], [160, 160, 160],
 ];
 
-/** Ramp for a NUMERIC attribute column: the same viridis stops as {@link LOD_COLORS}, read
- *  as a continuous scale rather than as discrete levels. */
-const RAMP = [[68, 1, 84], [59, 82, 139], [33, 145, 140], [94, 201, 98], [253, 231, 37]];
+
+// Sequential, for a NUMERIC attribute column read min-to-max: one warm progression that
+// falls steadily in lightness, so a reader can order two patches by eye without a legend
+// lookup. Deliberately not the LOD ramp -- these two encode different things and should not
+// be mistaken for each other.
+const RAMP = [[244, 238, 222], [233, 197, 124], [216, 140, 70], [178, 80, 45], [124, 42, 32]];
 
 /** FNV-1a, so a category's colour is stable across row groups, sessions and reloads --
  *  which a "first seen wins" counter would not be, since row groups arrive in network
@@ -893,8 +944,8 @@ async function loadAttributeColumns() {
     // request at all -- which is the one thing this mode is better at than the manifest
     // path, and worth saying rather than showing a bare `0 B`.
     $("attrState").textContent = plain
-      ? `${columns.length} columns · from the table, no footer read`
-      : `${columns.length} columns · footer ${fmtB(wire.footerBytes)}`;
+      ? `${columns.length} columns, read from the table with no footer`
+      : `${columns.length} columns, ${fmtB(wire.footerBytes)} of footer`;
   } catch (e) {
     showError(e);
     $("attrState").textContent = "failed";
@@ -918,7 +969,7 @@ function renderAttrButtons() {
   }
   const offered = state.schemaColumns.filter((c) => c.name !== "lod_level");
   el.innerHTML =
-    '<span class="lbl">colour by</span>' +
+    `<span class="lbl" data-tip="A column arrives as an extra field on each row group's batch. Nested columns cannot be carried, so they are offered greyed out.">colour by</span>` +
     `<button data-c="" class="${state.colorColumn ? "" : "sel"}">lod_level</button>` +
     offered
       .map((c) => {
@@ -929,6 +980,7 @@ function renderAttrButtons() {
         return `<button data-c="${c.name}" class="${cls}" title="${title}">${c.name}</button>`;
       })
       .join("");
+  initTooltips(el);
   for (const b of el.querySelectorAll("button")) {
     b.onclick = () => {
       const column = b.dataset.c || null;
@@ -971,7 +1023,7 @@ function renderAttrLegend() {
     el.innerHTML =
       `<span>${lo.toLocaleString()}</span>` +
       `<span><u style="background:linear-gradient(90deg,${stops})"></u></span>` +
-      `<span>${hi.toLocaleString()} · ${state.colorColumn} (observed range)</span>`;
+      `<span>${hi.toLocaleString()} max, ${state.colorColumn} (observed range)</span>`;
     return;
   }
   el.innerHTML =
@@ -1029,9 +1081,9 @@ function overlayLayers() {
   );
   $("hinfo").textContent = r.truncated
     ? `o${r.order} too busy`
-    : `o${r.order} · ${r.cells.toLocaleString()} cells` +
-      (state.hilbert === "both" ? ` · ${r.hits} lit` : "") +
-      (state.hilbert === "rowgroups" ? ` · L${level} · ${r.groups} row groups` : "");
+    : `order ${r.order}, ${r.cells.toLocaleString()} cells` +
+      (state.hilbert === "both" ? `, ${r.hits} lit` : "") +
+      (state.hilbert === "rowgroups" ? `, L${level} in ${r.groups} row groups` : "");
   return r.layers;
 }
 
@@ -1161,7 +1213,11 @@ function updateHud({ level, features }) {
   $("feats").textContent = features.toLocaleString();
   updateProgress();
   $("rng").textContent = plan ? plan.ranges.length : "–";
-  $("bytes").textContent = wire && state.wire0 ? fmtB(wire.bytes - state.wire0.bytes) : "–";
+  // `.idle` quiets the placeholder: this number is set at 30px, which is right for a byte
+  // count and wrong for the dash that stands in for one before an artifact opens.
+  const haveBytes = Boolean(wire && state.wire0);
+  $("bytes").textContent = haveBytes ? fmtB(wire.bytes - state.wire0.bytes) : "not loaded yet";
+  $("bytes").classList.toggle("idle", !haveBytes);
   $("reqs").textContent = wire && state.wire0 ? wire.requests - state.wire0.requests : "–";
   $("total").textContent = wire ? fmtB(wire.bytes) : "–";
   $("cache").textContent = wire ? `${wire.cachedRowGroups} row groups` : "–";
@@ -1183,22 +1239,22 @@ function updateHud({ level, features }) {
     .map((_, i) => {
       const on = i <= level;
       return `<i class="${on ? "on" : ""}" title="L${i}${on ? "" : " (not in this plan)"}"
-                 style="background:${on ? lodCss(i) : lodCss(i, 0.16)}"></i>`;
+                 style="background:${on ? lodInk(i) : "var(--panel-sunk)"}"></i>`;
     })
     .join("");
 
   // Per-level breakdown of THIS view: reuses `ManifestInspector`'s own `perLevel`
   // computation (`inspector.log[0]`, already populated by the `inspector.observe(...)` call
   // in `onPlan` before the fetch that just finished) rather than recomputing it here --
-  // exactly the same numbers the "3 · budget → level" panel on the right shows, just laid
+  // exactly the same numbers the "3. budget -> level" panel on the right shows, just laid
   // out as a per-level bar chart in the primary HUD instead of prose.
   const entry = inspector.log[0];
   if (entry) {
     const maxRows = Math.max(1, ...entry.perLevel.map((p) => p.rows));
     $("levelBreakdown").innerHTML = entry.perLevel
       .map(
-        (p) => `<div class="lv"><b style="color:${lodCss(p.level)}">L${p.level}</b>
-        <u><s style="width:${(100 * p.rows) / maxRows}%;background:${lodCss(p.level)}"></s></u>
+        (p) => `<div class="lv"><b style="color:${lodInk(p.level)}">L${p.level}</b>
+        <u><s style="width:${(100 * p.rows) / maxRows}%;background:${lodInk(p.level)}"></s></u>
         <em>${p.n} rg → ${p.rows.toLocaleString()} rows</em>
       </div>`,
       )
@@ -1297,19 +1353,32 @@ function loadDataset(id) {
 }
 
 function markDatasetButtons() {
-  for (const b of document.querySelectorAll("#datasets button")) {
-    b.classList.toggle("sel", b.dataset.d === state.datasetId);
-  }
+  const sel = document.getElementById("datasetSel");
+  if (sel && sel.value !== state.datasetId) sel.value = state.datasetId;
 }
 
+/**
+ * The dataset picker, as a `<select>`.
+ *
+ * A button per artifact wrapped onto four rows once the local list was more than a couple
+ * of entries, and pushed everything the HUD actually reports below the fold. A select is
+ * one line whatever the list length, and it is the control a reader already knows how to
+ * drive from the keyboard.
+ */
 function renderDatasetButtons() {
   const el = $("datasets");
+  const escape = (t) => String(t).replace(/[&<>"]/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   el.innerHTML =
-    '<span class="lbl">dataset</span>' +
+    `<span class="lbl" data-tip="Artifacts bundled with this page, plus any listed in viewer/datasets.local.js, plus whichever one a ?url= parameter named.">dataset</span>` +
+    `<select id="datasetSel" aria-label="Dataset">` +
     Object.entries(DATASETS)
-      .map(([id, ds]) => `<button data-d="${id}">${ds.label}</button>`)
-      .join("");
-  for (const b of el.querySelectorAll("button")) b.onclick = () => loadDataset(b.dataset.d);
+      .map(([id, ds]) => `<option value="${escape(id)}">${escape(ds.label)}</option>`)
+      .join("") +
+    `</select>`;
+  el.querySelector("#datasetSel").onchange = (e) => loadDataset(e.target.value);
+  // The row rebuilt its own label, so the tip on it needs binding again.
+  initTooltips(el);
   markDatasetButtons();
 }
 
@@ -1357,7 +1426,7 @@ function loadRemote(rawUrl) {
   $("err").textContent = "";
   if (!url) return;
   if (!/^https?:\/\//i.test(url)) {
-    $("err").textContent = "enter an http(s) URL to a .gpqm manifest or a .parquet file";
+    $("err").textContent = "enter an http(s) URL to a .parquet file (or its .gpqm manifest)";
     return;
   }
 
@@ -1379,12 +1448,15 @@ function loadRemote(rawUrl) {
 function renderLayerButtons() {
   const el = $("layers");
   const defs = state.family ? LAYER_REGISTRY[state.family] ?? [] : [];
-  $("layerNote").textContent = state.family
-    ? `layers offered for ${state.family} geometry (derived from the loaded artifact, not hardcoded)`
+  $("layerNote").textContent = "";
+  const layerTip = state.family
+    ? `Which deck.gl layers can draw ${state.family} geometry. Read off the data's own `
+      + "ARROW:extension:name, not from a per-dataset table."
     : "";
   el.innerHTML =
-    (defs.length ? '<span class="lbl">layer</span>' : "") +
+    (defs.length ? `<span class="lbl" data-tip="${layerTip}">layer</span>` : "") +
     defs.map((d) => `<button data-l="${d.id}" class="${d.id === state.layerId ? "sel" : ""}">${d.label}</button>`).join("");
+  initTooltips(el);
   for (const b of el.querySelectorAll("button")) {
     b.onclick = () => {
       state.layerId = b.dataset.l;
@@ -1558,14 +1630,6 @@ markHilbertButtons();
 showChain();
 $("attrLoad").onclick = () => { void loadAttributeColumns(); };
 renderAttrButtons();
-$("note").textContent =
-  "Parquet reads: @ready/co-geoparquet-layers/hyparquet, via HTTP Range requests pinned to the object's ETag. " +
-  "With a manifest layout 0.2 artifact the Parquet footer is never read -- every byte range " +
-  "comes from the manifest (see 'offsets from' above). Colors are by lod_level (this format's " +
-  "own field) unless a passthrough attribute column is chosen; carrying one needs the footer. " +
-  "A .parquet with NO manifest beside it is read instead by @ready/co-geoparquet-layers/plain (parquet-wasm) " +
-  "-- the whole file, every column, no LOD ladder, no simplify and no ETag pin.";
-
 // ---- diagnostics ---------------------------------------------------------------------
 // Exposed for manual reproduction of the zoom crash. The interesting number is `inflight`:
 // if it climbs without bound while zooming, superseded plans are still fetching and the
@@ -1696,16 +1760,37 @@ if (new URLSearchParams(location.search).has("log")) {
 }
 
 // ---- remote-URL loader wiring ------------------------------------------------------
+initTooltips();
 $("remoteGo").onclick = () => loadRemote($("remoteUrl").value);
 $("remoteUrl").onkeydown = (e) => {
   if (e.key === "Enter") loadRemote($("remoteUrl").value);
 };
+// `?picker=0` hides the viewer's OWN dataset row.
+//
+// For an embedder that already offers one -- the docs page's `artifact` bar, which drives
+// this frame through `?url=` -- two pickers side by side is one too many, and the inner one
+// can only ever echo what the outer one chose. The row is hidden rather than skipped so
+// every code path that writes to it (`renderDatasetButtons`, `markDatasetButtons`, the
+// URL loader's own entry) keeps working untouched.
+if (new URLSearchParams(location.search).get("picker") === "0") {
+  $("datasets").hidden = true;
+}
+
 // A `?url=` query parameter loads an artifact directly, so a link can point at one
 // without the recipient having to paste anything.
+//
+// The box is deliberately NOT prefilled with it. Echoing the parameter into a visible input
+// put the host the artifact came from on screen in every screenshot and every shared frame,
+// which for a bucket whose hostname carries an account id is information the page had no
+// reason to display. The artifact is already loading; the box's job is the NEXT one, and the
+// dataset picker names what is open.
 const _q = new URLSearchParams(location.search).get("url");
 if (_q) {
-  $("remoteUrl").value = _q;
   loadRemote(_q);
 } else {
+  // The local list only adds BUTTONS; `tx` stays the one that opens, so the viewer still
+  // draws something without reaching the network.
+  await loadLocalDatasets();
+  renderDatasetButtons();
   loadDataset("tx");
 }
