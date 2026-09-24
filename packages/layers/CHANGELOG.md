@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.1.2](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.1.1...co-geoparquet-layers-v0.1.2) (2026-09-24)
+
+
+### ⚠ Required peer dependency
+
+* **`@loaders.gl/geoarrow` (^4.4.5) is now required.** `layer-support.ts` imports
+  `getGeoArrowGeometryInfo` from it statically and the package barrel re-exports that
+  module, so it is needed even by a consumer who only imports `decodeManifest` and never
+  constructs a layer. Install it alongside the other peers; an upgrade without it fails at
+  module resolution, not at render time
+  ([f4a966f](https://github.com/ready/co-geoparquet/commit/f4a966f2daca5ffa660b84687ce24cbc632c0831))
+
+### Bug Fixes
+
+* **layers:** stop deriving a vertex-thinning threshold on an artifact whose manifest
+  declares no `vertex_err`. Thinning was already a documented no-op there, but the
+  threshold was still computed from the camera -- and `qMinForZoom` moves about 8 codes per
+  zoom level, so every zoom changed it and rebuilt every held row group's Arrow batch and
+  GPU buffers to produce an identical frame. Measured on a 125M-point artifact at a
+  500,000-row budget: ~190 ms of blocking main-thread work per zoom settle, now zero
+  ([159fa6f](https://github.com/ready/co-geoparquet/commit/159fa6fa1bb475ed7b66ab91217d64ea7829aad0))
+
+### Features
+
+* **layers:** validate a batch's GeoArrow layout against the extension type it declares
+  ([f4a966f](https://github.com/ready/co-geoparquet/commit/f4a966f2daca5ffa660b84687ce24cbc632c0831))
+
 ## [0.1.1](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.1.0...co-geoparquet-layers-v0.1.1) (2026-09-11)
 
 
