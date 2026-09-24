@@ -1,8 +1,10 @@
 # Plain GeoParquet (no manifest)
 
-The layer can render an ordinary GeoParquet file that has no `.gpqm` beside it. It is the
-right escape hatch for a small file and a bad idea for a large one, and the API makes you
-say which you meant.
+The layer can render an ordinary GeoParquet file that has no `.gpqm` beside it, and does so
+by default. It is the right escape hatch for a small file and a poor deal for a large one —
+the whole thing is downloaded either way — so the size of what you are opening is worth
+knowing, and `missingManifest: "error"` is there for the pipelines where a missing manifest
+should be reported rather than worked around.
 
 ## Identifying an artifact by its Parquet
 
@@ -10,7 +12,7 @@ say which you meant.
 new COGeoParquetLayer({
   id: "someone-elses-file",
   parquetUrl: "https://…/buildings.parquet",
-  missingManifest: "plain",     // opt-in; the default, "error", refuses instead
+  // missingManifest defaults to "plain"; pass "error" to refuse instead
 })
 ```
 
@@ -33,20 +35,25 @@ given alone means "go find the manifest beside this file". See
 
 | Value | Behaviour |
 |---|---|
-| `"error"` *(default)* | A [`MissingManifestError`](/guide/errors#missingmanifesterror) is reported through `onError` and the layer stays empty. The error carries `parquetUrl`, the `manifestUrl` that was probed, and the HTTP `status` the probe got, and its message names them plus the `co-geoparquet build` that would create one |
-| `"plain"` | The file is read as ordinary GeoParquet, whole |
+| `"plain"` *(default)* | The file is read as ordinary GeoParquet, whole |
+| `"error"` | A [`MissingManifestError`](/guide/errors#missingmanifesterror) is reported through `onError` and the layer stays empty. The error carries `parquetUrl`, the `manifestUrl` that was probed, and the HTTP `status` the probe got, and its message names them plus the `co-geoparquet build` that would create one |
 
-`"error"` is the default because the plain path downloads the entire file, and silently
-downloading a 2 GB file because a sidecar was missing is not a behaviour anyone wants by
-accident. Pass `"plain"` to have a bare `.parquet` link render through the GeoArrow layers
-the way any other GeoArrow tool would draw it; the layer `console.warn`s the file's real size
-before the download starts.
+`"plain"` is the default so that a bare `.parquet` link renders through the GeoArrow layers
+the way any other GeoArrow tool would draw it. The layer prints one notice saying it took
+that route; the notice carries no figures, so an ordinary load does not read like a warning.
+If you want the file's size, it is on the source handle `onFetcher` gives you
+(`ready.byteLength`).
+
+Pass `"error"` when a `.parquet` without a manifest means something went wrong upstream
+rather than a file to read anyway — the plain path does download the entire file, and for a
+pipeline where every Parquet is supposed to have been built into an artifact, hearing about
+it beats working around it.
 
 Only a 404 or 410 from the probe means "no manifest". A 403 is ambiguous: on most hosts it
 is a permissions or CORS problem with a manifest that exists, while an S3 bucket without
-public ListBucket answers 403 for a missing object too. In `"error"` mode the error says
-which status it saw; in `"plain"` mode a 403 is treated as absent, since you have already
-accepted the whole-file read.
+public ListBucket answers 403 for a missing object too. A 403 is treated as absent, so
+under the default a manifest that exists but cannot be read falls back to the whole-file
+path; `"error"` mode is what surfaces it, and the error says which status it saw.
 
 ## It is not this package's read stack
 
@@ -72,8 +79,10 @@ resolving it (and its own `.wasm`) through an import map from a CDN.
 ## What the plain path guarantees
 
 - **The whole file is downloaded on first load**, wherever the camera is. There is no
-  spatial index to consult without a manifest. The layer `console.warn`s once, with the
-  file's actual size and row-group count, before the download starts.
+  spatial index to consult without a manifest. The layer prints one notice naming the file
+  and the route it took; it carries no size or row-group figures, since this is the default
+  path and not an incident. The size is on the source handle (`ready.byteLength`) if you
+  want to show it.
 - **One read per row group, and the file is fetched exactly once end to end.** Each read is
   `{offset: rowStart, limit: rowCount, batchSize: rowCount}` — the row group's own row
   range — so it returns exactly that row group's bytes as exactly one Arrow record batch,
@@ -181,7 +190,7 @@ bag of points as a path.
 | Situation | Do this |
 |---|---|
 | A file you control, of any size | [Build an artifact](/guide/creating-artifacts). Two files, one command |
-| Someone else's small file, once | `parquetUrl` alone with `missingManifest: "plain"`, which reads it whole |
+| Someone else's small file, once | `parquetUrl` alone, which finds no manifest and reads it whole |
 | Someone else's large file | Build an artifact from it. The plain path will work and will download the whole thing |
 | A `.parquet` URL that *might* have a manifest | `parquetUrl` alone. The probe costs one range request and finds it if it is there |
 

@@ -71,9 +71,16 @@ jobs:
           # The bundled 47 MB Texas artifact is NOT staged: GitHub Pages gzips
           # application/octet-stream, which was measured on this exact file (47,558,256 B
           # served as 46,661,322 B), and a gzipped Parquet makes every byte offset in the
-          # manifest point at the wrong bytes. The six S3 presets are unaffected. Set this
+          # manifest point at the wrong bytes. The remote presets are unaffected. Set this
           # to 1 only on a host that leaves the bytes alone.
           DOCS_VIEWER_DATA: "0"
+          # Base URL of the bucket holding the demo artifacts, without a trailing slash --
+          # e.g. https://data.example.com/cogp. Not hardcoded in the repository, because a
+          # bucket hostname names whoever owns it and this repository is public; set it once
+          # as a repository variable (Settings -> Secrets and variables -> Actions ->
+          # Variables). Left unset, the viewer offers only the bundled artifact, which the
+          # line above does not stage -- so the embedded viewer will have nothing to draw.
+          COGP_ARTIFACT_BASE: ${{ vars.COGP_ARTIFACT_BASE }}
         run: npm run docs:build
         working-directory: docs
 

@@ -38,8 +38,20 @@ new COGeoParquetLayer({ id: "mine", manifestUrl: "https://…/out.gpqm" });
 ```
 
 The layer resolves the companion Parquet from the manifest, plans the view, fetches the
-row groups, and picks its own deck.gl sublayer from the geometry it finds. To see it work
-before writing any code, open the demo viewer with a preset: the
+row groups, and picks its own deck.gl sublayer from the geometry it finds.
+
+A bare Parquet URL works too — handed one, the layer looks for the manifest beside it and
+uses it if it is there, and otherwise reads the file as ordinary GeoParquet:
+
+```js
+new COGeoParquetLayer({ id: "theirs", parquetUrl: "https://…/buildings.parquet" });
+```
+
+That second path reads the file whole, with no viewport planning, so it is a way to open
+someone else's `.parquet` rather than a substitute for building an artifact. See
+[Plain GeoParquet](docs/guide/plain-geoparquet.md).
+
+To see it work before writing any code, open the demo viewer with a preset: the
 [viewer guide](docs/viewer.md) explains how.
 
 ## Documentation

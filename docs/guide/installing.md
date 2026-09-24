@@ -38,8 +38,12 @@ npm install @ready/co-geoparquet-layers
   workflow's `GITHUB_TOKEN` secret to the install step as `NODE_AUTH_TOKEN`, and give the
   job `permissions: packages: read`.
 
-The package declares deck.gl, GeoArrow, and Arrow as peer dependencies; install the ones
-your app uses. See [deck.gl layer](./deckgl-layer.md).
+Peer dependencies are `@deck.gl/core`, `@geoarrow/deck.gl-geoarrow`,
+`@loaders.gl/geoarrow` and `apache-arrow`, all required; `hyparquet` +
+`hyparquet-compressors` and `parquet-wasm` are optional, each reached through a dynamic
+`import()` so you install only the read paths you use. See
+[deck.gl layer](./deckgl-layer.md) for what each one is for, and
+`peerDependenciesMeta` in `packages/layers/package.json` for the current set.
 
 ## Python: `co-geoparquet`
 

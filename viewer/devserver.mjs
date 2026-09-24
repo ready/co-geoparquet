@@ -77,7 +77,17 @@ const server = http.createServer((req, res) => {
     const filePath = path.normalize(path.join(ROOT, rel));
     if (!filePath.startsWith(ROOT)) return void res.writeHead(403).end("forbidden");
     const stat = fs.statSync(filePath, { throwIfNoEntry: false });
-    if (!stat || !stat.isFile()) return void res.writeHead(404).end(`not found: ${rel}`);
+    if (!stat || !stat.isFile()) {
+      // `viewer/datasets.local.js` is an OPTIONAL, gitignored local dataset list that
+      // `app.js` reaches through a dynamic import. Answering with an empty module rather
+      // than a 404 keeps the console clean on a clone that has not made one; app.js handles
+      // either outcome identically.
+      if (rel === "/viewer/datasets.local.js") {
+        res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
+        return void res.end("export default [];\n");
+      }
+      return void res.writeHead(404).end(`not found: ${rel}`);
+    }
 
     const type = MIME[path.extname(filePath)] ?? "application/octet-stream";
     // An ETag, and `If-Match` enforcement, so the local artifacts are read the way an S3
