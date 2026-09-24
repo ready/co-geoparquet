@@ -30,6 +30,34 @@ geopandas can open. **The manifest is the only thing that is new.**
   landed in *is* the manifest layer index it appears under. Two optional columns exist
   (`lod_level`, `vertex_err`) and both are off by default.
 
+## How it relates to other approaches
+
+This is one opinionated answer, not the only one. Serving large vector data from static
+storage and fetching only what a viewport needs is being worked on from several directions:
+GeoParquet 1.1's own bbox `covering` metadata prunes row groups with no sidecar at all;
+[FlatGeobuf](https://flatgeobuf.org/) packs a Hilbert R-tree into the file itself;
+[PMTiles](https://protomaps.com/docs/pmtiles) reaches the same static-hosting story through
+tiles; and ordinary vector tiles remain the default answer.
+
+Closest of all is
+[Kanahiro/cloud-optimized-geoparquet](https://github.com/Kanahiro/cloud-optimized-geoparquet)
+(COGP), which reaches the same place from the other side. A COGP file is a valid
+GeoParquet 1.1 file whose row groups are *physically ordered* coarse-to-fine, with the level
+boundaries written into the Parquet footer as `geo.lod` metadata. Each feature appears once
+and its geometry is untouched — the same commitment made here — and a COGP-aware reader
+range-fetches the leading row groups its target resolution needs, while a plain GeoParquet
+reader just reads the file in order. Within a level it packs by Sort-Tile-Recursive rather
+than along a Hilbert curve, and it ships reference readers in Rust and TypeScript.
+
+The difference is where the index lives and what the reader asks for. COGP keeps it in the
+footer: one file, nothing to keep in sync, at the price of reading a footer that grows with
+row-group count. co-geoparquet puts it in a sidecar — a second file to publish — and in
+exchange opens with no footer read at all and answers a **viewport** rather than a
+resolution, so a deep zoom into one city selects that city's row groups instead of every row
+group down to that level.
+
+If one self-describing file matters more to you than a footer-free open, read theirs first.
+
 ## Why the manifest exists
 
 Parquet already knows where its row groups are — in its footer. Two things make the
