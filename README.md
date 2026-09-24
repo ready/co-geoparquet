@@ -11,6 +11,18 @@ from S3, GCS or any static host, with no tile server, no request-time work, and 
 footer read. The Parquet file stays an ordinary GeoParquet file that DuckDB, GDAL and
 geopandas open unchanged; the manifest is the only thing that is new.
 
+**This is an opinionated format, and not the only attempt at the problem.** Sorting rows
+along a Hilbert curve, baking an LOD ladder into row groups, and putting the byte offsets
+in a sidecar rather than reading them from the Parquet footer are choices, not the only way
+to do this. Serving large vector data from static storage and fetching only what a viewport
+needs is being worked on from several directions in parallel — GeoParquet 1.1's own bbox
+`covering` metadata, which lets a reader prune row groups with no sidecar at all;
+[FlatGeobuf](https://flatgeobuf.org/), which packs a Hilbert R-tree into the file itself;
+[PMTiles](https://protomaps.com/docs/pmtiles), which reaches the same static-hosting story
+through tiles; and ordinary vector tiles, still the default answer. co-geoparquet trades a
+second file for a footer-free open and a level-of-detail ladder the reader can stop at; if
+neither of those is what you are short of, one of the others may suit you better.
+
 Two packages ship from this repository:
 
 | Package | What it does |

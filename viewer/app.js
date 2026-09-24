@@ -1353,19 +1353,30 @@ function loadDataset(id) {
 }
 
 function markDatasetButtons() {
-  for (const b of document.querySelectorAll("#datasets button")) {
-    b.classList.toggle("sel", b.dataset.d === state.datasetId);
-  }
+  const sel = document.getElementById("datasetSel");
+  if (sel && sel.value !== state.datasetId) sel.value = state.datasetId;
 }
 
+/**
+ * The dataset picker, as a `<select>`.
+ *
+ * A button per artifact wrapped onto four rows once the local list was more than a couple
+ * of entries, and pushed everything the HUD actually reports below the fold. A select is
+ * one line whatever the list length, and it is the control a reader already knows how to
+ * drive from the keyboard.
+ */
 function renderDatasetButtons() {
   const el = $("datasets");
+  const escape = (t) => String(t).replace(/[&<>"]/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   el.innerHTML =
-    `<span class="lbl" data-tip="Artifacts bundled with this page, or whichever one a ?url= parameter named.">dataset</span>` +
+    `<span class="lbl" data-tip="Artifacts bundled with this page, plus any listed in viewer/datasets.local.js, plus whichever one a ?url= parameter named.">dataset</span>` +
+    `<select id="datasetSel" aria-label="Dataset">` +
     Object.entries(DATASETS)
-      .map(([id, ds]) => `<button data-d="${id}">${ds.label}</button>`)
-      .join("");
-  for (const b of el.querySelectorAll("button")) b.onclick = () => loadDataset(b.dataset.d);
+      .map(([id, ds]) => `<option value="${escape(id)}">${escape(ds.label)}</option>`)
+      .join("") +
+    `</select>`;
+  el.querySelector("#datasetSel").onchange = (e) => loadDataset(e.target.value);
   // The row rebuilt its own label, so the tip on it needs binding again.
   initTooltips(el);
   markDatasetButtons();
