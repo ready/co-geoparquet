@@ -21,7 +21,7 @@ import map — driving `COGeoParquetLayer` against artifacts read straight from 
 storage.
 
 Pick an artifact from the row above the map, or paste a URL into the viewer's own **load
-by URL** box (it accepts a `.gpqm` manifest or a `.parquet` file). Any host that serves
+by URL** box (give it a `.parquet`, or the `.gpqm` directly). Any host that serves
 Range requests with CORS will do — see [Cloud storage](/guide/cloud-storage). Everything else in the
 HUD is live: the LOD level bars, the plan, the request and byte counters, the simplify
 control, and the column picker.
@@ -144,11 +144,12 @@ with an empty module so its absence is not even a console line.
 pasting anything:
 
 ```
+?url=https://data.example.com/cogp/ca-buildings.parquet
 ?url=https://data.example.com/cogp/ca-buildings.gpqm
-?url=https://data.example.com/cogp/la-segments.parquet
 ```
 
-Point it at the `.parquet` and the page finds the manifest beside it. A `.parquet` with no
+Either form works: point it at the `.parquet` and the page finds the manifest beside it
+(same name, `.gpqm`), or name the `.gpqm` directly and skip that probe. A `.parquet` with no
 manifest beside it is governed by the page's **missing manifest** toggle under the URL box
 (`plain` by default, which downloads the file whole; `error` to refuse instead);
 [`?missingManifest=error`](/guide/plain-geoparquet) presets the strict mode, and on the plain
