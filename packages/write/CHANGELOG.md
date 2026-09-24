@@ -3,10 +3,19 @@
 ## [0.1.4](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.3...co-geoparquet-v0.1.4) (2026-09-24)
 
 
-### Features
+### Documentation
 
-* **layers:** add tests for GeoArrow layout validation ([f4a966f](https://github.com/ready/co-geoparquet/commit/f4a966f2daca5ffa660b84687ce24cbc632c0831))
-* **viewer:** implement tooltips for HUD and enhance manifest inspector ([f4a966f](https://github.com/ready/co-geoparquet/commit/f4a966f2daca5ffa660b84687ce24cbc632c0831))
+* correct stale module references in docstrings: `vertex_stream.py` and
+  `_decode_geometry_batch` no longer exist and are now named as
+  `build/feature_builder.py` and `_prepare_batch`; `io/__init__.py` describes the reader as
+  it is rather than the `sidecar.py`/`geoparquet.py` split it replaced
+  ([f4a966f](https://github.com/ready/co-geoparquet/commit/f4a966f2daca5ffa660b84687ce24cbc632c0831))
+* remove citations of a non-public repository from comments, keeping the measurements they
+  supported ([f4a966f](https://github.com/ready/co-geoparquet/commit/f4a966f2daca5ffa660b84687ce24cbc632c0831))
+
+**No functional change.** This release touches comments and docstrings only; the writer's
+behaviour, its output bytes and its CLI are identical to 0.1.3. It is cut because the
+release train bumps both packages together, not because anything here changed.
 
 ## [0.1.3](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.2...co-geoparquet-v0.1.3) (2026-09-12)
 
