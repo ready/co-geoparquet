@@ -113,7 +113,7 @@ import { readManifest } from "./io.js";
 import type { Bbox, ViewPlan } from "./query.js";
 import { planView } from "./query.js";
 import type { GeometryFamily, VertexListKind } from "./geoarrow.js";
-import { qMinForZoom, vertexListKindFromTypes } from "./geoarrow.js";
+import { qMinForZoom, thinningLicensed, vertexListKindFromTypes } from "./geoarrow.js";
 import type { DrawableRowGroup, RowGroupFetcher } from "./view-plan.js";
 import { buildRowGroupBatch, streamViewPlan } from "./view-plan.js";
 import type { COGeoParquetLoadStats, COGeoParquetSource, MissingManifestMode } from "./layer-support.js";
@@ -699,6 +699,18 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     // every held batch is drawn whole, `_applyQMin` never rebuilds, and `onLodLoad`
     // reports `qMin: 0` with `verticesDrawn === verticesDecoded`.
     if (this.state.plainStream !== null) return 0;
+    // Same rule, one step further out: an artifact whose manifest header carries no
+    // `vertex_err` key has no per-vertex error to threshold, and docs/FORMAT.md's reader
+    // recipe makes the header the ONLY thing that licenses reading the column. Thinning
+    // there is already a documented no-op -- but answering a non-zero threshold made it an
+    // EXPENSIVE no-op: `qMinForZoom` moves about 8 codes per zoom level, so every zoom
+    // gesture changed it, and `_applyQMin` then rebuilt every held row group's Arrow batch
+    // and re-uploaded its GPU buffers to drop exactly nothing. Measured on the 125M-point
+    // Overture artifact at a 500,000-row budget: 190 ms of blocking main-thread work per
+    // zoom settle, across 51 held batches, for an identical picture.
+    if (this.state.manifest !== null && !thinningLicensed(this.state.manifest.header)) {
+      return 0;
+    }
     const simplify = this._live.props.simplify;
     if (simplify === false || simplify === null || !(simplify > 0)) return 0;
     const zoom = this.context.viewport?.zoom;

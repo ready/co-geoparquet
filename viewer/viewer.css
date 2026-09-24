@@ -191,6 +191,15 @@ button, .row select {
   color: var(--ink);
   cursor: pointer;
 }
+/* The dataset picker takes the rest of its row: the labels are long and a select that
+   ellipsises them is no better than the button wall it replaced. */
+#datasets select {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 4px 6px;
+  background: #0f1215;
+}
+#datasets select:focus { outline: none; border-color: var(--index); }
 button:hover { background: var(--panel-sunk); }
 button.sel {
   background: var(--index);
