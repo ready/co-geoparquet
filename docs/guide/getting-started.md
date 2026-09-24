@@ -96,10 +96,10 @@ fastest path to a picture is the demo viewer:
   # then open http://127.0.0.1:5199/viewer/index.html
   ```
 
-  `?url=` loads an artifact directly — a `.gpqm` manifest, or the `.parquet` itself:
+  `?url=` loads an artifact directly — the `.parquet` itself, or its `.gpqm` manifest:
 
   ```
-  ?url=https://data.example.com/cogp/ca-buildings.gpqm
+  ?url=https://data.example.com/cogp/ca-buildings.parquet
   ```
 
 ## Next

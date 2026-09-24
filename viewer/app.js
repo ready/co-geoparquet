@@ -1426,7 +1426,7 @@ function loadRemote(rawUrl) {
   $("err").textContent = "";
   if (!url) return;
   if (!/^https?:\/\//i.test(url)) {
-    $("err").textContent = "enter an http(s) URL to a .gpqm manifest or a .parquet file";
+    $("err").textContent = "enter an http(s) URL to a .parquet file (or its .gpqm manifest)";
     return;
   }
 
@@ -1765,11 +1765,27 @@ $("remoteGo").onclick = () => loadRemote($("remoteUrl").value);
 $("remoteUrl").onkeydown = (e) => {
   if (e.key === "Enter") loadRemote($("remoteUrl").value);
 };
+// `?picker=0` hides the viewer's OWN dataset row.
+//
+// For an embedder that already offers one -- the docs page's `artifact` bar, which drives
+// this frame through `?url=` -- two pickers side by side is one too many, and the inner one
+// can only ever echo what the outer one chose. The row is hidden rather than skipped so
+// every code path that writes to it (`renderDatasetButtons`, `markDatasetButtons`, the
+// URL loader's own entry) keeps working untouched.
+if (new URLSearchParams(location.search).get("picker") === "0") {
+  $("datasets").hidden = true;
+}
+
 // A `?url=` query parameter loads an artifact directly, so a link can point at one
 // without the recipient having to paste anything.
+//
+// The box is deliberately NOT prefilled with it. Echoing the parameter into a visible input
+// put the host the artifact came from on screen in every screenshot and every shared frame,
+// which for a bucket whose hostname carries an account id is information the page had no
+// reason to display. The artifact is already loading; the box's job is the NEXT one, and the
+// dataset picker names what is open.
 const _q = new URLSearchParams(location.search).get("url");
 if (_q) {
-  $("remoteUrl").value = _q;
   loadRemote(_q);
 } else {
   // The local list only adds BUTTONS; `tx` stays the one that opens, so the viewer still

@@ -23,11 +23,11 @@
 
   <div class="row" id="remoteRow">
     <span class="lbl"
-          data-tip="Paste a .gpqm manifest, or the .parquet itself — the manifest is then looked for beside it, same name. With a .gpqm the companion Parquet comes from the manifest's own parquet field, resolved relative to the manifest. The host must serve HTTP Range requests and allow the Range header via CORS.">load by URL</span>
+          data-tip="Paste a .parquet URL — the manifest is looked for beside it, same name with .gpqm. A .gpqm works too, and skips that probe. The host must serve HTTP Range requests and allow the Range header via CORS.">load by URL</span>
   </div>
   <div class="row">
     <input id="remoteUrl" type="url" spellcheck="false" aria-label="Artifact URL"
-           placeholder="https://host/path/artifact.gpqm">
+           placeholder="https://host/path/data.parquet">
     <button id="remoteGo">load</button>
   </div>
   <div class="row" id="missing">

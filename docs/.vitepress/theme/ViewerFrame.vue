@@ -68,14 +68,22 @@ const nothingToShow = computed(
   () => !artifactBase.value && !texasAvailable.value,
 );
 
-const src = computed(() => {
+function srcFor(withPicker: boolean) {
   const preset = presets.value.find((p) => p.id === selected.value) ?? presets.value[0]!;
   const query = new URLSearchParams();
   if (preset.url) query.set("url", preset.url);
   // The viewer's own default, set explicitly so a shared link is unambiguous.
   query.set("basemap", "vector");
+  // The bar above IS the dataset picker on this page, so the embedded frame tells the viewer
+  // to hide its own rather than show two. A new tab has no bar, so it keeps the dropdown.
+  if (!withPicker) query.set("picker", "0");
   return `${viewerHtml.value}?${query}`;
-});
+}
+
+/** The embedded frame: no dataset dropdown, because this page supplies the bar. */
+const src = computed(() => srcFor(false));
+/** The same artifact, opened on its own, where the viewer's dropdown is the only picker. */
+const newTabSrc = computed(() => srcFor(true));
 
 function choose(id: string) {
   if (id === "tx" && !texasAvailable.value) return;
@@ -101,7 +109,7 @@ function choose(id: string) {
       >
         {{ preset.label }}<em>{{ preset.detail }}</em>
       </button>
-      <a class="viewer-newtab" :href="src" target="_blank" rel="noreferrer">open in a new tab ↗</a>
+      <a class="viewer-newtab" :href="newTabSrc" target="_blank" rel="noreferrer">open in a new tab ↗</a>
     </div>
     <p v-if="nothingToShow" class="viewer-empty">
       This build has no artifact to show. The bundled Texas file is not staged

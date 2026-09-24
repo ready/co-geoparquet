@@ -167,6 +167,11 @@ td.v { text-align: right; font-variant-numeric: tabular-nums; }
 
 /* ---- controls ------------------------------------------------------------------------ */
 
+/* `display: flex` below out-specifies the UA's `[hidden] { display: none }`, so a row that
+   asks to be hidden (`?picker=0`) would still be laid out. Restore it for every rule here
+   that sets `display`, rather than per-element. */
+[hidden] { display: none !important; }
+
 .row {
   display: flex;
   align-items: center;
