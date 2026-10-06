@@ -327,10 +327,15 @@ verrTest("the footer-free read decodes vertex_err aligned one-to-one with x/y", 
   }
 });
 
-verrTest("every ring's first and last vertex is the 255 'never drop' sentinel", async () => {
+verrTest("every list's first and last vertex carries its highest code", async () => {
   // The property that makes thinning safe: a ring can never be torn open at its seam, and
-  // a line always keeps both ends. Read off a real artifact rather than assumed.
+  // a line keeps both ends for as long as any of it stands. A ring's ends are the 255
+  // 'never drop' sentinel. `lines_verr` is a stroke build (`feature_cap`), where every code
+  // is capped at the feature's own, so a line's ends carry that feature code instead --
+  // still the list's maximum, never below an interior vertex. Read off a real artifact
+  // rather than assumed.
   for (const { name } of VERR_ARTIFACTS) {
+    const capped = readManifestFile(name).header.vertex_err?.feature_cap === true;
     const { batches } = await readAll(name, { vertexErr: true });
     for (const batch of batches) {
       const inner = batch.offsets[batch.offsets.length - 1]!;
@@ -338,8 +343,10 @@ verrTest("every ring's first and last vertex is the 255 'never drop' sentinel", 
         const from = inner[l]!;
         const to = inner[l + 1]!;
         if (to - from === 0) continue;
-        assert.equal(batch.vertexErr![from], VERTEX_ERR_KEEP, `${name}: list ${l} first`);
-        assert.equal(batch.vertexErr![to - 1], VERTEX_ERR_KEEP, `${name}: list ${l} last`);
+        const codes = batch.vertexErr!.subarray(from, to);
+        const top = capped ? Math.max(...codes) : VERTEX_ERR_KEEP;
+        assert.equal(codes[0], top, `${name}: list ${l} first`);
+        assert.equal(codes[codes.length - 1], top, `${name}: list ${l} last`);
       }
     }
   }
