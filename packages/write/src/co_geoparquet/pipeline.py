@@ -303,7 +303,9 @@ class VertexConfig(BuildConfig):
     """
     n_feature_levels: int = 4
     oversize_span: int = 2**31 // 64
-    selector: str = "area"
+    #: `None` picks by geometry family: `"stroke"` for lines, `"area"` for polygons
+    #: (`lod.feature_selector.default_selector`).
+    selector: str | None = None
     class_order: tuple[str, ...] | None = None
     target_bytes: int = 262_144
     batch_size: int = 100_000

@@ -68,6 +68,9 @@ _POLYGON_KW = dict(row_group_size=64, n_feature_levels=3, level_bytes=320)
 
 
 def _build(src, tmp_path, name, **kw):
+    # These tests pin the raw Douglas-Peucker codes. Lines default to the stroke selector,
+    # which caps them (tested in test_byte_capped_lod.py), so ask for area unless told.
+    kw.setdefault("selector", "area")
     return co_geoparquet.build(src, tmp_path / f"{name}.parquet", tmp_path / f"{name}.gpqm", **kw)
 
 
@@ -493,8 +496,8 @@ def test_points_warn_and_ignore_the_flag(tmp_path):
     deviate from - so the flag is a no-op rather than an error, loudly."""
     src = _points_src(tmp_path / "src.parquet")
     with pytest.warns(UserWarning, match="vertex_err"):
-        r = _build(src, tmp_path, "out", vertex_err=True,
-                   targets=(600, 1_300), row_group_size=256)
+        r = co_geoparquet.build(src, tmp_path / "out.parquet", tmp_path / "out.gpqm",
+                                vertex_err=True, targets=(600, 1_300), row_group_size=256)
     assert pq.ParquetFile(r.parquet).schema_arrow.names == ["geometry"]
     header = Manifest.read(str(r.manifest)).header
     assert VERTEX_ERR_COLUMN not in header
