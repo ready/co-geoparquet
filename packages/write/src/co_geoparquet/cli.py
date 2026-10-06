@@ -43,8 +43,10 @@ duplicate that check, only formats the message (see `main`).
 import argparse
 import gzip
 import sys
+import warnings
 from pathlib import Path
 
+from .lod.feature_selector import SELECTOR_NAMES
 from .manifest.format import Manifest
 from .pipeline import build as _build
 
@@ -111,8 +113,9 @@ def _add_build_args(sub):
         "--target-bytes", type=int, default=None, dest="target_bytes", metavar="N",
         help="[lines/polygons] byte budget per row group before it closes (default: 262144)")
     sub.add_argument(
-        "--selector", choices=("area", "class"), default=None,
-        help="[lines/polygons] feature LOD selector (default: area)")
+        "--selector", choices=SELECTOR_NAMES, default=None,
+        help="[lines/polygons] feature LOD selector (default: area; for lines use stroke, "
+             "length or coverage)")
     sub.add_argument(
         "--class-order", type=_csv_strs, default=None, dest="class_order", metavar="A,B,C",
         help="[lines/polygons] comma-separated class names, coarsest first; "
@@ -327,18 +330,25 @@ def _cmd_inspect(args, out=None):
     return 0
 
 
+def _show_warning(message, category, filename, lineno, file=None, line=None):
+    """Print a library warning the way errors are printed, without Python's file:line."""
+    print(f"co-geoparquet: warning: {message}", file=sys.stderr)
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
 
-    try:
-        if args.command == "build":
-            return _cmd_build(args)
-        if args.command == "inspect":
-            return _cmd_inspect(args)
-    except _EXPECTED_ERRORS as exc:
-        print(f"co-geoparquet: error: {exc}", file=sys.stderr)
-        return 1
+    with warnings.catch_warnings():
+        warnings.showwarning = _show_warning
+        try:
+            if args.command == "build":
+                return _cmd_build(args)
+            if args.command == "inspect":
+                return _cmd_inspect(args)
+        except _EXPECTED_ERRORS as exc:
+            print(f"co-geoparquet: error: {exc}", file=sys.stderr)
+            return 1
 
     parser.error(f"unknown command {args.command!r}")  # pragma: no cover - argparse guards this
     return 2

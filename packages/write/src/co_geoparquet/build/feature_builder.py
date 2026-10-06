@@ -39,6 +39,7 @@ scanning and its spilling sort, not decoding.
 """
 import json
 import os
+import warnings
 
 import numpy as np
 import pyarrow as pa
@@ -54,6 +55,7 @@ from ..io.writer import (LEVEL_COLUMN, LOD_COLUMN, NULL_LEVEL, VALID_ENCODINGS,
                           VERTEX_ERR_HEADER, check_lod_column_free,
                           check_vertex_err_free, ArtifactSpans, geo_metadata, make_layer)
 from ..lod import FeatureSelector, FeatureStats, Ladder
+from ..lod.feature_selector import level_codes
 from .builder import ArtifactBuilder
 from ..manifest.format import FieldSet, Manifest
 
@@ -65,6 +67,31 @@ DEFAULT_OVERSIZE_SPAN = 2**31 // 64
 #: `lod_column=False` a source column of that name is a legal passthrough
 #: attribute, and aliasing the LUT's level to the same name would leave the join's
 #: projection with two `lod_level` columns.
+
+def _warn_if_area_is_all_zero(area, sidecar):
+    """Warn when `selector="area"` meets lines: `ST_Area` of a LineString is 0, so every
+    key ties and the ladder cuts in source row order. Checked on renderable rows only,
+    since an unrenderable polygon can have zero area too."""
+    renderable = np.asarray(sidecar.column("renderable").to_pylist(), dtype=bool)
+    measured = area[renderable]
+    if len(measured) and not np.any(measured > 0):
+        warnings.warn(
+            "selector='area' on an input with no area (lines?): every feature ranks the "
+            "same, so levels are cut in source row order. Use selector='stroke', 'length', "
+            "'coverage', or 'class' for lines.",
+            UserWarning, stacklevel=3)
+
+
+#: The sort's per-feature stroke code, hidden from the output like `_lv`: `_prepare_batch`
+#: caps `vertex_err` with it and drops it.
+STROKE_CODE_COLUMN = "_sc"
+
+
+def _level_codes_of(lut):
+    """The stroke selector's per-level code ranges, if `lut` carries them."""
+    md = lut.schema.metadata or {}
+    return json.loads(md[b"level_codes"]) if b"level_codes" in md else None
+
 
 def assign_levels(src=None, *, selector="area", geometry_column=None, class_column=None,
                    sidecar=None, n_levels=4, ratio=4, targets=None, class_order=None,
@@ -137,6 +164,15 @@ def assign_levels(src=None, *, selector="area", geometry_column=None, class_colu
     if selector == "area":
         stats.area = np.asarray(sidecar.column("lod_input").to_pylist(),
                                 dtype=np.float64)
+        _warn_if_area_is_all_zero(stats.area, sidecar)
+    elif selector in ("length", "coverage", "stroke"):
+        stats.length = np.asarray(sidecar.column("lod_input").to_pylist(),
+                                  dtype=np.float64)
+        stats.cx, stats.cy = x, y
+        if selector == "stroke":
+            stats.ends = np.column_stack(
+                [np.asarray(sidecar.column(f"end_{k}").to_pylist(), dtype=np.int64)
+                 for k in range(8)])
     else:
         stats.classes = sidecar.column("lod_input").to_pylist()
         if level_bytes:
@@ -169,11 +205,21 @@ def assign_levels(src=None, *, selector="area", geometry_column=None, class_colu
     hilbert = hilbert.copy()
     hilbert[~renderable] = -1
 
-    return pa.table({
+    columns = {
         "feature_index": pa.array(feature_index, type=pa.int64()),
         "lod_level": pa.array(level, type=pa.uint8()),
         "hilbert": pa.array(hilbert, type=pa.int64()),
-    })
+    }
+    if selector != "stroke":
+        return pa.table(columns)
+    # The stroke selector also hands the writer each feature's stroke code (the cap on
+    # its `vertex_err`) and each level's code range (the manifest's `level_codes`),
+    # measured AFTER the oversize_span and NULL_LEVEL overrides above.
+    codes = lod_selector.codes
+    columns[STROKE_CODE_COLUMN] = pa.array(codes, type=pa.uint8())
+    ranges = level_codes(level, codes, level != NULL_LEVEL)
+    return pa.table(columns).replace_schema_metadata(
+        {b"level_codes": json.dumps(ranges).encode()})
 
 
 def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
@@ -216,8 +262,10 @@ def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
 
     con.register("lut", lut)
     src_str = str(src).replace("'", "''")
+    stroke = (f", lut.{STROKE_CODE_COLUMN} AS {STROKE_CODE_COLUMN}"
+              if STROKE_CODE_COLUMN in lut.column_names else "")
     query = f"""
-        SELECT s.*, lut.lod_level AS _lv, lut.hilbert AS hilbert
+        SELECT s.*, lut.lod_level AS _lv, lut.hilbert AS hilbert{stroke}
         FROM (SELECT row_number() OVER () - 1 AS feature_index, *
               FROM read_parquet('{src_str}')) AS s
         JOIN lut ON s.feature_index = lut.feature_index
@@ -344,8 +392,15 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box, vertex_err=False)
     ext = geom.extents()
 
     attrs = tb.drop_columns([geom_col, "feature_index", "hilbert"])
+    cap = None
+    if STROKE_CODE_COLUMN in attrs.column_names:
+        cap = attrs.column(STROKE_CODE_COLUMN).to_numpy(zero_copy_only=False)
+        attrs = attrs.drop_columns([STROKE_CODE_COLUMN])
     if vertex_err:
-        attrs = attrs.append_column(VERTEX_ERR_COLUMN, geom.vertex_err())
+        verr = geom.vertex_err()
+        if cap is not None:
+            verr = _cap_vertex_err(verr, cap)
+        attrs = attrs.append_column(VERTEX_ERR_COLUMN, verr)
     return (attrs.append_column("geometry", geom.array)
                  .append_column("_bytes", pa.array(counts.astype(np.int64) * 16,
                                                     type=pa.int64()))
@@ -353,11 +408,26 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box, vertex_err=False)
                  .append_column("_h", tb.column("hilbert")))
 
 
+def _cap_vertex_err(verr, cap):
+    """`min(vertex_err, cap)` per feature: no vertex of a stroke is more important than the
+    stroke itself, so one threshold that hides the stroke drops all of its vertices."""
+    if isinstance(verr, pa.ChunkedArray):
+        verr = verr.combine_chunks()
+    offsets = verr.offsets.to_numpy()
+    values = verr.values.to_numpy(zero_copy_only=False)
+    per_vertex = np.repeat(np.asarray(cap, dtype=np.uint8), np.diff(offsets))
+    capped = np.minimum(values[offsets[0]:offsets[-1]], per_vertex)
+    # `type=` keeps the column's exact list type (non-null uint8 elements): rebuilt without
+    # it, the Parquet leaf turns optional and no longer matches what readers expect.
+    return type(verr).from_arrays(pa.array(offsets - offsets[0], type=verr.offsets.type),
+                                  pa.array(capped, type=pa.uint8()), type=verr.type)
+
+
 def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
                            row_group_size, target_bytes, promote_multi, bbox, n_layers,
                            level_bytes=None, level_ratio=Ladder.DEFAULT_LEVEL_RATIO,
                            encoding="geoarrow", lod_column=False, vertex_err=False,
-                           attribute_offsets=None):
+                           attribute_offsets=None, level_codes=None):
     """Stage 4 proper: consume Stage 3's `(lod_level, hilbert)`-sorted
     `RecordBatch`es and write the GeoParquet geometry artifact plus its
     manifest - byte-bounded row groups, never straddling an LOD level.
@@ -381,6 +451,11 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
     `_prepare_batch` (which computes it per batch, from that batch's decoded
     geometry) and records each row group's chunk length as `byte_length_verr` -
     see `io/writer.py`'s `_verr_length` for why no offset is stored.
+
+    `level_codes` comes from the stroke selector: each level's `[min, max]` stroke code.
+    With `vertex_err` on, it is written to the header together with
+    `vertex_err.feature_cap`, which tells a reader every feature's codes are capped at its
+    stroke's importance (docs/FORMAT.md's "`vertex_err`").
     """
     writer = None
     groups = []       # (level, hilbert_first, hilbert_last, row_start, row_count, max_extent)
@@ -498,6 +573,8 @@ def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
         # Present only when the column is.
         **({"lod_column": True} if lod_column else {}),
         **({VERTEX_ERR_COLUMN: VERTEX_ERR_HEADER} if vertex_err else {}),
+        **({VERTEX_ERR_COLUMN: {**VERTEX_ERR_HEADER, "feature_cap": True},
+            "level_codes": level_codes} if vertex_err and level_codes is not None else {}),
         **sp.attribute_header(),
         **sp.footer_free_header(bbox, [geom_type],
                              WKB_WRITE_OPTS["compression"]),
@@ -558,7 +635,7 @@ class FeatureBuilder(ArtifactBuilder):
         super().__init__(out_parquet, out_manifest, encoding=encoding,
                          row_group_size=row_group_size, lod_column=lod_column,
                          attribute_offsets=attribute_offsets, threads=threads)
-        #: Which ranking `lod.FeatureSelector.for_name` builds - "area" or "class".
+        #: Which ranking `lod.FeatureSelector.for_name` builds - see `lod.feature_selector.SELECTOR_NAMES`.
         self.selector = selector
         self.geometry_column = geometry_column
         self.class_column = class_column
@@ -633,7 +710,8 @@ class FeatureBuilder(ArtifactBuilder):
                                           level_bytes=level_bytes, level_ratio=level_ratio,
                                           encoding=encoding, lod_column=lod_column,
                                           vertex_err=vertex_err,
-                                          attribute_offsets=attribute_offsets)
+                                          attribute_offsets=attribute_offsets,
+                                          level_codes=_level_codes_of(lut))
         finally:
             if reader is not src:
                 reader.close()

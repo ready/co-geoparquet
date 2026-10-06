@@ -57,7 +57,8 @@ Keys written by `co-geoparquet` 0.2:
 | `parquet` | Basename of the companion Parquet file | both |
 | `encoding` | Geometry encoding of the companion Parquet: `"geoarrow"` (default) or `"wkb"` (see "Output encoding" below) | both |
 | `lod_column` | `true` on an artifact whose companion Parquet carries the optional `lod_level` column (`lod_column=True` / `--lod-column`); absent otherwise, never `false`. Nothing in the read path needs it: the layer index is the level either way. It exists so a consumer can tell, without the footer, whether `WHERE lod_level <= 1` is available in a plain GeoParquet reader | both, `--lod-column` only |
-| `vertex_err` | Present only on an artifact whose companion Parquet carries the optional `vertex_err` column (`vertex_err=True` / `--vertex-err`); absent otherwise, never `false`. The value is an object describing the quantisation — `{"encoding": "log2x8", "units": "grid"}` is the only form written so far — so a reader can decode the column without knowing which co-geoparquet version wrote it. When present, `fields` also carries `byte_length_verr`. See "`vertex_err`" below | geometry only, `--vertex-err` only |
+| `vertex_err` | Present only on an artifact whose companion Parquet carries the optional `vertex_err` column (`vertex_err=True` / `--vertex-err`); absent otherwise, never `false`. The value is an object describing the quantisation — `{"encoding": "log2x8", "units": "grid"}`, plus `"feature_cap": true` on a stroke build — so a reader can decode the column without knowing which co-geoparquet version wrote it. When present, `fields` also carries `byte_length_verr`. See "`vertex_err`" below | geometry only, `--vertex-err` only |
+| `level_codes` | `[[min, max], ...]`, one pair per layer in layer order: the range of feature importance codes in that layer. Written only with `vertex_err.feature_cap`. See "Feature-capped codes" below | geometry only, `--selector stroke --vertex-err` only |
 | `attributes` | Present only on an artifact whose manifest addresses passthrough attribute columns (`--attribute-offsets`, on by default). A JSON array, one entry per addressed column, in the order their `byte_offset_attrN`/`byte_length_attrN` field pairs appear in `fields`. Each entry is `{"name": <column name>, "parquet_schema": [...]}`, the subtree copied verbatim out of the written file's footer in the same form as the top-level `parquet_schema`. Absent when nothing is addressed. See "Attribute columns" below | both |
 | `alpha`, `targets` | LOD assignment parameters (the point pipeline's density quota; the geometry pipeline ranks by feature area or class and cuts at `level_bytes` instead) | points only |
 | `renderable_rows` | Rows with valid geometry | points only |
@@ -522,6 +523,46 @@ From screen pixels at a given zoom (256 px tiles, order-31 grid):
 
 so one pixel at z13 is ~1,024 grid units (code ~80), and at z18 ~32 grid units (code ~40).
 
+#### Feature-capped codes and `level_codes`
+
+A line artifact built with `--selector stroke --vertex-err` gives every feature an
+importance code on the same scale and caps the feature's vertices with it:
+
+    vertex_err[v] = min(q(err[v]), feature_code)
+
+The writer's feature code is its stroke's: segments that continue each other through their
+junctions are chained into a stroke, and
+
+    feature_code = q(stroke_length_grid / 8)
+
+the tolerance at which the stroke would be shorter than 8 pixels. Every segment of a stroke
+carries the same code, endpoints included, so 255 no longer appears. The header marks this
+with `vertex_err.feature_cap: true` and adds `level_codes`, the `[min, max]` feature code
+of each layer. Layers are cut in descending code order, so ranges are non-increasing from
+layer to layer; adjacent layers may share one boundary code.
+
+With `feature_cap`, **a line may be hidden.** This is the one exception to "thin vertices,
+never features" above, and it is what keeps a stroke whole: a line all of whose codes are
+below the hiding threshold keeps no vertices, instead of collapsing to its two endpoints.
+The hiding threshold is
+
+    q_hide = min(threshold, level_codes[0][0])
+
+so no feature of layer 0 is ever hidden and the coarsest view cannot go blank. Without a
+usable `level_codes` there is no such guard, so a reader hides nothing: `feature_cap` alone
+never licenses hiding. `level_codes` is usable when `vertex_err.encoding` is `log2x8` and it
+holds one integer pair per layer, each within `[0, 255]` with `min <= max`, maxima never
+rising from one layer to the next; anything else is ignored, never an error. Rings are
+never hidden; `feature_cap` applies to lines only. A hidden line stays a row with zero
+vertices, so the feature count and every per-feature array are unchanged.
+
+`level_codes` also says which layers a view needs. At threshold `qMin`, layer `L` holds
+a feature that will be drawn only if `level_codes[L][1] >= qMin`, so a reader fetches layer
+0 and every layer for which that holds. A reader with a byte budget may stop sooner, never
+later: a budget can make the picture coarser, and what it leaves out are the lowest-coded
+strokes. A reader that ignores `feature_cap` and `level_codes` still draws a correct
+picture, just with each stroke's capped endpoints kept as a 2-vertex floor.
+
 #### What it costs
 
 ~**1.2 bytes per vertex compressed** on real data: 1,463,257 B of `vertex_err` chunks over
@@ -606,7 +647,7 @@ console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.s
     usage: co-geoparquet build [-h] [--manifest MANIFEST] [--encoding {geoarrow,wkb}]
                       [--lod-column] [--vertex-err]
                       [--row-group-size N] [--threads N] [--memory-limit SIZE]
-                      [--target-bytes N] [--selector {area,class}]
+                      [--target-bytes N] [--selector {area,class,length,coverage,stroke}]
                       [--class-order A,B,C] [--feature-levels N] [--level-bytes N]
                       [--level-ratio N] [--attribute-offsets A,B|none]
                       [--batch-size N] [--targets N,N,...]
@@ -639,8 +680,9 @@ console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.s
       --memory-limit SIZE   DuckDB memory limit, e.g. 24GB (default: 24GB)
       --target-bytes N      [lines/polygons] byte budget per row group before it
                             closes (default: 262144)
-      --selector {area,class}
-                            [lines/polygons] feature LOD selector (default: area)
+      --selector {area,class,length,coverage,stroke}
+                            [lines/polygons] feature LOD selector (default: area;
+                            for lines use stroke, length or coverage)
       --class-order A,B,C   [lines/polygons] comma-separated class names, coarsest
                             first; required when --selector=class, otherwise
                             unused
