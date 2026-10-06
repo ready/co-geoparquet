@@ -681,8 +681,8 @@ console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.s
       --target-bytes N      [lines/polygons] byte budget per row group before it
                             closes (default: 262144)
       --selector {area,class,stroke}
-                            [lines/polygons] feature LOD selector (default: area;
-                            for lines use stroke)
+                            [lines/polygons] feature LOD selector (default: stroke
+                            for lines, area for polygons)
       --class-order A,B,C   [lines/polygons] comma-separated class names, coarsest
                             first; required when --selector=class, otherwise
                             unused

@@ -384,5 +384,12 @@ def level_codes(levels, codes, renderable=None):
     return out
 
 
+def default_selector(geom_type):
+    """The feature selector a line/polygon build uses when none is given: whole strokes for
+    lines, area for polygons. Points never reach a feature selector; they always go through
+    the density quota."""
+    return "stroke" if "LineString" in str(geom_type) else "area"
+
+
 #: Every name `FeatureSelector.for_name` accepts, in the order the CLI lists them.
 SELECTOR_NAMES = ("area", "class", "stroke")

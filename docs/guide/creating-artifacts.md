@@ -91,7 +91,7 @@ should not otherwise need changing.
 
 | CLI | Python | Default | What it does |
 |---|---|---|---|
-| `--selector {area,class,stroke}` | `selector=` | `area` | Which feature is more important: the bigger one (`area`), the one in a more important class (`class`), or the longer continuous road (`stroke`). See below |
+| `--selector {area,class,stroke}` | `selector=` | by geometry | Which feature is more important: the bigger one (`area`), the one in a more important class (`class`), or the longer continuous road (`stroke`). Unset, lines get `stroke` and polygons get `area`. See below |
 | `--class-order A,B,C` | `class_order=` | — | Class names coarsest first; required with `--selector=class` |
 | `--level-bytes N` | `level_bytes=` | `2097152` | How many bytes of geometry level 0 may hold, so how big the first paint is. See below |
 | `--level-ratio N` | `level_ratio=` | `4` | How much bigger each level's budget is than the one before it |
@@ -105,7 +105,9 @@ should not otherwise need changing.
 Every feature is **ranked**, then the ranking is **cut** into levels. The two flags do those
 two jobs.
 
-`--selector` decides the ranking.
+`--selector` decides the ranking. Leave it unset and the build picks from the file's
+geometry: `stroke` for LineString/MultiLineString, `area` for Polygon/MultiPolygon. Points
+always use the density quota above and take no selector.
 
 - **`area`** ranks by the area of the feature, largest first. It suits discrete shapes that
   differ in size, such as buildings or parcels: at a coarse zoom you want the big ones.
@@ -137,8 +139,8 @@ co_geoparquet.build("roads.parquet", "roads.out.parquet", selector="class",
 level.
 
 **Area is zero for lines.** `ST_Area` of a LineString is `0`, so ranking a line dataset by
-`area` gives every feature the same key and the ladder cuts it in source row order. The
-build warns when that happens:
+`area` gives every feature the same key and the ladder cuts it in source row order. Lines
+only get `area` if you ask for it, and the build warns when you do:
 
 ```text
 co-geoparquet: warning: selector='area' on an input with no area (lines?): every feature

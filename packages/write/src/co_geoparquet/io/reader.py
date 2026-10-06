@@ -419,6 +419,7 @@ class GeoParquetReader:
         self._memory_limit = memory_limit
         self._con = None
         self._depth = None
+        self._geom_type = None
 
         # The footer, and nothing else: resolving the column and validating the
         # CRS must not cost a scan, because every caller does both. Kept (not
@@ -474,8 +475,18 @@ class GeoParquetReader:
                 raise ValueError(
                     f"{self.path}: geometry column {self.geometry_column!r} is empty")
             wkb = np.asarray(batch.column(0).to_pylist(), dtype=object)
-            self._depth = GeoArrowGeometry.from_wkb(wkb).depth
+            geom = GeoArrowGeometry.from_wkb(wkb)
+            self._depth, self._geom_type = geom.depth, geom.geom_type
         return self._depth
+
+    @property
+    def geom_type(self):
+        """The GeoParquet geometry family of the first feature, e.g. `"LineString"` or
+        `"MultiPolygon"`: the same one-row peek as `depth`, which tells a depth-2
+        MultiLineString apart from a Polygon."""
+        if self._depth is None:
+            self.depth
+        return self._geom_type
 
     def sidecar(self, *, selector="area", class_column=None):
         """One small row per feature - see `io/reader.py`'s module docstring."""

@@ -55,7 +55,7 @@ from ..io.writer import (LEVEL_COLUMN, LOD_COLUMN, NULL_LEVEL, VALID_ENCODINGS,
                           VERTEX_ERR_HEADER, check_lod_column_free,
                           check_vertex_err_free, ArtifactSpans, geo_metadata, make_layer)
 from ..lod import FeatureSelector, FeatureStats, Ladder
-from ..lod.feature_selector import level_codes
+from ..lod.feature_selector import default_selector, level_codes
 from .builder import ArtifactBuilder
 from ..manifest.format import FieldSet, Manifest
 
@@ -93,7 +93,7 @@ def _level_codes_of(lut):
     return json.loads(md[b"level_codes"]) if b"level_codes" in md else None
 
 
-def assign_levels(src=None, *, selector="area", geometry_column=None, class_column=None,
+def assign_levels(src=None, *, selector=None, geometry_column=None, class_column=None,
                    sidecar=None, n_levels=4, ratio=4, targets=None, class_order=None,
                    level_bytes=Ladder.DEFAULT_LEVEL_BYTES, level_ratio=Ladder.DEFAULT_LEVEL_RATIO,
                    oversize_span=DEFAULT_OVERSIZE_SPAN, threads=10, memory_limit="24GB"):
@@ -126,7 +126,17 @@ def assign_levels(src=None, *, selector="area", geometry_column=None, class_colu
     `oversize_span` is the rule described in the module docstring: any feature
     whose quantized bounding-box extent exceeds it is forced to level 0,
     regardless of its byte/area/class rank.
+
+    `selector=None` picks by the source's geometry family (`lod.default_selector`):
+    `"stroke"` for lines, `"area"` for polygons. It needs the source to find out, so a
+    caller that passes `sidecar` must also name the selector the sidecar was built for.
     """
+    if selector is None:
+        if sidecar is not None:
+            raise ValueError("assign_levels: pass the selector the sidecar was built for")
+        with GeoParquetReader(src, geometry_column=geometry_column,
+                             threads=threads, memory_limit=memory_limit) as reader:
+            selector = default_selector(reader.geom_type)
     lod_selector = FeatureSelector.for_name(
         selector, class_order=class_order,
         ladder=Ladder(level_bytes=level_bytes, n_levels=n_levels,
@@ -274,7 +284,7 @@ def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
         yield batch
 
 
-def spilling_sort(src, *, selector="area", geometry_column=None, class_column=None,
+def spilling_sort(src, *, selector=None, geometry_column=None, class_column=None,
                    n_levels=4, ratio=4, targets=None, class_order=None,
                    level_bytes=Ladder.DEFAULT_LEVEL_BYTES, level_ratio=Ladder.DEFAULT_LEVEL_RATIO,
                    oversize_span=DEFAULT_OVERSIZE_SPAN, threads=10,
@@ -620,7 +630,7 @@ class FeatureBuilder(ArtifactBuilder):
     nested GeoArrow struct - see `_write_geometry_stream`.
     """
 
-    def __init__(self, out_parquet, out_manifest, *, selector="area",
+    def __init__(self, out_parquet, out_manifest, *, selector=None,
                  geometry_column=None, class_column=None, n_levels=4, ratio=4,
                  targets=None, class_order=None,
                  level_bytes=Ladder.DEFAULT_LEVEL_BYTES,
@@ -633,7 +643,8 @@ class FeatureBuilder(ArtifactBuilder):
         super().__init__(out_parquet, out_manifest, encoding=encoding,
                          row_group_size=row_group_size, lod_column=lod_column,
                          attribute_offsets=attribute_offsets, threads=threads)
-        #: Which ranking `lod.FeatureSelector.for_name` builds - see `lod.feature_selector.SELECTOR_NAMES`.
+        #: Which ranking `lod.FeatureSelector.for_name` builds - see
+        #: `lod.feature_selector.SELECTOR_NAMES`. `None` picks by geometry family.
         self.selector = selector
         self.geometry_column = geometry_column
         self.class_column = class_column
@@ -679,6 +690,8 @@ class FeatureBuilder(ArtifactBuilder):
             src_names = reader.schema.names
             check_lod_column_free(src_names, lod_column)
             check_vertex_err_free(src_names, vertex_err)
+            if selector is None:
+                selector = default_selector(reader.geom_type)
 
             lut = assign_levels(selector=selector,
                                 class_column=class_column, n_levels=n_levels, ratio=ratio,

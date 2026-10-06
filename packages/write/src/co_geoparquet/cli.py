@@ -114,7 +114,8 @@ def _add_build_args(sub):
         help="[lines/polygons] byte budget per row group before it closes (default: 262144)")
     sub.add_argument(
         "--selector", choices=SELECTOR_NAMES, default=None,
-        help="[lines/polygons] feature LOD selector (default: area; for lines use stroke)")
+        help="[lines/polygons] feature LOD selector (default: stroke for lines, area for "
+             "polygons)")
     sub.add_argument(
         "--class-order", type=_csv_strs, default=None, dest="class_order", metavar="A,B,C",
         help="[lines/polygons] comma-separated class names, coarsest first; "
