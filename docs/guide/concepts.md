@@ -48,8 +48,8 @@ How features are assigned differs by geometry:
   10M-point input — with everything left over landing in one remainder level.
 - **Lines and polygons** get a *byte* budget: `--level-bytes` (2 MiB by default) is the
   cumulative raw-geometry budget for level 0, and each level above gets `--level-ratio`
-  (4x) more. Which features are coarse is decided by area, a class column, line length
-  per byte, or a per-cell quota for even coverage (`--selector`).
+  (4x) more. Which features are coarse is decided by area, a class column, or whole
+  strokes for lines (`--selector`).
 
 Byte-budgeting level 0 is the design decision worth naming, because it is what makes first
 paint cost the same on any input. Level 0 comes out at **1.6–1.9 MB of geometry on every

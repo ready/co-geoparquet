@@ -1,9 +1,8 @@
 """Which features appear at which level: rank the features, then cut the ranking.
 
 Points use a density quota (`lod.density_selector`). Lines and polygons are RANKED here - by area
-for discrete polygons, by class then length for networks, by length alone for lines without a
-class, by a per-cell quota for even coverage, or as whole strokes - and the ranking is cut by
-`lod.ladder.Ladder`.
+for discrete polygons, by class then length for networks, or as whole strokes for lines - and
+the ranking is cut by `lod.ladder.Ladder`.
 
 The cut used to be by feature COUNT, and it still is when `level_bytes=None`. But the
 reader always fetches all of level 0 for whatever is on screen, so L0's byte size IS the
@@ -21,21 +20,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..core.simplify import quantize_errors
-from .density_selector import DensitySelector
 from .ladder import Ladder
 from .selector import Selector
-
-
-def _largest_first(values, renderable=None):
-    """Indices ordered by `values` descending, stable, NaN last; rows marked False in
-    `renderable` are left out. The ranking `AreaSelector` and `LengthSelector` share."""
-    # -nan_to_num(nan=-inf) is +inf, which sorts last: a NaN measure (a non-finite or
-    # empty geometry) is ranked behind every real one rather than crashing the sort.
-    key = -np.nan_to_num(np.asarray(values, dtype=np.float64), nan=-np.inf)
-    if renderable is None:
-        return np.argsort(key, kind="stable")
-    idx = np.flatnonzero(np.asarray(renderable, dtype=bool))
-    return idx[np.argsort(key[idx], kind="stable")]
 
 
 @dataclass
@@ -48,7 +34,7 @@ class FeatureStats:
 
     Every field is optional because the selectors need different subsets: the area
     selector never looks at `classes`, the class selector never computes `area`, only the
-    coverage selector reads `cx`/`cy`, and the count ladder needs neither `npoints` nor
+    stroke selector reads `ends`, and the count ladder needs neither `npoints` nor
     `renderable`.
     """
 
@@ -57,9 +43,6 @@ class FeatureStats:
     area: np.ndarray = None
     length: np.ndarray = None
     classes: np.ndarray = None
-    #: Quantized bbox centre per feature, the sidecar's `cx`/`cy`.
-    cx: np.ndarray = None
-    cy: np.ndarray = None
     #: (n, 8) int64 per line, on the quantized grid: first vertex, second vertex,
     #: second-to-last vertex, last vertex, each as x, y. -1 where the feature is not a
     #: LineString. Only the stroke selector reads it.
@@ -92,10 +75,6 @@ class FeatureSelector(Selector):
             return AreaSelector(ladder=ladder)
         if name == "class":
             return ClassSelector(class_order, ladder=ladder)
-        if name == "length":
-            return LengthSelector(ladder=ladder)
-        if name == "coverage":
-            return CoverageSelector(ladder=ladder)
         if name == "stroke":
             return StrokeSelector(ladder=ladder)
         raise ValueError(f"unknown selector {name!r}; expected one of {SELECTOR_NAMES}")
@@ -133,9 +112,16 @@ class AreaSelector(FeatureSelector):
         possibly large geometry must not consume a level's byte budget.
 
         Lines have an `ST_Area` of exactly 0, so on a line input every key ties and this
-        ranking is source row order. Use `LengthSelector` or `CoverageSelector` for lines.
+        ranking is source row order. Use `StrokeSelector` for lines.
         """
-        return _largest_first(stats.area, renderable)
+        areas = np.asarray(stats.area, dtype=np.float64)
+        # -nan_to_num(nan=-inf) is +inf, which sorts last: a NaN area (a non-finite or
+        # empty geometry) is ranked behind every real one rather than crashing the sort.
+        key = -np.nan_to_num(areas, nan=-np.inf)
+        if renderable is None:
+            return np.argsort(key, kind="stable")
+        idx = np.flatnonzero(np.asarray(renderable, dtype=bool))
+        return idx[np.argsort(key[idx], kind="stable")]
 
     def count_levels(self, stats):
         """Rank by area and cut at cumulative count targets.
@@ -210,134 +196,6 @@ class ClassSelector(FeatureSelector):
         known = r >= 0
         lv[known] = np.minimum(r[known] // per, n_levels).astype(np.uint8)
         return lv
-
-
-def _line_value(stats, ladder):
-    """What a line is worth per unit of the ladder's budget.
-
-    Under the count ladder every feature costs one, so the value is its length. Under the
-    byte ladder a feature costs its vertices, so the value is length PER VERTEX: filling a
-    fixed budget greedily by value-per-cost is what maximises the length drawn. Ranking by
-    plain length instead admits the longest lines, which on real roads are also the most
-    vertex-heavy - LA's 682,066 segments put 575 lines and 3.9% of total road length in a
-    2 MiB level 0 by length, against 33,137 lines and 13.8% by length per vertex.
-    """
-    length = np.asarray(stats.length, dtype=np.float64)
-    if not ladder.capped or stats.npoints is None:
-        return length
-    return length / np.maximum(np.asarray(stats.npoints, dtype=np.float64), 1.0)
-
-
-class LengthSelector(FeatureSelector):
-    """Lines without a class: the lines that draw the most length per byte go first.
-
-    This is tippecanoe's `--drop-smallest-as-needed` ranking for lines, whose "extent" is
-    `pi * (length / 2)**2` - a monotone function of length, so it ranks identically. Two
-    things differ. tippecanoe caps bytes per tile; this ladder caps bytes per level,
-    because the reader fetches all of a level for whatever is on screen. And tippecanoe
-    simplifies a line before charging it, so a long line is cheap at a coarse zoom; here
-    vertices are stored verbatim, so the byte ladder ranks by length per vertex instead
-    (`_line_value`).
-
-    A global ranking keeps the network's long backbone at level 0 and leaves dense areas
-    of short segments empty until finer levels; `CoverageSelector` trades the other way.
-    """
-
-    def rank(self, stats, renderable=None):
-        """Indices ordered by `_line_value` descending, stable, NaN last, unrenderable
-        left out - the same ordering contract as `AreaSelector.rank`."""
-        return _largest_first(_line_value(stats, self.ladder), renderable)
-
-    def count_levels(self, stats):
-        """Rank by length and cut at cumulative count targets."""
-        return self.ladder.cut_by_counts(self.rank(stats), len(stats.length))
-
-
-class CoverageSelector(FeatureSelector):
-    """Even coverage: every grid cell gets its best line at level 0 before any cell gets
-    a second.
-
-    tippecanoe's `--drop-lines` (`-al`) thins lines the way it thins points - every Nth
-    feature in spatial-index order survives at each lower zoom - so coarse zooms look
-    like the dataset rather than like its longest features. This is the same idea using
-    the point pipeline's quota (`DensitySelector`) on each feature's bbox centre:
-
-        key = (rank within cell - 1) / cell population ** alpha
-
-    and the features are ordered by that key, ascending. A feature is admitted by
-    `DensitySelector`'s quota `ceil(size**alpha * m)` exactly when `m > key`, so cutting
-    this ranking anywhere reproduces the quota's admission order for one grid. With
-    alpha < 1 a dense cell gives up proportionally more than a sparse one.
-
-    Within a cell, features are ordered by `_line_value` - length, or length per vertex
-    under the byte ladder - then by a value derived from their coordinates
-    (`DensitySelector.uniform`), never by row position, so the result does not depend on
-    ingest order. Ties in key across cells break the same way.
-
-    One grid serves every level, rather than `DensitySelector`'s nested grid per level:
-    the ranking is cut by bytes, not by per-level counts, so there is no level boundary
-    to switch grids at. The grid starts at `2**base_exp` a side and is coarsened, as
-    `DensitySelector` does, until its occupied cells fit in level 0 - otherwise every
-    cell's first feature ties at key 0, the tie-break decides, and the ranking collapses
-    into `LengthSelector`'s. Level 0's feature count is estimated from the budget and the
-    mean feature size.
-    """
-
-    def __init__(self, ladder=None, alpha=DensitySelector.DEFAULT_ALPHA,
-                 base_exp=DensitySelector.DEFAULT_BASE_EXP, seed=0):
-        super().__init__(ladder=ladder)
-        self.alpha = float(alpha)
-        self.base_exp = int(base_exp)
-        self.seed = int(seed)
-
-    def rank(self, stats, renderable=None):
-        """Indices ordered by quota key, then `_line_value` descending, then coordinate hash.
-        Unrenderable features are left out."""
-        cx = np.asarray(stats.cx, dtype=np.int64)
-        cy = np.asarray(stats.cy, dtype=np.int64)
-        idx = np.arange(len(cx))
-        if renderable is not None:
-            idx = np.flatnonzero(np.asarray(renderable, dtype=bool))
-        if not len(idx):
-            return idx
-        x, y = cx[idx], cy[idx]
-        neg_len = (np.zeros(len(idx)) if stats.length is None else
-                   -np.nan_to_num(_line_value(stats, self.ladder)[idx], nan=-np.inf))
-        r = DensitySelector.uniform(x, y, self.seed)
-        bounds = (int(x.min()), int(y.min()), int(x.max()), int(y.max()))
-        need = self._level0_count(stats, idx)
-        g = 1 << self.base_exp
-        while True:
-            cell = DensitySelector._cell_ids(x, y, g, bounds)
-            if g == 1 or len(np.unique(cell)) <= need:
-                break
-            g >>= 1
-
-        # Rank within cell, most valuable first: sort by cell, then value, then r.
-        order = np.lexsort((r, neg_len, cell))
-        c = cell[order]
-        starts = np.ones(len(c), dtype=bool)
-        starts[1:] = c[1:] != c[:-1]
-        start_idx = np.flatnonzero(starts)
-        group = np.cumsum(starts) - 1
-        rank_sorted = np.arange(len(c)) - start_idx[group]           # 0-based
-        size_sorted = np.diff(np.append(start_idx, len(c)))[group]
-        key = np.empty(len(c))
-        key[order] = rank_sorted / np.power(size_sorted.astype(np.float64), self.alpha)
-
-        return idx[np.lexsort((r, neg_len, key))]
-
-    def _level0_count(self, stats, idx):
-        """How many of the features `idx` level 0 will roughly hold: the byte budget over
-        their mean size, or the count ladder's first target."""
-        if self.ladder.capped and stats.npoints is not None:
-            mean = float(self.ladder.geometry_bytes(np.asarray(stats.npoints)[idx]).mean())
-            return max(1, int(self.ladder.level_bytes / max(mean, 1.0)))
-        return self.ladder.count_targets(len(stats.cx))[0]
-
-    def count_levels(self, stats):
-        """Rank by quota key and cut at cumulative count targets."""
-        return self.ladder.cut_by_counts(self.rank(stats), len(stats.cx))
 
 
 def build_strokes(ends, max_deflection=45.0):
@@ -433,8 +291,8 @@ def build_strokes(ends, max_deflection=45.0):
 class StrokeSelector(FeatureSelector):
     """Lines as whole strokes: a road is drawn entirely or not at all.
 
-    Ranking single segments - by length, class or coverage - keeps some pieces of a road
-    and drops the rest, so low and mid zooms show scattered dashes. Road-network
+    Ranking single segments - by length, class or a per-cell quota - keeps some pieces of
+    a road and drops the rest, so low and mid zooms show scattered dashes. Road-network
     generalisation selects strokes instead (Thomson & Richardson 1999; Benz & Weibel
     2014): `build_strokes` chains segments that continue each other, and every segment of
     a stroke takes the stroke's level. No class column is needed.
@@ -527,4 +385,4 @@ def level_codes(levels, codes, renderable=None):
 
 
 #: Every name `FeatureSelector.for_name` accepts, in the order the CLI lists them.
-SELECTOR_NAMES = ("area", "class", "length", "coverage", "stroke")
+SELECTOR_NAMES = ("area", "class", "stroke")
