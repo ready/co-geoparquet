@@ -47,6 +47,10 @@ features:
 
 <div class="vp-doc home-extra">
 
+::: warning Developed with AI
+Most of this project's code, tests and documentation were written by AI coding assistants (Anthropic's Claude, through Claude Code), directed and reviewed by a human maintainer. It has a test suite and its performance numbers are measured, not estimated, but AI-written code can be wrong in ways that look right. Check its output against your own data, review it before you depend on it in production, and report anything that looks off.
+:::
+
 ## Two files, and nothing else
 
 A co-geoparquet artifact is a **GeoParquet file** whose rows are sorted along a Hilbert curve and
