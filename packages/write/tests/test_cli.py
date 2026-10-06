@@ -153,5 +153,5 @@ def test_build_area_selector_on_lines_warns_on_stderr(tmp_path, capsys):
     assert ".py:" not in err, "no Python file:line in CLI output"
 
     assert main(["build", str(src), str(tmp_path / "len.parquet"),
-                 "--selector", "length"]) == 0
+                 "--selector", "stroke"]) == 0
     assert "warning" not in capsys.readouterr().err

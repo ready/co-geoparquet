@@ -311,16 +311,6 @@ def test_the_area_selector_stays_quiet_on_polygons(tmp_path):
         _levels(_cfg(tmp_path, selector="area", level_bytes=128), src)
 
 
-def test_the_length_selector_needs_no_class_column(tmp_path, segments_one_class):
-    """The sidecar carries ST_Length as `lod_input`, so the same longest-first cut
-    happens without a class column or a class order."""
-    src, lengths = segments_one_class
-    cfg = _cfg(tmp_path, selector="length", level_bytes=128, n_feature_levels=2,
-               level_ratio=4)
-    lv = _levels(cfg, src)
-    assert set(np.flatnonzero(lv == 0).tolist()) == {39, 38, 37, 36}
-
-
 def test_the_stroke_selector_caps_vertex_err_and_records_level_codes(tmp_path):
     """Three collinear segments chain into one stroke; every vertex code is capped at the
     stroke's code, and the header says so."""
@@ -347,11 +337,3 @@ def test_the_stroke_selector_caps_vertex_err_and_records_level_codes(tmp_path):
     assert maxes[:1] != maxes[1:2] and len(set(maxes[1:])) == 1, (
         "the three chained segments share one stroke code; the lone one has its own")
 
-
-def test_the_coverage_selector_builds_end_to_end(tmp_path, segments_one_class):
-    src, _ = segments_one_class
-    cfg = _cfg(tmp_path, selector="coverage", level_bytes=128, n_feature_levels=2,
-               level_ratio=4)
-    lv = _levels(cfg, src)
-    assert (lv == 0).sum() == 4, "same byte budget as every other selector"
-    assert VertexPipeline(cfg).build(str(src)).rows == 40

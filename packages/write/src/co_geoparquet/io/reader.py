@@ -270,9 +270,6 @@ def feature_metadata(con, src, geom_col, *, selector="area", class_column=None):
     networks) where geometry can be largest. `class_column` is required in this
     case; there is no default taxonomy column name.
 
-    `selector="length"` or `"coverage"`: `lod_input` is `ST_Length(geometry)`, what
-    `lod.LengthSelector` ranks by and `lod.CoverageSelector` orders within a cell by.
-
     `selector="stroke"`: `lod_input` is the length in order-31 GRID units (Web Mercator
     metres, rescaled), because `lod.StrokeSelector` turns it into a `vertex_err` code and
     those are grid units. Eight more int64 columns, `end_0`..`end_7`, carry each
@@ -324,7 +321,7 @@ def feature_metadata(con, src, geom_col, *, selector="area", class_column=None):
     lod_expr = {"area": f'ST_Area({geom_expr})',
                 "class": f'"{class_column}"',
                 "stroke": f"ST_Length({mercator}) * {SCALE / MERCATOR_WORLD_M!r}",
-                }.get(selector, f'ST_Length({geom_expr})')
+                }[selector]
     ends_col = ""
     if selector == "stroke":
         n = f"ST_NPoints({geom_expr})::INTEGER"

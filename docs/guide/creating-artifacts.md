@@ -91,7 +91,7 @@ should not otherwise need changing.
 
 | CLI | Python | Default | What it does |
 |---|---|---|---|
-| `--selector {area,class,length,coverage,stroke}` | `selector=` | `area` | Which feature is more important: the bigger one (`area`), the one in a more important class (`class`), the line that draws the most length (`length`), the best line in each part of the map (`coverage`), or the longest continuous road (`stroke`). See below |
+| `--selector {area,class,stroke}` | `selector=` | `area` | Which feature is more important: the bigger one (`area`), the one in a more important class (`class`), or the longer continuous road (`stroke`). See below |
 | `--class-order A,B,C` | `class_order=` | — | Class names coarsest first; required with `--selector=class` |
 | `--level-bytes N` | `level_bytes=` | `2097152` | How many bytes of geometry level 0 may hold, so how big the first paint is. See below |
 | `--level-ratio N` | `level_ratio=` | `4` | How much bigger each level's budget is than the one before it |
@@ -112,13 +112,6 @@ two jobs.
 - **`class`** ranks by a `class` column, in the order you give with `--class-order`, then by
   length within a class. It suits a network, where importance is a category rather than a
   size: motorways before residential streets, whatever their length.
-- **`length`** ranks lines by the length they draw per byte of geometry: length divided by
-  vertex count under `--level-bytes`, plain length under the count ladder. It needs no class
-  column. Length per vertex rather than length, because the longest lines are also the most
-  vertex-heavy, and a byte budget charges vertices.
-- **`coverage`** gives every cell of a grid over the data its best line (by the same measure
-  as `length`) before any cell gets a second, using the point pipeline's sublinear per-cell
-  quota. Level 0 then looks like the whole network rather than like its longest roads.
 - **`stroke`** chains segments that continue each other straight through their junctions
   into strokes (no class column needed), ranks strokes by length, and puts every segment of
   a stroke in the same level, so a road is drawn whole or not at all. With `--vertex-err`
@@ -129,16 +122,12 @@ two jobs.
 For a line input:
 
 ```sh
-co-geoparquet build roads.parquet roads.out.parquet --selector length
-co-geoparquet build roads.parquet roads.out.parquet --selector coverage
 co-geoparquet build roads.parquet roads.out.parquet --selector stroke --vertex-err
 co-geoparquet build roads.parquet roads.out.parquet --selector class \
     --class-order motorway,trunk,primary,secondary,tertiary,residential,service
 ```
 
 ```python
-co_geoparquet.build("roads.parquet", "roads.out.parquet", selector="length")
-co_geoparquet.build("roads.parquet", "roads.out.parquet", selector="coverage")
 co_geoparquet.build("roads.parquet", "roads.out.parquet", selector="stroke", vertex_err=True)
 co_geoparquet.build("roads.parquet", "roads.out.parquet", selector="class",
                     class_order=("motorway", "trunk", "primary", "secondary"))
@@ -153,11 +142,11 @@ build warns when that happens:
 
 ```text
 co-geoparquet: warning: selector='area' on an input with no area (lines?): every feature
-ranks the same, so levels are cut in source row order. Use selector='length', 'coverage',
-or 'class' for lines.
+ranks the same, so levels are cut in source row order. Use selector='stroke' or 'class'
+for lines.
 ```
 
-Rank lines with `class`, `length`, `coverage` or `stroke`. `class` is why its length tie-break exists: when
+Rank lines with `stroke` or `class`. `class` is why its length tie-break exists: when
 a budget splits one class across two levels, the segments dropped from the coarser level are
 the short ones, which are sub-pixel at the zoom where that level is the finest thing drawn.
 
@@ -168,8 +157,11 @@ Level 0 at the default 2 MiB budget, on Overture road segments (cells: occupied 
 |---|---|---|
 | `area` | 19,929 lines · 34 cells · 2.7% | 17,585 lines · 8 cells · 0.2% |
 | `class` | 12,510 lines · 575 cells · 5.9% | 5,250 lines · 220 cells · 1.0% |
-| `length` | 33,137 lines · 644 cells · 13.8% | 23,234 lines · 586 cells · 4.0% |
-| `coverage` | 10,646 lines · 816 cells · 6.5% | 6,671 lines · 751 cells · 2.3% |
+| `stroke` | 14,161 lines · 607 cells · 5.5% | 3,231 lines · 305 cells · 1.0% |
+
+These counts measure reach, not continuity. What `stroke` adds is that its level 0 is whole
+roads: ranking single segments, by any measure, keeps pieces of a road and drops others, and
+the coarse levels then draw as scattered dashes.
 
 `--level-bytes` decides the cut, and it counts **bytes of geometry rather than features**.
 Level 0 takes features down the ranking until it has accumulated that many bytes. Each

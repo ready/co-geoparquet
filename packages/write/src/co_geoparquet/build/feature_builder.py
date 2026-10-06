@@ -77,8 +77,8 @@ def _warn_if_area_is_all_zero(area, sidecar):
     if len(measured) and not np.any(measured > 0):
         warnings.warn(
             "selector='area' on an input with no area (lines?): every feature ranks the "
-            "same, so levels are cut in source row order. Use selector='stroke', 'length', "
-            "'coverage', or 'class' for lines.",
+            "same, so levels are cut in source row order. Use selector='stroke' or 'class' "
+            "for lines.",
             UserWarning, stacklevel=3)
 
 
@@ -165,14 +165,12 @@ def assign_levels(src=None, *, selector="area", geometry_column=None, class_colu
         stats.area = np.asarray(sidecar.column("lod_input").to_pylist(),
                                 dtype=np.float64)
         _warn_if_area_is_all_zero(stats.area, sidecar)
-    elif selector in ("length", "coverage", "stroke"):
+    elif selector == "stroke":
         stats.length = np.asarray(sidecar.column("lod_input").to_pylist(),
                                   dtype=np.float64)
-        stats.cx, stats.cy = x, y
-        if selector == "stroke":
-            stats.ends = np.column_stack(
-                [np.asarray(sidecar.column(f"end_{k}").to_pylist(), dtype=np.int64)
-                 for k in range(8)])
+        stats.ends = np.column_stack(
+            [np.asarray(sidecar.column(f"end_{k}").to_pylist(), dtype=np.int64)
+             for k in range(8)])
     else:
         stats.classes = sidecar.column("lod_input").to_pylist()
         if level_bytes:

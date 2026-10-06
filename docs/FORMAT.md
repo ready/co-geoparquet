@@ -647,7 +647,7 @@ console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.s
     usage: co-geoparquet build [-h] [--manifest MANIFEST] [--encoding {geoarrow,wkb}]
                       [--lod-column] [--vertex-err]
                       [--row-group-size N] [--threads N] [--memory-limit SIZE]
-                      [--target-bytes N] [--selector {area,class,length,coverage,stroke}]
+                      [--target-bytes N] [--selector {area,class,stroke}]
                       [--class-order A,B,C] [--feature-levels N] [--level-bytes N]
                       [--level-ratio N] [--attribute-offsets A,B|none]
                       [--batch-size N] [--targets N,N,...]
@@ -680,9 +680,9 @@ console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.s
       --memory-limit SIZE   DuckDB memory limit, e.g. 24GB (default: 24GB)
       --target-bytes N      [lines/polygons] byte budget per row group before it
                             closes (default: 262144)
-      --selector {area,class,length,coverage,stroke}
+      --selector {area,class,stroke}
                             [lines/polygons] feature LOD selector (default: area;
-                            for lines use stroke, length or coverage)
+                            for lines use stroke)
       --class-order A,B,C   [lines/polygons] comma-separated class names, coarsest
                             first; required when --selector=class, otherwise
                             unused
