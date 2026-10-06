@@ -136,3 +136,22 @@ def test_build_selector_class_with_class_order(polygons_src, tmp_path):
 
     assert rc == 0
     assert out.exists()
+
+
+def test_build_area_selector_on_lines_warns_on_stderr(tmp_path, capsys):
+    from shapely import LineString
+    rng = np.random.default_rng(4)
+    lines = [LineString([(a, b), (a + 0.01, b + 0.01)])
+             for a, b in zip(rng.uniform(-122, -118, 200), rng.uniform(33, 37, 200))]
+    src = tmp_path / "lines.parquet"
+    pq.write_table(pa.table({"geometry": pa.array([to_wkb(g) for g in lines], pa.binary())})
+                   .replace_schema_metadata({"geo": json.dumps(_WKB_POINT_META)}), src)
+
+    assert main(["build", str(src), str(tmp_path / "area.parquet")]) == 0
+    err = capsys.readouterr().err
+    assert "co-geoparquet: warning: selector='area' on an input with no area" in err
+    assert ".py:" not in err, "no Python file:line in CLI output"
+
+    assert main(["build", str(src), str(tmp_path / "len.parquet"),
+                 "--selector", "length"]) == 0
+    assert "warning" not in capsys.readouterr().err

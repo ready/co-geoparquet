@@ -1,6 +1,8 @@
 import numpy as np
 import pytest
-from co_geoparquet.lod import AreaSelector, ClassSelector, FeatureStats, Ladder
+from co_geoparquet.lod import (AreaSelector, ClassSelector, CoverageSelector, FeatureSelector,
+                               FeatureStats, Ladder, LengthSelector)
+from co_geoparquet.lod.feature_selector import StrokeSelector, build_strokes, level_codes
 
 WORLD = float(2**31 - 1)
 
@@ -240,3 +242,189 @@ def test_unknown_classes_still_go_to_the_finest_level():
                      npoints=np.array([4, 4]), length=np.array([1.0, 1.0])))
     assert lv[0] == 4
     assert lv[1] == 0
+
+
+def test_area_selector_on_lines_is_source_order():
+    """Why lines need their own selector: ST_Area of a line is 0, so every key ties."""
+    lv = AreaSelector(Ladder(level_bytes=None, targets=[2])).levels(
+        FeatureStats(area=np.zeros(10)))
+    assert lv.tolist() == [0, 0] + [1] * 8
+
+
+def test_length_selector_ranks_by_length_per_vertex_under_the_byte_ladder():
+    """A byte budget charges vertices, so the cut follows length per vertex."""
+    rng = np.random.default_rng(10)
+    length = rng.lognormal(0, 2, 3_000)
+    npoints = rng.integers(2, 60, 3_000)
+    lv = LengthSelector(Ladder(level_bytes=4096)).levels(
+        FeatureStats(length=length, npoints=npoints))
+    order = np.argsort(-(length / npoints), kind="stable")
+    assert np.all(np.diff(lv[order].astype(int)) >= 0)
+
+
+def test_length_per_vertex_draws_more_length_in_the_same_budget():
+    """The long-but-dense line loses to the shorter straight ones it would crowd out."""
+    stats = FeatureStats(length=np.array([100.0, 60.0, 60.0]),
+                         npoints=np.array([100, 2, 2]))
+    lv = LengthSelector(Ladder(level_bytes=4 * Ladder.BYTES_PER_VERTEX)).levels(stats)
+    assert lv.tolist()[1:] == [0, 0] and lv[0] > 0
+
+
+def test_length_selector_count_ladder_and_nan_last():
+    length = np.array([np.nan, 1.0, 5.0, 3.0])
+    lv = LengthSelector(Ladder(level_bytes=None, targets=[1, 2, 3])).levels(
+        FeatureStats(length=length))
+    assert lv.tolist() == [3, 2, 0, 1]
+
+
+def test_length_selector_leaves_unrenderable_lines_out_of_the_budget():
+    lv = LengthSelector(Ladder(level_bytes=1024)).levels(FeatureStats(
+        length=np.array([100.0, 1.0]), npoints=np.array([10_000, 3]),
+        renderable=np.array([False, True])))
+    assert lv[1] == 0
+
+
+def _clustered_lines(seed=11):
+    """A dense city of short segments in one quarter, long rural lines everywhere."""
+    rng = np.random.default_rng(seed)
+    city = rng.integers(0, 50_000, (5_000, 2))
+    rural = rng.integers(0, 100_000, (500, 2))
+    xy = np.vstack([city, rural]).astype(np.int64)
+    length = np.concatenate([rng.uniform(1, 10, 5_000), rng.uniform(50, 500, 500)])
+    return xy[:, 0], xy[:, 1], length
+
+
+def test_coverage_selector_spreads_level_zero_across_cells():
+    """Length alone fills L0 with the rural network; coverage still admits the city."""
+    x, y, length = _clustered_lines()
+    stats = FeatureStats(length=length, npoints=np.full(len(x), 4), cx=x, cy=y)
+    ladder = Ladder(level_bytes=300 * 4 * Ladder.BYTES_PER_VERTEX)   # ~300 lines
+    by_length = LengthSelector(ladder).levels(stats)
+    by_coverage = CoverageSelector(ladder).levels(stats)
+    city = np.arange(len(x)) < 5_000
+    assert (by_length[city] == 0).sum() == 0
+    assert (by_coverage[city] == 0).sum() >= 30
+    assert (by_coverage == 0).sum() == (by_length == 0).sum(), "same budget, same count"
+
+
+def test_coverage_selector_is_independent_of_row_order():
+    x, y, length = _clustered_lines()
+    stats = FeatureStats(length=length, npoints=np.full(len(x), 4), cx=x, cy=y)
+    perm = np.random.default_rng(12).permutation(len(x))
+    shuffled = FeatureStats(length=length[perm], npoints=stats.npoints[perm],
+                            cx=x[perm], cy=y[perm])
+    ladder = Ladder(level_bytes=8_192)
+    a = CoverageSelector(ladder).levels(stats)
+    b = CoverageSelector(ladder).levels(shuffled)
+    assert np.array_equal(a[perm], b)
+
+
+def test_coverage_selector_takes_the_longest_line_in_each_cell_first():
+    x = np.array([0, 1, 2, 1_000_000], dtype=np.int64)
+    y = np.zeros(4, dtype=np.int64)
+    length = np.array([1.0, 9.0, 2.0, 5.0])
+    order = CoverageSelector(Ladder()).rank(FeatureStats(length=length, cx=x, cy=y))
+    assert order[:2].tolist() == [1, 3], "each cell's longest line comes before any second"
+
+
+def test_coverage_selector_count_ladder_and_empty_input():
+    x, y, length = _clustered_lines()
+    lv = CoverageSelector(Ladder(level_bytes=None, n_levels=4)).levels(
+        FeatureStats(length=length, cx=x, cy=y))
+    assert lv.dtype == np.uint8 and sorted(np.unique(lv).tolist()) == [0, 1, 2, 3, 4]
+    empty = CoverageSelector(Ladder(level_bytes=1024)).levels(FeatureStats(
+        length=np.array([1.0]), npoints=np.array([3]), cx=np.array([0]),
+        cy=np.array([0]), renderable=np.array([False])))
+    assert empty.tolist() == [4]
+
+
+@pytest.mark.parametrize("name, cls", [("length", LengthSelector),
+                                       ("coverage", CoverageSelector),
+                                       ("stroke", StrokeSelector)])
+def test_for_name_builds_the_line_selectors(name, cls):
+    assert isinstance(FeatureSelector.for_name(name), cls)
+
+
+def _seg(x0, y0, x1, y1):
+    """`FeatureStats.ends` row for a straight 2-vertex segment."""
+    return [x0, y0, x1, y1, x0, y0, x1, y1]
+
+
+def test_strokes_continue_straight_through_a_crossing():
+    # A + crossing at (10, 10): west, east, south, north arms.
+    ends = np.array([_seg(0, 10, 10, 10), _seg(10, 10, 20, 10),
+                     _seg(10, 0, 10, 10), _seg(10, 10, 10, 20)])
+    s = build_strokes(ends)
+    assert s[0] == s[1] and s[2] == s[3] and s[0] != s[2]
+
+
+def test_a_t_junction_keeps_the_through_road_and_ends_the_stem():
+    ends = np.array([_seg(0, 10, 10, 10), _seg(10, 10, 20, 10), _seg(10, 10, 10, 0)])
+    s = build_strokes(ends)
+    assert s[0] == s[1] != s[2]
+
+
+def test_a_sharp_turn_breaks_the_stroke():
+    ends = np.array([_seg(0, 0, 10, 0), _seg(10, 0, 0, 3)])      # ~163 degree turn
+    s = build_strokes(ends)
+    assert s[0] != s[1]
+    assert build_strokes(ends, max_deflection=180.0).tolist() == [0, 0]
+
+
+def test_strokes_chain_transitively_and_skip_non_lines():
+    ends = np.array([_seg(0, 0, 1, 0), _seg(1, 0, 2, 0), _seg(2, 0, 3, 0),
+                     [-1] * 8])
+    assert build_strokes(ends).tolist() == [0, 0, 0, 3]
+
+
+def _grid_network(n=20, step=100):
+    """An n x n street grid of unit segments: 2n straight strokes of n segments each."""
+    ends, length = [], []
+    for i in range(n + 1):
+        for j in range(n):
+            ends.append(_seg(j * step, i * step, (j + 1) * step, i * step))
+            ends.append(_seg(i * step, j * step, i * step, (j + 1) * step))
+    ends = np.array(ends) + 1_000
+    return FeatureStats(ends=ends, length=np.full(len(ends), float(step)),
+                        npoints=np.full(len(ends), 2))
+
+
+def test_stroke_selector_assigns_whole_strokes_to_a_level():
+    stats = _grid_network()
+    sel = StrokeSelector(Ladder(level_bytes=10 * 20 * 2 * Ladder.BYTES_PER_VERTEX))
+    lv = sel.levels(stats)
+    for sid in np.unique(sel.strokes):
+        assert len(np.unique(lv[sel.strokes == sid])) == 1, "a stroke is never split"
+
+
+def test_stroke_levels_hold_contiguous_code_ranges():
+    rng = np.random.default_rng(20)
+    n = 3_000
+    x = rng.integers(0, 10**6, n)
+    ends = np.column_stack([x, x, x + 5, x, x, x, x + 5, x])      # isolated segments
+    stats = FeatureStats(ends=ends, length=rng.lognormal(8, 2, n),
+                         npoints=rng.integers(2, 30, n))
+    sel = StrokeSelector(Ladder(level_bytes=4096))
+    lv = sel.levels(stats)
+    ranges = level_codes(lv, sel.codes)
+    for (lo, _hi), (_lo2, hi2) in zip(ranges, ranges[1:]):
+        assert hi2 <= lo, f"levels out of code order {ranges}"
+    assert (lv == 0).sum() > 0
+
+
+def test_stroke_level_zero_stays_within_budget_plus_one_stroke():
+    stats = _grid_network(40)
+    budget = 2_000 * Ladder.BYTES_PER_VERTEX
+    sel = StrokeSelector(Ladder(level_bytes=budget))
+    lv = sel.levels(stats)
+    one_stroke = 40 * 2 * Ladder.BYTES_PER_VERTEX
+    assert 0 < (lv == 0).sum() * 2 * Ladder.BYTES_PER_VERTEX <= budget + one_stroke
+
+
+def test_stroke_code_is_the_tolerance_where_the_stroke_is_min_pixels_long():
+    from co_geoparquet.core.simplify import quantize_errors
+    stats = FeatureStats(ends=np.array([_seg(0, 0, 1, 0), _seg(1, 0, 2, 0)]) + 5,
+                         length=np.array([800.0, 800.0]), npoints=np.array([2, 2]))
+    sel = StrokeSelector(Ladder())
+    sel.levels(stats)
+    assert sel.codes.tolist() == [quantize_errors(1600.0 / 8)] * 2
