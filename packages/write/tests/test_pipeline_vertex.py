@@ -86,7 +86,7 @@ def test_defaults_carry_no_taxonomy_and_no_vertex_tolerances(tmp_path):
     cfg = _config(tmp_path)
     assert not hasattr(cfg, "tolerances")
     assert cfg.n_feature_levels == 4
-    assert cfg.selector == "area"
+    assert cfg.selector is None        # picked per geometry family at build time
     assert cfg.class_order is None      # no provider taxonomy baked in
 
 

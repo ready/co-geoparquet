@@ -1,8 +1,8 @@
 """Which features appear at which level: rank the features, then cut the ranking.
 
 Points use a density quota (`lod.density_selector`). Lines and polygons are RANKED here - by area
-for discrete polygons, by class then length for networks - and the ranking is cut by
-`lod.ladder.Ladder`.
+for discrete polygons, by class then length for networks, or as whole strokes for lines - and
+the ranking is cut by `lod.ladder.Ladder`.
 
 The cut used to be by feature COUNT, and it still is when `level_bytes=None`. But the
 reader always fetches all of level 0 for whatever is on screen, so L0's byte size IS the
@@ -19,6 +19,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from ..core.simplify import quantize_errors
 from .ladder import Ladder
 from .selector import Selector
 
@@ -32,8 +33,9 @@ class FeatureStats:
     selector, which is the only thing that reads these columns.
 
     Every field is optional because the selectors need different subsets: the area
-    selector never looks at `classes`, the class selector never computes `area`, and the
-    count ladder needs neither `npoints` nor `renderable`.
+    selector never looks at `classes`, the class selector never computes `area`, only the
+    stroke selector reads `ends`, and the count ladder needs neither `npoints` nor
+    `renderable`.
     """
 
     npoints: np.ndarray = None
@@ -41,6 +43,10 @@ class FeatureStats:
     area: np.ndarray = None
     length: np.ndarray = None
     classes: np.ndarray = None
+    #: (n, 8) int64 per line, on the quantized grid: first vertex, second vertex,
+    #: second-to-last vertex, last vertex, each as x, y. -1 where the feature is not a
+    #: LineString. Only the stroke selector reads it.
+    ends: np.ndarray = None
 
     def __len__(self):
         """The feature count, from whichever column this build actually measured."""
@@ -69,7 +75,9 @@ class FeatureSelector(Selector):
             return AreaSelector(ladder=ladder)
         if name == "class":
             return ClassSelector(class_order, ladder=ladder)
-        raise ValueError(f"unknown selector {name!r}; expected 'area' or 'class'")
+        if name == "stroke":
+            return StrokeSelector(ladder=ladder)
+        raise ValueError(f"unknown selector {name!r}; expected one of {SELECTOR_NAMES}")
 
     def levels(self, stats):
         """One level per feature, in file row order, as uint8."""
@@ -102,6 +110,9 @@ class AreaSelector(FeatureSelector):
         Features marked False in `renderable` are left OUT. They are forced to
         `io.writer.NULL_LEVEL` downstream regardless of what the ladder says, so their
         possibly large geometry must not consume a level's byte budget.
+
+        Lines have an `ST_Area` of exactly 0, so on a line input every key ties and this
+        ranking is source row order. Use `StrokeSelector` for lines.
         """
         areas = np.asarray(stats.area, dtype=np.float64)
         # -nan_to_num(nan=-inf) is +inf, which sorts last: a NaN area (a non-finite or
@@ -185,3 +196,200 @@ class ClassSelector(FeatureSelector):
         known = r >= 0
         lv[known] = np.minimum(r[known] // per, n_levels).astype(np.uint8)
         return lv
+
+
+def build_strokes(ends, max_deflection=45.0):
+    """Group line segments into strokes: chains that continue through their junctions in
+    the straightest direction (Thomson & Richardson 1999, "good continuation").
+
+    At every node - a grid point where segment ends coincide exactly - each pair of ends
+    is scored by its deflection: 0 degrees when one segment carries straight on into the
+    other. Pairs are accepted best first while neither end is taken yet, and only below
+    `max_deflection`, so a T-junction's through road pairs up and its stem ends there.
+    No attribute is consulted. The accepted pairs join segments, and their connected
+    components are the strokes.
+
+    `ends` is `FeatureStats.ends`. Returns one stroke id per feature, the smallest
+    feature index in the stroke; a feature that is not a LineString is a stroke of one.
+    """
+    ends = np.asarray(ends, dtype=np.int64)
+    n = len(ends)
+    label = np.arange(n, dtype=np.int64)
+    valid = np.all(ends >= 0, axis=1)
+    feat = np.flatnonzero(valid)
+    if len(feat) < 2:
+        return label
+
+    # Two incidences per line: (node, direction INTO the line from that node).
+    e = ends[feat]
+    node = np.concatenate([(e[:, 0] << 32) | e[:, 1], (e[:, 6] << 32) | e[:, 7]])
+    dx = np.concatenate([e[:, 2] - e[:, 0], e[:, 4] - e[:, 6]]).astype(np.float64)
+    dy = np.concatenate([e[:, 3] - e[:, 1], e[:, 5] - e[:, 7]]).astype(np.float64)
+    owner = np.concatenate([feat, feat])
+    norm = np.hypot(dx, dy)
+    ok = norm > 0
+    node, dx, dy, owner, norm = node[ok], dx[ok], dy[ok], owner[ok], norm[ok]
+    dx /= norm
+    dy /= norm
+
+    order = np.argsort(node, kind="stable")
+    node, dx, dy, owner = node[order], dx[order], dy[order], owner[order]
+    starts = np.flatnonzero(np.r_[True, node[1:] != node[:-1]])
+    degree = np.diff(np.r_[starts, len(node)])
+
+    # Every pair of ends at every node, built one degree at a time.
+    pa_, pb_ = [], []
+    for d in np.unique(degree[degree >= 2]).tolist():
+        base = starts[degree == d]
+        i, j = np.triu_indices(d, 1)
+        pa_.append((base[:, None] + i).ravel())
+        pb_.append((base[:, None] + j).ravel())
+    if not pa_:
+        return label
+    a = np.concatenate(pa_)
+    b = np.concatenate(pb_)
+    # Straight on means the two directions point AWAY from each other: deflection is
+    # 180 degrees minus the angle between them.
+    cos = np.clip(dx[a] * dx[b] + dy[a] * dy[b], -1.0, 1.0)
+    deflection = 180.0 - np.degrees(np.arccos(cos))
+    keep = (deflection <= max_deflection) & (owner[a] != owner[b])
+    a, b, deflection = a[keep], b[keep], deflection[keep]
+
+    # Best pair first. At a node of degree 2 the one pair cannot conflict with anything,
+    # so only higher-degree nodes go through the greedy loop.
+    simple = degree[np.searchsorted(starts, a, side="right") - 1] == 2
+    ea, eb = list(owner[a[simple]]), list(owner[b[simple]])
+    hard = np.flatnonzero(~simple)
+    hard = hard[np.argsort(deflection[hard], kind="stable")]
+    used = np.zeros(len(node), dtype=bool)
+    for k, (x, y) in zip(hard.tolist(), zip(a[hard].tolist(), b[hard].tolist())):
+        if used[x] or used[y]:
+            continue
+        used[x] = used[y] = True
+        ea.append(owner[x])
+        eb.append(owner[y])
+    if not ea:
+        return label
+    ea = np.asarray(ea, dtype=np.int64)
+    eb = np.asarray(eb, dtype=np.int64)
+
+    # Connected components by min-label propagation with pointer jumping.
+    while True:
+        m = np.minimum(label[ea], label[eb])
+        before = label.copy()
+        np.minimum.at(label, ea, m)
+        np.minimum.at(label, eb, m)
+        while True:
+            jumped = label[label]
+            if np.array_equal(jumped, label):
+                break
+            label = jumped
+        if np.array_equal(label, before):
+            return label
+
+
+class StrokeSelector(FeatureSelector):
+    """Lines as whole strokes: a road is drawn entirely or not at all.
+
+    Ranking single segments - by length, class or a per-cell quota - keeps some pieces of
+    a road and drops the rest, so low and mid zooms show scattered dashes. Road-network
+    generalisation selects strokes instead (Thomson & Richardson 1999; Benz & Weibel
+    2014): `build_strokes` chains segments that continue each other, and every segment of
+    a stroke takes the stroke's level. No class column is needed.
+
+    A stroke's importance is a `vertex_err` code, on the same log2 scale as the per-vertex
+    errors:
+
+        code = quantize_errors(stroke length in grid units / MIN_PIXELS)
+
+    i.e. the tolerance at which the stroke would be shorter than `MIN_PIXELS` pixels,
+    since a reader's tolerance `t` is one screen pixel in grid units. Strokes are ranked by
+    code, longest first, and cut whole at the ladder's byte budgets. Because the cut walks
+    codes in descending order, each level holds a contiguous code range - adjacent levels
+    share at most the one code the budget split - and `level_codes` describes it: every
+    stroke with code `>= qMin` lies in a level whose maximum is `>= qMin`. `codes` is the
+    per-feature code the writer caps `vertex_err` at, so one `qMin` both thins vertices
+    and hides whole strokes.
+    """
+
+    #: A stroke stops mattering once it is shorter than this many pixels.
+    MIN_PIXELS = 8
+
+    def __init__(self, ladder=None, max_deflection=45.0, min_pixels=MIN_PIXELS):
+        super().__init__(ladder=ladder)
+        self.max_deflection = float(max_deflection)
+        self.min_pixels = float(min_pixels)
+        self.strokes = None
+        self.codes = None
+
+    def stroke_codes(self, stats):
+        """Stroke id and stroke importance code per feature; also stored on `self`."""
+        strokes = build_strokes(stats.ends, self.max_deflection)
+        length = np.nan_to_num(np.asarray(stats.length, dtype=np.float64), nan=0.0)
+        total = np.bincount(strokes, weights=length, minlength=len(strokes))
+        self.strokes = strokes
+        self.codes = quantize_errors(total[strokes] / self.min_pixels)
+        return strokes, self.codes
+
+    def levels(self, stats):
+        """Whole strokes, highest code first, cut at the ladder."""
+        strokes, codes = self.stroke_codes(stats)
+        n = len(strokes)
+        lv = np.full(n, self.ladder.n_levels, dtype=np.uint8)
+        eligible = np.ones(n, dtype=bool) if stats.renderable is None else \
+            np.asarray(stats.renderable, dtype=bool)
+        if not eligible.any():
+            return lv
+
+        # One row per stroke: its code, its length and its cost.
+        ids, inv = np.unique(strokes[eligible], return_inverse=True)
+        length = np.nan_to_num(np.asarray(stats.length, dtype=np.float64), nan=0.0)
+        s_len = np.bincount(inv, weights=length[eligible])
+        s_code = codes[eligible][np.unique(inv, return_index=True)[1]]
+        if self.ladder.capped:
+            cost = np.bincount(inv, weights=self.ladder.geometry_bytes(
+                np.asarray(stats.npoints)[eligible])).astype(np.int64)
+        else:
+            cost = np.ones(len(ids), dtype=np.int64)
+        order = np.lexsort((ids, -s_len, -s_code.astype(np.int64)))
+
+        spent = np.cumsum(cost[order]) - cost[order]
+        budgets = (self.ladder.byte_budgets() if self.ladder.capped else
+                   np.asarray(self.ladder.count_targets(len(ids)), dtype=np.int64))
+        per_stroke = np.empty(len(ids), dtype=np.uint8)
+        per_stroke[order] = np.minimum(np.searchsorted(budgets, spent, side="right"),
+                                       len(budgets))
+        lv[eligible] = per_stroke[inv]
+        return lv
+
+    def rank(self, stats, renderable=None):
+        raise NotImplementedError("StrokeSelector cuts whole strokes in levels()")
+
+    def count_levels(self, stats):
+        return self.levels(stats)
+
+
+def level_codes(levels, codes, renderable=None):
+    """`[min, max]` stroke code per level present, in level order: what a reader compares
+    `qMin` against to decide which levels a view needs."""
+    levels = np.asarray(levels)
+    codes = np.asarray(codes)
+    if renderable is not None:
+        keep = np.asarray(renderable, dtype=bool)
+        levels, codes = levels[keep], codes[keep]
+    out = []
+    for L in np.unique(levels).tolist():
+        c = codes[levels == L]
+        out.append([int(c.min()), int(c.max())])
+    return out
+
+
+def default_selector(geom_type):
+    """The feature selector a line/polygon build uses when none is given: whole strokes for
+    lines, area for polygons. Points never reach a feature selector; they always go through
+    the density quota."""
+    return "stroke" if "LineString" in str(geom_type) else "area"
+
+
+#: Every name `FeatureSelector.for_name` accepts, in the order the CLI lists them.
+SELECTOR_NAMES = ("area", "class", "stroke")

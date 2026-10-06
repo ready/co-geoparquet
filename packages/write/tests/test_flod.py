@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
-from co_geoparquet.lod import AreaSelector, ClassSelector, FeatureStats, Ladder
+from co_geoparquet.lod import AreaSelector, ClassSelector, FeatureSelector, FeatureStats, Ladder
+from co_geoparquet.lod.feature_selector import StrokeSelector, build_strokes, level_codes
 
 WORLD = float(2**31 - 1)
 
@@ -240,3 +241,99 @@ def test_unknown_classes_still_go_to_the_finest_level():
                      npoints=np.array([4, 4]), length=np.array([1.0, 1.0])))
     assert lv[0] == 4
     assert lv[1] == 0
+
+
+def test_area_selector_on_lines_is_source_order():
+    """Why lines need their own selector: ST_Area of a line is 0, so every key ties."""
+    lv = AreaSelector(Ladder(level_bytes=None, targets=[2])).levels(
+        FeatureStats(area=np.zeros(10)))
+    assert lv.tolist() == [0, 0] + [1] * 8
+
+
+def _seg(x0, y0, x1, y1):
+    """`FeatureStats.ends` row for a straight 2-vertex segment."""
+    return [x0, y0, x1, y1, x0, y0, x1, y1]
+
+
+def test_strokes_continue_straight_through_a_crossing():
+    # A + crossing at (10, 10): west, east, south, north arms.
+    ends = np.array([_seg(0, 10, 10, 10), _seg(10, 10, 20, 10),
+                     _seg(10, 0, 10, 10), _seg(10, 10, 10, 20)])
+    s = build_strokes(ends)
+    assert s[0] == s[1] and s[2] == s[3] and s[0] != s[2]
+
+
+def test_a_t_junction_keeps_the_through_road_and_ends_the_stem():
+    ends = np.array([_seg(0, 10, 10, 10), _seg(10, 10, 20, 10), _seg(10, 10, 10, 0)])
+    s = build_strokes(ends)
+    assert s[0] == s[1] != s[2]
+
+
+def test_a_sharp_turn_breaks_the_stroke():
+    ends = np.array([_seg(0, 0, 10, 0), _seg(10, 0, 0, 3)])      # ~163 degree turn
+    s = build_strokes(ends)
+    assert s[0] != s[1]
+    assert build_strokes(ends, max_deflection=180.0).tolist() == [0, 0]
+
+
+def test_strokes_chain_transitively_and_skip_non_lines():
+    ends = np.array([_seg(0, 0, 1, 0), _seg(1, 0, 2, 0), _seg(2, 0, 3, 0),
+                     [-1] * 8])
+    assert build_strokes(ends).tolist() == [0, 0, 0, 3]
+
+
+def _grid_network(n=20, step=100):
+    """An n x n street grid of unit segments: 2n straight strokes of n segments each."""
+    ends, length = [], []
+    for i in range(n + 1):
+        for j in range(n):
+            ends.append(_seg(j * step, i * step, (j + 1) * step, i * step))
+            ends.append(_seg(i * step, j * step, i * step, (j + 1) * step))
+    ends = np.array(ends) + 1_000
+    return FeatureStats(ends=ends, length=np.full(len(ends), float(step)),
+                        npoints=np.full(len(ends), 2))
+
+
+def test_stroke_selector_assigns_whole_strokes_to_a_level():
+    stats = _grid_network()
+    sel = StrokeSelector(Ladder(level_bytes=10 * 20 * 2 * Ladder.BYTES_PER_VERTEX))
+    lv = sel.levels(stats)
+    for sid in np.unique(sel.strokes):
+        assert len(np.unique(lv[sel.strokes == sid])) == 1, "a stroke is never split"
+
+
+def test_stroke_levels_hold_contiguous_code_ranges():
+    rng = np.random.default_rng(20)
+    n = 3_000
+    x = rng.integers(0, 10**6, n)
+    ends = np.column_stack([x, x, x + 5, x, x, x, x + 5, x])      # isolated segments
+    stats = FeatureStats(ends=ends, length=rng.lognormal(8, 2, n),
+                         npoints=rng.integers(2, 30, n))
+    sel = StrokeSelector(Ladder(level_bytes=4096))
+    lv = sel.levels(stats)
+    ranges = level_codes(lv, sel.codes)
+    for (lo, _hi), (_lo2, hi2) in zip(ranges, ranges[1:]):
+        assert hi2 <= lo, f"levels out of code order {ranges}"
+    assert (lv == 0).sum() > 0
+
+
+def test_stroke_level_zero_stays_within_budget_plus_one_stroke():
+    stats = _grid_network(40)
+    budget = 2_000 * Ladder.BYTES_PER_VERTEX
+    sel = StrokeSelector(Ladder(level_bytes=budget))
+    lv = sel.levels(stats)
+    one_stroke = 40 * 2 * Ladder.BYTES_PER_VERTEX
+    assert 0 < (lv == 0).sum() * 2 * Ladder.BYTES_PER_VERTEX <= budget + one_stroke
+
+
+def test_stroke_code_is_the_tolerance_where_the_stroke_is_min_pixels_long():
+    from co_geoparquet.core.simplify import quantize_errors
+    stats = FeatureStats(ends=np.array([_seg(0, 0, 1, 0), _seg(1, 0, 2, 0)]) + 5,
+                         length=np.array([800.0, 800.0]), npoints=np.array([2, 2]))
+    sel = StrokeSelector(Ladder())
+    sel.levels(stats)
+    assert sel.codes.tolist() == [quantize_errors(1600.0 / 8)] * 2
+
+
+def test_for_name_builds_the_stroke_selector():
+    assert isinstance(FeatureSelector.for_name("stroke"), StrokeSelector)

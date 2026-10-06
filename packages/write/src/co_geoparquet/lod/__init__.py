@@ -7,6 +7,7 @@
                                         per-cell quota
     feature_selector  AreaSelector      shapes: rank by area, cut at byte budgets or counts
                       ClassSelector     networks: rank by class then length, or whole classes
+                      StrokeSelector    lines as whole strokes, chained by good continuation
 
 The two branches take different inputs by design - `DensitySelector` bins the quantized
 coordinates themselves, `FeatureSelector` ranks per-feature measurements already taken
@@ -21,9 +22,10 @@ geometry (`core/simplify.py`) and leaves the dropping to the reader, so no verte
 removed at write time.
 """
 from .density_selector import DensitySelector
-from .feature_selector import AreaSelector, ClassSelector, FeatureSelector, FeatureStats
+from .feature_selector import (AreaSelector, ClassSelector, FeatureSelector, FeatureStats,
+                               StrokeSelector)
 from .ladder import Ladder
 from .selector import Selector
 
 __all__ = ["AreaSelector", "ClassSelector", "DensitySelector", "FeatureSelector",
-           "FeatureStats", "Ladder", "Selector"]
+           "FeatureStats", "Ladder", "Selector", "StrokeSelector"]

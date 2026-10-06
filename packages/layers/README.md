@@ -7,6 +7,8 @@ rendering each row group as it arrives.
 Part of [co-geoparquet](https://github.com/ready/co-geoparquet). The companion Python
 package, `co-geoparquet`, builds the artifacts this one reads.
 
+> **Developed with AI.** Most of this project's code, tests and documentation were written by AI coding assistants (Anthropic's Claude, through Claude Code), directed and reviewed by a human maintainer. It has a test suite and its performance numbers are measured, not estimated, but AI-written code can be wrong in ways that look right. Check its output against your own data, review it before you depend on it in production, and report anything that looks off.
+
 ## Install
 
 The `@ready` scope is served from GitHub Packages, so npm needs telling once per project
