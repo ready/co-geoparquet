@@ -209,8 +209,26 @@ export interface ManifestHeader {
    *
    * When this is present, every layer's `fields` also carries `byte_length_verr` — see
    * {@link vertexErrSpan}.
+   *
+   * `feature_cap: true` (a `--selector stroke` build) says every feature's codes are capped
+   * at that feature's own importance code, endpoints included -- so a feature's MAX code is
+   * its importance, and a threshold above it leaves none of its vertices standing. That is
+   * what licenses hiding a whole line rather than flooring it at its two ends (see
+   * `geoarrow.ts`'s `simplifyBatch`) and, with {@link ManifestHeader.level_codes}, choosing
+   * levels by code (`query.ts`'s `planView`). Read it through {@link featureCapGuard}.
    */
-  readonly vertex_err?: { readonly encoding?: string; readonly units?: string };
+  readonly vertex_err?: {
+    readonly encoding?: string;
+    readonly units?: string;
+    readonly feature_cap?: boolean;
+  };
+  /**
+   * One `[min, max]` pair per manifest layer, in layer order: the range of feature
+   * importance codes in that layer, descending (layer 0 holds the highest). Written beside
+   * `vertex_err.feature_cap`. Untrusted shape: read it through {@link levelCodes}, which
+   * answers `undefined` for anything malformed rather than failing the decode.
+   */
+  readonly level_codes?: readonly (readonly [number, number])[];
   readonly [key: string]: unknown;
 }
 
@@ -460,4 +478,65 @@ export function vertexErrSpan(layer: ManifestLayer, i: number): GeometrySpan | u
   if (length === undefined || !(length > 0)) return undefined;
   const [geomStart] = geometrySpan(layer, i);
   return [geomStart - length, geomStart];
+}
+
+/** The one `vertex_err` quantisation this reader understands (docs/FORMAT.md: "A reader
+ *  that does not recognise the `encoding` string must not interpret the column"). */
+export const VERTEX_ERR_ENCODING = "log2x8";
+
+/**
+ * Whether a manifest header declares a `vertex_err` column THIS reader can decode.
+ *
+ * Two ways to say no, and they are not the same: an artifact built without the column has
+ * no key at all (the common case, and a plain no-op), while an artifact written by a later
+ * co-geoparquet with a different quantisation has a key naming an `encoding` string this build has
+ * never heard of -- and thresholding those values against a `log2x8` code would drop real
+ * geometry at a scale nobody chose. Both answer `false`; only the second is worth a
+ * reader's attention, and neither is worth failing over, since un-thinned geometry is
+ * always a correct answer.
+ */
+export function readableVertexErr(header: ManifestHeader): boolean {
+  const declared = header.vertex_err;
+  if (declared === null || typeof declared !== "object") return false;
+  return (declared as { encoding?: unknown }).encoding === VERTEX_ERR_ENCODING;
+}
+
+/**
+ * The manifest's `level_codes`, validated, or `undefined` where they cannot be used: absent,
+ * on an artifact whose `vertex_err` this reader cannot decode (the codes are on that
+ * column's scale), or malformed in any way -- not one pair per layer, a pair that is not
+ * two integers in `[0, 255]` with `min <= max`, or maxima that RISE from one layer to the
+ * next (the ladder is coarse-to-fine, so importance only falls). Malformed is ignored, never
+ * fatal, exactly as an unknown `vertex_err` encoding is: without these the planner falls
+ * back to the row budget alone, which is what every artifact without them gets anyway.
+ */
+export function levelCodes(manifest: Manifest): readonly (readonly [number, number])[] | undefined {
+  const raw: unknown = manifest.header.level_codes;
+  if (!readableVertexErr(manifest.header) || !Array.isArray(raw)) return undefined;
+  if (raw.length !== manifest.layers.length || raw.length === 0) return undefined;
+  const code = (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 255;
+  let prevMax = Infinity;
+  for (const pair of raw) {
+    if (!Array.isArray(pair) || pair.length !== 2) return undefined;
+    const [lo, hi] = pair as unknown[];
+    if (!code(lo) || !code(hi) || lo > hi || hi > prevMax) return undefined;
+    prevMax = hi;
+  }
+  return raw as readonly (readonly [number, number])[];
+}
+
+/**
+ * The code below which a feature-capped LINE may be hidden outright, as a ceiling on the
+ * view's threshold: `qHide = min(qMin, featureCapGuard)`. It is layer 0's lowest importance
+ * code, so no level-0 feature can ever be hidden and the coarsest view can never go blank.
+ *
+ * `undefined` -- never hide, every line floors at its two ends as before -- unless the
+ * header declares a readable `vertex_err` with `feature_cap: true` AND valid
+ * {@link levelCodes}. A `feature_cap` without `level_codes` is deliberately not enough:
+ * without layer 0's range there is no guard, and an unguarded hide can empty the map.
+ */
+export function featureCapGuard(manifest: Manifest): number | undefined {
+  const declared = manifest.header.vertex_err;
+  if (declared === null || typeof declared !== "object" || declared.feature_cap !== true) return undefined;
+  return levelCodes(manifest)?.[0]?.[0];
 }

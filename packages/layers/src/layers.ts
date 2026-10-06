@@ -109,12 +109,13 @@ import type { GeoArrowPathLayerProps, GeoArrowPolygonLayerProps, GeoArrowScatter
 import type { RecordBatch } from "apache-arrow";
 
 import type { Manifest } from "./manifest.js";
+import { featureCapGuard } from "./manifest.js";
 import { readManifest } from "./io.js";
 import type { Bbox, ViewPlan } from "./query.js";
 import { planView } from "./query.js";
 import type { GeometryFamily, VertexListKind } from "./geoarrow.js";
 import { qMinForZoom, thinningLicensed, vertexListKindFromTypes } from "./geoarrow.js";
-import type { DrawableRowGroup, RowGroupFetcher } from "./view-plan.js";
+import type { DrawableRowGroup, RowGroupFetcher, SimplifyOptions } from "./view-plan.js";
 import { buildRowGroupBatch, streamViewPlan } from "./view-plan.js";
 import type { COGeoParquetLoadStats, COGeoParquetSource, MissingManifestMode } from "./layer-support.js";
 import { assertRenderableEncoding, familyForRecordBatch, planKeys, planParquetSource, plainManifest, plainModeNotice, plainPlan, resolveManifestSource, resolveParquetUrl, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
@@ -284,6 +285,12 @@ type _COGeoParquetLayerProps = {
    * flatten collapses to a minimal 4-vertex quad instead of disappearing (see
    * `geoarrow.ts`'s `simplifyBatch`). Zooming out therefore makes the picture cheaper, never
    * emptier.
+   *
+   * The one exception is an artifact whose header declares `vertex_err.feature_cap` with
+   * `level_codes` (a `--selector stroke` build): there the codes ARE the selection, so a line
+   * whose importance is below the threshold is hidden outright, and a level whose every
+   * feature is below it is not fetched (`query.ts`'s `planView`). Layer 0 is exempt from both, so the
+   * coarsest view still never goes blank.
    *
    * Silently a NO-OP on an artifact without the column, which is most of them: nothing
    * fails, no extra request is made, and every decoded vertex is drawn. That is why the
@@ -721,9 +728,16 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
   /** The thinning options both build paths take -- the current threshold plus, where a
    *  manifest header said so, whether the innermost lists are rings or lines. One accessor
    *  so an arrival and a re-thin cannot disagree about either. */
-  private _simplifyOptions(qMin: number): { qMin: number; lists?: VertexListKind } {
+  private _simplifyOptions(qMin: number): SimplifyOptions {
     const lists = this.state.lists;
-    return lists === null ? { qMin } : { qMin, lists };
+    const manifest = this.state.manifest;
+    // A plain read has no manifest and so no `feature_cap`; never hides there.
+    const hideGuard = manifest === null ? undefined : featureCapGuard(manifest);
+    return {
+      qMin,
+      ...(lists === null ? {} : { lists }),
+      ...(hideGuard === undefined ? {} : { hideGuard }),
+    };
   }
 
   /**
@@ -1064,6 +1078,10 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
       const bbox = viewportBoundsToBbox(this.context.viewport.getBounds());
       plan = planView(manifest, bbox, props.budget, {
         maxRanges: props.maxRanges,
+        // The threshold this plan's arrivals will be thinned at (settled just below by
+        // `_applyQMin`, from the same camera): on a `level_codes` artifact it also decides
+        // how far down the ladder is worth fetching. `0` is "no code plan".
+        qMin: this._qMinNow(),
         ...(props.maxDilation == null ? {} : { maxDilation: props.maxDilation }),
       });
       props.onPlan?.({ bbox, plan, manifest });

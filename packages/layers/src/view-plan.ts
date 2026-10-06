@@ -170,6 +170,12 @@ export interface SimplifyOptions {
    * header with `vertexListKindFor(header.geometry_types, depth)`.
    */
   readonly lists?: VertexListKind;
+  /**
+   * On a `vertex_err.feature_cap` artifact, layer 0's lowest importance code
+   * (`manifest.ts`'s `featureCapGuard`): lines whose every code is below
+   * `min(qMin, hideGuard)` are hidden rather than floored at their ends. Omitted never hides.
+   */
+  readonly hideGuard?: number;
 }
 
 /**
@@ -190,8 +196,9 @@ function thinAndBuild(
   depth: GeometryDepth | undefined,
   qMin: number,
   lists: VertexListKind | undefined,
+  hideGuard?: number,
 ): { thinned: FeatureBatch; batch: RecordBatch } {
-  const thinned = simplifyBatch(part, qMin, lists);
+  const thinned = simplifyBatch(part, qMin, lists, hideGuard);
   return { thinned, batch: buildRecordBatch(depth ?? inferDepth(part.offsets.length), thinned) };
 }
 
@@ -200,9 +207,9 @@ export function buildRowGroupBatch(
   group: number,
   part: FeatureBatch,
   depth: GeometryDepth | undefined,
-  { qMin = 0, lists }: SimplifyOptions = {},
+  { qMin = 0, lists, hideGuard }: SimplifyOptions = {},
 ): RowGroupBatch {
-  const { thinned, batch } = thinAndBuild(part, depth, qMin, lists);
+  const { thinned, batch } = thinAndBuild(part, depth, qMin, lists, hideGuard);
   return {
     level,
     group,
@@ -399,7 +406,7 @@ export async function loadViewPlan(
   depth: GeometryDepth | undefined,
   fetchRowGroup: RowGroupFetcher,
   signal?: AbortSignal,
-  { qMin = 0, lists }: SimplifyOptions = {},
+  { qMin = 0, lists, hideGuard }: SimplifyOptions = {},
 ): Promise<readonly LevelBatch[]> {
   // Collect the arrival-ordered stream, then re-impose plan order. Two orderings matter and
   // they are not the same one: `streamParts` hands parts over as the network delivers them,
@@ -430,7 +437,7 @@ export async function loadViewPlan(
     // Thinning AFTER the concat, not per part: the two give the same vertex set (the
     // threshold is per-vertex and the concat only renumbers offsets), and doing it once
     // over the merged batch means one pass instead of one per row group.
-    out.push({ level, batch: thinAndBuild(concatFeatureBatches(levelParts), depth, qMin, lists).batch });
+    out.push({ level, batch: thinAndBuild(concatFeatureBatches(levelParts), depth, qMin, lists, hideGuard).batch });
   }
   return out;
 }
