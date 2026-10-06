@@ -91,7 +91,7 @@ should not otherwise need changing.
 
 | CLI | Python | Default | What it does |
 |---|---|---|---|
-| `--selector {area,class}` | `selector=` | `area` | Which feature is more important: the bigger one (`area`), or the one in a more important class (`class`). See below |
+| `--selector {area,class,stroke}` | `selector=` | by geometry | Which feature is more important: the bigger one (`area`), the one in a more important class (`class`), or the longer continuous road (`stroke`). Unset, lines get `stroke` and polygons get `area`. See below |
 | `--class-order A,B,C` | `class_order=` | — | Class names coarsest first; required with `--selector=class` |
 | `--level-bytes N` | `level_bytes=` | `2097152` | How many bytes of geometry level 0 may hold, so how big the first paint is. See below |
 | `--level-ratio N` | `level_ratio=` | `4` | How much bigger each level's budget is than the one before it |
@@ -105,20 +105,65 @@ should not otherwise need changing.
 Every feature is **ranked**, then the ranking is **cut** into levels. The two flags do those
 two jobs.
 
-`--selector` decides the ranking.
+`--selector` decides the ranking. Leave it unset and the build picks from the file's
+geometry: `stroke` for LineString/MultiLineString, `area` for Polygon/MultiPolygon. Points
+always use the density quota above and take no selector.
 
 - **`area`** ranks by the area of the feature, largest first. It suits discrete shapes that
   differ in size, such as buildings or parcels: at a coarse zoom you want the big ones.
 - **`class`** ranks by a `class` column, in the order you give with `--class-order`, then by
   length within a class. It suits a network, where importance is a category rather than a
   size: motorways before residential streets, whatever their length.
+- **`stroke`** chains segments that continue each other straight through their junctions
+  into strokes (no class column needed), ranks strokes by length, and puts every segment of
+  a stroke in the same level, so a road is drawn whole or not at all. With `--vertex-err`
+  each stroke's importance also caps its vertices' codes, and the header records each
+  level's code range, so a reader hides strokes shorter than about 8 pixels and fetches only
+  the levels a zoom needs (see [FORMAT](/FORMAT#feature-capped-codes-and-level-codes)).
+
+For a line input:
+
+```sh
+co-geoparquet build roads.parquet roads.out.parquet --selector stroke --vertex-err
+co-geoparquet build roads.parquet roads.out.parquet --selector class \
+    --class-order motorway,trunk,primary,secondary,tertiary,residential,service
+```
+
+```python
+co_geoparquet.build("roads.parquet", "roads.out.parquet", selector="stroke", vertex_err=True)
+co_geoparquet.build("roads.parquet", "roads.out.parquet", selector="class",
+                    class_order=("motorway", "trunk", "primary", "secondary"))
+```
+
+`class` reads a column named `class`. Classes missing from `--class-order` go to the finest
+level.
 
 **Area is zero for lines.** `ST_Area` of a LineString is `0`, so ranking a line dataset by
-`area` gives every feature the same key and the ladder cuts it in essentially arbitrary
-places. Rank lines with `--selector class` instead. `class` is why the length tie-break
-exists: when a budget splits one class across two levels, the segments dropped from the
-coarser level are the short ones, which are sub-pixel at the zoom where that level is the
-finest thing drawn.
+`area` gives every feature the same key and the ladder cuts it in source row order. Lines
+only get `area` if you ask for it, and the build warns when you do:
+
+```text
+co-geoparquet: warning: selector='area' on an input with no area (lines?): every feature
+ranks the same, so levels are cut in source row order. Use selector='stroke' or 'class'
+for lines.
+```
+
+Rank lines with `stroke` or `class`. `class` is why its length tie-break exists: when
+a budget splits one class across two levels, the segments dropped from the coarser level are
+the short ones, which are sub-pixel at the zoom where that level is the finest thing drawn.
+
+Level 0 at the default 2 MiB budget, on Overture road segments (cells: occupied cells of a
+32×32 grid over the data; length: share of the dataset's total road length):
+
+| selector | LA, 682,066 lines (820 cells) | California, 5,219,738 lines (783 cells) |
+|---|---|---|
+| `area` | 19,929 lines · 34 cells · 2.7% | 17,585 lines · 8 cells · 0.2% |
+| `class` | 12,510 lines · 575 cells · 5.9% | 5,250 lines · 220 cells · 1.0% |
+| `stroke` | 14,161 lines · 607 cells · 5.5% | 3,231 lines · 305 cells · 1.0% |
+
+These counts measure reach, not continuity. What `stroke` adds is that its level 0 is whole
+roads: ranking single segments, by any measure, keeps pieces of a road and drops others, and
+the coarse levels then draw as scattered dashes.
 
 `--level-bytes` decides the cut, and it counts **bytes of geometry rather than features**.
 Level 0 takes features down the ranking until it has accumulated that many bytes. Each

@@ -118,7 +118,11 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from ..core.quantize import lonlat_to_xy
+from ..core.quantize import SCALE, lonlat_to_xy
+from ..lod.feature_selector import SELECTOR_NAMES
+
+#: Web Mercator world width in metres: the order-31 grid spans exactly this.
+MERCATOR_WORLD_M = 40075016.685578488
 from .duckdb import connect as _connect
 from .geometry import GeoArrowGeometry
 
@@ -266,6 +270,13 @@ def feature_metadata(con, src, geom_col, *, selector="area", class_column=None):
     networks) where geometry can be largest. `class_column` is required in this
     case; there is no default taxonomy column name.
 
+    `selector="stroke"`: `lod_input` is the length in order-31 GRID units (Web Mercator
+    metres, rescaled), because `lod.StrokeSelector` turns it into a `vertex_err` code and
+    those are grid units. Eight more int64 columns, `end_0`..`end_7`, carry each
+    LineString's first, second, second-to-last and last vertex on the quantized grid
+    (x, y each) - all `lod.build_strokes` needs to chain segments at shared nodes. They
+    are -1 for anything that is not a LineString.
+
     `cx`/`cy`/`ext` are always computed regardless of selector - see the module
     docstring for exactly what they are (quantized bbox center / extent, NOT a
     centroid) and why. One DuckDB scan (`ST_XMin`/`ST_XMax`/`ST_YMin`/`ST_YMax`)
@@ -296,8 +307,8 @@ def feature_metadata(con, src, geom_col, *, selector="area", class_column=None):
     which is what lets the explicit `ST_GeomFromWKB()` below work on real
     GeoParquet input.
     """
-    if selector not in ("area", "class"):
-        raise ValueError(f"unknown selector {selector!r}; expected 'area' or 'class'")
+    if selector not in SELECTOR_NAMES:
+        raise ValueError(f"unknown selector {selector!r}; expected one of {SELECTOR_NAMES}")
     if selector == "class" and class_column is None:
         raise ValueError(
             "selector='class' requires class_column: pass the name of the column "
@@ -306,7 +317,18 @@ def feature_metadata(con, src, geom_col, *, selector="area", class_column=None):
 
     src_str = str(src).replace("'", "''")
     geom_expr = f'ST_GeomFromWKB("{geom_col}")'
-    lod_expr = f'ST_Area({geom_expr})' if selector == "area" else f'"{class_column}"'
+    mercator = f"ST_Transform({geom_expr}, 'EPSG:4326', 'EPSG:3857', always_xy := true)"
+    lod_expr = {"area": f'ST_Area({geom_expr})',
+                "class": f'"{class_column}"',
+                "stroke": f"ST_Length({mercator}) * {SCALE / MERCATOR_WORLD_M!r}",
+                }[selector]
+    ends_col = ""
+    if selector == "stroke":
+        n = f"ST_NPoints({geom_expr})::INTEGER"
+        pts = [f"ST_PointN({geom_expr}, 1)", f"ST_PointN({geom_expr}, 2)",
+               f"ST_PointN({geom_expr}, {n} - 1)", f"ST_PointN({geom_expr}, {n})"]
+        ends_col = "".join(f", ST_X({p}) AS end_lon_{k}, ST_Y({p}) AS end_lat_{k}"
+                           for k, p in enumerate(pts))
 
     # `min_vertices=2` matches `GeoArrowGeometry.feature_stats`'s default exactly
     # (not exposed as a parameter there either - see its docstring/signature).
@@ -322,7 +344,7 @@ def feature_metadata(con, src, geom_col, *, selector="area", class_column=None):
                ST_XMin({geom_expr}) AS lon_min, ST_XMax({geom_expr}) AS lon_max,
                ST_YMin({geom_expr}) AS lat_min, ST_YMax({geom_expr}) AS lat_max,
                ST_NPoints({geom_expr}) AS npoints,
-               {renderable_expr(geom_expr)} AS renderable{length_col}
+               {renderable_expr(geom_expr)} AS renderable{length_col}{ends_col}
         FROM read_parquet('{src_str}')
     """
     t = con.execute(query).to_arrow_table()
@@ -371,6 +393,14 @@ def feature_metadata(con, src, geom_col, *, selector="area", class_column=None):
     }
     if selector == "class":
         columns["length"] = t.column("length")
+    if selector == "stroke":
+        for k in range(4):
+            lon = np.asarray(t.column(f"end_lon_{k}").to_pylist(), dtype=np.float64)
+            lat = np.asarray(t.column(f"end_lat_{k}").to_pylist(), dtype=np.float64)
+            ok = np.isfinite(lon) & np.isfinite(lat)
+            qx, qy = lonlat_to_xy(np.where(ok, lon, 0.0), np.where(ok, lat, 0.0))
+            columns[f"end_{2 * k}"] = pa.array(np.where(ok, qx, -1).astype(np.int64))
+            columns[f"end_{2 * k + 1}"] = pa.array(np.where(ok, qy, -1).astype(np.int64))
     return pa.table(columns)
 
 
@@ -389,6 +419,7 @@ class GeoParquetReader:
         self._memory_limit = memory_limit
         self._con = None
         self._depth = None
+        self._geom_type = None
 
         # The footer, and nothing else: resolving the column and validating the
         # CRS must not cost a scan, because every caller does both. Kept (not
@@ -444,8 +475,18 @@ class GeoParquetReader:
                 raise ValueError(
                     f"{self.path}: geometry column {self.geometry_column!r} is empty")
             wkb = np.asarray(batch.column(0).to_pylist(), dtype=object)
-            self._depth = GeoArrowGeometry.from_wkb(wkb).depth
+            geom = GeoArrowGeometry.from_wkb(wkb)
+            self._depth, self._geom_type = geom.depth, geom.geom_type
         return self._depth
+
+    @property
+    def geom_type(self):
+        """The GeoParquet geometry family of the first feature, e.g. `"LineString"` or
+        `"MultiPolygon"`: the same one-row peek as `depth`, which tells a depth-2
+        MultiLineString apart from a Polygon."""
+        if self._depth is None:
+            self.depth
+        return self._geom_type
 
     def sidecar(self, *, selector="area", class_column=None):
         """One small row per feature - see `io/reader.py`'s module docstring."""

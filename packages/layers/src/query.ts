@@ -7,7 +7,7 @@ import type { HilbertRange, HilbertRangesOptions } from "./hilbert.js";
 import { hilbertRanges } from "./hilbert.js";
 import { lonlatToXY, SCALE } from "./mercator.js";
 import type { Manifest, ManifestLayer } from "./manifest.js";
-import { requireField } from "./manifest.js";
+import { levelCodes, requireField } from "./manifest.js";
 
 /** First index i in [0, arr.length) such that arr[i] > v (`"gt"`) or arr[i] >= v (`"ge"`);
  *  `arr` sorted ascending. */
@@ -116,6 +116,15 @@ export interface PlanViewOptions extends HilbertRangesOptions {
    * group the dilated box would sweep in. Default {@link DEFAULT_MAX_DILATION}.
    */
   readonly maxDilation?: number;
+  /**
+   * The view's `vertex_err` threshold (`geoarrow.ts`'s `qMinForZoom`), or omitted/`0` when
+   * not thinning. On an artifact whose header carries `level_codes` (see `manifest.ts`'s
+   * {@link levelCodes}) it caps the climb: layer `L > 0` is planned only if its most
+   * important feature reaches the threshold, `level_codes[L][1] >= qMin` -- a finer layer
+   * whose every feature is below it would be fetched only to be hidden. The row budget can
+   * still stop the climb earlier, never later. Without `level_codes` this is ignored.
+   */
+  readonly qMin?: number;
 }
 
 /**
@@ -169,7 +178,10 @@ export function planView(
   budget = 500_000,
   opts: PlanViewOptions = {},
 ): ViewPlan {
-  const { maxDilation = DEFAULT_MAX_DILATION, ...rangeOpts } = opts;
+  const { maxDilation = DEFAULT_MAX_DILATION, qMin = 0, ...rangeOpts } = opts;
+  // The code plan: a prefix of the ladder, since `levelCodes` only validates maxima that
+  // never rise from one layer to the next. `undefined` leaves the budget as the only limit.
+  const codes = qMin > 0 ? levelCodes(manifest) : undefined;
   const [w, s, e, n] = bbox;
   const [x0, y1] = lonlatToXY(w, s);
   const [x1, y0] = lonlatToXY(e, n);
@@ -205,6 +217,8 @@ export function planView(
   for (let L = 0; L < manifest.layers.length; L++) {
     // Non-null: L is bounded by manifest.layers.length in the loop condition.
     const layer = manifest.layers[L]!;
+    // Non-null: `levelCodes` guarantees one pair per layer.
+    if (L > 0 && codes !== undefined && codes[L]![1] < qMin) break;
     // A geometry row group is SELECTED against the ranges of the query box dilated by its
     // own `max_extent` (see `dilationBucket`) — a row group reached only by the dilation
     // still has to be fetched, or the features that cross in from outside never arrive —

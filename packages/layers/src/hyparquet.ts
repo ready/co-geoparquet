@@ -106,7 +106,7 @@ import type {
   Span,
 } from "./buffer.js";
 import type { COGeoParquetColumn, COGeoParquetFetchStats, GeometrySource } from "./layer-support.js";
-import { geometrySpan, requireField, vertexErrSpan } from "./manifest.js";
+import { geometrySpan, readableVertexErr, requireField, vertexErrSpan } from "./manifest.js";
 import type { Manifest, ParquetSchemaElement } from "./manifest.js";
 import type { AttributeColumn, FeatureBatch, GeometryDepth } from "./geoarrow.js";
 import { depthForGeometryTypes, geoArrowType } from "./geometry-types.js";
@@ -438,28 +438,10 @@ function interpretSchema(elements: readonly ParquetSchemaElement[]): Interpreted
   return first?.name === "schema" ? asRooted : asForest;
 }
 
-/** The `vertex_err` column's name and the one quantisation this reader understands
- *  (docs/FORMAT.md: "A reader that does not recognise the `encoding` string must not
- *  interpret the column"). */
+/** The `vertex_err` column's name. Its quantisation check lives in `manifest.ts` (the
+ *  planner needs it too, and must not import this module); re-exported here unchanged. */
 export const VERTEX_ERR_COLUMN = "vertex_err";
-export const VERTEX_ERR_ENCODING = "log2x8";
-
-/**
- * Whether a manifest header declares a `vertex_err` column THIS reader can decode.
- *
- * Two ways to say no, and they are not the same: an artifact built without the column has
- * no key at all (the common case, and a plain no-op), while an artifact written by a later
- * co-geoparquet with a different quantisation has a key naming an `encoding` string this build has
- * never heard of -- and thresholding those values against a `log2x8` code would drop real
- * geometry at a scale nobody chose. Both answer `false`; only the second is worth a
- * reader's attention, and neither is worth failing over, since un-thinned geometry is
- * always a correct answer.
- */
-export function readableVertexErr(header: Manifest["header"]): boolean {
-  const declared = header.vertex_err;
-  if (declared === null || typeof declared !== "object") return false;
-  return (declared as { encoding?: unknown }).encoding === VERTEX_ERR_ENCODING;
-}
+export { VERTEX_ERR_ENCODING, readableVertexErr } from "./manifest.js";
 
 /**
  * The Parquet schema subtree for `vertex_err: list<uint8>`, synthesized from the GEOMETRY

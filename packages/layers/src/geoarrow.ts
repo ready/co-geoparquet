@@ -457,7 +457,8 @@ export function vertexListKindFor(
 
 /**
  * Thin a batch's geometry to the Douglas-Peucker vertex set at threshold `qMin`, rebuilding
- * the vertex offsets level -- WITHOUT ever removing a feature.
+ * the vertex offsets level -- WITHOUT ever removing a feature from the batch (a hidden line,
+ * below, stays as a row with an empty vertex list).
  *
  * PURE: the input batch is untouched, which is what lets a layer keep the full decoded
  * batch cached and re-derive a coarser one whenever the camera moves enough to change
@@ -480,18 +481,35 @@ export function vertexListKindFor(
  * coarse level for. The ladder chose those features; the tolerance is not entitled to
  * un-choose them.
  *
- * So no ring, no part and no feature is ever removed. Where thresholding leaves an innermost
+ * So no ring, no part and no feature is ever removed (bar the one exception below). Where thresholding leaves an innermost
  * list below a valid minimum, the list collapses to its most important vertices instead:
  *
  *   - a RING (`lists === "rings"`, i.e. Polygon/MultiPolygon) keeps its 3 highest-coded
  *     non-closing vertices, ordered by `(code desc, original index asc)` and then restored
  *     to original order, plus its closing vertex -- a minimal valid closed ring of 4. Its
  *     first vertex codes 255, so it is always among the 3, and the result is always closed;
- *   - a LINE (`lists === "lines"`: LineString, MultiLineString, MultiPoint) has a floor of 2,
- *     which thresholding already guarantees, since both of a line's ends code 255;
+ *   - a LINE (`lists === "lines"`: LineString, MultiLineString, MultiPoint) has a floor of 2:
+ *     its top-ranked non-final vertex plus its last. On an ordinary artifact both ends code
+ *     255, so thresholding already guarantees it; on a `feature_cap` one both ends carry
+ *     the feature's own (maximal) code, so the floor picks the first and last vertex;
  *   - a HOLE follows the ring rule like any other ring, so it becomes a tiny quad rather
  *     than vanishing. That is both simpler and monotone; a hole that disappeared while its
  *     outer ring shrank would change which way the fill went.
+ *
+ * ## The one exception: hiding a feature-capped line
+ *
+ * On a `vertex_err.feature_cap` artifact (a `--selector stroke` build) a line's codes are
+ * capped at its own importance, so its MAX code is that importance and every vertex of an
+ * unimportant line falls below a coarse threshold together. There the ladder's division of
+ * labour is the other way round -- the codes ARE the selection -- so `hideGuard` (from
+ * `manifest.ts`'s `featureCapGuard`: layer 0's lowest code) turns the floor off for such
+ * lines: an innermost LINE list whose every code is `< min(qMin, hideGuard)` keeps ZERO
+ * vertices. The `min` with layer 0's lowest code is what keeps the coarsest level whole, so
+ * no view can go blank. Rings ignore `hideGuard` entirely. The feature keeps its row --
+ * `lodLevel`, attributes and upper offsets are untouched -- with an empty list, which
+ * deck.gl's path tesselator already sizes as zero (fewer than 2 points is an invalid path,
+ * drawn as nothing and never picked); dropping the row instead would mean rebuilding every
+ * per-feature array on each re-thin for no visible difference.
  *
  * The floor can only ever put back vertices the list already had, so a list at or below its
  * minimum is a fixed point of it -- a 4-vertex quad, or a 3-vertex ring in the source data,
@@ -506,7 +524,10 @@ export function vertexListKindFor(
  * Thresholds are nested (docs/FORMAT.md: a coarser tolerance's kept set is a subset of a
  * finer one's) and the floor rule preserves that, so thinning at `q` and then at `q' >= q`
  * gives exactly what thinning at `q'` directly would -- pinned by a property test in
- * `test/simplify.test.ts`. The floor is what makes this need an argument rather than being
+ * `test/simplify.test.ts`. Hiding keeps it: whether a line is hidden depends only on its
+ * max code, which thinning never removes (the threshold keeps it if it is `>= q`, and the
+ * floor's top-ranked pick is it otherwise), and `min(q, guard)` only rises with `q`. The
+ * floor is what makes this need an argument rather than being
  * obvious, and the argument is: if thresholding at `q` keeps 4 or more of a ring's vertices
  * then it has kept all 3 of the ring's top-ranked ones (any of them missing would mean 3+
  * other vertices outrank it, contradicting its rank), so the ring's top-3 is unchanged in
@@ -521,11 +542,14 @@ export function vertexListKindFor(
  *              own answer (`>= 2` is rings). Get it from a manifest header with
  *              {@link vertexListKindFor}, which is what tells a depth-2 MultiLineString
  *              apart from a Polygon.
+ * @param hideGuard a `feature_cap` artifact's layer-0 minimum code (`featureCapGuard`);
+ *                  omitted never hides a line. See "The one exception" above.
  */
 export function simplifyBatch(
   batch: FeatureBatch,
   qMin: number,
   lists?: VertexListKind,
+  hideGuard?: number,
 ): FeatureBatch {
   const err = batch.vertexErr;
   // The two "nothing to do" tests that need nothing but the arguments come FIRST, so a
@@ -542,6 +566,8 @@ export function simplifyBatch(
   // never raise it past what the nesting admits.
   const ringed = depth >= 2 && lists !== "lines";
   const minVertices = ringed ? 4 : 2;
+  // Lines whose every code is below this are hidden outright; 0 (never) without a guard.
+  const qHide = ringed || hideGuard === undefined ? 0 : Math.min(qMin, hideGuard);
   const inner = batch.offsets[depth - 1]!;
   const keep = new Uint8Array(batch.x.length);
   /** Reused across lists, so the floor does not allocate per ring over a million-vertex
@@ -555,6 +581,11 @@ export function simplifyBatch(
     const from = inner[l]!;
     const to = inner[l + 1]!;
     if (to <= from) continue;
+    if (qHide > 0) {
+      let max = 0;
+      for (let v = from; v < to; v++) if (err[v]! > max) max = err[v]!;
+      if (max < qHide) { thresholdDropped += to - from; continue; }
+    }
     let kept = 0;
     for (let v = from; v < to; v++) {
       if (err[v]! >= qMin) { keep[v] = 1; kept += 1; }
@@ -607,7 +638,7 @@ export function simplifyBatch(
   innerOffsets[inner.length - 1] = acc;
 
   // Every level above the vertex level is unchanged -- no list lost a child and no feature
-  // was removed -- so they are passed through by REFERENCE rather than rebuilt, and so are
+  // was removed (a hidden line is an empty list, not a missing one) -- so they are passed through by REFERENCE rather than rebuilt, and so are
   // the per-feature arrays. `offsets` itself is a fresh array only because its last entry
   // differs; the arrays inside it are the caller's own.
   const offsets = [...batch.offsets.slice(0, depth - 1), innerOffsets];

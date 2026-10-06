@@ -293,3 +293,47 @@ def test_a_split_class_drops_the_short_segments_first(tmp_path, segments_one_cla
         "the four longest segments, not an arbitrary subset")
     order = np.argsort(-lengths, kind="stable")
     assert np.all(np.diff(lv[order].astype(int)) >= 0)
+
+
+def test_the_area_selector_warns_on_lines(tmp_path, segments_one_class):
+    src, _ = segments_one_class
+    with pytest.warns(UserWarning, match="selector='area' on an input with no area"):
+        _levels(_cfg(tmp_path, selector="area", level_bytes=128), src)
+
+
+def test_the_area_selector_stays_quiet_on_polygons(tmp_path):
+    from shapely import box, to_wkb
+    import warnings
+    src = _write_geoparquet(tmp_path / "poly.parquet",
+                            [to_wkb(box(-118.3, 34.0, -118.29, 34.01))] * 3, {})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        _levels(_cfg(tmp_path, selector="area", level_bytes=128), src)
+
+
+def test_the_stroke_selector_caps_vertex_err_and_records_level_codes(tmp_path):
+    """Three collinear segments chain into one stroke; every vertex code is capped at the
+    stroke's code, and the header says so."""
+    from shapely import LineString, to_wkb
+    from co_geoparquet.manifest.format import Manifest
+    wkb = [to_wkb(LineString([(-118.30 + 0.01 * i, 34.0), (-118.295 + 0.01 * i, 34.001),
+                              (-118.29 + 0.01 * i, 34.0)])) for i in range(3)]
+    wkb.append(to_wkb(LineString([(-117.0, 33.0), (-117.0, 33.0001)])))   # short, alone
+    src = _write_geoparquet(tmp_path / "strokes.parquet", wkb)
+    cfg = _cfg(tmp_path, selector="stroke", vertex_err=True)
+    VertexPipeline(cfg).build(str(src))
+
+    header = Manifest.read(cfg.out_manifest).header
+    assert header["vertex_err"]["feature_cap"] is True
+    codes = header["level_codes"]
+    assert all(lo <= hi for lo, hi in codes)
+    schema = pq.read_schema(cfg.out_parquet)
+    assert schema.field("vertex_err").type == pa.list_(pa.field("element", pa.uint8(),
+                                                                nullable=False)), (
+        "capping must keep the column's exact type: readers depend on the required leaf")
+    verr = pq.read_table(cfg.out_parquet, columns=["vertex_err"]).column(0).to_pylist()
+    maxes = sorted(max(v) for v in verr)
+    assert 255 not in maxes, "endpoints are capped too"
+    assert maxes[:1] != maxes[1:2] and len(set(maxes[1:])) == 1, (
+        "the three chained segments share one stroke code; the lone one has its own")
+
