@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.5](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.4...co-geoparquet-v0.1.5) (2026-10-06)
+
+
+### Features
+
+* **selector:** update default selector behavior for geometry types ([3d42d54](https://github.com/ready/co-geoparquet/commit/3d42d54d801d3f8719368b9514a663bcc5e8a20f))
+
 ## [0.1.4](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.3...co-geoparquet-v0.1.4) (2026-09-24)
 
 
