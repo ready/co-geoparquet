@@ -4,7 +4,7 @@
  * See docs/FORMAT.md for the normative GPQM3 spec.
  */
 
-export const VERSION = "0.1.2" as const; // x-release-please-version
+export const VERSION = "0.1.3" as const; // x-release-please-version
 
 export { SCALE, MAX_LAT, ORDER, lonlatToXY, xyToLonLat } from "./mercator.js";
 export type { GridXY, LonLat } from "./mercator.js";
