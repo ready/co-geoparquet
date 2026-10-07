@@ -100,11 +100,20 @@ header, drops it for the session, and records the downgrade in `stats().etagEnfo
 as `"response-etag"` instead of `"if-match"` — but allowing `if-match` is what gets you the
 strong guarantee.
 
-`if-none-match` is there for conditional revalidation by caches and CDNs.
+`if-none-match` is what lets the browser revalidate instead of re-downloading. The reader
+never takes an object's version from the browser cache: the manifest fetch, the `.gpqm`
+existence probe, and the one-byte probe that sizes the Parquet and pins its `ETag` all go
+out with `cache: "no-cache"`. That costs a round trip that ends in `304` when nothing
+changed, and it holds even for an object served as `immutable`, which the browser would
+otherwise reuse for a year without asking. Range reads still come from the cache. A read
+carrying `If-Match` bypasses the browser cache anyway. In `"response-etag"` mode, a cached
+range whose `ETag` differs from the pin is read once more with `cache: "reload"`, and only a
+server that still answers with another `ETag` counts as a change.
 
-A detected overwrite surfaces as [`ObjectChangedError`](/guide/errors#objectchangederror):
-ranges already read belong to the previous version, so retrying cannot help and the app
-should say "artifact changed, reload".
+So a page loaded after an overwrite reads the new version, whatever the cache headers say. A
+page that was already open during the overwrite gets
+[`ObjectChangedError`](/guide/errors#objectchangederror): ranges already read belong to the
+previous version, so retrying cannot help and the app should say "artifact changed, reload".
 
 ## Versioned keys
 
@@ -122,10 +131,9 @@ That gives you three things at once:
 
 - **No torn reads.** A session that opened yesterday's key keeps reading yesterday's
   bytes; its `ETag` pin never fires because nothing under that key changed.
-- **Cacheable forever.** An immutable key can carry
-  `Cache-Control: public, max-age=31536000, immutable`, so a CDN and the browser stop
-  revalidating. Overwritten keys cannot: a stale cached range is indistinguishable from a
-  live one.
+- **Nothing to purge.** The browser revalidates with whatever answers it, so with a CDN in
+  front of the bucket an overwritten key has to be purged there too, or the CDN keeps
+  answering with the old version. A new key has nothing cached anywhere.
 - **A trivial rollback.** Point the page back at the previous prefix.
 
 Keep the pair together — the manifest resolves its companion Parquet **relative to the
