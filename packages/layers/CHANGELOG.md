@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.3](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.1.2...co-geoparquet-layers-v0.1.3) (2026-10-07)
+
+
+### Features
+
+* **buffer, io:** implement fetch revalidation and add related tests ([ba55603](https://github.com/ready/co-geoparquet/commit/ba55603c322c4b2713c107f3c18c945448ba7042))
+
 ## [0.1.2](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.1.1...co-geoparquet-layers-v0.1.2) (2026-09-24)
 
 
