@@ -32,11 +32,12 @@ import {
   limiter,
   planSpans,
   planSpansFromRanges,
+  probeExists,
   probeObject,
   rangeBuffer,
   spanBuffer,
 } from "../src/buffer.js";
-import type { FetchLike, FooterMetadata } from "../src/buffer.js";
+import type { FetchCacheMode, FetchLike, FooterMetadata } from "../src/buffer.js";
 
 // ---- fixtures ----------------------------------------------------------------------
 
@@ -371,11 +372,12 @@ function fakeFetch(handler: (url: string, init: {
   method?: string | undefined;
   headers?: Record<string, string> | undefined;
   signal?: AbortSignal | undefined;
+  cache?: FetchCacheMode | undefined;
 }) => { status: number; headers?: Record<string, string>; bytes?: number } | Error) {
-  const calls: { url: string; method: string; headers: Record<string, string> }[] = [];
+  const calls: { url: string; method: string; headers: Record<string, string>; cache: FetchCacheMode | undefined }[] = [];
   const impl: FetchLike = (url, init = {}) => {
     const headers = (init.headers ?? {}) as Record<string, string>;
-    calls.push({ url: String(url), method: init.method ?? "GET", headers });
+    calls.push({ url: String(url), method: init.method ?? "GET", headers, cache: init.cache });
     const out = handler(String(url), init);
     if (out instanceof Error) return Promise.reject(out);
     const map = new Map(Object.entries(out.headers ?? {}).map(([k, v]) => [k.toLowerCase(), v]));
@@ -419,6 +421,28 @@ test("probeObject: a server that reports no usable size fails loudly", async () 
   const { impl } = fakeFetch((_url, init) =>
     init.method === "HEAD" ? { status: 200, headers: { "content-length": "0" } } : { status: 200, bytes: 1 });
   await assert.rejects(() => probeObject("https://host/a.parquet", { fetchImpl: impl }), /did not report a usable size/);
+});
+
+test("probeObject: the byte-0 GET and its HEAD fallback both revalidate with the server", async () => {
+  // The pin is the session's idea of WHICH version it is reading, so it must come from the
+  // server, never from a browser cache entry for an object that has since been replaced --
+  // a host that serves `Cache-Control: immutable` would otherwise pin a stale ETag for a
+  // year, and every `If-Match` read after it would 412.
+  const { impl, calls } = fakeFetch((_url, init) =>
+    init.method === "HEAD"
+      ? { status: 200, headers: { "content-length": "1234", etag: '"h"' } }
+      : { status: 206, bytes: 1 });
+  await probeObject("https://host/a.parquet", { fetchImpl: impl });
+  assert.deepEqual(calls.map((c) => [c.method, c.cache]), [["GET", "no-cache"], ["HEAD", "no-cache"]]);
+});
+
+test("probeExists: the byte-0 GET and its HEAD fallback both revalidate with the server", async () => {
+  // A manifest that was published after the page last looked must be found, and one that
+  // was deleted must not be: existence is as version-sensitive as the ETag.
+  const { impl, calls } = fakeFetch((_url, init) =>
+    init.method === "HEAD" ? { status: 200 } : { status: 500 });
+  assert.deepEqual(await probeExists("https://host/a.gpqm", { fetchImpl: impl }), { present: true, status: 200 });
+  assert.deepEqual(calls.map((c) => [c.method, c.cache]), [["GET", "no-cache"], ["HEAD", "no-cache"]]);
 });
 
 // ---- rangeBuffer -------------------------------------------------------------------
@@ -494,6 +518,36 @@ test("rangeBuffer: a host that rejects If-Match degrades to comparing response E
   const stats2 = createFetchStats('"v1"');
   const buf2 = rangeBuffer({ url: "https://host/a.parquet", byteLength: 1000, etag: '"v1"', stats: stats2, fetchImpl: changed.impl, ifMatch: "never" });
   await assert.rejects(() => Promise.resolve(buf2.slice(0, 16)), ObjectChangedError);
+});
+
+test("rangeBuffer: range reads leave the browser cache alone", async () => {
+  // Revalidation is for the probes. A range under a pinned ETag is either carrying
+  // `If-Match` (which a browser never answers from cache) or is checked against the pin
+  // on arrival, so it may be served from cache like any other immutable bytes.
+  const { impl, calls } = fakeFetch(() => ({ status: 206, headers: { etag: '"v1"' }, bytes: 16 }));
+  const buf = rangeBuffer({ url: "https://host/a.parquet", byteLength: 1000, etag: '"v1"', stats: createFetchStats('"v1"'), fetchImpl: impl });
+  await buf.slice(0, 16);
+  assert.equal(calls[0]!.cache, undefined);
+});
+
+test("rangeBuffer: a stale cached range is re-read from the server before it counts as a change", async () => {
+  // Without `If-Match` (a host whose CORS refuses it), a browser may answer a range from a
+  // cache entry for the PREVIOUS version of the object while the pin, taken fresh, names the
+  // current one. That is a stale cache, not a changed object: re-read once bypassing the
+  // cache, and only a server that still answers with another ETag is ObjectChangedError.
+  const { impl, calls } = fakeFetch((_url, init) =>
+    ({ status: 206, headers: { etag: init.cache === "reload" ? '"v2"' : '"v1"' }, bytes: 16 }));
+  const stats = createFetchStats('"v2"');
+  const buf = rangeBuffer({ url: "https://host/a.parquet", byteLength: 1000, etag: '"v2"', stats, fetchImpl: impl, ifMatch: "never" });
+  assert.equal((await buf.slice(0, 16)).byteLength, 16);
+  assert.deepEqual(calls.map((c) => c.cache), [undefined, "reload"]);
+  assert.equal(stats.requests, 2, "the re-read is a request on the wire");
+  assert.equal(stats.failed, 0);
+
+  const changed = fakeFetch(() => ({ status: 206, headers: { etag: '"v9"' }, bytes: 16 }));
+  const buf2 = rangeBuffer({ url: "https://host/a.parquet", byteLength: 1000, etag: '"v2"', stats: createFetchStats('"v2"'), fetchImpl: changed.impl, ifMatch: "never" });
+  await assert.rejects(() => Promise.resolve(buf2.slice(0, 16)), ObjectChangedError);
+  assert.deepEqual(changed.calls.map((c) => c.cache), [undefined, "reload"], "re-read once, then give up");
 });
 
 test("rangeBuffer: a non-206/200 status is a plain range failure, distinct from a changed object", async () => {

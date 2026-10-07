@@ -633,15 +633,23 @@ export function createFetchStats(etag: string | null): FetchStats {
 
 // ---- the object probe ----------------------------------------------------------------
 
+/** The two `fetch` cache modes this module asks for. `"no-cache"` keeps using the browser
+ *  cache but revalidates every entry with the server first (a `304` when nothing changed),
+ *  whatever `Cache-Control` the host sent -- `immutable` included. `"reload"` skips the
+ *  cache for the request and refreshes the entry with what the server answers. */
+export type FetchCacheMode = "no-cache" | "reload";
+
 /** The subset of `fetch` this module uses, so tests (and a caller that needs to add auth
  *  headers or route through a proxy) can supply their own. The global `fetch` satisfies
- *  it structurally. */
+ *  it structurally. A custom implementation that ignores `cache` still works; it just
+ *  gives up the protection against a stale browser cache described on {@link probeObject}. */
 export type FetchLike = (
   url: string,
   init?: {
     method?: string | undefined;
     headers?: Record<string, string> | undefined;
     signal?: AbortSignal | undefined;
+    cache?: FetchCacheMode | undefined;
   },
 ) => Promise<{
   readonly status: number;
@@ -659,6 +667,7 @@ const defaultFetch: FetchLike = (url, init) => {
   if (init?.method !== undefined) request.method = init.method;
   if (init?.headers !== undefined) request.headers = init.headers;
   if (init?.signal !== undefined) request.signal = init.signal;
+  if (init?.cache !== undefined) request.cache = init.cache;
   return fetch(url, request);
 };
 
@@ -709,7 +718,7 @@ export async function probeObject(
     const m = /\/\s*(\d+)\s*$/.exec(cr);
     if (m) return { byteLength: Number(m[1]), etag: r.headers.get("etag") };
   }
-  const h = await fetchImpl(url, { method: "HEAD", signal });
+  const h = await fetchImpl(url, { method: "HEAD", signal, cache: "no-cache" });
   if (!h.ok) throw new Error(`could not size ${url} (HTTP ${h.status})`);
   const len = Number(h.headers.get("content-length"));
   if (!Number.isFinite(len) || len <= 0) {
@@ -766,7 +775,7 @@ export async function probeExists(
   }
   // Anything else is not an answer about existence -- ask HEAD as well.
   try {
-    const h = await fetchImpl(url, { method: "HEAD", signal });
+    const h = await fetchImpl(url, { method: "HEAD", signal, cache: "no-cache" });
     return { present: h.ok, status: h.status };
   } catch (e) {
     if (isAbort(e)) throw e;
@@ -776,14 +785,19 @@ export async function probeExists(
 
 /** The `Range: bytes=0-0` GET both probes open with, or `undefined` when the request itself
  *  failed (a network error, a CORS refusal) and HEAD should be asked instead. An abort is
- *  the caller cancelling the load, not a reason to try HEAD, so it propagates. */
+ *  the caller cancelling the load, not a reason to try HEAD, so it propagates.
+ *
+ *  Both probes revalidate (`cache: "no-cache"`), as does their HEAD fallback: they answer
+ *  WHICH version of the object exists, and a publisher may replace it in place. Answered
+ *  from a browser cache entry that a host marked `immutable`, the probe would pin last
+ *  year's ETag and every `If-Match` read after it would fail as a changed object. */
 async function oneByteGet(
   url: string,
   fetchImpl: FetchLike,
   signal: AbortSignal | undefined,
 ): Promise<Awaited<ReturnType<FetchLike>> | undefined> {
   try {
-    return await fetchImpl(url, { headers: { Range: "bytes=0-0" }, signal });
+    return await fetchImpl(url, { headers: { Range: "bytes=0-0" }, signal, cache: "no-cache" });
   } catch (e) {
     if (isAbort(e)) throw e;
     return undefined;
@@ -969,9 +983,20 @@ export function rangeBuffer(options: RangeBufferOptions): AsyncBuffer {
       // The second mechanism, and the only one that survives a host refusing `If-Match`:
       // a response that carries an ETag must carry OUR ETag. A host that sends none leaves
       // this read unverified, which is the same degradation an unpinned session accepts.
-      const served = res.headers.get("etag");
+      //
+      // A mismatch is re-read once bypassing the cache before it counts. Without `If-Match`
+      // the browser may answer from a cache entry for the previous version while the pin,
+      // taken by a revalidating probe, names the current one: a stale cache, not a changed
+      // object. Only a server that still answers with another ETag is ObjectChangedError.
+      let served = res.headers.get("etag");
       if (etag !== null && served !== null && served !== etag) {
-        throw new ObjectChangedError(url, etag, served);
+        stats.requests++;
+        res = await fetchImpl(url, { headers: { Range: range }, signal, cache: "reload" });
+        if (res.status !== 206 && res.status !== 200) {
+          throw new Error(`range read failed: HTTP ${res.status} for bytes=${start}-${hi - 1}`);
+        }
+        served = res.headers.get("etag");
+        if (served !== null && served !== etag) throw new ObjectChangedError(url, etag, served);
       }
       const buf = await res.arrayBuffer();
       stats.completed++;
