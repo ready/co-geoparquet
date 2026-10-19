@@ -8,7 +8,7 @@
     "packages/layers": {
       "release-type": "node",
       "component": "co-geoparquet-layers",
-      "package-name": "@ready/co-geoparquet-layers",
+      "package-name": "@ready.net/co-geoparquet-layers",
       "changelog-path": "CHANGELOG.md",
       "extra-files": [
         "src/index.ts"

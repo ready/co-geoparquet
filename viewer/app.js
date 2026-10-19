@@ -1,5 +1,5 @@
 /**
- * Demo viewer for @ready/co-geoparquet-layers: loads a cloud-optimized GeoParquet artifact (manifest +
+ * Demo viewer for @ready.net/co-geoparquet-layers: loads a cloud-optimized GeoParquet artifact (manifest +
  * companion Parquet) and draws it with `COGeoParquetLayer` -- switching between deck.gl
  * layer types that make sense for whatever geometry family the loaded artifact actually
  * turns out to be (derived from the data, not hardcoded per dataset).
@@ -39,7 +39,7 @@
  *
  * ## Where things come from
  *
- * - `@ready/co-geoparquet-layers` itself: consumed by RELATIVE PATH from its compiled output
+ * - `@ready.net/co-geoparquet-layers` itself: consumed by RELATIVE PATH from its compiled output
  *   (`../packages/layers/dist/src/*.js`), no npm publish, per this demo's brief. Note the
  *   actual build output lives at `dist/src/*.js`, not `dist/*.js` as package.json's
  *   `main`/`types` claim (tsconfig.json's `rootDir: "."` + `include: ["src/**", "test/**"]`
@@ -62,7 +62,7 @@
  *   `Deck` instance constructs and a `GeoArrowScatterplotLayer` renders real data with this
  *   exact set). This matters beyond just avoiding a thrown error: the browser's module
  *   cache treats two `import`s of the identical resolved URL as one singleton module, so
- *   `@ready/co-geoparquet-layers`'s own `apache-arrow`-built `RecordBatch` (via the import map in
+ *   `@ready.net/co-geoparquet-layers`'s own `apache-arrow`-built `RecordBatch` (via the import map in
  *   index.html) and `@geoarrow/geoarrow-js`'s internal `instanceof Struct`/`instanceof
  *   List` runtime type checks need to share the same class identities -- a version mismatch
  *   here would fail silently (no thrown error, just geometry nobody recognizes) rather than
@@ -283,7 +283,7 @@ const NO_VALUE_COLOR = [110, 118, 132];
  * column the layer was asked to carry.
  *
  * Attribute columns arrive as extra fields on the row group's `RecordBatch` -- that is what
- * `@ready/co-geoparquet-layers`'s `columns` prop buys (`geoarrow.ts#buildRecordBatch` builds one Arrow
+ * `@ready.net/co-geoparquet-layers`'s `columns` prop buys (`geoarrow.ts#buildRecordBatch` builds one Arrow
  * field per requested column) -- so an accessor is a plain `getChild(name).get(index)`,
  * exactly like the `lod_level` one this file has always had. Numeric columns ramp over the
  * domain observed so far; string columns take a hashed palette entry.
@@ -1336,7 +1336,7 @@ function loadDataset(id) {
   // The incoming artifact's columns are its own; so is whether its manifest can be read
   // footer-free. Colouring falls back to the LOD level, which every batch carries whether
   // or not the artifact has a `lod_level` COLUMN (it is opt-in in the writer now):
-  // `@ready/co-geoparquet-layers` fills it from the manifest layer the row group came from, and
+  // `@ready.net/co-geoparquet-layers` fills it from the manifest layer the row group came from, and
   // `buildRecordBatch` puts it on the RecordBatch either way.
   state.schemaColumns = null;
   state.colorColumn = null;

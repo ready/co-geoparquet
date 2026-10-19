@@ -1,6 +1,6 @@
 /**
  * The default {@link RowGroupFetcher}, built on hyparquet -- reachable as
- * `@ready/co-geoparquet-layers/hyparquet`, deliberately NOT from the main `@ready/co-geoparquet-layers` entry point.
+ * `@ready.net/co-geoparquet-layers/hyparquet`, deliberately NOT from the main `@ready.net/co-geoparquet-layers` entry point.
  *
  * ## Why a separate export path
  *
@@ -18,8 +18,8 @@
  * `hyparquet-compressors` are OPTIONAL peer dependencies (see package.json's
  * `peerDependenciesMeta`), so:
  *
- *   - `import { ... } from "@ready/co-geoparquet-layers"` pulls in no Parquet reader;
- *   - `import { createHyparquetFetcher } from "@ready/co-geoparquet-layers/hyparquet"` needs them, and
+ *   - `import { ... } from "@ready.net/co-geoparquet-layers"` pulls in no Parquet reader;
+ *   - `import { createHyparquetFetcher } from "@ready.net/co-geoparquet-layers/hyparquet"` needs them, and
  *     npm tells the consumer so;
  *   - `layers.ts` reaches this module through a DYNAMIC `import("./hyparquet.js")`, only on
  *     the code path where a caller supplied no `fetchRowGroup` of their own -- a static

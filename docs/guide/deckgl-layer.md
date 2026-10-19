@@ -1,17 +1,16 @@
 # The deck.gl layer
 
-`@ready/co-geoparquet-layers` is a TypeScript package: a manifest decoder, a
+`@ready.net/co-geoparquet-layers` is a TypeScript package: a manifest decoder, a
 viewport-to-byte-range query planner, and a deck.gl layer integration (strict mode, 345
 tests).
 
 ## Install and import
 
-It is published to GitHub Packages, which serves the `@ready` scope. With the registry and
-a token configured as [Installing](/guide/installing#node-ready-co-geoparquet-layers)
-describes:
+It is published to npmjs.com; [Installing](/guide/installing#node-ready-net-co-geoparquet-layers)
+covers the peer dependencies:
 
 ```sh
-npm install @ready/co-geoparquet-layers
+npm install @ready.net/co-geoparquet-layers
 ```
 
 To work on the package itself, from a checkout of this repository:
@@ -48,16 +47,16 @@ manifest-less reader, `openPlainParquet`).
 `COGeoParquetLayer` is **not in the barrel**, because importing it
 pulls in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolve under
 plain Node — so re-exporting it from the barrel would break
-`import { decodeManifest } from "@ready/co-geoparquet-layers"` for consumers who never construct a layer.
+`import { decodeManifest } from "@ready.net/co-geoparquet-layers"` for consumers who never construct a layer.
 
 It has a subpath of its own instead, `./layers`, so a consumer that draws imports from there
 and one that only decodes manifests never loads deck.gl:
 
 ```js
-import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
+import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 ```
 
-A deep path such as `@ready/co-geoparquet-layers/dist/src/layers.js` will not resolve —
+A deep path such as `@ready.net/co-geoparquet-layers/dist/src/layers.js` will not resolve —
 the `exports` map refuses undeclared subpaths (`ERR_PACKAGE_PATH_NOT_EXPORTED`) — so use
 the subpath. The [demo viewer](/viewer) is served from the repository without an install, so it reaches
 the same module by relative path:
@@ -341,7 +340,7 @@ to both.
 ## A fuller example
 
 ```js
-import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
+import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 
 let fetcher = null;
 

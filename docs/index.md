@@ -67,7 +67,7 @@ footer read.
 ```
 
 ```js
-import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
+import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 
 new COGeoParquetLayer({ id: "mine", manifestUrl: "https://…/out.gpqm" })
 ```

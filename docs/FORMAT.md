@@ -226,7 +226,7 @@ GDAL's behaviour here is not specific to this writer — a file geopandas itself
 it is that driver's support for the native encodings, not the file.
 
 Not in that table, because it is this repository's own reader rather than a third party:
-`@ready/co-geoparquet-layers` reads **`"geoarrow"` only**. `layer-support.ts`'s
+`@ready.net/co-geoparquet-layers` reads **`"geoarrow"` only**. `layer-support.ts`'s
 `assertRenderableEncoding` refuses a `"wkb"` header rather than fetching bytes it would
 render as nothing, since `@geoarrow/deck.gl-geoarrow` recognises the six `geoarrow.*`
 extension names and has no WKB path.
@@ -353,7 +353,7 @@ row group against the query box dilated by at least that row group's own `max_ex
 (clamping the dilated box to the grid's `[0, 2^31 - 1]` on each axis), not against the
 query box itself. Dilating the whole layer by its maximum `max_extent` satisfies this but
 over-fetches badly on line artifacts, where one kilometre-scale feature then drags every
-row group near the viewport into every plan; `@ready/co-geoparquet-layers` dilates per row group,
+row group near the viewport into every plan; `@ready.net/co-geoparquet-layers` dilates per row group,
 rounding each extent up to a power of two so a plan needs only a handful of distinct
 Hilbert decompositions. Any on-screen row estimate a reader budgets with should come from
 the UNDILATED query box: a row group reached only by the dilation contributes at most the

@@ -1,18 +1,18 @@
 /**
  * Plan viewports against a co-geoparquet manifest and trace bbox -> HTTP Range requests.
  *
- * Uses the shipped planner from @ready/co-geoparquet-layers (planView's own primitives), not a
+ * Uses the shipped planner from @ready.net/co-geoparquet-layers (planView's own primitives), not a
  * reimplementation, so what this prints is what the viewer does.
  *
  *   node examples/ten-points/plan_demo.mjs /tmp/co-geoparquet-ten-points/out.gpqm
  *
- * Requires packages/layers built (`npm run build`) and @ready/co-geoparquet-layers resolvable.
+ * Requires packages/layers built (`npm run build`) and @ready.net/co-geoparquet-layers resolvable.
  */
 import { readFile } from "node:fs/promises";
 import { gunzipSync } from "node:zlib";
 
 import { decodeManifest, geometrySpan, hilbertRanges, depthForBox, rowGroupsForRanges,
-         coveredFraction, requireField, lonlatToXY } from "@ready/co-geoparquet-layers";
+         coveredFraction, requireField, lonlatToXY } from "@ready.net/co-geoparquet-layers";
 
 const BUDGET = Number(process.env.BUDGET ?? 100);
 

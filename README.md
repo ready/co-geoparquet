@@ -49,7 +49,7 @@ Two packages ship from this repository:
 | Package | What it does |
 |---|---|
 | `co-geoparquet` (Python, `packages/write`) | Builds artifacts from GeoParquet: Hilbert sort, LOD assignment, Parquet + manifest, the `co-geoparquet` CLI |
-| `@ready/co-geoparquet-layers` (TypeScript, `packages/layers`) | Decodes the manifest, plans a viewport into byte ranges, fetches and decodes row groups, and renders them as `COGeoParquetLayer` for deck.gl |
+| `@ready.net/co-geoparquet-layers` (TypeScript, `packages/layers`) | Decodes the manifest, plans a viewport into byte ranges, fetches and decodes row groups, and renders them as `COGeoParquetLayer` for deck.gl |
 
 ## Getting started
 
@@ -65,7 +65,7 @@ Upload **both** files to a bucket that serves HTTP Range requests with CORS, the
 them:
 
 ```js
-import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
+import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 
 new COGeoParquetLayer({ id: "mine", manifestUrl: "https://…/out.gpqm" });
 ```

@@ -1,5 +1,5 @@
 /**
- * Health check for the PUBLISHED `@ready/co-geoparquet-layers`, run from a throwaway
+ * Health check for the PUBLISHED `@ready.net/co-geoparquet-layers`, run from a throwaway
  * project that has installed it from the registry.
  *
  * The in-repo suite (`packages/layers/test/`) proves the SOURCE is correct. It cannot
@@ -26,7 +26,7 @@ import { readFileSync, readdirSync, existsSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import path from "node:path";
 
-const PKG = "@ready/co-geoparquet-layers";
+const PKG = "@ready.net/co-geoparquet-layers";
 
 const FIXTURE_ROOT = process.env.FIXTURE_ROOT;
 const EXPECT_VERSION = process.env.EXPECT_VERSION;

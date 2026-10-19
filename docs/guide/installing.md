@@ -4,7 +4,7 @@ co-geoparquet ships two packages from one repository:
 
 | Package | Where it is published today | Planned |
 |---|---|---|
-| `@ready/co-geoparquet-layers` (deck.gl layers, manifest decoder, query planner) | GitHub Packages | npmjs.com |
+| `@ready.net/co-geoparquet-layers` (deck.gl layers, manifest decoder, query planner) | npmjs.com | — |
 | `co-geoparquet` (Python writer and CLI) | Wheel and sdist attached to each GitHub Release | PyPI |
 
 Releases are cut by [release-please](https://github.com/googleapis/release-please) from
@@ -12,31 +12,14 @@ conventional commits on `master`. Tags are `co-geoparquet-layers-vX.Y.Z` and
 `co-geoparquet-vX.Y.Z`, and each package has its own `CHANGELOG.md` and its own version;
 one release pull request carries whichever of them have pending changes.
 
-## Node: `@ready/co-geoparquet-layers`
+## Node: `@ready.net/co-geoparquet-layers`
 
-GitHub Packages serves the `@ready` scope from `https://npm.pkg.github.com`. Tell npm
-once per project, in a `.npmrc` next to `package.json`:
-
-```ini
-@ready:registry=https://npm.pkg.github.com
-//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
-```
-
-Then:
+Published publicly on [npmjs.com](https://www.npmjs.com/package/@ready.net/co-geoparquet-layers);
+no registry configuration or token needed:
 
 ```bash
-npm install @ready/co-geoparquet-layers
+npm install @ready.net/co-geoparquet-layers
 ```
-
-`NODE_AUTH_TOKEN` must be a token with `read:packages`:
-
-- **Locally:** a classic personal access token with `read:packages`, exported in your
-  shell. Never commit the token; the `${NODE_AUTH_TOKEN}` form reads it from the
-  environment.
-- **GitHub Actions:** `secrets.GITHUB_TOKEN` works once the package grants that
-  repository access (package page, *Package settings*, *Manage Actions access*). Pass the
-  workflow's `GITHUB_TOKEN` secret to the install step as `NODE_AUTH_TOKEN`, and give the
-  job `permissions: packages: read`.
 
 Peer dependencies are `@deck.gl/core`, `@geoarrow/deck.gl-geoarrow`,
 `@loaders.gl/geoarrow` and `apache-arrow`, all required; `hyparquet` +
@@ -105,17 +88,18 @@ dependencies = [
 ]
 ```
 
-## Publishing to npmjs and PyPI later
+## How the npm package is published
 
-Nothing about names, tags, or release-please changes. Two jobs get added to
-`.github/workflows/release-please.yml`:
+The `publish-npm` job in `.github/workflows/release-please.yml` publishes to npmjs.com
+through npm [trusted publishing](https://docs.npmjs.com/trusted-publishers): the package's
+settings on npmjs.com trust that workflow file in `ready/co-geoparquet`, and the job
+exchanges its GitHub OIDC token for a one-time publish credential. No npm token is stored
+in the repository. npm attaches a provenance attestation automatically once the
+repository is public.
 
-- **npmjs:** a second `npm publish` with `registry-url: https://registry.npmjs.org` and an
-  `NPM_TOKEN` secret, or npm trusted publishing (OIDC). Requires control of the `ready`
-  scope on npmjs.com.
-- **PyPI:** `pypa/gh-action-pypi-publish` with PyPI trusted publishing configured for this
-  repo and workflow; no long-lived secret. Register the `co-geoparquet` project name on
-  PyPI first.
+## Publishing to PyPI later
 
-Until then the `publishConfig.registry` in `packages/layers/package.json` pins npm to
-GitHub Packages, so an accidental `npm publish` from a laptop cannot go public.
+Nothing about names, tags, or release-please changes. A job gets added to
+`.github/workflows/release-please.yml`: `pypa/gh-action-pypi-publish` with PyPI trusted
+publishing configured for this repo and workflow; no long-lived secret. Register the
+`co-geoparquet` project name on PyPI first.
