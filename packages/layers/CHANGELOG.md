@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.4](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.1.3...co-geoparquet-layers-v0.1.4) (2026-10-19)
+
+
+### Documentation
+
+* **layers:** add npm version badge to README ([dfe05ea](https://github.com/ready/co-geoparquet/commit/dfe05eaa59e5ca3a2d817c7f6d92532ebba2512f))
+
 ## [0.1.3](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.1.2...co-geoparquet-layers-v0.1.3) (2026-10-07)
 
 
