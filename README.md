@@ -135,9 +135,7 @@ smoke/run-python.sh
 Every pull request runs both suites and builds the docs site (`.github/workflows/ci.yml`).
 Releases are cut by release-please from conventional commits on `master`; see
 [Installing](docs/guide/installing.md) for how other projects consume them. Each publish is
-then installed from the registry and checked by [`smoke/`](smoke/), which also runs weekly —
-peers are installed unpinned there, so an upstream release that breaks a fresh install shows
-up even when nothing here changed.
+then installed from the registry and checked by [`smoke/`](smoke/).
 
 ## License
 
