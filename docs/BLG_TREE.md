@@ -110,7 +110,7 @@ byte unchanged):
   `vertex_err: {"encoding": "log2x8", "units": "grid"}`. `num_values` already equals the vertex
   count. Full wire contract in [FORMAT.md](FORMAT.md).
 
-**Reader** (`@ready/co-geoparquet-layers`, `COGeoParquetLayer` prop `simplify: number | false`, default `1`):
+**Reader** (`@ready.net/co-geoparquet-layers`, `COGeoParquetLayer` prop `simplify: number | false`, default `1`):
 
 - Whether the column exists is decided by the manifest header alone. When present it is fetched
   inside the row group's widened range `[byte_offset_geom − byte_length_verr,

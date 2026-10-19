@@ -37,16 +37,17 @@ jobs:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
 
-  # GitHub Packages requires the npm scope to equal the repo owner (@ready) and links the
-  # package to this repo through package.json's `repository.url`; both are set in
-  # packages/layers/package.json. GITHUB_TOKEN with `packages: write` is enough to publish.
+  # Publishes to npmjs.com through npm trusted publishing: the package's settings on
+  # npmjs.com trust THIS workflow file in ready/co-geoparquet, and `npm publish` trades the
+  # job's OIDC token (`id-token: write`) for a one-time credential. No npm token is stored
+  # here. Renaming this file breaks publishing until the trusted publisher is updated to match.
   publish-npm:
     needs: release-please
     if: needs.release-please.outputs.layers_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,8 +56,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          registry-url: https://npm.pkg.github.com
-          scope: "@ready"
           cache: npm
           cache-dependency-path: packages/layers/package-lock.json
 
@@ -70,13 +69,15 @@ jobs:
         run: npm run build && npm test
         working-directory: packages/layers
 
+      # Trusted publishing needs npm >= 11.5.1; Node 22 bundles npm 10.
+      - name: Upgrade npm
+        run: npm install -g npm@^11.5.1
+
       - name: Publish
         run: npm publish
         working-directory: packages/layers
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-  # GitHub Packages has no Python registry. The wheel and sdist are attached to the GitHub
+  # The Python package is not on PyPI yet. The wheel and sdist are attached to the GitHub
   # Release instead; docs/guide/installing.md explains how consumers install from a private
   # repo (git dependency pinned to the tag) and, once public, from the asset URL directly.
   publish-python:
@@ -124,7 +125,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -137,7 +137,6 @@ jobs:
       - name: Install the published package and check it is healthy
         run: ./smoke/run-npm.sh "${TAG#co-geoparquet-layers-v}"
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.release-please.outputs.layers_tag }}
 
   # The same question for the wheel, asked twice: the asset this run just attached, and the

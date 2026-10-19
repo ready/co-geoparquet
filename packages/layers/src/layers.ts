@@ -90,7 +90,7 @@
  *    unnoticed. This file imports that package, so importing THIS file breaks under
  *    plain Node the same way. That is why
  *    `index.ts`'s main barrel does not re-export `COGeoParquetLayer` either: a consumer
- *    imports it directly from `"@ready/co-geoparquet-layers/dist/layers.js"` (or the package's `layers`
+ *    imports it directly from `"@ready.net/co-geoparquet-layers/dist/layers.js"` (or the package's `layers`
  *    subpath, once bundled), in a bundler context -- exactly how a real deck.gl app
  *    already consumes deck.gl's own layers, none of which are re-exported through some
  *    unrelated barrel.
@@ -368,7 +368,7 @@ type _COGeoParquetLayerProps = {
    * an unresolvable companion Parquet, or a read failure mid-plan.
    *
    * The case worth handling specially is `ObjectChangedError` (from
-   * `@ready/co-geoparquet-layers/hyparquet`'s buffer layer): the artifact was overwritten on the server
+   * `@ready.net/co-geoparquet-layers/hyparquet`'s buffer layer): the artifact was overwritten on the server
    * while this session was reading it, so ranges already read are from the previous
    * version and no amount of retrying helps -- an app should tell the user to reload.
    * A superseded plan's cancelled reads are NOT reported here; they are expected.

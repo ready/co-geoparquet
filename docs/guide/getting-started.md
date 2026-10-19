@@ -7,7 +7,7 @@ one on screen without building anything.
 ## Install the writer
 
 Both packages are released from this repository: the Python writer as `co-geoparquet` and
-the layers as `@ready/co-geoparquet-layers`. To USE them in a project of your own, follow
+the layers as `@ready.net/co-geoparquet-layers`. To USE them in a project of your own, follow
 [Installing](/guide/installing), which covers both registries and their authentication. The
 instructions below set up a checkout for working ON them.
 
@@ -64,7 +64,7 @@ peers, needed only if you use the built-in fetcher rather than
 ## Put it on screen
 
 ```js
-import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
+import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 
 new COGeoParquetLayer({
   id: "buildings",

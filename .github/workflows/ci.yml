@@ -19,7 +19,7 @@ permissions:
 
 jobs:
   layers:
-    name: "@ready/co-geoparquet-layers"
+    name: "@ready.net/co-geoparquet-layers"
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -86,7 +86,7 @@ jobs:
 
       # The site embeds the compiled layer, so it has to exist before the docs build. This is
       # also what catches a dead link or a stale prop table: `ignoreDeadLinks` is off.
-      - name: Build @ready/co-geoparquet-layers
+      - name: Build @ready.net/co-geoparquet-layers
         run: npm ci && npm run build
         working-directory: packages/layers
 

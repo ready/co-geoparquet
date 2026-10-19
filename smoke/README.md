@@ -12,7 +12,7 @@ fail rather than pass — a smoke test that quietly tests local source is worse 
 
 | | `smoke/run-npm.sh` | `smoke/run-python.sh` |
 |---|---|---|
-| installs | `@ready/co-geoparquet-layers` from GitHub Packages | the release's wheel, or the `git+…@TAG` install documented in [installing](../docs/guide/installing.md) |
+| installs | `@ready.net/co-geoparquet-layers` from npmjs.com | the release's wheel, or the `git+…@TAG` install documented in [installing](../docs/guide/installing.md) |
 | into | a scratch npm project, with the peers a consumer would have | a scratch venv, **without** the `[dev]` extra |
 | runtime checks | `npm/smoke.test.mjs` | `python/test_published.py` |
 | type checks | `npm/consumer.ts`, compiled with `moduleResolution: bundler` | — |
@@ -29,8 +29,7 @@ smoke/run-python.sh git v0.1.3         # the documented git install at that tag
 smoke/run-python.sh dist/x.whl 0.1.3   # a local wheel, before publishing
 ```
 
-Registry installs need `NODE_AUTH_TOKEN` with `read:packages`; release assets need `gh` to be
-logged in. `SMOKE_KEEP=1` leaves the scratch project behind to poke at.
+Registry installs need no token; release assets need `gh` to be logged in. `SMOKE_KEEP=1` leaves the scratch project behind to poke at.
 
 ## What they assert
 

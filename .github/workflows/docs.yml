@@ -47,7 +47,7 @@ jobs:
 
       # The compiled layer the staged viewer imports; `dist/` is gitignored, so this step is
       # what produces it.
-      - name: Build @ready/co-geoparquet-layers
+      - name: Build @ready.net/co-geoparquet-layers
         run: npm ci && npm run build
         working-directory: packages/layers
 

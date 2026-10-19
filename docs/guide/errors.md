@@ -29,7 +29,7 @@ an app to do anything with.
 
 ## Three named errors
 
-All three are exported from the **main barrel** (`@ready/co-geoparquet-layers`), and that placement is
+All three are exported from the **main barrel** (`@ready.net/co-geoparquet-layers`), and that placement is
 deliberate: an app that offers the user a way forward has to be able to *name* the error to
 offer it, and naming it must not cost a `@geoarrow/deck.gl-geoarrow` dependency — which
 importing `layers.js` would.
@@ -39,7 +39,7 @@ import {
   ObjectChangedError,
   MissingManifestError,
   UnsupportedGeoParquetError,
-} from "@ready/co-geoparquet-layers";
+} from "@ready.net/co-geoparquet-layers";
 ```
 
 ### `ObjectChangedError`
