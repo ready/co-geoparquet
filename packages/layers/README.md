@@ -1,4 +1,4 @@
-# `@ready/co-geoparquet-layers`
+# `@ready.net/co-geoparquet-layers`
 
 Read a cloud-optimized GeoParquet artifact straight from object storage and draw it with
 deck.gl — decoding the manifest, planning a viewport into HTTP range requests, and
@@ -11,20 +11,9 @@ package, `co-geoparquet`, builds the artifacts this one reads.
 
 ## Install
 
-The `@ready` scope is served from GitHub Packages, so npm needs telling once per project
-in a `.npmrc` beside `package.json`:
-
-```ini
-@ready:registry=https://npm.pkg.github.com
-//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}
-```
-
 ```sh
-npm install @ready/co-geoparquet-layers
+npm install @ready.net/co-geoparquet-layers
 ```
-
-See [Installing](https://github.com/ready/co-geoparquet/blob/master/docs/guide/installing.md)
-for the token scopes and the CI setup.
 
 ### Peer dependencies
 
@@ -47,7 +36,7 @@ Optional, each reached through a dynamic `import()` so you only install what you
 ## Usage
 
 ```js
-import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
+import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 
 new COGeoParquetLayer({ id: "buildings", manifestUrl: "https://…/buildings.gpqm" });
 ```
@@ -73,10 +62,10 @@ about a missing manifest than work around it.
 
 | Import | Contains |
 |---|---|
-| `@ready/co-geoparquet-layers` | Manifest decoding, view planning, the byte-range stack, error types. No Parquet reader, no deck.gl |
-| `@ready/co-geoparquet-layers/layers` | `COGeoParquetLayer`. Separate because it pulls in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolve under plain Node |
-| `@ready/co-geoparquet-layers/hyparquet` | `createHyparquetFetcher`, the default row-group reader |
-| `@ready/co-geoparquet-layers/plain` | `openPlainParquet`, the manifest-less read |
+| `@ready.net/co-geoparquet-layers` | Manifest decoding, view planning, the byte-range stack, error types. No Parquet reader, no deck.gl |
+| `@ready.net/co-geoparquet-layers/layers` | `COGeoParquetLayer`. Separate because it pulls in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolve under plain Node |
+| `@ready.net/co-geoparquet-layers/hyparquet` | `createHyparquetFetcher`, the default row-group reader |
+| `@ready.net/co-geoparquet-layers/plain` | `openPlainParquet`, the manifest-less read |
 
 ## Documentation
 

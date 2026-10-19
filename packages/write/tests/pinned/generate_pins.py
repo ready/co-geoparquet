@@ -8,6 +8,7 @@ the point of the file.
 """
 import hashlib
 import json
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -64,8 +65,26 @@ PINS = {
 }
 
 
+#: The footer's `created_by` ("parquet-cpp-arrow version 26.0.0") names the pyarrow that
+#: wrote the file, not anything this package decides, and pyarrow is unpinned: a pyarrow
+#: release alone would move every digest. The match is the string's bytes; the byte before
+#: it is its thrift length varint, which differs when the version string's length does.
+_CREATED_BY = re.compile(rb"parquet-cpp-arrow version [0-9A-Za-z.+-]+")
+
+
+def _mask_created_by(data: bytes) -> bytes:
+    m = _CREATED_BY.search(data, len(data) - 8 - int.from_bytes(data[-8:-4], "little"))
+    if m is None:
+        return data
+    # The 4-byte footer length before the trailing "PAR1" shifts with the string too.
+    return data[:m.start() - 1] + b"\0created_by" + data[m.end():-8] + b"\0\0\0\0" + data[-4:]
+
+
 def _sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    data = Path(path).read_bytes()
+    if Path(path).suffix == ".parquet":
+        data = _mask_created_by(data)
+    return hashlib.sha256(data).hexdigest()
 
 
 def build_all(work: Path):

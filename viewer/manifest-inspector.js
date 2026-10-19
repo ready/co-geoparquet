@@ -163,7 +163,7 @@ export class ManifestInspector {
  * the index is legible rather than magic. No network call is involved in any step except
  * the last one.
  *
- * Adapted from the original for `@ready/co-geoparquet-layers`'s field-map shape (`requireField` instead
+ * Adapted from the original for `@ready.net/co-geoparquet-layers`'s field-map shape (`requireField` instead
  * of a plain `layer.byteOffsetX` array) and its explicit int64/number split
  * (`hilbertStart` stays `bigint`; byte offsets/row_start/row_count are already narrowed to
  * `number` by `manifest.ts`, so no `Number(...)` call is needed for those here, unlike the

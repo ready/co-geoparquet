@@ -63,7 +63,7 @@ other GeoArrow tool uses:
 
     parquet-wasm → Arrow record batches → the same per-row-group GeoArrow sublayers
 
-That is `@ready/co-geoparquet-layers/plain` (`openPlainParquet`, `packages/layers/src/plain.ts`). What the
+That is `@ready.net/co-geoparquet-layers/plain` (`openPlainParquet`, `packages/layers/src/plain.ts`). What the
 two paths still share is the *shape* of what arrives — one drawable row group at a time, in
 arrival order — so the per-row-group sublayers, the `(level, group)` key arithmetic and the
 synthetic constant plan are the same code the planned path uses.

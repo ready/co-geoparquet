@@ -12,7 +12,7 @@
  *
  * **Deliberately dependency-free.** Not even hyparquet's types: the AsyncBuffer shape
  * below is hyparquet's `{ byteLength, slice(start, end) }` contract restated locally, so
- * `@ready/co-geoparquet-layers`'s main entry point stays free of a Parquet dependency (see `index.ts`)
+ * `@ready.net/co-geoparquet-layers`'s main entry point stays free of a Parquet dependency (see `index.ts`)
  * and this module can be unit tested with a fake `fetch` and no network at all. The
  * footer-metadata types are likewise the minimal structural subset `planSpans` reads,
  * which hyparquet's own `FileMetaData` satisfies.

@@ -80,7 +80,7 @@ length and `ETag`. See [Measurements §1](/MEASUREMENTS) for all six, and
 ## What it costs to open one
 
 Statewide LOD level 0 — everything a reader fetches before it can draw the whole extent —
-read through `@ready/co-geoparquet-layers` with no Parquet footer read at all. Requests and bytes are
+read through `@ready.net/co-geoparquet-layers` with no Parquet footer read at all. Requests and bytes are
 exact; times are the median of four cold runs from a laptop over the public internet and
 vary by roughly ±30% ([Measurements §3](/MEASUREMENTS)).
 

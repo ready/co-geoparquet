@@ -2,7 +2,7 @@
 #
 # `release-please.yml` asks this the moment a package lands. This workflow asks it again on a
 # schedule, because a published artifact can stop working without anyone touching this repo:
-# `@ready/co-geoparquet-layers` reaches into `hyparquet/src/thrift.js` and declares deck.gl,
+# `@ready.net/co-geoparquet-layers` reaches into `hyparquet/src/thrift.js` and declares deck.gl,
 # Arrow and hyparquet as peers with open ranges, so an upstream release can break a consumer's
 # fresh install while every test here stays green. The peers are installed unpinned for exactly
 # that reason.
@@ -19,7 +19,7 @@ on:
   workflow_dispatch:
     inputs:
       npm_version:
-        description: "@ready/co-geoparquet-layers version (or 'latest')"
+        description: "@ready.net/co-geoparquet-layers version (or 'latest')"
         default: latest
       python_tag:
         description: "co-geoparquet-vX.Y.Z tag (blank = newest release)"
@@ -34,11 +34,10 @@ concurrency:
 
 jobs:
   npm:
-    name: "@ready/co-geoparquet-layers (${{ inputs.npm_version || 'latest' }})"
+    name: "@ready.net/co-geoparquet-layers (${{ inputs.npm_version || 'latest' }})"
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read
     steps:
       - uses: actions/checkout@v4
 
@@ -48,8 +47,6 @@ jobs:
 
       - name: Install the published package and check it is healthy
         run: ./smoke/run-npm.sh "${{ inputs.npm_version || 'latest' }}"
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   python:
     name: "co-geoparquet (${{ matrix.source }})"
