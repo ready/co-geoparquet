@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.6](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.5...co-geoparquet-v0.1.6) (2026-10-19)
+
+
+### Features
+
+* **generate_pins:** add masking for created_by in checksum calculation ([d0f3c32](https://github.com/ready/co-geoparquet/commit/d0f3c320cb5e6ba9946487e72eb2bf11fbe594eb))
+
 ## [0.1.5](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.4...co-geoparquet-v0.1.5) (2026-10-06)
 
 
