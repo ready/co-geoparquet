@@ -41,10 +41,22 @@ else
 fi
 
 echo "==> installing the package and the peers a consumer would have"
-# Retried: a version published seconds ago can 404 on the registry's read path for a short
-# while, and the post-publish CI job runs exactly that soon after.
+# A version published seconds ago is missing from npmjs's read path for a few minutes ("may
+# take a few minutes to become available"), and the post-publish CI job asks exactly then.
+# Wait for it to appear before installing. --prefer-online throughout: npm otherwise reuses
+# the cached packument that lacked the version for as long as its max-age allows.
+if [ -n "$EXPECT_VERSION" ] && [[ "$SOURCE" != *.tgz ]]; then
+  for attempt in $(seq 1 30); do
+    npm view --prefer-online "$SPEC" version >/dev/null 2>&1 && break
+    [ "$attempt" = 30 ] && { echo "$SPEC not on $REGISTRY after 10 minutes" >&2; exit 1; }
+    echo "   $SPEC not on the registry yet, checking again in 20s (attempt $attempt)"
+    sleep 20
+  done
+fi
+
+# Retried for transient network failures.
 for attempt in 1 2 3; do
-  if npm install --no-audit --no-fund --loglevel=error "$SPEC" \
+  if npm install --prefer-online --no-audit --no-fund --loglevel=error "$SPEC" \
        @deck.gl/core @geoarrow/deck.gl-geoarrow apache-arrow \
        hyparquet hyparquet-compressors parquet-wasm typescript; then
     break
