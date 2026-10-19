@@ -71,3 +71,4 @@ docs/.vitepress/dist/
 
 # Local-only dataset list for the standalone viewer (see viewer/datasets.local.example.js).
 viewer/datasets.local.js
+.DS_Store
