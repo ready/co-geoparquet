@@ -1,6 +1,5 @@
 # co-geoparquet — cloud-optimized GeoParquet
 
-Store each vertex once, fetch only the bytes a viewport needs.
 
 > [!WARNING]
 > **Developed with AI.** Most of this project's code, tests and documentation were written by AI coding assistants (Anthropic's Claude, through Claude Code), directed and reviewed by a human maintainer. It has a test suite and its performance numbers are measured, not estimated, but AI-written code can be wrong in ways that look right. Check its output against your own data, review it before you depend on it in production, and report anything that looks off.
@@ -126,18 +125,7 @@ cd packages/layers && npm install && npm run build && npm test
 cd docs && npm install && npm run docs:dev
 ```
 
-```sh
-# Published packages, installed from the registry into a throwaway project
-smoke/run-npm.sh
-smoke/run-python.sh
-```
 
-Every pull request runs both suites and builds the docs site (`.github/workflows/ci.yml`).
-Releases are cut by release-please from conventional commits on `master`; see
-[Installing](docs/guide/installing.md) for how other projects consume them. Each publish is
-then installed from the registry and checked by [`smoke/`](smoke/), which also runs weekly —
-peers are installed unpinned there, so an upstream release that breaks a fresh install shows
-up even when nothing here changed.
 
 ## License
 

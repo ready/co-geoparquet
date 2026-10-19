@@ -41,9 +41,18 @@ jobs:
         working-directory: packages/layers
 
       # What `npm publish` would ship, checked on every PR rather than discovered at release
-      # time: a missing file in `files` is invisible until someone installs the package.
+      # time. The tests above run against the source tree and cannot see a file missing from
+      # `files`, an `exports` path that does not resolve, or `.d.ts` files a consumer's
+      # TypeScript cannot load. publint checks the package layout; attw packs the tarball and
+      # resolves every export the way TypeScript does (ESM only: there is no `require` build).
       - name: Check the publish tarball
-        run: npm pack --dry-run
+        run: npx --yes publint@0.3 --strict && npx --yes @arethetypeswrong/cli@0.18 --pack . --profile esm-only
+        working-directory: packages/layers
+
+      # release-please stamps `package.json` and `src/index.ts` separately; they drift when a
+      # release is cut by hand.
+      - name: Check the version stamp
+        run: node -e "import('./dist/src/index.js').then(m => { const v = require('./package.json').version; if (m.VERSION !== v) throw new Error('VERSION ' + m.VERSION + ' != package.json ' + v) })"
         working-directory: packages/layers
 
   write:
@@ -68,6 +77,20 @@ jobs:
 
       - name: Build wheel and sdist
         run: python -m build --outdir dist
+        working-directory: packages/write
+
+      # The wheel installed alone, without the dev extra and away from the checkout: catches a
+      # subpackage missing from it, an import that only works because a dev dependency is
+      # present, a broken CLI entry point, and `__version__` drifting from the metadata
+      # (release-please stamps them separately).
+      - name: Check the wheel
+        run: |
+          python -m pip install twine && twine check dist/*
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          "$RUNNER_TEMP/wheel-venv/bin/pip" install dist/*.whl
+          cd "$RUNNER_TEMP"
+          wheel-venv/bin/python -c "import importlib.metadata as m, co_geoparquet as c; v = m.version('co-geoparquet'); assert c.__version__ == v, (c.__version__, v)"
+          wheel-venv/bin/co-geoparquet --help > /dev/null
         working-directory: packages/write
 
   docs:
