@@ -35,7 +35,7 @@ import type { RowGroupFetcher } from "./view-plan.js";
  * the layer cannot do for it: frame the artifact (`ready.bbox`) and show what has crossed
  * the wire (`stats()`).
  *
- * Structurally the `HyparquetFetcher` that `@ready/co-geoparquet-layers/hyparquet` returns, minus its
+ * Structurally the `HyparquetFetcher` that `@ready.net/co-geoparquet-layers/hyparquet` returns, minus its
  * `fetchRowGroup`, and restated here WITHOUT hyparquet's own types so that `layers.d.ts`
  * stays type-checkable for a consumer who never installed hyparquet (it is an optional peer
  * dependency). `metadata` is therefore `unknown` here: a caller who actually wants the
@@ -47,7 +47,7 @@ import type { RowGroupFetcher } from "./view-plan.js";
  * one: a manifest-backed read goes through hyparquet's `RowGroupFetcher`
  * ({@link COGeoParquetFetcher} below), while a manifest-less one goes through parquet-wasm,
  * which produces Arrow record batches directly and has no `FeatureBatch` stage to expose
- * (`@ready/co-geoparquet-layers/plain`). Everything an app actually reads off the handle -- `ready`,
+ * (`@ready.net/co-geoparquet-layers/plain`). Everything an app actually reads off the handle -- `ready`,
  * `schema()`, `stats()` -- is common to both, so `onFetcher` is typed against the common
  * part.
  */
@@ -81,7 +81,7 @@ export interface COGeoParquetSource {
 }
 
 /** A {@link COGeoParquetSource} that also turns row ranges into decoded columns -- what
- *  `@ready/co-geoparquet-layers/hyparquet`'s `createHyparquetFetcher` returns, and what a caller passes to
+ *  `@ready.net/co-geoparquet-layers/hyparquet`'s `createHyparquetFetcher` returns, and what a caller passes to
  *  `COGeoParquetLayer`'s `fetchRowGroup` prop or to `streamViewPlan` directly. */
 export interface COGeoParquetFetcher extends COGeoParquetSource {
   readonly fetchRowGroup: RowGroupFetcher;
@@ -142,7 +142,7 @@ export interface COGeoParquetFetchStats extends FetchStats {
 
 /** Stats reported to `COGeoParquetLayer`'s `onLodLoad` prop after a view's row groups
  *  have all loaded. Kept here (rather than in `layers.ts`) so a consumer can type an
- *  `onLodLoad` callback via `@ready/co-geoparquet-layers`'s main barrel without importing `layers.ts` --
+ *  `onLodLoad` callback via `@ready.net/co-geoparquet-layers`'s main barrel without importing `layers.ts` --
  *  and therefore without pulling in `@geoarrow/deck.gl-geoarrow` -- since this is a
  *  type-only need, erased at compile time. */
 export interface COGeoParquetLoadStats {

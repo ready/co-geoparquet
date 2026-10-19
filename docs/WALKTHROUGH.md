@@ -9,7 +9,7 @@ python examples/ten-points/build_demo.py /tmp/co-geoparquet-ten-points
 node   examples/ten-points/plan_demo.mjs /tmp/co-geoparquet-ten-points/out.gpqm
 ```
 
-`plan_demo.mjs` needs `@ready/co-geoparquet-layers` resolvable and built (`npm run build` in
+`plan_demo.mjs` needs `@ready.net/co-geoparquet-layers` resolvable and built (`npm run build` in
 `packages/layers`). It calls the shipped planner, not a reimplementation of it.
 
 ## The input

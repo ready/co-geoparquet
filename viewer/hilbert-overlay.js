@@ -10,7 +10,7 @@
  * UMD global to read (the demo loads `@deck.gl/layers` as a real ES module from esm.sh, see
  * `app.js`'s docstring for why), so the three layer classes are passed in explicitly as
  * `layers` instead — same shape otherwise, right down to `ORDER`/`xyToLonLat`/`lonlatToXY`
- * still coming from the same mercator module (`@ready/co-geoparquet-layers`'s `mercator.ts`,
+ * still coming from the same mercator module (`@ready.net/co-geoparquet-layers`'s `mercator.ts`,
  * exported from its main barrel).
  *
  * The curve cannot be drawn at its true order. The index is order 31, i.e. 4^31 ≈ 4.6e18

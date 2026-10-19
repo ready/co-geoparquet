@@ -21,7 +21,7 @@ import {
   requireField,
   geometrySpan,
   VERSION,
-} from "@ready/co-geoparquet-layers";
+} from "@ready.net/co-geoparquet-layers";
 import type {
   Manifest,
   ViewPlan,
@@ -29,14 +29,14 @@ import type {
   Bbox,
   HilbertRange,
   RowGroupFetcher,
-} from "@ready/co-geoparquet-layers";
+} from "@ready.net/co-geoparquet-layers";
 
-import { COGeoParquetLayer } from "@ready/co-geoparquet-layers/layers";
-import type { COGeoParquetLayerProps } from "@ready/co-geoparquet-layers/layers";
+import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
+import type { COGeoParquetLayerProps } from "@ready.net/co-geoparquet-layers/layers";
 
-import { parquetColumns, geoMetadata, rowsToFeatureBatch } from "@ready/co-geoparquet-layers/hyparquet";
-import { openPlainParquet } from "@ready/co-geoparquet-layers/plain";
-import type { PlainSource } from "@ready/co-geoparquet-layers/plain";
+import { parquetColumns, geoMetadata, rowsToFeatureBatch } from "@ready.net/co-geoparquet-layers/hyparquet";
+import { openPlainParquet } from "@ready.net/co-geoparquet-layers/plain";
+import type { PlainSource } from "@ready.net/co-geoparquet-layers/plain";
 
 const version: string = VERSION;
 

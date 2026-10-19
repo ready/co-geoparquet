@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install the published @ready/co-geoparquet-layers into a throwaway project and check it is
+# Install the published @ready.net/co-geoparquet-layers into a throwaway project and check it is
 # healthy: smoke/npm/smoke.test.mjs (runtime) and smoke/npm/consumer.ts (types, via tsc).
 #
 # Usage:
@@ -7,14 +7,14 @@
 #   smoke/run-npm.sh 0.1.1           # a specific published version, asserted to be what installs
 #   smoke/run-npm.sh path/to/pkg.tgz # a local `npm pack` tarball (no registry, no token)
 #
-# Registry installs need NODE_AUTH_TOKEN with `read:packages` (see docs/guide/installing.md).
+# Registry installs come from npmjs.com and need no token; NPM_REGISTRY overrides the registry.
 # Peers install unpinned on purpose: a consumer starting today gets today's deck.gl, Arrow and
 # hyparquet, so the weekly run is what tells us an upstream release broke the published package
 # while nothing here changed. SMOKE_KEEP=1 leaves the project behind for debugging.
 set -euo pipefail
 
-PKG="@ready/co-geoparquet-layers"
-REGISTRY="${NPM_REGISTRY:-https://npm.pkg.github.com}"
+PKG="@ready.net/co-geoparquet-layers"
+REGISTRY="${NPM_REGISTRY:-https://registry.npmjs.org}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$HERE/.." && pwd)"
 SOURCE="${1:-latest}"
@@ -32,11 +32,7 @@ if [[ "$SOURCE" == *.tgz ]]; then
   EXPECT_VERSION="${2:-}"
   echo "==> source: local tarball $SPEC"
 else
-  : "${NODE_AUTH_TOKEN:?a token with read:packages is required to install from $REGISTRY}"
-  cat > .npmrc <<NPMRC
-@ready:registry=$REGISTRY
-//${REGISTRY#https://}/:_authToken=\${NODE_AUTH_TOKEN}
-NPMRC
+  printf '@ready.net:registry=%s\n' "$REGISTRY" > .npmrc
   SPEC="$PKG@$SOURCE"
   # "latest" is whatever the registry resolves; a named version must install exactly.
   EXPECT_VERSION=""
