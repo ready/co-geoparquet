@@ -1,6 +1,6 @@
 # `co-geoparquet`
 
-[![PyPI](https://img.shields.io/pypi/v/co-geoparquet)](https://pypi.org/project/co-geoparquet/)
+[![PyPI](https://img.shields.io/pypi/v/co-geoparquet?style=flat-square)](https://pypi.org/project/co-geoparquet/)
 
 Build cloud-optimized GeoParquet artifacts: a GeoParquet file whose rows are sorted along a
 Hilbert curve and grouped into LOD levels, plus a small gzipped manifest (`.gpqm`) that

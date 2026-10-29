@@ -1,6 +1,6 @@
 # `@ready.net/co-geoparquet-layers`
 
-[![npm](https://img.shields.io/npm/v/@ready.net/co-geoparquet-layers)](https://www.npmjs.com/package/@ready.net/co-geoparquet-layers)
+[![npm](https://img.shields.io/npm/v/@ready.net/co-geoparquet-layers?style=flat-square)](https://www.npmjs.com/package/@ready.net/co-geoparquet-layers)
 
 Read a cloud-optimized GeoParquet artifact straight from object storage and draw it with
 deck.gl — decoding the manifest, planning a viewport into HTTP range requests, and
