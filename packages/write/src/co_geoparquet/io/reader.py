@@ -347,7 +347,7 @@ def feature_metadata(con, src, geom_col, *, selector="area", class_column=None):
                {renderable_expr(geom_expr)} AS renderable{length_col}{ends_col}
         FROM read_parquet('{src_str}')
     """
-    t = con.execute(query).to_arrow_table()
+    t = con.sql(query).to_arrow_table()
 
     lon_min = np.asarray(t.column("lon_min").to_pylist(), dtype=np.float64)
     lon_max = np.asarray(t.column("lon_max").to_pylist(), dtype=np.float64)
