@@ -18,7 +18,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Topic :: Scientific/Engineering :: GIS",
 ]
-dependencies = ["numpy>=2.3", "pyarrow>=23", "duckdb>=1.1", "geoarrow-pyarrow>=0.2",
+dependencies = ["numpy>=2.3", "pyarrow>=23", "duckdb>=1.5", "geoarrow-pyarrow>=0.2",
                 "fastparquet>=2024.2"]
 
 [project.urls]
