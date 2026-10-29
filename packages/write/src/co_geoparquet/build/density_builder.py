@@ -260,14 +260,14 @@ class DensityBuilder(ArtifactBuilder):
             # tests/test_stream_geoarrow_geoparquet.py's
             # TestPointStreamingIsByteIdenticalWithHilbertTies for the fixture that
             # exercises this (task 18).
-            reader = con.execute(f"""
+            reader = con.sql(f"""
                 SELECT s.* EXCLUDE ({_excl}, _pos),
                        s.__cogp_x AS _x, s.__cogp_y AS _y,{_lonlat}
                        l.lod_level AS _lv, s.__cogp_hilbert AS _h
                 FROM (SELECT row_number() OVER () - 1 AS _pos, * FROM read_parquet('{src}')) s
                 POSITIONAL JOIN read_parquet('{sd}') l
                 ORDER BY l.lod_level, s.__cogp_hilbert, s._pos
-            """).to_arrow_reader(batch_rows)  # not fetch_record_batch: deprecated in duckdb 1.5.5
+            """).to_arrow_reader(batch_rows)  # a relation, not execute(): duckdb 2.0 warns on DB-API Arrow output
 
             # DuckDB hands back ONE Arrow batch per `batch_rows` rows, so an input with
             # fewer rows than that arrives whole - and a string column whose total bytes

@@ -77,15 +77,22 @@ jobs:
         run: npm publish
         working-directory: packages/layers
 
-  # The Python package is not on PyPI yet. The wheel and sdist are attached to the GitHub
-  # Release instead; docs/guide/installing.md explains how consumers install from a private
-  # repo (git dependency pinned to the tag) and, once public, from the asset URL directly.
+  # Publishes to pypi.org through PyPI trusted publishing: the `co-geoparquet` project's
+  # publisher settings on pypi.org trust THIS workflow file in ready/co-geoparquet, running
+  # in the `pypi` environment, and the publish action trades the job's OIDC token
+  # (`id-token: write`) for a short-lived upload token. No PyPI token is stored here.
+  # Renaming this file or the environment breaks publishing until the publisher is updated.
+  # The same wheel and sdist are attached to the GitHub Release first.
   publish-python:
     needs: release-please
     if: needs.release-please.outputs.write_release == 'true'
     runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/co-geoparquet/
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -98,19 +105,29 @@ jobs:
 
       - name: Install
         run: |
-          python -m pip install --upgrade pip build
+          python -m pip install --upgrade pip build twine
           python -m pip install -e "packages/write[dev]"
 
+      # A release with a failing test is not published; fix forward and cut a patch release.
       - name: Test
         run: python -m pytest -q
         working-directory: packages/write
 
       - name: Build wheel and sdist
-        run: python -m build --outdir dist
+        run: |
+          python -m build --outdir dist
+          twine check --strict dist/*
         working-directory: packages/write
 
+      # Before the PyPI step: that step writes attestation files into dist/, which do not
+      # belong on the release.
       - name: Attach to the release
         run: gh release upload "$TAG" packages/write/dist/* --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.release-please.outputs.write_tag }}
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: packages/write/dist/

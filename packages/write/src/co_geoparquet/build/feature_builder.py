@@ -279,7 +279,7 @@ def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
         JOIN lut ON s.feature_index = lut.feature_index
         ORDER BY lut.lod_level, lut.hilbert, s.feature_index
     """
-    reader = con.execute(query).to_arrow_reader(batch_size)
+    reader = con.sql(query).to_arrow_reader(batch_size)
     for batch in reader:
         yield batch
 

@@ -85,7 +85,7 @@ jobs:
       # (release-please stamps them separately).
       - name: Check the wheel
         run: |
-          python -m pip install twine && twine check dist/*
+          python -m pip install twine && twine check --strict dist/*
           python -m venv "$RUNNER_TEMP/wheel-venv"
           "$RUNNER_TEMP/wheel-venv/bin/pip" install dist/*.whl
           cd "$RUNNER_TEMP"
