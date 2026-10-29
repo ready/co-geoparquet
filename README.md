@@ -1,5 +1,9 @@
 # co-geoparquet — cloud-optimized GeoParquet
 
+[![PyPI](https://img.shields.io/pypi/v/co-geoparquet?label=PyPI&style=flat-square)](https://pypi.org/project/co-geoparquet/)
+[![Python](https://img.shields.io/pypi/pyversions/co-geoparquet?style=flat-square)](https://pypi.org/project/co-geoparquet/)
+[![npm](https://img.shields.io/npm/v/@ready.net/co-geoparquet-layers?label=npm&style=flat-square)](https://www.npmjs.com/package/@ready.net/co-geoparquet-layers)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 > [!WARNING]
 > **Developed with AI.** Most of this project's code, tests and documentation were written by AI coding assistants (Anthropic's Claude, through Claude Code), directed and reviewed by a human maintainer. It has a test suite and its performance numbers are measured, not estimated, but AI-written code can be wrong in ways that look right. Check its output against your own data, review it before you depend on it in production, and report anything that looks off.
