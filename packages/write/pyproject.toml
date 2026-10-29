@@ -3,10 +3,29 @@ name = "co-geoparquet"
 version = "0.1.6"
 description = "Cloud-optimized GeoParquet: build LOD-pyramid artifacts with a Hilbert-indexed manifest"
 requires-python = ">=3.12"
+readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
+authors = [{ name = "Ready" }]
+keywords = ["geoparquet", "parquet", "gis", "hilbert", "lod", "cloud-optimized", "deck.gl"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: GIS",
+]
 dependencies = ["numpy>=2.3", "pyarrow>=23", "duckdb>=1.1", "geoarrow-pyarrow>=0.2",
                 "fastparquet>=2024.2"]
+
+[project.urls]
+Homepage = "https://github.com/ready/co-geoparquet"
+Source = "https://github.com/ready/co-geoparquet/tree/master/packages/write"
+Changelog = "https://github.com/ready/co-geoparquet/blob/master/packages/write/CHANGELOG.md"
+Issues = "https://github.com/ready/co-geoparquet/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=9", "shapely>=2.1"]
