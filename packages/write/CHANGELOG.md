@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.7](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.6...co-geoparquet-v0.1.7) (2026-10-29)
+
+
+### Features
+
+* **release:** enable publishing to PyPI with trusted publishing setup ([f1df2d5](https://github.com/ready/co-geoparquet/commit/f1df2d57ee200ee3ce6807d0a4d7e870b6cf2629))
+
 ## [0.1.6](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.5...co-geoparquet-v0.1.6) (2026-10-19)
 
 
