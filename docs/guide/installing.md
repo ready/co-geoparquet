@@ -2,10 +2,10 @@
 
 co-geoparquet ships two packages from one repository:
 
-| Package | Where it is published today | Planned |
-|---|---|---|
-| `@ready.net/co-geoparquet-layers` (deck.gl layers, manifest decoder, query planner) | npmjs.com | — |
-| `co-geoparquet` (Python writer and CLI) | Wheel and sdist attached to each GitHub Release | PyPI |
+| Package | Where it is published |
+|---|---|
+| `@ready.net/co-geoparquet-layers` (deck.gl layers, manifest decoder, query planner) | npmjs.com |
+| `co-geoparquet` (Python writer and CLI) | pypi.org, plus the wheel and sdist attached to each GitHub Release |
 
 Releases are cut by [release-please](https://github.com/googleapis/release-please) from
 conventional commits on `master`. Tags are `co-geoparquet-layers-vX.Y.Z` and
@@ -30,42 +30,19 @@ Peer dependencies are `@deck.gl/core`, `@geoarrow/deck.gl-geoarrow`,
 
 ## Python: `co-geoparquet`
 
-`pip` cannot authenticate to a release asset URL on a private repository, so depend on the
-git tag instead. Both forms build the package from `packages/write` inside the repo; once
-the repository is public, the wheel URL further down works directly.
+Published publicly on [PyPI](https://pypi.org/project/co-geoparquet/); no index
+configuration or token needed. Requires Python 3.12 or later.
 
-`pyproject.toml` with pip or any PEP 621 tool:
+```bash
+pip install co-geoparquet
+```
+
+or, in `pyproject.toml`:
 
 ```toml
 [project]
-dependencies = [
-  "co-geoparquet @ git+https://github.com/ready/co-geoparquet@co-geoparquet-v0.1.3#subdirectory=packages/write",
-]
+dependencies = ["co-geoparquet>=0.1"]
 ```
-
-`pyproject.toml` with [uv](https://docs.astral.sh/uv/):
-
-```toml
-[project]
-dependencies = ["co-geoparquet"]
-
-[tool.uv.sources]
-co-geoparquet = { git = "https://github.com/ready/co-geoparquet", subdirectory = "packages/write", tag = "co-geoparquet-v0.1.3" }
-```
-
-Authentication goes through git, not the URL:
-
-- **Locally:** whatever already lets you `git clone` the repo (SSH agent, `gh auth
-  setup-git`, or the macOS keychain helper).
-- **CI:** before installing, point git at a token with read access to the repo:
-
-  ```bash
-  git config --global url."https://x-access-token:${GH_TOKEN}@github.com/".insteadOf "https://github.com/"
-  ```
-
-  In GitHub Actions the workflow's own `GITHUB_TOKEN` works only for the same
-  repository; from a different repo use a fine-grained PAT or a GitHub App token scoped to
-  `ready/co-geoparquet` with *Contents: read*.
 
 Import name and CLI:
 
@@ -78,16 +55,6 @@ co_geoparquet.__version__
 co-geoparquet --help
 ```
 
-### Once the repository is public
-
-The wheel attached to each release becomes directly installable, no git or token needed:
-
-```toml
-dependencies = [
-  "co-geoparquet @ https://github.com/ready/co-geoparquet/releases/download/co-geoparquet-v0.1.3/co_geoparquet-0.1.3-py3-none-any.whl",
-]
-```
-
 ## How the npm package is published
 
 The `publish-npm` job in `.github/workflows/release-please.yml` publishes to npmjs.com
@@ -97,9 +64,11 @@ exchanges its GitHub OIDC token for a one-time publish credential. No npm token 
 in the repository. npm attaches a provenance attestation automatically once the
 repository is public.
 
-## Publishing to PyPI later
+## How the Python package is published
 
-Nothing about names, tags, or release-please changes. A job gets added to
-`.github/workflows/release-please.yml`: `pypa/gh-action-pypi-publish` with PyPI trusted
-publishing configured for this repo and workflow; no long-lived secret. Register the
-`co-geoparquet` project name on PyPI first.
+The `publish-python` job in `.github/workflows/release-please.yml` runs the tests, builds
+the wheel and sdist, attaches them to the GitHub Release, and uploads them to pypi.org
+through PyPI [trusted publishing](https://docs.pypi.org/trusted-publishers/): the
+`co-geoparquet` project on pypi.org trusts that workflow file in `ready/co-geoparquet`,
+running in the `pypi` GitHub environment, and `pypa/gh-action-pypi-publish` exchanges the
+job's OIDC token for a short-lived upload token. No PyPI token is stored in the repository.

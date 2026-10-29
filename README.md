@@ -55,9 +55,8 @@ Two packages ship from this repository:
 Build an artifact from any GeoParquet file:
 
 ```sh
-python3.12 -m venv .venv
-.venv/bin/pip install -e "packages/write[dev]"
-.venv/bin/co-geoparquet build input.parquet out.parquet    # -> out.parquet + out.gpqm
+pip install co-geoparquet                         # Python 3.12+
+co-geoparquet build input.parquet out.parquet     # -> out.parquet + out.gpqm
 ```
 
 Upload **both** files to a bucket that serves HTTP Range requests with CORS, then render
