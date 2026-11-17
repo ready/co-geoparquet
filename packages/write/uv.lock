@@ -30,7 +30,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "duckdb", specifier = ">=1.5" },
+    { name = "duckdb", specifier = ">=2.0" },
     { name = "fastparquet", specifier = ">=2024.2" },
     { name = "geoarrow-pyarrow", specifier = ">=0.2" },
     { name = "numpy", specifier = ">=2.3" },
