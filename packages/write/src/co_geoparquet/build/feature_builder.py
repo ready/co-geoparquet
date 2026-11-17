@@ -15,14 +15,14 @@ both come from the same one DuckDB bbox-corner scan, so this module runs no
 DuckDB pass of its own.
 
 Stage 2 (`assign_levels`) Hilbert-indexes `cx`/`cy` directly (no further
-quantization - Stage 1 already did that) and ranks `lod_input` into levels via a
-`lod.FeatureSelector` - the byte-capped ladder, cutting at cumulative
-`npoints * 16` against `level_bytes * ratio**L`, or the selector's count ladder
-when `level_bytes=None` - then applies `oversize_span`
-(the rule that forces a pathologically large feature to level 0 regardless of
-its byte rank) from Stage 1's `ext` column - all over those small arrays, never
-geometry. The ladder inputs are the reason Stage 1 carries `npoints`/`length`
-at all.
+quantization - Stage 1 already did that) and ranks `lod_input` into levels with
+`lod.assign` - the byte-capped ladder, cutting at cumulative `npoints * 16`
+against `level_bytes * ratio**L`, or the count ladder when `level_bytes=None` -
+then applies `oversize_span` (the rule that forces a pathologically large feature
+to level 0 regardless of its byte rank) from Stage 1's `ext` column. Stages 1 and
+2 are SQL over a table in the reader's own DuckDB connection: no per-feature
+array is pulled into Python. The ladder inputs are the reason Stage 1 carries
+`npoints`/`length` at all.
 
 Stage 3 (`stream_sorted`) registers Stage 2's level/hilbert lookup as a small
 Arrow table (`con.register`), joins it to the source on `feature_index` (same
@@ -45,17 +45,17 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .. import lod
 from ..io.geometry import GeoArrowGeometry
 from ..build.rowgroup import DEFAULT_TARGET_BYTES, find_take as _find_take
-from ..core.hilbert import ORDER, xy_to_hilbert
+from ..core.hilbert import ORDER
 from ..io.duckdb import connect
 from ..io.reader import GeoParquetReader
 from ..io.writer import (LEVEL_COLUMN, LOD_COLUMN, NULL_LEVEL, VALID_ENCODINGS,
                           VERTEX_ERR_COLUMN, WKB_WRITE_OPTS,
                           VERTEX_ERR_HEADER, check_lod_column_free,
                           check_vertex_err_free, ArtifactSpans, geo_metadata, make_layer)
-from ..lod import FeatureSelector, FeatureStats, Ladder
-from ..lod.feature_selector import default_selector, level_codes
+from ..lod import STROKE_CODE_COLUMN
 from .builder import ArtifactBuilder
 from ..manifest.format import FieldSet, Manifest
 
@@ -68,23 +68,20 @@ DEFAULT_OVERSIZE_SPAN = 2**31 // 64
 #: attribute, and aliasing the LUT's level to the same name would leave the join's
 #: projection with two `lod_level` columns.
 
-def _warn_if_area_is_all_zero(area, sidecar):
+def _warn_if_area_is_all_zero(con, features):
     """Warn when `selector="area"` meets lines: `ST_Area` of a LineString is 0, so every
     key ties and the ladder cuts in source row order. Checked on renderable rows only,
     since an unrenderable polygon can have zero area too."""
-    renderable = np.asarray(sidecar.column("renderable").to_pylist(), dtype=bool)
-    measured = area[renderable]
-    if len(measured) and not np.any(measured > 0):
+    measured, positive = con.sql(f"""
+        SELECT count(*) FILTER (WHERE renderable),
+               count(*) FILTER (WHERE renderable AND lod_input > 0) FROM {features}
+    """).fetchall()[0]
+    if measured and not positive:
         warnings.warn(
             "selector='area' on an input with no area (lines?): every feature ranks the "
             "same, so levels are cut in source row order. Use selector='stroke' or 'class' "
             "for lines.",
-            UserWarning, stacklevel=3)
-
-
-#: The sort's per-feature stroke code, hidden from the output like `_lv`: `_prepare_batch`
-#: caps `vertex_err` with it and drops it.
-STROKE_CODE_COLUMN = "_sc"
+            UserWarning, stacklevel=4)
 
 
 def _level_codes_of(lut):
@@ -94,140 +91,75 @@ def _level_codes_of(lut):
 
 
 def assign_levels(src=None, *, selector=None, geometry_column=None, class_column=None,
-                   sidecar=None, n_levels=4, ratio=4, targets=None, class_order=None,
-                   level_bytes=Ladder.DEFAULT_LEVEL_BYTES, level_ratio=Ladder.DEFAULT_LEVEL_RATIO,
-                   oversize_span=DEFAULT_OVERSIZE_SPAN, threads=10, memory_limit="24GB"):
-    """Stage 2: one row per feature - `feature_index`, `lod_level` (uint8),
-    `hilbert` (int64) - assigned entirely from Stage 1's small sidecar arrays.
+                   sidecar=None, reader=None, n_levels=None, ratio=4, targets=None,
+                   class_order=None, level_bytes=lod.LEVEL_BYTES,
+                   level_ratio=lod.LEVEL_RATIO, oversize_span=DEFAULT_OVERSIZE_SPAN,
+                   threads=10, memory_limit="24GB"):
+    """Stage 2: one row per feature - `feature_index`, `lod_level` (uint8), `hilbert`
+    (int64), plus the stroke code for the stroke selector - in source order. The rules
+    are `lod.assign`'s; this picks where the per-feature rows come from.
 
-    `sidecar` lets a caller reuse an already-computed `feature_metadata` table
-    (e.g. to avoid scanning the source twice); by default this opens a
-    `GeoParquetReader` over `src` and calls its `sidecar()` itself - which
-    means the default path also validates `src`'s CRS and raises `ValueError`
-    on anything but lon/lat degrees (`GeoParquetReader.__init__`), the same
-    check `pipeline.build()` applies. Passing `sidecar` explicitly skips this
-    function's own CRS check entirely; the caller that computed the sidecar is
-    responsible for having validated it. `src` and `geometry_column` are then
-    unused - they only matter for opening the fallback reader above - so a
-    caller that always supplies `sidecar` (`FeatureBuilder` does)
-    passes neither.
+    `reader` (an open `GeoParquetReader`, `FeatureBuilder`'s path) scans its source into
+    a table on the reader's own connection and ranks it there, so the per-feature rows
+    never leave DuckDB. `sidecar` (a Stage-1 table from `GeoParquetReader.sidecar()`)
+    ranks those rows instead, and needs `selector` named, since it was built for one.
+    Otherwise `src` is opened here - which also validates its CRS, raising `ValueError`
+    on anything but lon/lat degrees, the same check `pipeline.build()` applies.
 
-    `level_bytes` (default 2 MiB) cuts the ladder at cumulative geometry-byte
-    budgets, over the sidecar's `npoints` (and `length`, for the class selector).
-    Its default here matches `VertexConfig.level_bytes`, since `VertexPipeline.build`
-    forwards the config's value straight through rather than deriving one
-    independently.
-
-    `level_bytes=None` restores the count ladder: `selector="area"` then cuts the
-    sidecar's `lod_input` (ST_Area) at `targets`/`ratio`, `selector="class"`
-    buckets whole classes. `class_order` is required either way (there is no
-    default taxonomy, matching `VertexConfig.class_order`).
-
-    `oversize_span` is the rule described in the module docstring: any feature
-    whose quantized bounding-box extent exceeds it is forced to level 0,
-    regardless of its byte/area/class rank.
-
-    `selector=None` picks by the source's geometry family (`lod.default_selector`):
-    `"stroke"` for lines, `"area"` for polygons. It needs the source to find out, so a
-    caller that passes `sidecar` must also name the selector the sidecar was built for.
+    `level_bytes` (default 2 MiB) cuts at cumulative geometry-byte budgets, `n_levels`
+    of them (`None`: as many as the data needs); `level_bytes=None` restores the count
+    ladder (`targets`, else derived with `ratio`). `class_order` is required for the
+    class selector - there is no default taxonomy - and makes the stroke selector rank
+    by class first, which needs `class_column` in the source. `oversize_span`
+    forces any feature whose quantized extent exceeds it to level 0. `selector=None`
+    picks by geometry family: `"stroke"` for lines, `"area"` for polygons.
     """
-    if selector is None:
-        if sidecar is not None:
-            raise ValueError("assign_levels: pass the selector the sidecar was built for")
-        with GeoParquetReader(src, geometry_column=geometry_column,
-                             threads=threads, memory_limit=memory_limit) as reader:
-            selector = default_selector(reader.geom_type)
-    lod_selector = FeatureSelector.for_name(
-        selector, class_order=class_order,
-        ladder=Ladder(level_bytes=level_bytes, n_levels=n_levels,
-                      ratio=level_ratio if level_bytes else ratio, targets=targets))
+    if selector is None and sidecar is not None:
+        raise ValueError("assign_levels: pass the selector the sidecar was built for")
+    # Validated before any scan, so a bad config fails fast.
+    if selector is not None and selector not in lod.SELECTOR_NAMES:
+        raise ValueError(
+            f"unknown selector {selector!r}; expected one of {lod.SELECTOR_NAMES}")
+    if selector == "class" and class_order is None:
+        raise ValueError(
+            "selector='class' requires class_order: pass the class names in "
+            "priority order, coarsest first. There is no default taxonomy.")
+    if level_bytes is not None and int(level_bytes) <= 0:
+        raise ValueError(
+            f"level_bytes must be a positive byte budget, got {level_bytes!r}; "
+            "pass level_bytes=None for the count-based ladder instead")
+    kw = dict(selector=selector, class_order=class_order, n_levels=n_levels, ratio=ratio,
+              targets=targets, level_bytes=level_bytes, level_ratio=level_ratio,
+              oversize_span=oversize_span)
+    if sidecar is not None:
+        con = lod.prepare(connect(threads=threads, memory_limit=memory_limit,
+                                  spatial=True))
+        try:
+            con.register("_cogp_sidecar", sidecar)
+            return _rank(con, "_cogp_sidecar", **kw)
+        finally:
+            con.close()
+    if reader is None:
+        with GeoParquetReader(src, geometry_column=geometry_column, threads=threads,
+                              memory_limit=memory_limit) as r:
+            return assign_levels(reader=r, class_column=class_column, threads=threads,
+                                 memory_limit=memory_limit, **kw)
+    if kw["selector"] is None:
+        kw["selector"] = lod.default_selector(reader.geom_type)
+    con = lod.prepare(reader.connection)
+    con.execute("CREATE OR REPLACE TEMP TABLE _cogp_features AS "
+                + lod.features_sql(reader.path, reader.geometry_column, kw["selector"],
+                                   class_column))
+    try:
+        return _rank(con, "_cogp_features", **kw)
+    finally:
+        con.execute("DROP TABLE IF EXISTS _cogp_features")
 
-    if sidecar is None:
-        # No caller-supplied sidecar: open a reader over `src` just for this one
-        # scan. `FeatureBuilder` (the production path) never reaches
-        # this branch - it always passes a reader-backed sidecar, sharing that
-        # reader's connection with the rest of the build. This branch is what
-        # `spilling_sort`'s convenience entry point and a direct call with a
-        # bare path fall back on.
-        with GeoParquetReader(src, geometry_column=geometry_column,
-                             threads=threads, memory_limit=memory_limit) as reader:
-            sidecar = reader.sidecar(selector=selector, class_column=class_column)
 
-    feature_index = np.asarray(sidecar.column("feature_index").to_pylist(), dtype=np.int64)
-    # cx/cy are ALREADY the quantized bbox-center ints feature_metadata computes
-    # (see its docstring) - no lonlat_to_xy call here, unlike before, when the
-    # sidecar carried a true lon/lat centroid that still needed quantizing.
-    x = np.asarray(sidecar.column("cx").to_pylist(), dtype=np.int64)
-    y = np.asarray(sidecar.column("cy").to_pylist(), dtype=np.int64)
-    hilbert = xy_to_hilbert(x, y)
-
-    # The byte ladder needs two more of Stage 1's columns and nothing else: the
-    # vertex count it charges the budget against, and renderability (an
-    # unrenderable feature is forced to NULL_LEVEL below, so its geometry must
-    # not consume any level's budget on the way there).
-    stats = FeatureStats()
-    if level_bytes:
-        stats.npoints = np.asarray(sidecar.column("npoints").to_pylist(), dtype=np.int64)
-        stats.renderable = np.asarray(
-            sidecar.column("renderable").to_pylist(), dtype=bool)
-
-    if selector == "area":
-        stats.area = np.asarray(sidecar.column("lod_input").to_pylist(),
-                                dtype=np.float64)
-        _warn_if_area_is_all_zero(stats.area, sidecar)
-    elif selector == "stroke":
-        stats.length = np.asarray(sidecar.column("lod_input").to_pylist(),
-                                  dtype=np.float64)
-        stats.ends = np.column_stack(
-            [np.asarray(sidecar.column(f"end_{k}").to_pylist(), dtype=np.int64)
-             for k in range(8)])
-    else:
-        stats.classes = sidecar.column("lod_input").to_pylist()
-        if level_bytes:
-            stats.length = np.asarray(sidecar.column("length").to_pylist(),
-                                      dtype=np.float64)
-    level = lod_selector.levels(stats)
-
-    # ext is also already computed by feature_metadata, from the same bbox-corner
-    # scan as cx/cy - no second DuckDB pass needed here.
-    ext = np.asarray(sidecar.column("ext").to_pylist(), dtype=np.int64)
-    level = np.asarray(level, dtype=np.uint8).copy()
-    level[ext > oversize_span] = 0
-
-    # `level[~renderable] = NULL_LEVEL` ALWAYS wins over the oversize_span
-    # override (a degenerate feature is never force-promoted to level 0 just
-    # because its dead bbox extent happens to look huge), so this must run
-    # AFTER the oversize_span line above, not before. `renderable` comes
-    # straight from the sidecar (io/reader.py's `feature_metadata`),
-    # which reproduces `_feature_stats`'s unrenderable rule (< 2 vertices, or
-    # any non-finite coordinate) in SQL - no geometry is decoded here to
-    # recompute it.
-    renderable = np.asarray(sidecar.column("renderable").to_pylist(), dtype=bool)
-    level[~renderable] = NULL_LEVEL
-    # `_feature_stats` leaves h=-1 for every unrenderable row (never computes a
-    # real Hilbert index for one) - matched here so a NULL_LEVEL row never
-    # carries a stale/garbage Hilbert value from cx/cy that may itself be
-    # derived from a dead bbox (see feature_metadata's NaN-guard comment).
-    # Sort order among NULL_LEVEL rows is decided by `stream_sorted`'s explicit
-    # `feature_index` tie-break, not by this value.
-    hilbert = hilbert.copy()
-    hilbert[~renderable] = -1
-
-    columns = {
-        "feature_index": pa.array(feature_index, type=pa.int64()),
-        "lod_level": pa.array(level, type=pa.uint8()),
-        "hilbert": pa.array(hilbert, type=pa.int64()),
-    }
-    if selector != "stroke":
-        return pa.table(columns)
-    # The stroke selector also hands the writer each feature's stroke code (the cap on
-    # its `vertex_err`) and each level's code range (the manifest's `level_codes`),
-    # measured AFTER the oversize_span and NULL_LEVEL overrides above.
-    codes = lod_selector.codes
-    columns[STROKE_CODE_COLUMN] = pa.array(codes, type=pa.uint8())
-    ranges = level_codes(level, codes, level != NULL_LEVEL)
-    return pa.table(columns).replace_schema_metadata(
-        {b"level_codes": json.dumps(ranges).encode()})
+def _rank(con, features, **kw):
+    if kw["selector"] == "area":
+        _warn_if_area_is_all_zero(con, features)
+    return lod.assign(con, features, **kw)
 
 
 def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
@@ -237,7 +169,7 @@ def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
     `lut` is Stage 2's output (`assign_levels`'s return value) - `feature_index`,
     `lod_level`, `hilbert`. Registered as an Arrow table and joined back to `src`
     on `feature_index`, derived on the source side the same way Stage 1 does
-    (`row_number() OVER () - 1`), so both sides agree on identity. The joined
+    (the row's position in the file), so both sides agree on identity. The joined
     level arrives as `_lv`, not `lod_level`: see this module's `LEVEL_COLUMN` - a source
     column named `lod_level` is a passthrough attribute and must not be shadowed.
 
@@ -274,8 +206,8 @@ def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
               if STROKE_CODE_COLUMN in lut.column_names else "")
     query = f"""
         SELECT s.*, lut.lod_level AS _lv, lut.hilbert AS hilbert{stroke}
-        FROM (SELECT row_number() OVER () - 1 AS feature_index, *
-              FROM read_parquet('{src_str}')) AS s
+        FROM (SELECT file_row_number AS feature_index, * EXCLUDE (file_row_number)
+              FROM read_parquet('{src_str}', file_row_number = true)) AS s
         JOIN lut ON s.feature_index = lut.feature_index
         ORDER BY lut.lod_level, lut.hilbert, s.feature_index
     """
@@ -285,8 +217,8 @@ def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
 
 
 def spilling_sort(src, *, selector=None, geometry_column=None, class_column=None,
-                   n_levels=4, ratio=4, targets=None, class_order=None,
-                   level_bytes=Ladder.DEFAULT_LEVEL_BYTES, level_ratio=Ladder.DEFAULT_LEVEL_RATIO,
+                   n_levels=None, ratio=4, targets=None, class_order=None,
+                   level_bytes=lod.LEVEL_BYTES, level_ratio=lod.LEVEL_RATIO,
                    oversize_span=DEFAULT_OVERSIZE_SPAN, threads=10,
                    sidecar_memory_limit="24GB", sort_memory_limit="8GB",
                    temp_directory=None, batch_size=100_000):
@@ -433,7 +365,7 @@ def _cap_vertex_err(verr, cap):
 
 def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
                            row_group_size, target_bytes, promote_multi, bbox, n_layers,
-                           level_bytes=None, level_ratio=Ladder.DEFAULT_LEVEL_RATIO,
+                           level_bytes=None, level_ratio=lod.LEVEL_RATIO,
                            encoding="geoarrow", lod_column=False, vertex_err=False,
                            attribute_offsets=None, level_codes=None):
     """Stage 4 proper: consume Stage 3's `(lod_level, hilbert)`-sorted
@@ -631,10 +563,10 @@ class FeatureBuilder(ArtifactBuilder):
     """
 
     def __init__(self, out_parquet, out_manifest, *, selector=None,
-                 geometry_column=None, class_column=None, n_levels=4, ratio=4,
+                 geometry_column=None, class_column=None, n_levels=None, ratio=4,
                  targets=None, class_order=None,
-                 level_bytes=Ladder.DEFAULT_LEVEL_BYTES,
-                 level_ratio=Ladder.DEFAULT_LEVEL_RATIO,
+                 level_bytes=lod.LEVEL_BYTES,
+                 level_ratio=lod.LEVEL_RATIO,
                  oversize_span=DEFAULT_OVERSIZE_SPAN, row_group_size=10_000,
                  target_bytes=DEFAULT_TARGET_BYTES, threads=10,
                  sidecar_memory_limit="24GB", sort_memory_limit="8GB",
@@ -643,8 +575,8 @@ class FeatureBuilder(ArtifactBuilder):
         super().__init__(out_parquet, out_manifest, encoding=encoding,
                          row_group_size=row_group_size, lod_column=lod_column,
                          attribute_offsets=attribute_offsets, threads=threads)
-        #: Which ranking `lod.FeatureSelector.for_name` builds - see
-        #: `lod.feature_selector.SELECTOR_NAMES`. `None` picks by geometry family.
+        #: Which ranking `lod.assign` applies - one of `lod.SELECTOR_NAMES`. `None`
+        #: picks by geometry family.
         self.selector = selector
         self.geometry_column = geometry_column
         self.class_column = class_column
@@ -691,15 +623,13 @@ class FeatureBuilder(ArtifactBuilder):
             check_lod_column_free(src_names, lod_column)
             check_vertex_err_free(src_names, vertex_err)
             if selector is None:
-                selector = default_selector(reader.geom_type)
+                selector = lod.default_selector(reader.geom_type)
 
-            lut = assign_levels(selector=selector,
+            lut = assign_levels(reader=reader, selector=selector,
                                 class_column=class_column, n_levels=n_levels, ratio=ratio,
                                 targets=targets, class_order=class_order,
                                 level_bytes=level_bytes, level_ratio=level_ratio,
-                                oversize_span=oversize_span, threads=threads,
-                                memory_limit=sidecar_memory_limit,
-                                sidecar=reader.sidecar(selector=selector, class_column=class_column))
+                                oversize_span=oversize_span)
             # NULL_LEVEL (255) rows are excluded from this max: taking it over ALL
             # rows would otherwise read n_layers as 256 the moment any feature is
             # unrenderable.

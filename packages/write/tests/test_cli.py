@@ -186,5 +186,5 @@ def test_build_without_selector_picks_stroke_for_lines_and_area_for_polygons(
     ("LineString", "stroke"), ("MultiLineString", "stroke"),
     ("Polygon", "area"), ("MultiPolygon", "area")])
 def test_default_selector_by_geometry_family(geom_type, expected):
-    from co_geoparquet.lod.feature_selector import default_selector
+    from co_geoparquet.lod import default_selector
     assert default_selector(geom_type) == expected

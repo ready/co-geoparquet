@@ -1,9 +1,6 @@
-"""The streaming point read.
-
-`FeaturePipeline` had no streaming read: it decoded the whole file into a
-`GeoSource` and quantized the table in one pass. These tests pin the batched
-replacement against the one thing that must not change - the staging file's
-contents - independently of how many batches it took to write.
+"""The quantized point rows `DensityBuilder` reads: `PointSource`, a GeoParquet point
+file quantized by DuckDB as it is read, with nothing written. These tests pin the one
+thing that must not change - those rows.
 """
 import json
 
@@ -15,10 +12,8 @@ import pytest
 import shapely
 
 import co_geoparquet
-from co_geoparquet.io.reader import GeoParquetReader
 from co_geoparquet.io.writer import (COGP_HILBERT, COGP_LAT, COGP_LON,
                                      COGP_X, COGP_Y)
-from co_geoparquet.pipeline import FeatureConfig, FeaturePipeline
 
 
 def _equal_nan_safe(a, b):
@@ -55,17 +50,18 @@ def points_src(tmp_path):
     return p
 
 
-def _staging(src, tmp_path, batch_rows):
-    cfg = FeatureConfig(out_parquet=tmp_path / "out.parquet",
-                        out_manifest=tmp_path / "out.gpqm")
-    out = tmp_path / f"staging_{batch_rows}.parquet"
-    with GeoParquetReader(src) as reader:
-        FeaturePipeline(cfg)._write_staging(reader, "geometry", out, batch_rows=batch_rows)
-    return pq.read_table(out)
+def _staging(src, tmp_path=None, tag=None):
+    """The rows `PointSource` yields for `src`, in source order, without `_pos`/`_ok`."""
+    from co_geoparquet import lod
+    from co_geoparquet.build.density_builder import PointSource
+    from co_geoparquet.io.duckdb import connect
+    con = lod.prepare(connect(spatial=True))
+    t = con.sql(PointSource(str(src), "geometry").sql() + " ORDER BY _pos").to_arrow_table()
+    return t.drop_columns(["_pos", "_ok"])
 
 
 def test_staging_carries_the_quantized_columns(points_src, tmp_path):
-    t = _staging(points_src, tmp_path, batch_rows=1000)
+    t = _staging(points_src, tmp_path)
     for col in (COGP_X, COGP_Y, COGP_HILBERT, COGP_LON, COGP_LAT):
         assert col in t.column_names
     assert "geometry" not in t.column_names
@@ -73,24 +69,17 @@ def test_staging_carries_the_quantized_columns(points_src, tmp_path):
 
 
 def test_non_finite_rows_are_kept_and_marked_unrenderable(points_src, tmp_path):
-    t = _staging(points_src, tmp_path, batch_rows=1000)
+    t = _staging(points_src, tmp_path)
     assert t.num_rows == 4, "a NaN coordinate is kept as a row, never dropped"
     h = np.asarray(t.column(COGP_HILBERT))
     assert (h[:2] >= 0).all()
     assert (h[2:] == -1).all(), "non-finite rows carry hilbert = -1"
 
 
-def test_batch_size_does_not_change_the_staging_contents(points_src, tmp_path):
-    one = _staging(points_src, tmp_path, batch_rows=1000)
-    many = _staging(points_src, tmp_path, batch_rows=1)
-    assert _equal_nan_safe(one, many), "row-for-row identical regardless of batching"
-
-
-def test_staging_drops_the_geo_metadata(points_src, tmp_path):
-    """DuckDB's Parquet reader errors on a `geo` key naming a column the
-    staging file no longer has."""
-    t = _staging(points_src, tmp_path, batch_rows=1000)
-    assert not (t.schema.metadata or {}), "schema metadata must be dropped"
+def test_staging_is_reproducible(points_src, tmp_path):
+    one = _staging(points_src, tmp_path, "one")
+    two = _staging(points_src, tmp_path, "two")
+    assert _equal_nan_safe(one, two), "row-for-row identical from one run to the next"
 
 
 @pytest.fixture
@@ -112,13 +101,13 @@ def test_empty_point_input_through_the_real_entry_point_raises_a_clean_error(
     before the batched read: a `ValueError` naming the problem, not an
     `AttributeError` from GeoArrow trying to infer a type with no geometry to
     look at, and not a `FileNotFoundError` from `DensityBuilder` being handed
-    a staging path `_write_staging` never created.
+    a staging file that was never written (when there was one).
 
     This goes through the actual public entry point rather than
     `FeaturePipeline` directly, because that is exactly the path the two
     regressions this test guards against were found on:
     `GeoParquetReader.depth` (module-level `build()`'s pipeline dispatch) and
-    `_write_staging`'s zero-batch case (inside `FeaturePipeline.build`) both
+    the old staging step's zero-batch case (inside `FeaturePipeline.build`) both
     sit between `co_geoparquet.build()` and the code the other tests in this
     file exercise directly.
     """
@@ -134,14 +123,11 @@ def test_empty_point_input_through_the_real_entry_point_raises_a_clean_error(
 
 def test_staging_of_an_empty_source_is_a_valid_zero_row_parquet(
         empty_points_src, tmp_path):
-    """`_write_staging` must still create `path` for a 0-row source, with the
-    post-quantize schema and no `geo` metadata - so `DensityBuilder` reaches
-    its own "input stream was empty" guard instead of failing on a missing
-    file."""
-    t = _staging(empty_points_src, tmp_path, batch_rows=1000)
+    """A 0-row source still has the quantized schema, so `DensityBuilder` reaches its
+    own "input stream was empty" guard."""
+    t = _staging(empty_points_src, tmp_path)
     assert t.num_rows == 0
     for col in (COGP_X, COGP_Y, COGP_HILBERT, COGP_LON, COGP_LAT):
         assert col in t.column_names
     assert "geometry" not in t.column_names
     assert "name" in t.column_names
-    assert not (t.schema.metadata or {}), "schema metadata must be dropped"

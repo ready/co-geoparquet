@@ -16,7 +16,7 @@ build uses `<name>.parquet` rather than a random temp name — the header has to
 stable across regenerations.
 
 Determinism: every input is numpy with a fixed seed, and point LOD assignment is keyed on
-coordinates rather than row order (`lod.DensitySelector.uniform`), so re-running this
+coordinates rather than row order (`lod.density_levels`' hash), so re-running this
 reproduces the same header and the same arrays — and, since `Manifest.write` gzips with
 `mtime=0` and no FNAME, the same BYTES. Re-running with no code change leaves the working
 tree clean. (Through 0.1 it did not: `gzip.open` stamped the current clock into the gzip

@@ -5,9 +5,9 @@ the stats the pipeline reports. Both builders stream - neither ever materialises
 sorted table - so streaming is not what distinguishes them. Two things are:
 
     what the LOD comes from   `DensityBuilder` bins quantized coordinates and gives each
-                              cell a sublinear quota (`lod.DensitySelector`).
-                              `FeatureBuilder` ranks features by area or class and cuts
-                              the ranking at byte or count budgets (`lod.FeatureSelector`).
+                              cell a sublinear quota (`lod.density_levels`).
+                              `FeatureBuilder` ranks features by area, class or stroke
+                              and cuts the ranking at byte or count budgets (`lod.assign`).
 
     the row grain it writes   `DensityBuilder` writes one row per feature carrying a
                               centroid; the manifest calls it `kind: "points"`.

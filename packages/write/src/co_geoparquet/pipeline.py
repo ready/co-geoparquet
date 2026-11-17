@@ -6,7 +6,7 @@ selects which features appear at a given level in both; neither decimates a
 feature's own vertices.
 
 These classes orchestrate and never compute. Every algorithm lives in `build/`
-and `lod/`; anything here that starts doing arithmetic on coordinates belongs
+and `lod.py`; anything here that starts doing arithmetic on coordinates belongs
 one layer down.
 """
 import time
@@ -14,18 +14,11 @@ import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import numpy as np
-import pyarrow as pa
-import pyarrow.parquet as pq
-
 from .build import DensityBuilder
-from .core.hilbert import xy_to_hilbert
-from .core.quantize import lonlat_to_xy
-from .io.geometry import GeoArrowGeometry
+from .build.density_builder import PointSource
 from .io.reader import GeoParquetReader
-from .io.writer import (COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y,
-                        RESERVED_PREFIX, VALID_ENCODINGS, VERTEX_ERR_COLUMN)
-from .lod import Ladder
+from .io.writer import RESERVED_PREFIX, VALID_ENCODINGS, VERTEX_ERR_COLUMN
+from . import lod
 
 
 
@@ -129,92 +122,30 @@ class _Pipeline:
 class FeaturePipeline(_Pipeline):
     """build -> write, for data whose features occupy one row each (GeoParquet points)."""
 
-    def _quantize_batch(self, batch, geometry_column):
-        """One batch of source rows, quantized to the int32 grid and Hilbert-indexed.
-
-        A row with a non-finite coordinate (e.g. a NaN point) is kept in the
-        output but marked unrenderable with `hilbert = -1`.
-
-        A point is one vertex, so the whole transform is elementwise and a batch
-        boundary cannot change any row's result - which is what lets this read
-        in batches at all.
-        """
-        wkb = np.asarray(batch.column(geometry_column).to_pylist(), dtype=object)
-        geom = GeoArrowGeometry.from_wkb(wkb)
-        lon, lat = geom.coords()
-
-        good = np.isfinite(lon) & np.isfinite(lat)
-        x = np.zeros(len(lon), dtype=np.int32)
-        y = np.zeros(len(lon), dtype=np.int32)
-        x[good], y[good] = lonlat_to_xy(lon[good], lat[good])
-
-        h = np.full(len(lon), -1, dtype=np.int64)
-        h[good] = xy_to_hilbert(x[good], y[good])
-
-        out = pa.table(batch).drop_columns([geometry_column])
-        out = out.append_column(COGP_X, pa.array(x))
-        out = out.append_column(COGP_Y, pa.array(y))
-        out = out.append_column(COGP_HILBERT, pa.array(h))
-        # Exact source coordinates, for the writer to emit verbatim. A non-finite
-        # input stays non-finite here rather than being coerced: those rows are
-        # already marked unrenderable by `hilbert = -1` and land in the
-        # NULL_LEVEL tail.
-        out = out.append_column(COGP_LON, pa.array(lon))
-        out = out.append_column(COGP_LAT, pa.array(lat))
-        return out
-
-    def _write_staging(self, src, geometry_column, path, batch_rows=200_000):
-        """Quantize `src` (a `GeoParquetReader`) batch by batch into the staging
-        Parquet at `path`.
-
-        The staging file is what `build/density_builder.py` reads back through DuckDB, so
-        it carries no `geo` metadata: that key still names the source's geometry
-        column, which this file does not have, and DuckDB's Parquet reader
-        errors on the dangling reference.
-        """
+    def _check_source(self, src):
+        """Refuse what a point build cannot write before any work starts: an input column
+        using the reserved `__cogp_` prefix, and a geometry column that is not all points.
+        The family is checked per row because the pipeline was picked from the first."""
         _check_no_reserved_columns(src.schema.names)
-
-        writer = None
-        try:
-            for batch in src.batches(batch_rows):
-                table = self._quantize_batch(batch, geometry_column)
-                table = table.replace_schema_metadata(None)
-                if writer is None:
-                    writer = pq.ParquetWriter(str(path), table.schema,
-                                              compression="zstd")
-                writer.write_table(table)
-            if writer is None:
-                # `src.batches()` yields zero batches for a 0-row file, so there
-                # is no batch to quantize and infer a schema from - and, unlike a
-                # populated batch, an empty one can't be handed to
-                # `_quantize_batch` either: GeoArrow's own type inference fails
-                # on an empty WKB array the same way `GeoParquetReader.depth`'s
-                # own empty-column guard does. Build the post-quantize schema by
-                # hand instead and write zero rows, so `DensityBuilder` reaches
-                # its own "input stream was empty" guard rather than being
-                # handed a staging path that was never created.
-                schema = src.schema.remove(
-                    src.schema.get_field_index(geometry_column))
-                for name, dtype in ((COGP_X, pa.int32()), (COGP_Y, pa.int32()),
-                                    (COGP_HILBERT, pa.int64()),
-                                    (COGP_LON, pa.float64()), (COGP_LAT, pa.float64())):
-                    schema = schema.append(pa.field(name, dtype))
-                # Same metadata strip as the populated-batch path above (see the
-                # docstring): a lingering `geo` key would still name a column
-                # this file does not have.
-                schema = schema.with_metadata(None)
-                writer = pq.ParquetWriter(str(path), schema, compression="zstd")
-                writer.write_table(schema.empty_table())
-        finally:
-            if writer is not None:
-                writer.close()
+        g = f'ST_GeomFromWKB("{src.geometry_column}")'
+        path = str(src.path).replace("'", "''")
+        other = src.connection.sql(f"""
+            SELECT count(*) FROM read_parquet('{path}')
+            WHERE ST_GeometryType({g})::VARCHAR <> 'POINT'
+        """).fetchall()[0][0]
+        if other:
+            # An artifact is one family by construction: the manifest declares one
+            # geometry column of one nesting depth.
+            raise TypeError(
+                "the geometry column mixes geometry families (e.g. points and lines, or "
+                "lines and polygons). An artifact holds one family: split the input by "
+                "geometry type and build each separately.")
 
     def build(self, src) -> BuildResult:
-        """Build from a GeoParquet path or an open `GeoParquetReader`, reading
-        it in batches.
+        """Build from a GeoParquet path or an open `GeoParquetReader`.
 
-        A point occupies one row, so the quantize step is elementwise and the
-        source never has to be held whole.
+        A point occupies one row, so quantizing is per row: DuckDB does it while it
+        reads, and the source is never held whole or copied.
         """
         if not isinstance(src, GeoParquetReader):
             with GeoParquetReader(src, threads=self.config.threads,
@@ -236,14 +167,10 @@ class FeaturePipeline(_Pipeline):
                 f"{VERTEX_ERR_COLUMN!r} column.",
                 UserWarning, stacklevel=3)
 
-        geometry_column = src.geometry_column
-        # A staging file, not an output: the quantized rows written where
-        # build/density_builder.py can read them back through DuckDB, which needs a path
-        # rather than an in-memory table. Removed after a successful build.
-        ingested = Path(str(cfg.out_parquet) + ".ingested.parquet")
-        self._write_staging(src, geometry_column, ingested,
-                            batch_rows=cfg.batch_rows)
-
+        # Quantized as it is read: the builder's DuckDB connection computes the grid
+        # coordinates and the Hilbert key from the source in place, so no copy of the
+        # input is written (4.5 GB on the Overture US points, when there was one).
+        self._check_source(src)
         stats = DensityBuilder(
             cfg.out_parquet, cfg.out_manifest,
             memory_limit=cfg.memory_limit, threads=cfg.threads,
@@ -251,16 +178,8 @@ class FeaturePipeline(_Pipeline):
             encoding=cfg.encoding, row_group_size=cfg.row_group_size,
             targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha,
             lod_column=cfg.lod_column,
-            attribute_offsets=cfg.attribute_offsets).build(str(ingested))
-
-        # Deliberately AFTER the builder returned rather than in a `finally`, so
-        # a failed build keeps it - it is what the failing call read, and it can
-        # be handed straight back to reproduce the failure without re-quantizing.
-        # It is a full second copy of the input (4.5 GB on the Overture US points
-        # artifact), which is why leaving it behind on success was worth a bug
-        # fix rather than a shrug. `missing_ok` because a builder is free to
-        # consume it.
-        ingested.unlink(missing_ok=True)
+            attribute_offsets=cfg.attribute_offsets).build(
+                PointSource(str(src.path), src.geometry_column))
 
         seconds = time.perf_counter() - t0
         return self._result(stats, seconds)
@@ -285,8 +204,9 @@ class VertexConfig(BuildConfig):
     `level_bytes`/`level_ratio` are the LOD ladder's cumulative geometry-byte
     budgets: level L holds features up to `level_bytes * level_ratio**L` of
     accumulated raw geometry (16 B/vertex), and `n_feature_levels` of them are
-    budgeted before one remainder level. This is what bounds first paint, since
-    the reader always fetches all of level 0 - see `lod.feature_selector` and
+    budgeted before one remainder level - by default (`None`) as many as it takes
+    for the last budget to hold the whole input. This is what bounds first paint, since
+    the reader always fetches all of level 0 - see `lod.py` and
     docs/MEASUREMENTS.md section 2, which records what the ladder produces on the
     published artifacts.
     `level_bytes=None` restores the count-based ladder (a fraction of the feature
@@ -301,16 +221,16 @@ class VertexConfig(BuildConfig):
     `target_bytes` is a different budget with a similar name: it closes a ROW
     GROUP, downstream of the ladder, and is unaffected by `level_bytes`.
     """
-    n_feature_levels: int = 4
+    n_feature_levels: int | None = None
     oversize_span: int = 2**31 // 64
     #: `None` picks by geometry family: `"stroke"` for lines, `"area"` for polygons
-    #: (`lod.feature_selector.default_selector`).
+    #: (`lod.default_selector`).
     selector: str | None = None
     class_order: tuple[str, ...] | None = None
     target_bytes: int = 262_144
     batch_size: int = 100_000
-    level_bytes: int | None = Ladder.DEFAULT_LEVEL_BYTES
-    level_ratio: int = Ladder.DEFAULT_LEVEL_RATIO
+    level_bytes: int | None = lod.LEVEL_BYTES
+    level_ratio: int = lod.LEVEL_RATIO
 
 
 class VertexPipeline(_Pipeline):
@@ -334,7 +254,10 @@ class VertexPipeline(_Pipeline):
         from .build import FeatureBuilder
 
         t0 = time.perf_counter()
-        class_column = "class" if cfg.selector == "class" else None
+        # The class selector ranks by it; the stroke selector (lines' default) ranks by
+        # it first when there is a `class_order`. Unused by the area selector.
+        class_column = ("class" if cfg.selector == "class" or cfg.class_order is not None
+                        else None)
         stats = FeatureBuilder(
             cfg.out_parquet, cfg.out_manifest,
             selector=cfg.selector, class_column=class_column,

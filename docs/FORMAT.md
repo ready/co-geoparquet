@@ -974,6 +974,20 @@ rather than from decoded geometry at all. Quantize and Hilbert run over one batc
 coordinates, so the memory a faster encoder might save is already not being spent. A case
 for `lindel` would have to rest on speed, which (1) above rules out.
 
+## A.2a What the writer does now: its own SQL macro
+
+Level assignment moved into DuckDB SQL (`packages/write/src/co_geoparquet/lod.py`), so the key
+is computed there too - by `cogp_hilbert`, a `list_reduce` over the 31 bit positions that
+transcribes `xy_to_hilbert` step for step. It is exact against `core/hilbert.py`, grid corners
+included, and costs about 0.5 s per 2 M points; a 63 M-segment build spends ~17 s on it.
+
+`lindel` was tried for this and dropped again, for a reason none of the above measured: on
+DuckDB 2.0 it is distributed from Query.Farm's own repository rather than `community`, and
+closing a connection that has loaded it takes 0.4-1 s, which made the write test suite 8x
+slower. (Its order-31 form there is `hilbert_encode([y::UINTEGER, x::UINTEGER]::UINTEGER[2])`.)
+`core/hilbert.py` stays as the reference the macro is tested against, and for the reader-side
+range planning in `core/ranges.py`.
+
 ## A.3 GeoArrow decode has no nesting for points
 
 `ga.as_geoarrow` yields nesting depth 1 for lines and polygons (offsets give vertices per

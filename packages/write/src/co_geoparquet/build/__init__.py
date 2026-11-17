@@ -2,9 +2,9 @@
 
     builder           ArtifactBuilder   the output contract every build shares
     density_builder   DensityBuilder    points: a spatial quota per cell
-                                        (`lod.DensitySelector`), one row per feature
-    feature_builder   FeatureBuilder    shapes: rank by area or class and cut at byte
-                                        or count budgets (`lod.FeatureSelector`),
+                                        (`lod.density_levels`), one row per feature
+    feature_builder   FeatureBuilder    shapes: rank by area, class or stroke and cut at
+                                        byte or count budgets (`lod.assign`),
                                         geometry chunked by vertex level
     rowgroup                            byte-bounded row-group planning, shared
 

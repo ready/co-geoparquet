@@ -10,9 +10,10 @@ runs.
 
 ## Marginal cost falls as input grows
 
-LOD assignment runs in numpy over coordinates only (`build/density_builder.py`) — O(N), on a small
-constant, not tied to the LOD ladder (`lod/ladder.py`), which governs which features
-appear at which level, not how memory scales with input size.
+LOD assignment runs in DuckDB SQL over coordinates only (`lod.py`, called from
+`build/density_builder.py`) — O(N), on a small constant, and under the same
+`memory_limit` as the sort. The LOD ladder governs which features appear at which level,
+not how memory scales with input size.
 
 Marginal memory cost per feature *falls* as input size grows: 1,461 → 870 → 638
 bytes/feature at 100k → 400k → 800k features — measured on the streaming

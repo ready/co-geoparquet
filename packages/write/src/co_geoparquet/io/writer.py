@@ -148,11 +148,11 @@ def check_geometry_column_free(names):
     """Refuse to write the output `geometry` column over an input column of the same name.
 
     Unlike `lod_level` and `vertex_err`, which are opt-in, `geometry` is ALWAYS written, so
-    there is no flag to turn off and no condition to check. A staging file that still
-    carries a passthrough column called `geometry` used to produce an artifact with TWO
-    columns of that name -- pyarrow allows it, every reader then picks one arbitrarily, and
-    nothing said so. `FeaturePipeline` drops the input geometry column before staging, so
-    this is reachable only by calling a builder directly with a file that did not.
+    there is no flag to turn off and no condition to check. An input that still carries a
+    passthrough column called `geometry` used to produce an artifact with TWO columns of
+    that name -- pyarrow allows it, every reader then picks one arbitrarily, and nothing
+    said so. A point build's `PointSource` drops the primary geometry column, so this
+    catches a second column of that name, or a builder called directly with one.
     """
     if list(names).count("geometry") > 0:
         raise ValueError(

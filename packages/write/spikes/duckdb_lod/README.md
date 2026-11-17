@@ -10,11 +10,27 @@ uv run --no-project --with matplotlib --with shapely --with duckdb==2.0.0 --with
     python spikes/duckdb_lod/render.py SRC.parquet OUT/ --levels 0 1 --crop .35 .35 .6 .6
 ```
 
+**Outcome.** The SQL path became the writer: `co_geoparquet/lod.py` replaced the `lod/`
+package for every selector and for points, byte-identical. Class-first strokes and the
+adaptive ladder shipped too (`--class-order` with the stroke selector; `--feature-levels`
+now defaults to as many levels as the data needs), so the US artifact this spike built by
+hand is now just
+
+```sh
+co-geoparquet build us_roads.parquet us-roads.parquet \
+    --class-order motorway,trunk,primary,secondary,tertiary,unclassified,residential,...
+```
+
+What stays a spike is the gestalt cut below. `compare.py` now checks its whole-stroke
+path against the shipped writer, and the spike uses the writer's own macros - the lindel
+extension it started with is gone, because closing a connection that loaded it took
+0.4-1 s, and an order-31 Hilbert `list_reduce` macro is exact.
+
 ## What is in SQL
 
 | step | how |
 |---|---|
-| quantize + Hilbert key | `qx`/`qy` macros + lindel `hilbert_encode([y, x]::UINTEGER[2])` |
+| quantize + Hilbert key | the writer's `cogp_qx`/`cogp_qy`/`cogp_hilbert` macros (`co_geoparquet.lod`) |
 | stroke pairs | self-join of line ends on the node, deflection <= 45 degrees |
 | greedy matching | rounds of mutual-best pairs (`arg_min` per end); equals greedy best-first |
 | strokes | connected components with onager's `onager_cmm_components` (a SQL label-propagation loop is kept as a fallback) |
@@ -104,5 +120,6 @@ should start at a level where segments are a few pixels long.
   its stroke (list ranking - again a graph-extension job).
 - **Stroke ends.** A dropped run at a stroke's end is not a gap, just a shorter road, but
   is capped like one.
-- **Class.** Strokes rank by length only, as today. Class could lead the `ORDER BY`.
-- **Points / polygons** and the rest of the pipeline (row-group cut, write, manifest).
+- **Pixel thresholds at continent scale.** With class-first strokes and the adaptive
+  ladder shipped, gestalt still needs `min_px` to follow segment length before it is
+  worth trying on the US again.
