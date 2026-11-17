@@ -1,5 +1,30 @@
 # Changelog
 
+## [0.2.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.1.4...co-geoparquet-layers-v0.2.0) (2026-11-17)
+
+
+### ⚠ BREAKING CHANGES
+
+* **write:** rename pipelines and configs to Point and Geometry
+
+### Features
+
+* **write:** default --feature-levels to as many as the data needs ([d20fc3b](https://github.com/ready/co-geoparquet/commit/d20fc3b80628c4c6b193faa0ded1f7d52c11884f))
+* **write:** rank strokes by class first with --class-order ([d20fc3b](https://github.com/ready/co-geoparquet/commit/d20fc3b80628c4c6b193faa0ded1f7d52c11884f))
+* **write:** rename pipelines and configs to Point and Geometry ([d20fc3b](https://github.com/ready/co-geoparquet/commit/d20fc3b80628c4c6b193faa0ded1f7d52c11884f))
+
+
+### Bug Fixes
+
+* **write:** honour --spill-dir on line and polygon builds ([d20fc3b](https://github.com/ready/co-geoparquet/commit/d20fc3b80628c4c6b193faa0ded1f7d52c11884f))
+
+
+### Performance Improvements
+
+* **write:** assign lod levels in duckdb sql ([d20fc3b](https://github.com/ready/co-geoparquet/commit/d20fc3b80628c4c6b193faa0ded1f7d52c11884f))
+* **write:** quantize point inputs in duckdb without a staging copy ([d20fc3b](https://github.com/ready/co-geoparquet/commit/d20fc3b80628c4c6b193faa0ded1f7d52c11884f))
+* **write:** read line sources once and drop the per-feature python loop ([d20fc3b](https://github.com/ready/co-geoparquet/commit/d20fc3b80628c4c6b193faa0ded1f7d52c11884f))
+
 ## [0.1.4](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.1.3...co-geoparquet-layers-v0.1.4) (2026-10-19)
 
 
