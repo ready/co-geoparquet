@@ -5,8 +5,8 @@ compare its output against calling build() directly.
 
 Input is GeoParquet (a `geometry` column plus `geo` file metadata), not the old
 pre-quantized `x`/`y`/`hilbert` shape: `FeaturePipeline.build()` reads a
-GeoParquet path in batches and does the quantize-and-Hilbert-index step itself
-(`_write_staging`/`_quantize_batch`), where it used to expect that step already
+GeoParquet path and has DuckDB do the quantize-and-Hilbert-index step as it reads
+(`build/density_builder.py`'s `PointSource`), where it used to expect that step already
 done by `co_geoparquet.io.ingest`.
 """
 import dataclasses
@@ -22,7 +22,6 @@ from shapely import Point, to_wkb
 from co_geoparquet.build.density_builder import DensityBuilder
 from co_geoparquet.core.hilbert import xy_to_hilbert
 from co_geoparquet.core.quantize import lonlat_to_xy
-from co_geoparquet.io.reader import GeoParquetReader
 from co_geoparquet.pipeline import BuildResult, FeatureConfig, FeaturePipeline
 
 TARGETS = [1_000, 5_000, 20_000]
@@ -174,12 +173,12 @@ def test_non_finite_coordinates_are_marked_unrenderable(tmp_path):
     src = tmp_path / "withnan.parquet"
     pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), src)
 
-    cfg = _config(tmp_path)
-    pipe = FeaturePipeline(cfg)
-    staged = tmp_path / "staged.parquet"
-    with GeoParquetReader(src) as reader:
-        pipe._write_staging(reader, "geometry", staged, batch_rows=1000)
-    quantized = pq.read_table(staged)
+    from co_geoparquet import lod
+    from co_geoparquet.build.density_builder import PointSource
+    from co_geoparquet.io.duckdb import connect
+    con = lod.prepare(connect(spatial=True))
+    quantized = con.sql(PointSource(str(src), "geometry").sql() + " ORDER BY _pos"
+                        ).to_arrow_table()
 
     h = quantized.column("__cogp_hilbert").to_numpy()
     assert h[1] == -1, "the NaN point must be marked unrenderable"
@@ -196,10 +195,9 @@ def test_non_finite_coordinates_are_marked_unrenderable(tmp_path):
 def test_a_successful_build_leaves_no_ingest_intermediate(tmp_path, ingested):
     """A successful point build writes TWO files beside each other, and nothing else.
 
-    `build_from_source` stages a quantized copy of the input at
-    `<out_parquet>.ingested.parquet` for the builder to read, and used never to
-    remove it — so every `co-geoparquet build` on a point input left a full second copy of
-    its input beside the artifact (4.5 GB for the Overture US points build).
+    It once staged a quantized copy of the input at `<out_parquet>.ingested.parquet`
+    and never removed it - a full second copy of the input beside every artifact
+    (4.5 GB for the Overture US points build). Now nothing is staged at all.
     """
     out = tmp_path / "artifact"
     out.mkdir()
@@ -211,22 +209,16 @@ def test_a_successful_build_leaves_no_ingest_intermediate(tmp_path, ingested):
     assert sorted(p.name for p in out.iterdir()) == ["out.gpqm", "out.parquet"]
 
 
-def test_a_failed_build_keeps_the_ingest_intermediate(tmp_path, ingested, monkeypatch):
-    """The removal is deliberately conditional on success.
-
-    When the builder raises, the staged file is the one artifact of the run worth
-    having: it is what the failing call read, so it can be handed straight back to
-    the builder to reproduce the failure without re-quantizing. `FeaturePipeline`
-    always builds through `DensityBuilder` now, and `pipeline.py` imports that name
-    directly - so the patch has to land where the lookup happens, not on the module
-    that defines it.
-    """
-    import co_geoparquet.pipeline as _pipeline
+def test_a_failed_build_leaves_nothing_behind(tmp_path, ingested, monkeypatch):
+    """There is no intermediate any more - the source is quantized as DuckDB reads it -
+    so a failed build has nothing to leave behind either. It used to keep a full copy of
+    its input at `<out_parquet>.ingested.parquet`."""
+    from co_geoparquet import lod
 
     def boom(*a, **kw):
         raise RuntimeError("builder blew up")
 
-    monkeypatch.setattr(_pipeline, "DensityBuilder", boom)
+    monkeypatch.setattr(lod, "density_levels", boom)
 
     out = tmp_path / "artifact"
     out.mkdir()
@@ -236,4 +228,4 @@ def test_a_failed_build_keeps_the_ingest_intermediate(tmp_path, ingested, monkey
     with pytest.raises(RuntimeError, match="builder blew up"):
         FeaturePipeline(cfg).build(ingested)
 
-    assert (out / "out.parquet.ingested.parquet").exists()
+    assert list(out.iterdir()) == []

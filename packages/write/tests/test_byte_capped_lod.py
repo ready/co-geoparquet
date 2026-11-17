@@ -27,7 +27,7 @@ import pytest
 from co_geoparquet.io.geometry import GeoArrowGeometry
 from co_geoparquet.build.feature_builder import assign_levels
 from co_geoparquet.io.reader import GeoParquetReader
-from co_geoparquet.lod import AreaSelector, FeatureStats, Ladder
+from co_geoparquet import lod
 from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import VertexConfig, VertexPipeline
 
@@ -183,8 +183,8 @@ def test_level_zero_geometry_bytes_stay_within_level_bytes(
         f"level 0 fetches {on_disk} B against a {level_bytes} B budget")
     assert int(l0.row_count.sum()) == int((lv == 0).sum())
 
-    raw = int(npoints[lv == 0].sum()) * Ladder.BYTES_PER_VERTEX
-    assert raw <= level_bytes + int(npoints.max()) * Ladder.BYTES_PER_VERTEX
+    raw = int(npoints[lv == 0].sum()) * lod.BYTES_PER_VERTEX
+    assert raw <= level_bytes + int(npoints.max()) * lod.BYTES_PER_VERTEX
 
 
 def test_the_default_budget_puts_a_small_file_entirely_in_level_zero(
@@ -193,7 +193,7 @@ def test_the_default_budget_puts_a_small_file_entirely_in_level_zero(
     one layer here - stated as a test because it is exactly why several existing
     tests now pass an explicit small `level_bytes`."""
     src, npoints = polygons_with_known_vertex_counts
-    assert int(npoints.sum()) * Ladder.BYTES_PER_VERTEX < Ladder.DEFAULT_LEVEL_BYTES
+    assert int(npoints.sum()) * lod.BYTES_PER_VERTEX < lod.LEVEL_BYTES
     result = VertexPipeline(_cfg(tmp_path)).build(src)
     assert len(Manifest.read(str(result.manifest)).layers) == 1
 
@@ -211,15 +211,18 @@ def test_level_bytes_none_restores_the_count_ladder(
     src, _npoints = polygons_with_known_vertex_counts
     lv = _levels(_cfg(tmp_path, level_bytes=None), src)
     wkb = np.asarray(pq.read_table(src).column("geometry").to_pylist(), dtype=object)
-    want = AreaSelector(Ladder(level_bytes=None, n_levels=4)).levels(
-        FeatureStats(area=area(from_wkb(wkb))))
+    # The count ladder, by hand: largest area first, cut at `n // 4**(4 - L)`.
+    order = np.argsort(-area(from_wkb(wkb)), kind="stable")
+    targets = lod.count_targets(len(order), n_levels=4, ratio=4)
+    want = np.empty(len(order), dtype=np.uint8)
+    want[order] = np.searchsorted(targets, np.arange(len(order)), side="right")
     assert np.array_equal(lv, want)
 
 
 def test_defaults_are_two_mebibytes_and_ratio_four(tmp_path):
     cfg = _cfg(tmp_path)
-    assert cfg.level_bytes == Ladder.DEFAULT_LEVEL_BYTES == 2 * 2**20
-    assert cfg.level_ratio == Ladder.DEFAULT_LEVEL_RATIO == 4
+    assert cfg.level_bytes == lod.LEVEL_BYTES == 2 * 2**20
+    assert cfg.level_ratio == lod.LEVEL_RATIO == 4
 
 
 def test_the_header_records_how_the_ladder_was_cut(

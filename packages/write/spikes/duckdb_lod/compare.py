@@ -17,25 +17,23 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).parent))
 import duckdb_lod as d  # noqa: E402
 
-from co_geoparquet.core.hilbert import xy_to_hilbert  # noqa: E402
-from co_geoparquet.io.reader import GeoParquetReader  # noqa: E402
-from co_geoparquet.lod import FeatureStats, Ladder, StrokeSelector  # noqa: E402
 
 
 def baseline(src):
-    """The current writer's answer: StrokeSelector over the reader's sidecar."""
+    """The shipped writer's answer for the same input: `assign_levels` with the stroke
+    selector (no `oversize_span`, which the spike does not apply), and its strokes."""
+    from co_geoparquet import lod
+    from co_geoparquet.build.feature_builder import assign_levels
+    from co_geoparquet.io.reader import GeoParquetReader
+    lut = assign_levels(src, selector="stroke", oversize_span=None)
+    level = np.asarray(lut.column("lod_level").to_numpy(), dtype=np.int64)
     with GeoParquetReader(src) as r:
-        sc = r.sidecar(selector="stroke")
-    col = lambda n, t: np.asarray(sc.column(n).to_pylist(), dtype=t)  # noqa: E731
-    stats = FeatureStats(npoints=col("npoints", np.int64),
-                         renderable=col("renderable", bool),
-                         length=col("lod_input", np.float64),
-                         ends=np.column_stack([col(f"end_{k}", np.int64) for k in range(8)]))
-    sel = StrokeSelector(ladder=Ladder())
-    level = sel.levels(stats).astype(np.int64)
-    level[~stats.renderable] = 255
-    return {"level": level, "stroke": sel.strokes, "renderable": stats.renderable,
-            "hilbert": xy_to_hilbert(col("cx", np.int64), col("cy", np.int64))}
+        con = lod.prepare(r.connection)
+        con.execute("CREATE TEMP TABLE _f AS " + lod.features_sql(src, r.geometry_column, "stroke"))
+        lod.strokes(con, "_f")
+        sid = con.sql("SELECT sid FROM _cogp_stroke ORDER BY feature_index").fetchnumpy()["sid"]
+    return {"level": level, "stroke": np.asarray(sid), "renderable": level != 255,
+            "hilbert": np.asarray(lut.column("hilbert").to_numpy())}
 
 
 def same_partition(a, b):
@@ -70,7 +68,7 @@ def main():
     if a.stage == "sql":
         base = dict(np.load(saved))
     else:
-        base = d.timed("python: sidecar + StrokeSelector", lambda: baseline(a.src), t)
+        base = d.timed("writer: assign_levels(stroke)", lambda: baseline(a.src), t)
         if a.stage == "python":
             np.savez(saved, **base)
             print(json.dumps({k: round(v, 2) for k, v in t.items()}))

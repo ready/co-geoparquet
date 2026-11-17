@@ -34,22 +34,21 @@ def _run(tmp_path, ingested, **kw):
                            memory_limit="1GB", batch_rows=5_000, **kw).build(ingested)
 
 
-def test_streaming_carries_the_attribute_columns(tmp_path, ingested):
+def test_streaming_carries_the_attribute_columns(tmp_path, ingested, point_levels):
     """Attribute columns must ride along with the SAME row through the sort -
     a bag-of-values check would miss a flush/sort-join bug that swaps two
     rows' attributes while conserving the multiset (this fixture's `note`
     repeats every 97 rows, which makes that kind of swap especially easy to
     miss without an order-aware check).
 
-    The sort key is public and deterministic - `DensitySelector.levels()`,
-    then hilbert, then source position as the final tie-break, exactly
-    `DensityBuilder`'s `ORDER BY l.lod_level, s.__cogp_hilbert, s._pos` - so
+    The sort key is public and deterministic - `lod.density_levels`, then
+    hilbert, then source position as the final tie-break, exactly
+    `DensityBuilder`'s `ORDER BY _lv, s.__cogp_hilbert, s._pos` - so
     it is reproduced here from the same fixture inputs, independently of the
     build, and used to permute the SOURCE `note` column. The result is
     compared ordered, position for position, against the actual output.
     """
     from co_geoparquet.io.writer import NULL_LEVEL
-    from co_geoparquet.lod import DensitySelector
 
     src = pq.read_table(ingested)
     x = src.column("__cogp_x").to_numpy()
@@ -59,7 +58,7 @@ def test_streaming_carries_the_attribute_columns(tmp_path, ingested):
     good = h >= 0
 
     level = np.full(len(h), NULL_LEVEL, dtype=np.uint8)
-    level[good] = DensitySelector(alpha=0.6).levels(x[good], y[good], TARGETS)
+    level[good] = point_levels(x[good], y[good], TARGETS, alpha=0.6)
     position = np.arange(len(h))
     order = np.lexsort((position, h, level))
     expected_notes = notes[order].tolist()
@@ -141,8 +140,9 @@ def test_batch_size_does_not_change_the_output(tmp_path, ingested):
     assert np.array_equal(t1.column("x").to_numpy(), t2.column("x").to_numpy())
 
 
-def test_the_temporary_sidecar_is_cleaned_up(tmp_path, ingested):
+def test_a_build_leaves_only_its_artifact_behind(tmp_path, ingested):
     out = tmp_path / "c.parquet"
     DensityBuilder(str(out), str(tmp_path / "c.gpqm"),
                     targets=TARGETS, row_group_size=2_000).build(ingested)
-    assert not (tmp_path / "c.parquet.lod.tmp").exists()
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("c.")) == [
+        "c.gpqm", "c.parquet"]

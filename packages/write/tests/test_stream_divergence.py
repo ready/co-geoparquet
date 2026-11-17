@@ -39,34 +39,22 @@ def test_empty_input_says_so_instead_of_raising_AttributeError(tmp_path):
         DensityBuilder(str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm")).build(src)
 
 
-def test_the_lod_sidecar_is_removed_even_when_the_build_fails(tmp_path, monkeypatch):
-    """`.lod.tmp` used to be removed only on the success path, so any mid-stream failure
-    left it beside the output.
-
-    A ZERO-row input can't exercise this: `DensityBuilder` raises "no rows to
-    write" before the sidecar path is even assigned (let alone written) and
-    before the `try:` that guards it, so the sidecar is never created and
-    "does not exist after the failure" is vacuously true regardless of whether
-    cleanup runs. This uses an input WITH rows, so `_lod_sidecar` actually
-    writes `.lod.tmp` before the `try:`, then forces a failure INSIDE the try
-    (via `_connect`) after that file exists on disk -- so removal in `finally`
-    is the only thing that can make the post-failure assertion pass."""
+def test_a_failed_build_leaves_nothing_beside_the_output(tmp_path, monkeypatch):
+    """Levels are assigned inside the build's DuckDB connection, so there is no temp file
+    to leak - this used to be a `.lod.tmp` sidecar, removed only on the success path.
+    Forces a failure in the middle of level assignment and checks the directory holds
+    nothing but the input afterwards."""
     src = _ingested(tmp_path / "src.parquet", 500)
-    out = tmp_path / "o.parquet"
-    side = str(out) + ".lod.tmp"
 
-    from co_geoparquet.build import density_builder as stream_mod
+    from co_geoparquet import lod
 
-    def _boom(**kw):
-        assert os.path.exists(side), \
-            "the sidecar should already be written by the time the connection opens"
+    def _boom(*a, **kw):
         raise RuntimeError("boom: forced failure for the cleanup test")
 
-    monkeypatch.setattr(stream_mod, "_connect", _boom)
-
+    monkeypatch.setattr(lod, "density_levels", _boom)
     with pytest.raises(RuntimeError, match="boom: forced failure for the cleanup test"):
-        DensityBuilder(str(out), str(tmp_path / "o.gpqm")).build(src)
-    assert not os.path.exists(side), "the sidecar leaked on the failure path"
+        DensityBuilder(str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm")).build(src)
+    assert sorted(os.listdir(tmp_path)) == ["src.parquet"]
 
 
 def test_a_real_geoparquet_input_does_not_trip_duckdb_geoparquet_conversion(tmp_path):

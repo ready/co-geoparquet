@@ -46,7 +46,7 @@ import sys
 import warnings
 from pathlib import Path
 
-from .lod.feature_selector import SELECTOR_NAMES
+from .lod import SELECTOR_NAMES
 from .manifest.format import Manifest
 from .pipeline import build as _build
 
@@ -118,11 +118,14 @@ def _add_build_args(sub):
              "polygons)")
     sub.add_argument(
         "--class-order", type=_csv_strs, default=None, dest="class_order", metavar="A,B,C",
-        help="[lines/polygons] comma-separated class names, coarsest first; "
-             "required when --selector=class, otherwise unused")
+        help="[lines/polygons] comma-separated values of the input's `class` column, "
+             "coarsest first; required with --selector=class. With the stroke selector "
+             "(lines' default) it ranks strokes by class before length and chains "
+             "segments only within one class")
     sub.add_argument(
         "--feature-levels", type=int, default=None, dest="n_feature_levels", metavar="N",
-        help="[lines/polygons] number of feature LOD levels (default: 4)")
+        help="[lines/polygons] number of budgeted LOD levels before the remainder level "
+             "(default: as many as the data needs; 4 with --level-bytes none)")
     sub.add_argument(
         "--level-bytes", default=None, dest="level_bytes", metavar="N",
         help="[lines/polygons] cumulative geometry-byte budget for LOD level 0, the "

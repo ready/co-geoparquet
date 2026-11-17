@@ -12,24 +12,26 @@ the file, because DuckDB's Parquet writer does not emit DELTA_BINARY_PACKED and 
 is worth 5.26 -> 3.40 B/point (§3), and because the manifest needs byte offsets from our own
 writer.
 
-LOD assignment still runs in numpy over coordinates only - x, y and hilbert, 16 B/row rather
-than the full row. That is O(N) but on a small constant; making it O(1) needs the histogram
-approach in the streaming design note and is not done here.
+The input is a `PointSource` - the GeoParquet itself, quantized and Hilbert-indexed by
+DuckDB as it is read, so no copy of it is ever written. LOD assignment runs in the same
+connection, before the sort: `lod.density_levels` reads the quantized x/y and writes one
+level per renderable row, which the sort query then joins back on the row's position.
 """
 import json
 import os
+from dataclasses import dataclass
 
 import geoarrow.pyarrow as ga
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .. import lod
 from ..core.hilbert import ORDER
 from ..core.quantize import xy_to_lonlat
 from ..io.duckdb import connect as _connect
-from ..io.writer import (LEVEL_COLUMN, VALID_ENCODINGS, WKB_WRITE_OPTS, geoarrow_write_opts, LOD_COLUMN, NULL_LEVEL,
+from ..io.writer import (COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y, LEVEL_COLUMN, VALID_ENCODINGS, WKB_WRITE_OPTS, geoarrow_write_opts, LOD_COLUMN, NULL_LEVEL,
                           check_geometry_column_free, check_lod_column_free, ArtifactSpans, geo_metadata, make_layer)
-from ..lod import DensitySelector
 from .builder import ArtifactBuilder
 from ..manifest.format import FieldSet, Manifest
 
@@ -68,42 +70,88 @@ def _batches_with_actionable_overflow(reader, batch_rows):
             f"of one oversized one."
         ) from exc
 
-def _lod_sidecar(ingested_path, side_path, targets, alpha):
-    """Pass 1: read coordinates only, assign levels, write a positional sidecar.
+@dataclass(frozen=True)
+class PointSource:
+    """A GeoParquet point file, quantized as it is read - no copy of it is written.
 
-    The sidecar has exactly one row per source row, in source order, so it can be paired
-    back with POSITIONAL JOIN without inventing a key.
-
-    Also returns the de-quantized lon/lat bbox of the renderable (`good`) rows -
-    cheap here since x/y are already loaded, and needed by both output
-    branches' `geo` file metadata (GeoParquet 1.1 requires it) - computing it
-    costs nothing extra neither branch wasn't already paying for loading x/y.
+    `sql()` is the relation `DensityBuilder` reads: every source column but the geometry,
+    then the int32 grid (`__cogp_x`/`__cogp_y`), `__cogp_hilbert`, and the exact source
+    `__cogp_lon`/`__cogp_lat` for the writer to emit verbatim. A row whose coordinate is
+    not finite - NaN, infinite, a null geometry or `POINT EMPTY` - is kept, marked
+    unrenderable (`_ok` false, x = y = 0, hilbert -1), and lands in the NULL_LEVEL tail.
     """
-    have_exact = {"__cogp_lon", "__cogp_lat"}.issubset(
-        set(pq.ParquetFile(ingested_path).schema_arrow.names))
-    cols = ["__cogp_x", "__cogp_y", "__cogp_hilbert"]
-    if have_exact:
-        cols += ["__cogp_lon", "__cogp_lat"]
-    t = pq.read_table(ingested_path, columns=cols)
-    h = t.column("__cogp_hilbert").to_numpy()
-    x = t.column("__cogp_x").to_numpy()
-    y = t.column("__cogp_y").to_numpy()
-    good = h >= 0
-    level = np.full(len(h), NULL_LEVEL, dtype=np.uint8)
-    level[good] = DensitySelector(alpha=alpha).levels(x[good], y[good], targets)
-    pq.write_table(pa.table({"lod_level": pa.array(level)}), side_path, compression="zstd")
-    if good.any():
-        # Bbox from the SOURCE coordinates when they are present, so it bounds what is
-        # actually written rather than the grid the index was built on.
-        if have_exact:
-            lon = t.column("__cogp_lon").to_numpy()[good]
-            lat = t.column("__cogp_lat").to_numpy()[good]
-        else:
-            lon, lat = xy_to_lonlat(x[good], y[good])
-        bbox = [float(lon.min()), float(lat.min()), float(lon.max()), float(lat.max())]
-    else:
+    path: str
+    geometry_column: str
+
+    def sql(self):
+        src = str(self.path).replace("'", "''")
+        g = f'ST_GeomFromWKB("{self.geometry_column}")'
+        return f"""
+            WITH s AS (
+                SELECT file_row_number AS _pos,
+                       * EXCLUDE (file_row_number, "{self.geometry_column}"),
+                       coalesce(ST_X({g}), 'NaN'::DOUBLE) AS {COGP_LON},
+                       coalesce(ST_Y({g}), 'NaN'::DOUBLE) AS {COGP_LAT}
+                FROM read_parquet('{src}', file_row_number = true)
+            ), q AS (
+                SELECT *, isfinite({COGP_LON}) AND isfinite({COGP_LAT}) AS _ok,
+                       cogp_qx({COGP_LON}) AS _qx, cogp_qy({COGP_LAT}) AS _qy
+                FROM s
+            )
+            SELECT * EXCLUDE ({COGP_LON}, {COGP_LAT}, _qx, _qy),
+                   (CASE WHEN _ok THEN _qx ELSE 0 END)::INTEGER AS {COGP_X},
+                   (CASE WHEN _ok THEN _qy ELSE 0 END)::INTEGER AS {COGP_Y},
+                   CASE WHEN _ok THEN cogp_hilbert(_qx, _qy) ELSE -1 END AS {COGP_HILBERT},
+                   {COGP_LON}, {COGP_LAT}
+            FROM q
+        """
+
+
+def _relation(source):
+    """The SQL `DensityBuilder` reads either input through - a `PointSource`, or a Parquet
+    file already carrying the quantized `__cogp_*` columns - with each row's position as
+    `_pos` and its renderability as `_ok`."""
+    if isinstance(source, PointSource):
+        return source.sql()
+    src = str(source).replace("'", "''")
+    return f"""
+        SELECT file_row_number AS _pos, * EXCLUDE (file_row_number),
+               {COGP_HILBERT} >= 0 AS _ok
+        FROM read_parquet('{src}', file_row_number = true)
+    """
+
+
+def _point_levels(con, rel, targets, alpha, have_exact):
+    """Assign every renderable row its level (`lod.density_levels`, into
+    `_cogp_point_lv(pos, lod_level)`), keyed by its row position.
+
+    Returns the renderable and unrenderable row counts, the level count, and the lon/lat
+    bbox of the renderable rows - from the SOURCE coordinates when the input carries
+    them, so it bounds what is actually written rather than the grid the index was built
+    on. GeoParquet 1.1 requires that bbox in the `geo` metadata.
+    """
+    con.execute(f"""
+        CREATE OR REPLACE TEMP VIEW _cogp_pts AS
+        SELECT _pos AS pos, {COGP_X} AS x, {COGP_Y} AS y FROM ({rel}) WHERE _ok
+    """)
+    lod.density_levels(con, "_cogp_pts", targets, alpha=alpha)
+    lon, lat = (COGP_LON, COGP_LAT) if have_exact else (COGP_X, COGP_Y)
+    n_good, n_null, a, b, c, d = con.sql(f"""
+        SELECT count(*) FILTER (WHERE _ok), count(*) FILTER (WHERE NOT _ok),
+               min({lon}) FILTER (WHERE _ok), min({lat}) FILTER (WHERE _ok),
+               max({lon}) FILTER (WHERE _ok), max({lat}) FILTER (WHERE _ok)
+        FROM ({rel})
+    """).fetchall()[0]
+    if not n_good:
         bbox = [0.0, 0.0, 0.0, 0.0]
-    return int(good.sum()), int((~good).sum()), int(level[good].max()) + 1, bbox
+    elif have_exact:
+        bbox = [float(a), float(b), float(c), float(d)]
+    else:
+        # y grows southwards on the grid, so the smallest y is the largest latitude.
+        (lon0, lon1), (lat1, lat0) = xy_to_lonlat(np.array([a, c]), np.array([b, d]))
+        bbox = [float(lon0), float(lat0), float(lon1), float(lat1)]
+    top = con.sql("SELECT max(lod_level) FROM _cogp_point_lv").fetchall()[0][0]
+    return int(n_good), int(n_null), (0 if top is None else int(top) + 1), bbox
 
 
 def _chunk_lonlat(chunk):
@@ -176,14 +224,15 @@ class DensityBuilder(ArtifactBuilder):
                          attribute_offsets=attribute_offsets, threads=threads)
         #: Cumulative per-level feature counts; `None` derives them from the input size.
         self.targets = targets
-        #: Density-quota exponent - see `lod.DensitySelector`.
+        #: Density-quota exponent - see `lod.density_levels`.
         self.alpha = alpha
         self.memory_limit = memory_limit
         self.batch_rows = batch_rows
         self.spill_dir = spill_dir
 
-    def build(self, ingested_path):
-        """Write the artifact from an already-quantized staging file."""
+    def build(self, source):
+        """Write the artifact from a `PointSource` (a GeoParquet point file, quantized as
+        it is read) or a Parquet file already carrying the quantized `__cogp_*` columns."""
         out_parquet, out_manifest = self.out_parquet, self.out_manifest
         targets, alpha = self.targets, self.alpha
         row_group_size, memory_limit = self.row_group_size, self.memory_limit
@@ -194,34 +243,34 @@ class DensityBuilder(ArtifactBuilder):
         if encoding not in VALID_ENCODINGS:
             raise ValueError(f"encoding must be one of {VALID_ENCODINGS!r}, got {encoding!r}")
 
-        check_geometry_column_free(pq.ParquetFile(ingested_path).schema_arrow.names)
-        check_lod_column_free(pq.ParquetFile(ingested_path).schema_arrow.names, lod_column)
-
-        # Read once here, from the footer, rather than recomputed per row group.
-        n_rows = pq.ParquetFile(ingested_path).metadata.num_rows
-        if n_rows == 0:
-            # Checked here, not at the writer: the LOD sidecar reduces over the coordinate
-            # arrays to find a bbox, so an empty input dies there first with numpy's
-            # "zero-size array to reduction operation minimum", which says nothing about the
-            # input. Same message the geometry streaming path gives.
-            raise ValueError("no rows to write: the input stream was empty")
-        targets = DensitySelector().targets(n_rows, targets)
-        side = str(out_parquet) + ".lod.tmp"
-        n_good, n_null, n_layers, bbox = _lod_sidecar(ingested_path, side, targets, alpha)
+        # The shared factory, not a local connection: it also sets
+        # `enable_geoparquet_conversion=false`, without which DuckDB would decode a real
+        # GeoParquet's geometry column itself and collide with `ST_GeomFromWKB`.
+        con = lod.prepare(_connect(threads=threads, memory_limit=memory_limit))
+        rel = _relation(source)
+        names = [r[0] for r in con.sql(f"DESCRIBE ({rel})").fetchall()
+                 if r[0] not in ("_pos", "_ok")]
         try:
-
-            # The shared factory, not a local connection: it also sets
-            # `enable_geoparquet_conversion=false`, which this function used to omit. That setting
-            # is only unnecessary here because `pipeline.py` strips the `geo` metadata from the
-            # staging file; a direct `DensityBuilder()` call on a real GeoParquet would hit exactly
-            # the auto-conversion bug `io/duckdb.connect` was centralised to fix.
-            con = _connect(threads=threads, memory_limit=memory_limit)
-            if spill_dir:
-                con.execute(f"SET temp_directory='{spill_dir}';")
-
-            src = str(ingested_path).replace("'", "''")
-            sd = side.replace("'", "''")
-            # `ingested_path` carries the reserved __cogp_x/__cogp_y/__cogp_hilbert names
+            check_geometry_column_free(names)
+            check_lod_column_free(names, lod_column)
+            n_rows = con.sql(f"SELECT count(*) FROM ({rel})").fetchall()[0][0]
+        except Exception:
+            con.close()
+            raise
+        if n_rows == 0:
+            con.close()
+            # Checked here, before level assignment and the bbox, rather than left to
+            # surface as something that says nothing about the input. Same message the
+            # geometry streaming path gives.
+            raise ValueError("no rows to write: the input stream was empty")
+        targets = list(targets) if targets is not None else lod.point_targets(n_rows)
+        if spill_dir:
+            con.execute(f"SET temp_directory='{spill_dir}';")
+        _has_exact = {COGP_LON, COGP_LAT}.issubset(names)
+        try:
+            n_good, n_null, n_layers, bbox = _point_levels(con, rel, targets, alpha,
+                                                           _has_exact)
+            # The input carries the reserved __cogp_x/__cogp_y/__cogp_hilbert names
             # (see pipeline.py); alias them to the hidden `_x`/`_y` here so the per-chunk
             # `_to_output_table` conversion below can find them, rather than leaking the
             # reserved ones into the artifact this function writes. Both output branches
@@ -238,12 +287,10 @@ class DensityBuilder(ArtifactBuilder):
             # NULL_LEVEL rows sort last, which puts null geometry in a tail the manifest ignores.
             #
             # The exact source coordinates ride through the sort alongside the grid values when the
-            # ingested file carries them, so the per-chunk converter can emit them verbatim. They are
+            # input carries them, so the per-chunk converter can emit them verbatim. They are
             # EXCLUDEd from `s.*` and re-aliased to the hidden `_lon`/`_lat`, exactly as x/y are
             # aliased to `_x`/`_y`, so they never reach the output as stray attribute columns and
             # never collide with a passthrough column of that name either.
-            _has_exact = {"__cogp_lon", "__cogp_lat"}.issubset(
-                set(pq.ParquetFile(ingested_path).schema_arrow.names))
             _excl = ("__cogp_x, __cogp_y, __cogp_hilbert, __cogp_lon, __cogp_lat"
                      if _has_exact else "__cogp_x, __cogp_y, __cogp_hilbert")
             _lonlat = ("\n               s.__cogp_lon AS _lon, s.__cogp_lat AS _lat,"
@@ -255,18 +302,20 @@ class DensityBuilder(ArtifactBuilder):
             # enough to matter (core/quantize.py: 18.7mm at the equator), and DuckDB
             # can then emit them in either order, which would make the same input
             # produce different output bytes from one run to the next. Carrying `s`'s
-            # row_number() position (the row's index in `ingested_path`) as a final,
-            # stable sort key fixes that - excluded from the output columns. See
+            # position (the row's index in the input) as a final, stable sort key
+            # fixes that - excluded from the output columns. It is also what the levels
+            # join on; an unrenderable row has none and takes NULL_LEVEL. See
             # tests/test_stream_geoarrow_geoparquet.py's
             # TestPointStreamingIsByteIdenticalWithHilbertTies for the fixture that
             # exercises this (task 18).
             reader = con.sql(f"""
-                SELECT s.* EXCLUDE ({_excl}, _pos),
+                SELECT s.* EXCLUDE ({_excl}, _pos, _ok),
                        s.__cogp_x AS _x, s.__cogp_y AS _y,{_lonlat}
-                       l.lod_level AS _lv, s.__cogp_hilbert AS _h
-                FROM (SELECT row_number() OVER () - 1 AS _pos, * FROM read_parquet('{src}')) s
-                POSITIONAL JOIN read_parquet('{sd}') l
-                ORDER BY l.lod_level, s.__cogp_hilbert, s._pos
+                       coalesce(l.lod_level, {NULL_LEVEL})::UTINYINT AS _lv,
+                       s.__cogp_hilbert AS _h
+                FROM ({rel}) s
+                LEFT JOIN _cogp_point_lv l ON l.pos = s._pos
+                ORDER BY _lv, s.__cogp_hilbert, s._pos
             """).to_arrow_reader(batch_rows)  # a relation, not execute(): duckdb 2.0 warns on DB-API Arrow output
 
             # DuckDB hands back ONE Arrow batch per `batch_rows` rows, so an input with
@@ -392,8 +441,4 @@ class DensityBuilder(ArtifactBuilder):
                     "parquet_bytes": os.path.getsize(out_parquet), "manifest_bytes": mb,
                     "geom_bytes_per_point": geom / max(1, n_good)}
         finally:
-            # A temp file, removed however this function exits. It used to be removed only
-            # on the success path, so any failure mid-stream left a `.lod.tmp` beside the
-            # output for someone else to find.
-            if os.path.exists(side):
-                os.remove(side)
+            con.close()

@@ -85,7 +85,7 @@ def test_defaults_carry_no_taxonomy_and_no_vertex_tolerances(tmp_path):
     left to configure now that a feature is written whole, one row each."""
     cfg = _config(tmp_path)
     assert not hasattr(cfg, "tolerances")
-    assert cfg.n_feature_levels == 4
+    assert cfg.n_feature_levels is None  # as many budgets as the data needs
     assert cfg.selector is None        # picked per geometry family at build time
     assert cfg.class_order is None      # no provider taxonomy baked in
 

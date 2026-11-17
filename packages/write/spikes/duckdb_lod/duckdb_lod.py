@@ -1,6 +1,6 @@
 """Spike: LOD assignment for line networks done in DuckDB SQL.
 
-Everything per-feature happens in SQL - quantizing, the Hilbert key (lindel), the
+Everything per-feature happens in SQL - quantizing, the Hilbert key, the
 stroke graph, the byte-budget cut and the gestalt cut. Python only drives the
 iterative steps (matching rounds and connected components) and reads the result.
 
@@ -19,8 +19,9 @@ This is a spike, not a module: no streaming, no tests, one connection.
 import math
 import time
 
+from co_geoparquet import lod
 from co_geoparquet.io.duckdb import connect
-from co_geoparquet.io.reader import MERCATOR_WORLD_M
+from co_geoparquet.lod import MERCATOR_WORLD_M
 
 SCALE = 2**31 - 1
 LEVEL_BYTES = 2 * 2**20
@@ -29,31 +30,11 @@ N_LEVELS = 4                       # budgeted levels; level N_LEVELS is the rema
 BYTES_PER_VERTEX = 16
 MAX_DEFLECTION = 45.0
 
-MACROS = f"""
-CREATE OR REPLACE MACRO qx(lon) AS
-    round_even(greatest(least(lon / 360.0 + 0.5, 1.0), 0.0) * {SCALE}, 0)::BIGINT;
-CREATE OR REPLACE MACRO qy(lat) AS
-    round_even(greatest(least(
-        0.5 - ln(tan(pi() / 4 + radians(greatest(least(lat, 85.051129), -85.051129)) / 2))
-              / (2 * pi()), 1.0), 0.0) * {SCALE}, 0)::BIGINT;
--- lindel's Hilbert is core/hilbert.py's order-31 curve once the axes are given as [y, x].
-CREATE OR REPLACE MACRO hkey(x, y) AS
-    hilbert_encode([y::UINTEGER, x::UINTEGER]::UINTEGER[2])::BIGINT;
-"""
-
-
 def open_connection(threads=10, memory_limit="24GB"):
-    con = connect(threads=threads, memory_limit=memory_limit, spatial=True)
-    con.execute("""
-        SET allow_extension_repositories = 'allowed';
-        CREATE EXTENSION REPOSITORY IF NOT EXISTS query_farm
-            WITH PREFIX 'https://duckdb-extensions.query.farm';
-        INSTALL lindel FROM query_farm;
-        LOAD lindel FROM query_farm;
-        INSTALL onager FROM community;
-        LOAD onager;
-    """)
-    con.execute(MACROS)
+    """A connection with the writer's own LOD macros (`cogp_qx`/`cogp_qy`/`cogp_hilbert`,
+    from `co_geoparquet.lod`) and onager for the stroke graph."""
+    con = lod.prepare(connect(threads=threads, memory_limit=memory_limit, spatial=True))
+    lod._load_onager(con)
     return con
 
 
@@ -86,19 +67,19 @@ def load_features(con, src, geom_col="wkb", class_col="class"):
                    coalesce(ST_NPoints({g}), 0) AS npoints,
                    ST_GeometryType({g})::VARCHAR = 'LINESTRING' AS is_line,
                    ST_Length({merc}) * {SCALE / MERCATOR_WORLD_M!r} AS len,
-                   qx(ST_XMin({g})) AS x0, qx(ST_XMax({g})) AS x1,
-                   qy(ST_YMax({g})) AS y0, qy(ST_YMin({g})) AS y1,
-                   qx(ST_X(ST_StartPoint({g})))     AS p0x, qy(ST_Y(ST_StartPoint({g})))     AS p0y,
-                   qx(ST_X(ST_PointN({g}, 2)))      AS p1x, qy(ST_Y(ST_PointN({g}, 2)))      AS p1y,
-                   qx(ST_X(ST_PointN({g}, {n}-1)))  AS p2x, qy(ST_Y(ST_PointN({g}, {n}-1)))  AS p2y,
-                   qx(ST_X(ST_EndPoint({g})))       AS p3x, qy(ST_Y(ST_EndPoint({g})))       AS p3y
+                   cogp_qx(ST_XMin({g})) AS x0, cogp_qx(ST_XMax({g})) AS x1,
+                   cogp_qy(ST_YMax({g})) AS y0, cogp_qy(ST_YMin({g})) AS y1,
+                   cogp_qx(ST_X(ST_StartPoint({g})))     AS p0x, cogp_qy(ST_Y(ST_StartPoint({g})))     AS p0y,
+                   cogp_qx(ST_X(ST_PointN({g}, 2)))      AS p1x, cogp_qy(ST_Y(ST_PointN({g}, 2)))      AS p1y,
+                   cogp_qx(ST_X(ST_PointN({g}, {n}-1)))  AS p2x, cogp_qy(ST_Y(ST_PointN({g}, {n}-1)))  AS p2y,
+                   cogp_qx(ST_X(ST_EndPoint({g})))       AS p3x, cogp_qy(ST_Y(ST_EndPoint({g})))       AS p3y
             FROM src
         )
         SELECT *,
                npoints >= 2 AND isfinite(len) AS renderable,
                npoints * {BYTES_PER_VERTEX} AS bytes,
                -- bbox centre, the same key feature_builder.py sorts lines by
-               hkey((x0 + x1) // 2, (y0 + y1) // 2) AS hilbert
+               cogp_hilbert((x0 + x1) // 2, (y0 + y1) // 2) AS hilbert
         FROM m
     """)
 
