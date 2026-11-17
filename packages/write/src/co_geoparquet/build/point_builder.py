@@ -22,17 +22,49 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 import geoarrow.pyarrow as ga
-import numpy as np
 import pyarrow as pa
 
 from .. import lod
 from ..core.hilbert import ORDER
-from ..core.quantize import xy_to_lonlat
-from ..io.duckdb import connect as _connect
-from ..io.writer import (COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y, LEVEL_COLUMN,
-                         NULL_LEVEL, WKB_WRITE_OPTS, check_geometry_column_free,
-                         check_lod_column_free, geo_metadata, geoarrow_write_opts)
-from .builder import HILBERT_COLUMN, ArtifactBuilder, SortedInput, rows_in
+from ..columns import (COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y, HILBERT_COLUMN,
+                       LEVEL_COLUMN, NULL_LEVEL, RESERVED_PREFIX)
+from ..io.reader import GeoParquetReader
+from ..io.writer import (WKB_WRITE_OPTS, check_geometry_column_free, check_lod_column_free,
+                         geo_metadata, geoarrow_write_opts)
+from .builder import ArtifactBuilder, SortedInput, rows_in
+
+
+def _check_source(reader):
+    """Refuse what a point build cannot write, before any work: an input column using the
+    reserved `__cogp_` prefix, and a geometry column that is not all points - checked per
+    row, because the pipeline was picked from the first one."""
+    collisions = [n for n in reader.schema.names if n.startswith(RESERVED_PREFIX)]
+    if collisions:
+        raise ValueError(
+            f"input column(s) {collisions} use the {RESERVED_PREFIX!r} prefix, which "
+            "co-geoparquet reserves for its own internal columns. Rename them in the "
+            "input before building.")
+    path = str(reader.path).replace("'", "''")
+    other = reader.connection.sql(f"""
+        SELECT count(*) FROM read_parquet('{path}')
+        WHERE ST_GeometryType(ST_GeomFromWKB("{reader.geometry_column}"))::VARCHAR <> 'POINT'
+    """).fetchall()[0][0]
+    if other:
+        # An artifact is one family by construction: the manifest declares one geometry
+        # column of one nesting depth.
+        raise TypeError(
+            "the geometry column mixes geometry families (e.g. points and lines, or lines "
+            "and polygons). An artifact holds one family: split the input by geometry "
+            "type and build each separately.")
+
+
+def _closing(reader):
+    """Yield `reader`'s batches, closing it however iteration ends - which releases the
+    connection's open result for whoever shares it."""
+    try:
+        yield from reader
+    finally:
+        reader.close()
 
 
 def _batches_with_actionable_overflow(reader, batch_rows):
@@ -94,59 +126,36 @@ class PointSource:
         """
 
 
-def _relation(source):
-    """The SQL `PointBuilder` reads either input through - a `PointSource`, or a Parquet
-    file already carrying the quantized `__cogp_*` columns - with each row's position as
-    `_pos` and its renderability as `_ok`."""
-    if isinstance(source, PointSource):
-        return source.sql()
-    src = str(source).replace("'", "''")
-    return f"""
-        SELECT file_row_number AS _pos, * EXCLUDE (file_row_number),
-               {COGP_HILBERT} >= 0 AS _ok
-        FROM read_parquet('{src}', file_row_number = true)
-    """
-
-
-def _point_levels(con, rel, targets, alpha, have_exact):
+def _point_levels(con, rel, targets, alpha):
     """Assign every renderable row its level (`lod.density_levels`, into
     `_cogp_point_lv(pos, lod_level)`), keyed by its row position.
 
     Returns the renderable and unrenderable row counts, the level count, and the lon/lat
-    bbox of the renderable rows - from the SOURCE coordinates when the input carries
-    them, so it bounds what is actually written rather than the grid the index was built
-    on. GeoParquet 1.1 requires that bbox in the `geo` metadata.
+    bbox of the renderable rows - from the SOURCE coordinates, so it bounds what is
+    actually written rather than the grid the index was built on. GeoParquet 1.1 requires
+    that bbox in the `geo` metadata.
     """
     con.execute(f"""
         CREATE OR REPLACE TEMP VIEW _cogp_pts AS
         SELECT _pos AS pos, {COGP_X} AS x, {COGP_Y} AS y FROM ({rel}) WHERE _ok
     """)
     lod.density_levels(con, "_cogp_pts", targets, alpha=alpha)
-    lon, lat = (COGP_LON, COGP_LAT) if have_exact else (COGP_X, COGP_Y)
     n_good, n_null, a, b, c, d = con.sql(f"""
         SELECT count(*) FILTER (WHERE _ok), count(*) FILTER (WHERE NOT _ok),
-               min({lon}) FILTER (WHERE _ok), min({lat}) FILTER (WHERE _ok),
-               max({lon}) FILTER (WHERE _ok), max({lat}) FILTER (WHERE _ok)
+               min({COGP_LON}) FILTER (WHERE _ok), min({COGP_LAT}) FILTER (WHERE _ok),
+               max({COGP_LON}) FILTER (WHERE _ok), max({COGP_LAT}) FILTER (WHERE _ok)
         FROM ({rel})
     """).fetchall()[0]
-    if not n_good:
-        bbox = [0.0, 0.0, 0.0, 0.0]
-    elif have_exact:
-        bbox = [float(a), float(b), float(c), float(d)]
-    else:
-        # y grows southwards on the grid, so the smallest y is the largest latitude.
-        (lon0, lon1), (lat1, lat0) = xy_to_lonlat(np.array([a, c]), np.array([b, d]))
-        bbox = [float(lon0), float(lat0), float(lon1), float(lat1)]
+    bbox = [float(v) for v in (a, b, c, d)] if n_good else [0.0, 0.0, 0.0, 0.0]
     return int(n_good), int(n_null), bbox
 
 
-def _sort(con, rel, exact):
+def _sort(con, rel):
     """The rows in write order: `(level, hilbert, position)`, unrenderable rows last.
 
-    The quantized grid rides through as the hidden `_x`/`_y`, and - when the input
-    carries them - the exact source coordinates as `_lon`/`_lat`, for the writer to emit
-    verbatim; the reserved `__cogp_*` names are EXCLUDEd from `s.*`, so they never leak
-    into the artifact. Hidden names, not bare `x`/`y`/`lon`/`lat`: those are common
+    The exact source coordinates ride through as the hidden `_lon`/`_lat`, for the writer
+    to emit verbatim; the reserved `__cogp_*` names are EXCLUDEd from `s.*`, so they never
+    leak into the artifact. Hidden names, not bare `x`/`y`/`lon`/`lat`: those are common
     passthrough attribute names, and a source column already called `x` would otherwise
     be duplicated (tests/test_stream_lonlat_passthrough.py, test_column_collision.py).
 
@@ -156,11 +165,10 @@ def _sort(con, rel, exact):
     (tests/test_stream_geoarrow_geoparquet.py's hilbert-ties fixture). It is also what
     the levels join on; an unrenderable row has no level and takes NULL_LEVEL.
     """
-    excl = f"{COGP_X}, {COGP_Y}, {COGP_HILBERT}" + (f", {COGP_LON}, {COGP_LAT}" if exact else "")
-    lonlat = f"s.{COGP_LON} AS _lon, s.{COGP_LAT} AS _lat," if exact else ""
     return con.sql(f"""
-        SELECT s.* EXCLUDE ({excl}, _pos, _ok),
-               s.{COGP_X} AS _x, s.{COGP_Y} AS _y, {lonlat}
+        SELECT s.* EXCLUDE ({COGP_X}, {COGP_Y}, {COGP_HILBERT}, {COGP_LON}, {COGP_LAT},
+                            _pos, _ok),
+               s.{COGP_LON} AS _lon, s.{COGP_LAT} AS _lat,
                coalesce(l.lod_level, {NULL_LEVEL})::UTINYINT AS {LEVEL_COLUMN},
                s.{COGP_HILBERT} AS {HILBERT_COLUMN}
         FROM ({rel}) s
@@ -169,40 +177,18 @@ def _sort(con, rel, exact):
     """)
 
 
-def _chunk_lonlat(chunk):
-    """A chunk's output coordinates, and the columns to drop once they are consumed.
-
-    Prefers the source lon/lat the pipeline carries through (`__cogp_lon`/`__cogp_lat`,
-    aliased to the hidden `_lon`/`_lat` by the sort query) over de-quantizing the int32
-    grid, so the output is bit-faithful to the source rather than lossy through
-    quantization (see `io/writer.py`'s `COGP_LON`/`COGP_LAT`). The de-quantize branch
-    remains for a pre-quantized input that has no exact columns to offer.
-
-    The grid and source coordinates ride through under the reserved `_x`/`_y`/`_lon`/`_lat`
-    names -- not the bare `x`/`y`/`lon`/`lat` this used before -- because those bare names
-    are exactly the kind of passthrough attribute a real input carries (the README's DuckDB
-    lon/lat recipe keeps both), and aliasing onto a name already present in `s.*` gives the
-    projection two fields of that name (`KeyError: 'Field "lon" exists 2 times in schema'`,
-    or the `x`/`y` equivalent). See tests/test_stream_lonlat_passthrough.py.
-    """
-    names = chunk.column_names
-    if "_lon" in names and "_lat" in names:
-        return chunk.column("_lon").to_numpy(), chunk.column("_lat").to_numpy(), \
-            ["_x", "_y", "_lon", "_lat"]
-    return (*xy_to_lonlat(chunk.column("_x").to_numpy(), chunk.column("_y").to_numpy()),
-            ["_x", "_y"])
-
-
 def _to_output_chunk(chunk, bbox, encoding):
-    """One chunk's hidden `_x`/`_y` (quantized int32, aliased from the sort query -- see
-    `PointBuilder`) converted to the output `geometry` column, and dropped.
+    """One row group's hidden `_lon`/`_lat` - the SOURCE coordinates, bit for bit - turned
+    into the output `geometry` column, and dropped. Hidden names rather than bare
+    `lon`/`lat`, which are common passthrough attributes and would otherwise collide
+    (tests/test_stream_lonlat_passthrough.py).
 
-    De-quantize-then-convert, applied per row group rather than once over the whole table,
-    so this never materialises the full geometry column at once. The two encodings share
-    everything up to the last step: GeoParquet 1.1 mandates float64 coordinates, so both
-    start from the same `struct<x: double, y: double>`, and `"wkb"` then serialises it.
+    Per row group, so the full geometry column is never materialised. Both encodings start
+    from the same `struct<x: double, y: double>` (GeoParquet 1.1 mandates float64), and
+    `"wkb"` then serialises it.
     """
-    lon, lat, drop = _chunk_lonlat(chunk)
+    lon, lat, drop = chunk.column("_lon").to_numpy(), chunk.column("_lat").to_numpy(), \
+        ["_lon", "_lat"]
     geom = pa.StructArray.from_arrays(
         [pa.array(lon, pa.float64()), pa.array(lat, pa.float64())], names=["x", "y"])
     if encoding == "wkb":
@@ -223,17 +209,18 @@ class PointBuilder(ArtifactBuilder):
     """
 
     @contextmanager
-    def _sorted(self, source):
-        """`source` - a `PointSource` (a GeoParquet point file, quantized as it is read)
-        or a Parquet file already carrying the quantized `__cogp_*` columns - leveled by
-        `lod.density_levels` and sorted, on one DuckDB connection."""
-        # The shared factory, not a local connection: it also sets
-        # `enable_geoparquet_conversion=false`, without which DuckDB would decode a real
-        # GeoParquet's geometry column itself and collide with `ST_GeomFromWKB`.
+    def _sorted(self, src):
+        """`src` - a GeoParquet point file, or an open `GeoParquetReader` (left open) -
+        quantized as it is read (`PointSource`), leveled by `lod.density_levels` and
+        sorted, on the reader's one connection."""
         cfg = self.config
-        con = lod.prepare(_connect(threads=cfg.threads, memory_limit=cfg.memory_limit))
+        reader = src if isinstance(src, GeoParquetReader) else GeoParquetReader(
+            src, threads=cfg.threads, memory_limit=cfg.memory_limit)
+        con = lod.prepare(reader.connection)
+        rows = batches = None
         try:
-            rel = _relation(source)
+            _check_source(reader)
+            rel = PointSource(str(reader.path), reader.geometry_column).sql()
             names = [r[0] for r in con.sql(f"DESCRIBE ({rel})").fetchall()
                      if r[0] not in ("_pos", "_ok")]
             check_geometry_column_free(names)
@@ -248,16 +235,20 @@ class PointBuilder(ArtifactBuilder):
                        else lod.point_targets(n_rows))
             if cfg.spill_dir:
                 con.execute(f"SET temp_directory='{cfg.spill_dir}';")
-            exact = {COGP_LON, COGP_LAT}.issubset(names)
-            n_good, n_null, bbox = _point_levels(con, rel, targets, cfg.alpha, exact)
+            n_good, n_null, bbox = _point_levels(con, rel, targets, cfg.alpha)
+            rows = _closing(_sort(con, rel).to_arrow_reader(cfg.batch_rows))
+            batches = _batches_with_actionable_overflow(rows, cfg.batch_rows)
             yield SortedInput(
-                batches=_batches_with_actionable_overflow(
-                    _sort(con, rel, exact).to_arrow_reader(cfg.batch_rows),
-                    cfg.batch_rows),
-                bbox=bbox, geometry_type="Point",
+                batches=batches, bbox=bbox, geometry_type="Point",
                 info={"targets": targets, "renderable": n_good, "null": n_null})
         finally:
-            con.close()
+            for gen in (batches, rows):
+                if gen is not None:
+                    gen.close()
+            con.execute("DROP TABLE IF EXISTS _cogp_point_lv; DROP TABLE IF EXISTS _cogp_un; "
+                        "DROP TABLE IF EXISTS _cogp_rk")
+            if reader is not src:
+                reader.close()
 
     def _geometry(self, chunk, run):
         return _to_output_chunk(chunk, run.bbox, self.config.encoding)

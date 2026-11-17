@@ -11,7 +11,7 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Polygon, to_wkb
 
-from co_geoparquet.io.writer import _attribute_span
+from co_geoparquet.manifest.spans import _attribute_span
 from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import (PointConfig, PointPipeline, GeometryConfig,
                                     GeometryPipeline)

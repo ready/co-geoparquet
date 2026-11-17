@@ -28,15 +28,14 @@ from dataclasses import dataclass, field
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from ..io.writer import (LEVEL_COLUMN, LOD_COLUMN, NULL_LEVEL, VALID_ENCODINGS,
-                         WKB_WRITE_OPTS, ArtifactSpans, make_layer)
+from ..columns import (BYTES_COLUMN, EXTENT_COLUMN, HILBERT_COLUMN, LEVEL_COLUMN,
+                       LOD_COLUMN, NULL_LEVEL)
+from ..io.writer import VALID_ENCODINGS, WKB_WRITE_OPTS
 from ..manifest.format import FieldSet, Manifest
-from .rowgroup import BYTES_COLUMN, RowGroup, RowGroupCutter
+from ..manifest.spans import ArtifactSpans, make_layer
+from .rowgroup import RowGroup, RowGroupCutter
 
-#: The sort's Hilbert key and each feature's quantized extent: hidden per-row columns
-#: that feed the manifest and are never written.
-HILBERT_COLUMN = "_h"
-EXTENT_COLUMN = "_ext"
+#: The hidden per-row columns that feed the cut and the manifest and are never written.
 _HIDDEN = (HILBERT_COLUMN, BYTES_COLUMN, EXTENT_COLUMN)
 
 

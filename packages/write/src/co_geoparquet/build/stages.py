@@ -23,7 +23,7 @@ import warnings
 from .. import lod
 from ..io.duckdb import connect
 from ..io.reader import GeoParquetReader
-from ..lod import STROKE_CODE_COLUMN
+from ..columns import STROKE_CODE_COLUMN
 
 
 #: Same default as `GeometryConfig.oversize_span`.
@@ -103,7 +103,8 @@ def assign_levels(src=None, *, selector=None, geometry_column=None, class_column
                                   spatial=True))
         try:
             con.register("_cogp_sidecar", sidecar)
-            return _rank(con, "_cogp_sidecar", **kw)
+            _warn_if_area_needed(con, "_cogp_sidecar", kw["selector"])
+            return lod.assign(con, "_cogp_sidecar", **kw)
         finally:
             con.close()
     if reader is None:
@@ -113,74 +114,91 @@ def assign_levels(src=None, *, selector=None, geometry_column=None, class_column
                                  memory_limit=memory_limit, **kw)
     if kw["selector"] is None:
         kw["selector"] = lod.default_selector(reader.geom_type)
+    scan_features(reader, kw["selector"], class_column)
+    con = reader.connection
+    try:
+        _warn_if_area_needed(con, "_cogp_features", kw["selector"])
+        return lod.assign(con, "_cogp_features", **kw)
+    finally:
+        con.execute("DROP TABLE IF EXISTS _cogp_lut; DROP TABLE IF EXISTS _cogp_features")
+
+
+def scan_features(reader, selector, class_column=None):
+    """Stage 1: `_cogp_features` on `reader`'s connection - one row per feature
+    (`lod.features_sql`) - and from the same scan the file's lon/lat bbox and whether any
+    feature is multi-part, as `(bbox, has_multi)`. The bbox goes in the `geo` metadata,
+    which a `ParquetWriter` fixes at construction, so it is needed before any row is
+    written."""
     con = lod.prepare(reader.connection)
     con.execute("CREATE OR REPLACE TEMP TABLE _cogp_features AS "
-                + lod.features_sql(reader.path, reader.geometry_column, kw["selector"],
+                + lod.features_sql(reader.path, reader.geometry_column, selector,
                                    class_column))
-    try:
-        return _rank(con, "_cogp_features", **kw)
-    finally:
-        con.execute("DROP TABLE IF EXISTS _cogp_features")
+    x0, y0, x1, y1, multi = con.sql(
+        "SELECT min(lon_min), min(lat_min), max(lon_max), max(lat_max), bool_or(multi) "
+        "FROM _cogp_features").fetchall()[0]
+    bbox = [0.0, 0.0, 0.0, 0.0] if x0 is None else [float(v) for v in (x0, y0, x1, y1)]
+    return bbox, bool(multi)
 
 
-def _rank(con, features, **kw):
-    if kw["selector"] == "area":
+def rank(con, features, **kw):
+    """Stage 2 into `_cogp_lut` on `con` (`lod.assign_table`); returns the stroke code
+    ranges, or `None`. Warns when the area selector meets an input with no area."""
+    _warn_if_area_needed(con, features, kw["selector"])
+    return lod.assign_table(con, features, **kw)
+
+
+def _warn_if_area_needed(con, features, selector):
+    if selector == "area":
         _warn_if_area_is_all_zero(con, features)
-    return lod.assign(con, features, **kw)
 
 
-def stream_sorted(src, lut, *, geometry_column=None, batch_size=100_000,
-                   threads=10, memory_limit="8GB", temp_directory=None):
+def stream_sorted(src, lut, *, con=None, geometry_column=None, batch_size=100_000,
+                  threads=10, memory_limit="8GB", temp_directory=None):
     """Stage 3: the spilling external sort, streamed out as `pyarrow.RecordBatch`es.
 
-    `lut` is Stage 2's output (`assign_levels`'s return value) - `feature_index`,
-    `lod_level`, `hilbert`. Registered as an Arrow table and joined back to `src`
-    on `feature_index`, derived on the source side the same way Stage 1 does
-    (the row's position in the file), so both sides agree on identity. The joined
-    level arrives as `_lv`, not `lod_level`: see this module's `LEVEL_COLUMN` - a source
-    column named `lod_level` is a passthrough attribute and must not be shadowed.
+    `lut` is Stage 2's output: an Arrow table (`assign_levels`' return value), or the
+    name of a table on `con` (`rank`'s `_cogp_lut`, which also carries `ext` - joined as
+    the hidden `_ext`). It is joined back to `src` on `feature_index`, the row's position
+    in the file, as Stage 1 numbered it. The level arrives as `_lv`, not `lod_level`: a
+    source column named `lod_level` is a passthrough attribute and must not be shadowed.
 
-    Rows are streamed `ORDER BY (lod_level, hilbert, feature_index)` via
-    `to_arrow_reader` - NOT `fetch_record_batch`, which is deprecated in duckdb
-    1.5.5. Sort order is monotone across batch boundaries (verified on 300,000
-    real LA buildings, 6 batches): level blocks are never interleaved between
-    batches.
+    Rows come out `ORDER BY (lod_level, hilbert, feature_index)` through `to_arrow_reader`.
+    The trailing `feature_index` is a deterministic tie-break - plain `ORDER BY` gives no
+    stability for ties, and every NULL_LEVEL row shares `hilbert = -1` - so the same input
+    always produces the same bytes. Order is monotone across batch boundaries: level
+    blocks are never interleaved between batches.
 
-    The trailing `feature_index` key is a deterministic tie-break for rows that
-    share the same `(lod_level, hilbert)` - plain SQL `ORDER BY` does not
-    guarantee a stable order for ties, so without it two runs of the same input
-    could legally emit tied rows in different orders. This matters most for
-    every NULL_LEVEL row (Stage 2 sets `hilbert=-1` for all of them - see
-    `assign_levels`): without this tie-break, DuckDB could interleave them
-    differently from one run to the next, agreeing on content but not on bytes.
-
-    `memory_limit`/`temp_directory` configure the connection the sort spills
-    under - set them from the caller's build config so a sort larger than
-    memory still completes.
-
-    `geometry_column` is unused positionally (the join keeps every source
-    column via `s.*`, geometry included, untouched); accepted for symmetry with
-    `assign_levels` and future callers that want to validate/pass it through.
+    Without `con`, a connection is opened here under `memory_limit`; `temp_directory` is
+    where the sort spills either way. `geometry_column` is accepted for symmetry with
+    `assign_levels`; the join keeps every source column untouched.
     """
-    con = connect(threads=threads, memory_limit=memory_limit, spatial=False)
+    if con is None:
+        con = connect(threads=threads, memory_limit=memory_limit, spatial=False)
     if temp_directory is not None:
         temp_dir_str = str(temp_directory).replace("'", "''")
         con.execute(f"SET temp_directory='{temp_dir_str}';")
-
-    con.register("lut", lut)
+    if isinstance(lut, str):
+        table, names = lut, [r[0] for r in con.sql(f"DESCRIBE {lut}").fetchall()]
+    else:
+        con.register("_cogp_lut_arrow", lut)
+        table, names = "_cogp_lut_arrow", lut.column_names
     src_str = str(src).replace("'", "''")
-    stroke = (f", lut.{STROKE_CODE_COLUMN} AS {STROKE_CODE_COLUMN}"
-              if STROKE_CODE_COLUMN in lut.column_names else "")
+    extra = "".join(f", lut.{c} AS {c}" for c in (STROKE_CODE_COLUMN,) if c in names)
+    extra += ", lut.ext AS _ext" if "ext" in names else ""
     query = f"""
-        SELECT s.*, lut.lod_level AS _lv, lut.hilbert AS hilbert{stroke}
+        SELECT s.*, lut.lod_level AS _lv, lut.hilbert AS hilbert{extra}
         FROM (SELECT file_row_number AS feature_index, * EXCLUDE (file_row_number)
               FROM read_parquet('{src_str}', file_row_number = true)) AS s
-        JOIN lut ON s.feature_index = lut.feature_index
+        JOIN {table} AS lut ON s.feature_index = lut.feature_index
         ORDER BY lut.lod_level, lut.hilbert, s.feature_index
     """
     reader = con.sql(query).to_arrow_reader(batch_size)
-    for batch in reader:
-        yield batch
+    try:
+        yield from reader
+    finally:
+        # Releases the connection's open result, so whoever shares `con` can use it
+        # again - also when the consumer stops early or raises.
+        reader.close()
 
 
 def spilling_sort(src, *, selector=None, geometry_column=None, class_column=None,

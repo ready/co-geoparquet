@@ -1,15 +1,8 @@
 """Stages 2-3 of the streaming vertex build path: level assignment over the
 Stage 1 sidecar, then the spilling external sort that joins it back to the
 source and streams out Arrow batches ordered (lod_level, hilbert) - where the
-level rides through the sort as the hidden `_lv` column (`io.writer.LEVEL_COLUMN`),
+level rides through the sort as the hidden `_lv` column (`columns.LEVEL_COLUMN`),
 so a source column actually named `lod_level` stays a passthrough attribute.
-
-Two of the tests below check Stage 2 (this file, DuckDB-based) against
-`GeoArrowGeometry`'s primitives (`feature_stats()`, still used by Stage 4's
-per-batch write - see `build/geometry_builder.py`'s `_prepare_batch`), since the
-two independently compute the same quantities (Hilbert key, level
-distribution) and must agree for the sort/write to stay consistent with the
-level assignment that decided it.
 """
 import json
 
@@ -18,8 +11,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.io.geometry import GeoArrowGeometry
-from co_geoparquet.io.writer import LEVEL_COLUMN as _LEVEL
+from co_geoparquet.columns import LEVEL_COLUMN as _LEVEL
 from co_geoparquet.build.stages import (assign_levels, spilling_sort,
                                                stream_sorted)
 from co_geoparquet.io.reader import feature_metadata
@@ -203,36 +195,31 @@ def test_oversize_span_forces_a_huge_thin_feature_to_level_0(tmp_path):
     assert levels[0] == 0
 
 
-def test_stage2_hilbert_matches_feature_stats_for_an_ASYMMETRIC_polygon(tmp_path):
-    """Stage 2 (this file, over the DuckDB sidecar's `cx`/`cy`) and Stage 4's
-    per-batch write (`GeoArrowGeometry.feature_stats`, called from
-    `_prepare_batch`) must Hilbert-index the SAME point for the SAME feature:
-    the quantized bounding-box CENTER, not a true centroid (ST_Centroid) -- a
-    different point for any asymmetric feature. A mismatch here would mean the
-    row order Stage 3's sort commits to and the order Stage 4 later measures
-    against disagree.
+def test_stage2_hilbert_indexes_the_bbox_centre_of_an_ASYMMETRIC_polygon(tmp_path):
+    """Stage 2 Hilbert-indexes a feature's quantized bounding-box CENTRE, not its true
+    centroid (ST_Centroid) - a different point for any asymmetric feature.
 
-    The fixture MUST be asymmetric -- a long, thin right triangle, where the
-    true centroid (near one corner) and the bbox center (the rectangle's
-    middle) are visibly different points. A symmetric polygon (e.g. a square)
-    would pass under EITHER definition and prove nothing.
+    The fixture MUST be asymmetric - a long, thin right triangle, whose centroid (near
+    one corner) and bbox centre (the rectangle's middle) are visibly different points.
+    A symmetric polygon would pass under either definition and prove nothing.
     """
     from shapely import Polygon, to_wkb
+    from co_geoparquet.core.hilbert import xy_to_hilbert
+    from co_geoparquet.core.quantize import lonlat_to_xy
 
     lon0, lat0 = -118.30, 34.00
     tri = Polygon([(lon0, lat0), (lon0 + 0.01, lat0), (lon0, lat0 + 0.001)])
-    wkb = to_wkb(tri)
     p = tmp_path / "tri.parquet"
-    pq.write_table(pa.table({"wkb": pa.array([wkb], type=pa.binary())}), p)
+    pq.write_table(pa.table({"wkb": pa.array([to_wkb(tri)], type=pa.binary())}), p)
 
-    lut = assign_levels(p, selector="area")
-    stage2_hilbert = lut.column("hilbert").to_pylist()[0]
+    stage2_hilbert = assign_levels(p, selector="area").column("hilbert").to_pylist()[0]
 
-    wkb_arr = np.asarray([wkb], dtype=object)
-    feature_stats_hilbert, _ext, _keep, _lon, _lat, _finite = (
-        GeoArrowGeometry.from_wkb(wkb_arr).feature_stats())
-
-    assert stage2_hilbert == int(feature_stats_hilbert[0])
+    lon, lat = zip(*tri.exterior.coords)
+    x, y = lonlat_to_xy(np.asarray(lon), np.asarray(lat))
+    centre = ((int(x.min()) + int(x.max())) // 2, (int(y.min()) + int(y.max())) // 2)
+    cx, cy = lonlat_to_xy(np.asarray([tri.centroid.x]), np.asarray([tri.centroid.y]))
+    assert stage2_hilbert == int(xy_to_hilbert(*centre))
+    assert stage2_hilbert != int(xy_to_hilbert(cx, cy)[0]), "fixture is not asymmetric enough"
 
 
 def test_spilling_sort_combines_all_three_stages(many_buildings):

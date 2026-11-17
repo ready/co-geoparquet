@@ -8,6 +8,7 @@ import json
 import numpy as np
 import pytest
 from co_geoparquet import lod
+from co_geoparquet.columns import STROKE_CODE_COLUMN
 from co_geoparquet.core.simplify import quantize_errors
 
 WORLD = float(2**31 - 1)
@@ -358,7 +359,7 @@ def test_stroke_level_zero_stays_within_budget_plus_one_stroke(lod_levels):
 def test_stroke_code_is_the_tolerance_where_the_stroke_is_min_pixels_long(lod_levels):
     lut = lod_levels("stroke", ends=np.array([_seg(0, 0, 1, 0), _seg(1, 0, 2, 0)]) + 5,
                      length=np.array([800.0, 800.0]), npoints=np.array([2, 2]))
-    codes = lut.column(lod.STROKE_CODE_COLUMN).to_pylist()
+    codes = lut.column(STROKE_CODE_COLUMN).to_pylist()
     assert codes == [int(quantize_errors(1600.0 / lod.MIN_PIXELS))] * 2
 
 

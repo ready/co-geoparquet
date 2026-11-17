@@ -10,7 +10,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.io.writer import _attribute_span, _eligible_attribute_columns
+from co_geoparquet.manifest.spans import _attribute_span, _eligible_attribute_columns
 
 
 @pytest.fixture

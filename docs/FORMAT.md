@@ -463,7 +463,7 @@ exactly where the geometry span begins. That is why the manifest stores only a l
 
 One contiguous range fetches the geometry and its per-vertex errors together. The writer
 asserts the adjacency for every row group in every manifest layer rather than trusting it
-(`io/writer.py`'s `_verr_length`), the same way it asserts that the `x` and `y` leaf chunks
+(`manifest/spans.py`'s `_verr_length`), the same way it asserts that the `x` and `y` leaf chunks
 are adjacent.
 
 The column is **outside** `parquet_schema`, which declares the geometry subtree alone. A

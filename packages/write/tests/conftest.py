@@ -106,3 +106,25 @@ def point_levels():
         lv = con.sql("SELECT lod_level FROM _cogp_point_lv ORDER BY pos").fetchnumpy()
         return np.asarray(lv["lod_level"], dtype=np.uint8)
     return run
+
+
+def _write_points(path, lon, lat, geometry_column="geometry", geo=None, **columns):
+    """A GeoParquet point file: WKB `geometry_column` from `lon`/`lat` (a NaN pair is an
+    unrenderable point), the given attribute `columns`, and `geo` metadata (`geo`
+    overrides it). Returns the path as a string."""
+    import numpy as np
+    import shapely
+    wkb = shapely.to_wkb(shapely.points(np.column_stack([lon, lat])))
+    meta = geo or {"version": "1.1.0", "primary_column": geometry_column,
+                   "columns": {geometry_column: {"encoding": "WKB", "crs": None}}}
+    t = pa.table({geometry_column: pa.array(wkb, pa.binary()),
+                  **{k: pa.array(v) for k, v in columns.items()}})
+    pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), path)
+    return str(path)
+
+
+@pytest.fixture
+def write_points():
+    """`write_points(path, lon, lat, geometry_column=..., geo=..., **columns)` - see
+    `_write_points`."""
+    return _write_points

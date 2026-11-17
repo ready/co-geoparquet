@@ -40,7 +40,7 @@ import json
 
 import pyarrow as pa
 
-from .io.writer import NULL_LEVEL
+from .columns import NULL_LEVEL, STROKE_CODE_COLUMN
 
 SCALE = 2**31 - 1
 #: Web Mercator world width in metres: the order-31 grid spans exactly this.
@@ -69,9 +69,6 @@ BASE_EXP = 7
 #: Every selector name the CLI and `GeometryConfig.selector` accept.
 SELECTOR_NAMES = ("area", "class", "stroke")
 
-#: The lookup table's per-feature stroke code column. Hidden from the output: the
-#: writer caps `vertex_err` with it and drops it.
-STROKE_CODE_COLUMN = "_sc"
 
 
 def default_selector(geom_type):
@@ -174,8 +171,10 @@ def renderable_expr(geom):
 def features_sql(src, geom_col, selector="area", class_column=None):
     """Stage 1: one row per feature, in source order, as a SELECT over `src`.
 
-    `feature_index` is the row's position in the file. `cx`/`cy` are the QUANTIZED
-    BOUNDING-BOX CENTRE (not a centroid: `io/geometry.py`'s `feature_stats` sorts by the
+    `feature_index` is the row's position in the file. `lon_min`..`lat_max` are its raw
+    bbox and `multi` whether it is multi-part, which the writer needs over the whole file
+    (the `geo` metadata's bbox; whether to promote single parts) - carried here so that
+    takes no second scan. `cx`/`cy` are the QUANTIZED BOUNDING-BOX CENTRE (not a centroid: `io/geometry.py`'s `feature_stats` sorts by the
     same key and must agree), `ext` the quantized bbox extent the `oversize_span` rule
     reads, `npoints` what the byte ladder charges 16 B per vertex against.
 
@@ -228,13 +227,17 @@ def features_sql(src, geom_col, selector="area", class_column=None):
                    cogp_qx({lon0}) AS x0, cogp_qx({lon1}) AS x1,
                    cogp_qy({lat0}) AS y_at_lat_min, cogp_qy({lat1}) AS y_at_lat_max,
                    coalesce(ST_NPoints({g}), 0)::BIGINT AS npoints,
-                   {renderable_expr(g)} AS renderable{extra}
+                   {renderable_expr(g)} AS renderable,
+                   ST_XMin({g}) AS lon_min, ST_YMin({g}) AS lat_min,
+                   ST_XMax({g}) AS lon_max, ST_YMax({g}) AS lat_max,
+                   starts_with(ST_GeometryType({g})::VARCHAR, 'MULTI')
+                       OR ST_GeometryType({g})::VARCHAR = 'GEOMETRYCOLLECTION' AS multi{extra}
             FROM s
         )
         SELECT feature_index, lod_input,
                (x0 + x1) // 2 AS cx, (y_at_lat_min + y_at_lat_max) // 2 AS cy,
                greatest(x1 - x0, y_at_lat_min - y_at_lat_max) AS ext,
-               renderable, npoints
+               renderable, npoints, lon_min, lat_min, lon_max, lat_max, multi
                {", length" if selector == "class" else ""}
                {"".join(f", end_{k}" for k in range(8)) if selector == "stroke" else ""}
                {", cls" if selector == "stroke" and class_column is not None else ""}
@@ -376,13 +379,32 @@ def strokes(con, features="_cogp_feat", max_deflection=MAX_DEFLECTION, same_clas
     """)
 
 
-def assign(con, features, *, selector, class_order=None, n_levels=None, ratio=4,
-           targets=None, level_bytes=LEVEL_BYTES, level_ratio=LEVEL_RATIO,
-           oversize_span=None):
-    """Stage 2: one row per feature - `feature_index`, `lod_level` (uint8), `hilbert`
-    (int64), plus the per-feature stroke code for the stroke selector - as an Arrow
-    table in source order. `features` names a table or view on `con` with Stage 1's
-    columns (`features_sql`).
+def assign(con, features, **kw):
+    """Stage 2 as an Arrow table in source order: `feature_index`, `lod_level` (uint8),
+    `hilbert` (int64), plus the stroke code for the stroke selector, whose per-level code
+    ranges ride in the schema metadata (`level_codes`). `assign_table` is the same, kept
+    in DuckDB; see it for the rules and the keywords."""
+    codes = assign_table(con, features, **kw)
+    cols = ["feature_index", "lod_level", "hilbert"] + (
+        [STROKE_CODE_COLUMN] if codes is not None else [])
+    lut = con.sql(f"SELECT {', '.join(cols)} FROM _cogp_lut ORDER BY feature_index"
+                  ).to_arrow_table()
+    lut = lut.cast(pa.schema(
+        [("feature_index", pa.int64()), ("lod_level", pa.uint8()), ("hilbert", pa.int64())]
+        + ([(STROKE_CODE_COLUMN, pa.uint8())] if codes is not None else [])))
+    if codes is None:
+        return lut
+    return lut.replace_schema_metadata({b"level_codes": json.dumps(codes).encode()})
+
+
+def assign_table(con, features, *, selector, class_order=None, n_levels=None, ratio=4,
+                 targets=None, level_bytes=LEVEL_BYTES, level_ratio=LEVEL_RATIO,
+                 oversize_span=None):
+    """Stage 2: write `_cogp_lut` on `con` - one row per feature: `feature_index`,
+    `lod_level` (uint8), `hilbert` (int64), `ext` (the quantized extent, for the
+    manifest's `max_extent`), and for the stroke selector its stroke code. Returns the
+    stroke selector's `[min, max]` code per level present, else `None`. `features` names
+    a table or view on `con` with Stage 1's columns (`features_sql`).
 
     `level_bytes` set: rank, then cut at cumulative byte budgets (`level_bytes *
     level_ratio**L`, `n_levels` of them before one remainder level). Unrenderable features
@@ -516,32 +538,35 @@ def assign(con, features, *, selector, class_order=None, n_levels=None, ratio=4,
             FROM _cogp_stroke s JOIN _cogp_feat f USING (feature_index)
             JOIN _cogp_lv l ON l.feature_index = s.sid;
         """)
-        stroke_code = f", c.code AS {STROKE_CODE_COLUMN}"
+        stroke_code = f", c.code::UTINYINT AS {STROKE_CODE_COLUMN}"
         join_code = "JOIN _cogp_code c USING (feature_index)"
     oversize = (f"WHEN f.ext > {int(oversize_span)} THEN 0" if oversize_span is not None
                 else "")
-    lut = con.sql(f"""
-        SELECT f.feature_index,
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE _cogp_lut AS
+        SELECT f.feature_index::BIGINT AS feature_index,
                (CASE WHEN NOT f.renderable THEN {NULL_LEVEL} {oversize}
                      ELSE l.level END)::UTINYINT AS lod_level,
-               CASE WHEN f.renderable THEN cogp_hilbert(f.cx, f.cy) ELSE -1 END AS hilbert
-               {stroke_code}
-        FROM _cogp_feat f JOIN _cogp_lv l USING (feature_index) {join_code}
-        ORDER BY f.feature_index
-    """).to_arrow_table()
-    lut = lut.cast(pa.schema(
-        [("feature_index", pa.int64()), ("lod_level", pa.uint8()), ("hilbert", pa.int64())]
-        + ([(STROKE_CODE_COLUMN, pa.uint8())] if selector == "stroke" else [])))
-    if selector != "stroke":
-        return lut
-    con.register("_cogp_lut", lut)
+               (CASE WHEN f.renderable THEN cogp_hilbert(f.cx, f.cy) ELSE -1 END)::BIGINT
+                   AS hilbert,
+               f.ext::BIGINT AS ext {stroke_code}
+        FROM _cogp_feat f JOIN _cogp_lv l USING (feature_index) {join_code};
+    """)
     ranges = con.sql(f"""
         SELECT lod_level, min({STROKE_CODE_COLUMN}), max({STROKE_CODE_COLUMN}) FROM _cogp_lut
         WHERE lod_level <> {NULL_LEVEL} GROUP BY lod_level ORDER BY lod_level
-    """).fetchall()
-    con.unregister("_cogp_lut")
-    return lut.replace_schema_metadata(
-        {b"level_codes": json.dumps([[int(a), int(b)] for _, a, b in ranges]).encode()})
+    """).fetchall() if selector == "stroke" else None
+    _drop_scratch(con, keep="_cogp_lut")
+    return None if ranges is None else [[int(a), int(b)] for _, a, b in ranges]
+
+
+def _drop_scratch(con, keep):
+    """Drop this module's per-feature temp tables but `keep`: a build sorts on the same
+    connection next, and they would hold memory through it."""
+    for (name,) in con.sql("SELECT table_name FROM duckdb_tables() WHERE temporary "
+                           "AND starts_with(table_name, '_cogp_')").fetchall():
+        if name != keep:
+            con.execute(f"DROP TABLE IF EXISTS {name}")
 
 
 # --- points ----------------------------------------------------------------------------

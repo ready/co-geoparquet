@@ -10,20 +10,16 @@ from co_geoparquet.manifest.format import Manifest
 
 
 @pytest.fixture
-def ingested(tmp_path):
+def ingested(tmp_path, write_points):
+    """60,000 points plus 500 NaN ones - kept in the output, in no layer."""
+    from co_geoparquet.core.quantize import xy_to_lonlat
     rng = np.random.default_rng(3)
     n = 60_000
-    x = rng.integers(1_000_000_000, 1_100_000_000, n).astype(np.int32)
-    y = rng.integers(1_000_000_000, 1_100_000_000, n).astype(np.int32)
-    h = xy_to_hilbert(x, y)
-    x = np.concatenate([x, np.zeros(500, np.int32)])
-    y = np.concatenate([y, np.zeros(500, np.int32)])
-    h = np.concatenate([h, np.full(500, -1, np.int64)])
-    t = pa.table({"__cogp_x": pa.array(x), "__cogp_y": pa.array(y), "__cogp_hilbert": pa.array(h),
-                  "note": pa.array(["n"] * len(x))})
-    p = tmp_path / "ing.parquet"
-    pq.write_table(t, p)
-    return str(p)
+    lon, lat = xy_to_lonlat(rng.integers(1_000_000_000, 1_100_000_000, n),
+                            rng.integers(1_000_000_000, 1_100_000_000, n))
+    lon = np.concatenate([lon, np.full(500, np.nan)])
+    lat = np.concatenate([lat, np.full(500, np.nan)])
+    return write_points(tmp_path / "ing.parquet", lon, lat, note=["n"] * len(lon))
 
 
 def _build(tmp_path, ingested, **kw):

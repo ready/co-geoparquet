@@ -37,7 +37,8 @@ import co_geoparquet
 from co_geoparquet.cli import main
 from co_geoparquet.core.quantize import lonlat_to_xy
 from co_geoparquet.core.simplify import VERR_LOG2_STEPS, quantize_errors, vertex_errors
-from co_geoparquet.io.writer import VERTEX_ERR_COLUMN, _resolve_leaf_index
+from co_geoparquet.columns import VERTEX_ERR_COLUMN
+from co_geoparquet.manifest.spans import _resolve_leaf_index
 from co_geoparquet.manifest.format import Manifest
 
 _GEO_META = {"version": "1.1.0", "primary_column": "geometry",

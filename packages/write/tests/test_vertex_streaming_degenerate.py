@@ -8,7 +8,7 @@ computes the same determination in SQL (`ST_NPoints >= 2` plus a per-vertex
 `bool_and(isfinite(x) AND isfinite(y))` -- see that module's docstring for why
 DuckDB's own bbox aggregates can't be reused for the finiteness half) and
 `build/stages.py`'s `assign_levels` (Stage 2) forces `lod_level =
-io.writer.NULL_LEVEL` (255) from it, before the Stage 3 sort -- so degenerate
+columns.NULL_LEVEL` (255) from it, before the Stage 3 sort -- so degenerate
 rows land in the tail rather than scattered wherever their (otherwise
 meaningless) area rank would have placed them. The feature is kept as a row
 (one row per input feature, always) but never selected for rendering at any
@@ -25,7 +25,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.io.writer import NULL_LEVEL
+from co_geoparquet.columns import NULL_LEVEL
 from co_geoparquet.manifest.format import Manifest
 from co_geoparquet.pipeline import GeometryConfig, GeometryPipeline
 

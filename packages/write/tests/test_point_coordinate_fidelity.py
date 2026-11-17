@@ -90,33 +90,3 @@ def test_bbox_bounds_the_written_coordinates(tmp_path):
     _, gx, gy = _written(out)
     assert w == pytest.approx(gx.min(), abs=0) and e == pytest.approx(gx.max(), abs=0)
     assert s == pytest.approx(gy.min(), abs=0) and n == pytest.approx(gy.max(), abs=0)
-
-
-def test_a_prequantized_input_still_builds(tmp_path):
-    """The legacy direct-call contract: no exact columns, so the grid fallback is used.
-
-    `build()` is documented as callable with a pre-quantized x/y/hilbert file. Such a file
-    cannot be bit-faithful -- the exact values are already gone -- but it must still work.
-    """
-    from co_geoparquet.core.hilbert import xy_to_hilbert
-    rng = np.random.default_rng(5)
-    lon = rng.uniform(-122.5, -117.9, 500)
-    lat = rng.uniform(32.6, 38.0, 500)
-    x, y = lonlat_to_xy(lon, lat)
-    t = pa.table({"__cogp_x": pa.array(x), "__cogp_y": pa.array(y),
-                  "__cogp_hilbert": pa.array(xy_to_hilbert(x, y))})
-    ing = tmp_path / "ing.parquet"
-    pq.write_table(t, ing)
-
-    from co_geoparquet.build.point_builder import PointBuilder
-    from co_geoparquet.pipeline import PointConfig
-    r = PointBuilder(PointConfig(out_parquet=str(tmp_path / "o.parquet"), out_manifest=str(tmp_path / "o.gpqm"),
-                        row_group_size=128)).build(str(ing))
-    assert r["rows"] == 500
-    _, gx, gy = None, *(lambda t: (np.asarray(t.column("geometry").combine_chunks().field("x")),
-                                   np.asarray(t.column("geometry").combine_chunks().field("y"))))(
-        pq.read_table(tmp_path / "o.parquet"))
-    # Grid-snapped, as that contract implies: every value lands on the quantiser's lattice.
-    back_x, back_y = xy_to_lonlat(*lonlat_to_xy(gx, gy))
-    np.testing.assert_array_equal(gx, back_x)
-    np.testing.assert_array_equal(gy, back_y)
