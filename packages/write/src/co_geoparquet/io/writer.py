@@ -1,8 +1,8 @@
 """Parquet write options and manifest-layer assembly.
 
 `WKB_WRITE_OPTS` and `geoarrow_write_opts()` are the two Parquet write-option sets this
-writer produces, defined once here rather than per builder, since `build/density_builder.py` and
-`build/feature_builder.py` both need identical options for the same encoding.
+writer produces, defined once here rather than per builder, since `build/point_builder.py` and
+`build/geometry_builder.py` both need identical options for the same encoding.
 
 The dtypes in `make_layer` are a wire contract with `manifest.format.FieldSet`:
 byte_length_geom, num_values, row_count and byte_length_verr are int32, everything
@@ -33,15 +33,15 @@ NULL_LEVEL = 255
 LOD_COLUMN = "lod_level"
 
 #: Name of the optional per-vertex Douglas-Peucker importance column
-#: (`VertexConfig.vertex_err`, off by default). Written by the two geometry
+#: (`GeometryConfig.vertex_err`, off by default). Written by the two geometry
 #: builders only - a point has no vertex error - and always as the column
 #: IMMEDIATELY BEFORE `geometry`, so its chunk is physically contiguous with the
 #: geometry span and a reader fetches both in one range (see `_verr_length` and
 #: docs/FORMAT.md's "vertex_err" section).
 VERTEX_ERR_COLUMN = "vertex_err"
 
-#: Internal columns FeaturePipeline appends to carry quantized coordinates and the
-#: Hilbert index into the low-level builder (build/density_builder.py).
+#: Internal columns PointPipeline appends to carry quantized coordinates and the
+#: Hilbert index into the low-level builder (build/point_builder.py).
 #: Reserved so they can never collide with a passthrough attribute column from
 #: the input GeoParquet - `x` and `y` in particular are extremely common
 #: attribute names, and a plain "x"/"y" collision either crashes
@@ -56,7 +56,7 @@ COGP_HILBERT = "__cogp_hilbert"
 # key and the density quota, both of which work in grid space -- and they are lossy by
 # construction (18.7mm). Writing the de-quantized grid value back out made every point
 # artifact unfaithful to its source for no benefit: the output is float64 either way, so it
-# was paying 16 bytes per vertex to store ~31 bits per axis. See build/feature_builder.py, which
+# was paying 16 bytes per vertex to store ~31 bits per axis. See build/geometry_builder.py, which
 # reads source coordinates directly and is bit-faithful as a result.
 COGP_LON = "__cogp_lon"
 COGP_LAT = "__cogp_lat"
@@ -158,7 +158,7 @@ def check_geometry_column_free(names):
         raise ValueError(
             "the input already has a column named 'geometry', and the writer always writes "
             "its own, which would leave two columns of that name in the output. Drop or "
-            "rename the input column first -- `FeaturePipeline` does this for you."
+            "rename the input column first -- `PointPipeline` does this for you."
         )
 
 
@@ -192,7 +192,7 @@ def check_vertex_err_free(names, vertex_err):
 def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
     """GeoParquet 1.1 `geo` file metadata for a GeoArrow-encoded geometry column.
 
-    Defaults describe the point path unchanged. build/feature_builder.py passes the real
+    Defaults describe the point path unchanged. build/geometry_builder.py passes the real
     covering encoding ("linestring", "polygon", "multipolygon", ...) and
     `geometry_types` for whatever GeoArrow actually produced.
 
@@ -214,7 +214,7 @@ def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
     column that already carries a concrete GeoArrow extension type in its
     schema — our WKB output writes the unwrapped flat-binary storage, so that
     column never has one. Every call site already knows its own `encoding` and
-    `geometry_types` exactly (build/feature_builder.py additionally cross-validates
+    `geometry_types` exactly (build/geometry_builder.py additionally cross-validates
     single-geometry-type consistency across the
     whole file, stricter than what the library infers) and bbox is never
     covered by this path either way — it needs a real aggregate over the

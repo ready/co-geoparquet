@@ -2,7 +2,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from co_geoparquet.build.density_builder import DensityBuilder
+from co_geoparquet.build.point_builder import PointBuilder
+from co_geoparquet.pipeline import PointConfig
 from co_geoparquet.core.hilbert import xy_to_hilbert
 from co_geoparquet.core.quantize import lonlat_to_xy
 from co_geoparquet.manifest.format import Manifest
@@ -27,9 +28,8 @@ def ingested(tmp_path):
 
 def _build(tmp_path, ingested, **kw):
     kw.setdefault("targets", [1_000, 5_000, 20_000])
-    return DensityBuilder(str(tmp_path / "A.parquet"),
-                           str(tmp_path / "A.gpqm"),
-                           row_group_size=2_000, **kw).build(ingested)
+    return PointBuilder(PointConfig(out_parquet=str(tmp_path / "A.parquet"), out_manifest=str(tmp_path / "A.gpqm"),
+                           row_group_size=2_000, **kw)).build(ingested)
 
 
 def test_build_produces_one_layer_per_lod_level(tmp_path, ingested):
@@ -46,7 +46,7 @@ def test_hilbert_column_is_not_published(tmp_path, ingested):
     assert "__cogp_hilbert" not in names
     assert "__cogp_x" not in names and "__cogp_y" not in names
     # x/y are no longer top-level columns: GeoParquet publishes a GeoArrow
-    # `geometry` struct<x: double, y: double> instead (see build/density_builder.py).
+    # `geometry` struct<x: double, y: double> instead (see build/point_builder.py).
     assert {"geometry", "note"} <= set(names)
     # And `lod_level` is opt-in (`lod_column=True`), so the default build does not
     # publish it either -- see tests/test_lod_column_optin.py.
@@ -150,13 +150,12 @@ def test_header_declares_a_producer_version_and_no_layout(tmp_path, ingested):
 def test_build_does_not_accept_a_layout_argument(tmp_path, ingested):
     import pytest
     with pytest.raises(TypeError):
-        DensityBuilder(str(tmp_path / "z.parquet"),
-                        str(tmp_path / "z.gpqm"), layout="B").build(ingested)
+        PointBuilder(PointConfig(out_parquet=str(tmp_path / "z.parquet"), out_manifest=str(tmp_path / "z.gpqm"), layout="B")).build(ingested)
 
 
 def test_a_skipped_lod_level_does_not_crash(tmp_path, ingested):
     """The point quota can leave a level empty; the layer loop must skip it
-    rather than index an empty list. build/density_builder.py already does."""
+    rather than index an empty list. build/point_builder.py already does."""
     stats = _build(tmp_path, ingested, targets=[100, 100])
     assert stats["rows"] == 60_500
     assert stats["layers"] >= 1

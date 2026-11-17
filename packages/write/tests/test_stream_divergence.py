@@ -1,7 +1,7 @@
 """Behaviours that had drifted between co-geoparquet's build paths.
 
 Found by auditing the two build paths (point streaming in this module, geometry
-streaming in `build/feature_builder.py`) against each other: the same logic
+streaming in `build/geometry_builder.py`) against each other: the same logic
 written separately drifts silently. The five tests below cover what auditing
 found.
 """
@@ -14,11 +14,12 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Point, to_wkb
 
-from co_geoparquet.build.density_builder import DensityBuilder
+from co_geoparquet.build.point_builder import PointBuilder
+from co_geoparquet.pipeline import PointConfig
 
 
 def _ingested(path, n):
-    """A quantized staging file in the shape `DensityBuilder` expects."""
+    """A quantized staging file in the shape `PointBuilder` expects."""
     from co_geoparquet.core.hilbert import xy_to_hilbert
     from co_geoparquet.core.quantize import lonlat_to_xy
     rng = np.random.default_rng(4)
@@ -36,7 +37,7 @@ def test_empty_input_says_so_instead_of_raising_AttributeError(tmp_path):
     """The geometry streaming path already raised this; the point one crashed on `None`."""
     src = _ingested(tmp_path / "empty.parquet", 0)
     with pytest.raises(ValueError, match="input stream was empty"):
-        DensityBuilder(str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm")).build(src)
+        PointBuilder(PointConfig(out_parquet=str(tmp_path / "o.parquet"), out_manifest=str(tmp_path / "o.gpqm"))).build(src)
 
 
 def test_a_failed_build_leaves_nothing_beside_the_output(tmp_path, monkeypatch):
@@ -53,12 +54,12 @@ def test_a_failed_build_leaves_nothing_beside_the_output(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lod, "density_levels", _boom)
     with pytest.raises(RuntimeError, match="boom: forced failure for the cleanup test"):
-        DensityBuilder(str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm")).build(src)
+        PointBuilder(PointConfig(out_parquet=str(tmp_path / "o.parquet"), out_manifest=str(tmp_path / "o.gpqm"))).build(src)
     assert sorted(os.listdir(tmp_path)) == ["src.parquet"]
 
 
 def test_a_real_geoparquet_input_does_not_trip_duckdb_geoparquet_conversion(tmp_path):
-    """`DensityBuilder` used to build its own DuckDB connection and omit
+    """`PointBuilder` used to build its own DuckDB connection and omit
     `enable_geoparquet_conversion=false`, which `io/duckdb.connect` sets for every other
     connection. It only ever worked because the pipeline strips `geo` from the staging file;
     a staging file that still carries it must not blow up."""
@@ -85,8 +86,8 @@ def test_a_real_geoparquet_input_does_not_trip_duckdb_geoparquet_conversion(tmp_
     src = tmp_path / "geo.parquet"
     pq.write_table(t.replace_schema_metadata({"geo": json.dumps(geo)}), src)
 
-    stats = DensityBuilder(str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm"),
-                            row_group_size=100).build(str(src))
+    stats = PointBuilder(PointConfig(out_parquet=str(tmp_path / "o.parquet"), out_manifest=str(tmp_path / "o.gpqm"),
+                            row_group_size=100)).build(str(src))
     assert stats["rows"] == n
 
 
@@ -96,8 +97,8 @@ def test_a_passthrough_geometry_column_is_refused_not_duplicated(tmp_path):
 
     pyarrow permits that, every reader then picks one arbitrarily, and nothing said so. The
     point path refuses instead, the same way `lod_level` and `vertex_err` collisions are
-    refused. `FeaturePipeline` drops the input geometry column before staging, so this is
-    reachable only by calling `DensityBuilder` directly.
+    refused. `PointPipeline` drops the input geometry column before staging, so this is
+    reachable only by calling `PointBuilder` directly.
     """
     from co_geoparquet.core.hilbert import xy_to_hilbert
     from co_geoparquet.core.quantize import lonlat_to_xy
@@ -114,7 +115,7 @@ def test_a_passthrough_geometry_column_is_refused_not_duplicated(tmp_path):
     pq.write_table(t, src)
 
     with pytest.raises(ValueError, match="already has a column named 'geometry'"):
-        DensityBuilder(str(tmp_path / "b.parquet"), str(tmp_path / "b.gpqm")).build(str(src))
+        PointBuilder(PointConfig(out_parquet=str(tmp_path / "b.parquet"), out_manifest=str(tmp_path / "b.gpqm"))).build(str(src))
 
 
 def test_a_mixed_geometry_file_is_refused_clearly(tmp_path):

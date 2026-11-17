@@ -66,7 +66,7 @@ ALPHA = 0.6
 #: Points: level 0's grid is `2**BASE_EXP` cells on a side, doubling per level.
 BASE_EXP = 7
 
-#: Every selector name the CLI and `VertexConfig.selector` accept.
+#: Every selector name the CLI and `GeometryConfig.selector` accept.
 SELECTOR_NAMES = ("area", "class", "stroke")
 
 #: The lookup table's per-feature stroke code column. Hidden from the output: the

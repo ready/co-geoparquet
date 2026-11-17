@@ -1,6 +1,6 @@
 """The streaming point writer avoids one whole-table take, but not on every input.
 
-`build/density_builder.py` flushes one row group at a time as rows accumulate past
+`build/point_builder.py` flushes one row group at a time as rows accumulate past
 `row_group_size`, instead of the old in-memory writer's single whole-table
 `Table.take()` - the operation that overflowed Arrow's int32 offsets on a
 >2GB `string` attribute column at 125M rows (ArrowInvalid: offset overflow).
@@ -13,7 +13,7 @@ permute attributes against geometry rather than fail.
 
 But chunking the flush only helps once DuckDB's own `to_arrow_reader(batch_rows)`
 is actually handing back more than one batch, which it only does once the row
-count exceeds `batch_rows` (`DensityBuilder`'s default is 200_000). Below that,
+count exceeds `batch_rows` (`PointBuilder`'s default is 200_000). Below that,
 DuckDB hands back the WHOLE table as a single Arrow batch, and a >2GB string
 column overflows the identical int32 offset limit inside DuckDB's own Arrow
 appender instead. `test_string_column_over_2gb_does_not_overflow_int32_offsets`
@@ -115,7 +115,7 @@ def test_row_groups_are_capped_and_never_empty(tmp_path):
 @pytest.mark.skipif(not os.environ.get("COGP_SLOW_TESTS"),
                     reason="allocates >4GB; set COGP_SLOW_TESTS=1 to run")
 @pytest.mark.xfail(raises=OSError, strict=True, reason=(
-    "DensityBuilder's default batch_rows=200_000 exceeds this test's 40_000-row "
+    "PointBuilder's default batch_rows=200_000 exceeds this test's 40_000-row "
     "input, so DuckDB's to_arrow_reader(batch_rows) hands back the ENTIRE table as "
     "ONE Arrow batch rather than chunking it -- the same whole-table materialisation "
     "the old in-memory writer did. A >2GB string column then overflows Arrow's int32 "
@@ -129,7 +129,7 @@ def test_row_groups_are_capped_and_never_empty(tmp_path):
 def test_string_column_over_2gb_does_not_overflow_int32_offsets(tmp_path):
     """Latent bug: a small input still hits the >2GB string-column overflow.
 
-    `DensityBuilder` only avoids materialising a whole column when DuckDB's
+    `PointBuilder` only avoids materialising a whole column when DuckDB's
     reader actually chunks, which happens only once the row count exceeds
     `batch_rows` (default 200_000). Below that it hands back one whole-table
     Arrow batch, so this input - well under the default - reproduces the same

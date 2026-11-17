@@ -5,7 +5,8 @@ import pytest
 
 from co_geoparquet.core.hilbert import xy_to_hilbert
 from co_geoparquet.manifest.format import Manifest
-from co_geoparquet.build.density_builder import DensityBuilder
+from co_geoparquet.build.point_builder import PointBuilder
+from co_geoparquet.pipeline import PointConfig
 
 TARGETS = [1_000, 5_000, 20_000]
 
@@ -28,10 +29,9 @@ def ingested(tmp_path):
 
 
 def _run(tmp_path, ingested, **kw):
-    return DensityBuilder(str(tmp_path / "b.parquet"),
-                           str(tmp_path / "b.gpqm"),
+    return PointBuilder(PointConfig(out_parquet=str(tmp_path / "b.parquet"), out_manifest=str(tmp_path / "b.gpqm"),
                            targets=TARGETS, row_group_size=2_000,
-                           memory_limit="1GB", batch_rows=5_000, **kw).build(ingested)
+                           memory_limit="1GB", batch_rows=5_000, **kw)).build(ingested)
 
 
 def test_streaming_carries_the_attribute_columns(tmp_path, ingested, point_levels):
@@ -43,7 +43,7 @@ def test_streaming_carries_the_attribute_columns(tmp_path, ingested, point_level
 
     The sort key is public and deterministic - `lod.density_levels`, then
     hilbert, then source position as the final tie-break, exactly
-    `DensityBuilder`'s `ORDER BY _lv, s.__cogp_hilbert, s._pos` - so
+    `PointBuilder`'s `ORDER BY _lv, s.__cogp_hilbert, s._pos` - so
     it is reproduced here from the same fixture inputs, independently of the
     build, and used to permute the SOURCE `note` column. The result is
     compared ordered, position for position, against the actual output.
@@ -121,10 +121,10 @@ def test_null_geometry_lands_in_no_layer(tmp_path, ingested):
 
 def test_batch_size_does_not_change_the_output(tmp_path, ingested):
     """Streaming must be independent of how the stream happens to be chunked."""
-    DensityBuilder(str(tmp_path / "s1.parquet"), str(tmp_path / "s1.gpqm"),
-                    targets=TARGETS, row_group_size=2_000, batch_rows=3_000).build(ingested)
-    DensityBuilder(str(tmp_path / "s2.parquet"), str(tmp_path / "s2.gpqm"),
-                    targets=TARGETS, row_group_size=2_000, batch_rows=50_000).build(ingested)
+    PointBuilder(PointConfig(out_parquet=str(tmp_path / "s1.parquet"), out_manifest=str(tmp_path / "s1.gpqm"),
+                    targets=TARGETS, row_group_size=2_000, batch_rows=3_000)).build(ingested)
+    PointBuilder(PointConfig(out_parquet=str(tmp_path / "s2.parquet"), out_manifest=str(tmp_path / "s2.gpqm"),
+                    targets=TARGETS, row_group_size=2_000, batch_rows=50_000)).build(ingested)
     m1 = Manifest.read(str(tmp_path / "s1.gpqm"))
     m2 = Manifest.read(str(tmp_path / "s2.gpqm"))
     # the header records which parquet it describes, so compare everything else
@@ -142,7 +142,7 @@ def test_batch_size_does_not_change_the_output(tmp_path, ingested):
 
 def test_a_build_leaves_only_its_artifact_behind(tmp_path, ingested):
     out = tmp_path / "c.parquet"
-    DensityBuilder(str(out), str(tmp_path / "c.gpqm"),
-                    targets=TARGETS, row_group_size=2_000).build(ingested)
+    PointBuilder(PointConfig(out_parquet=str(out), out_manifest=str(tmp_path / "c.gpqm"),
+                    targets=TARGETS, row_group_size=2_000)).build(ingested)
     assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("c.")) == [
         "c.gpqm", "c.parquet"]

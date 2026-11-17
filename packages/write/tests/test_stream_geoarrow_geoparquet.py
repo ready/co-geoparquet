@@ -1,6 +1,6 @@
 """Task 9: `co_geoparquet.build(src, out)` on point input with the default
 `encoding="geoarrow"` used to emit a legacy quantized int32 `x`/`y` grid with
-no `geo` file metadata - not GeoParquet at all. `build/density_builder.py`'s GeoArrow
+no `geo` file metadata - not GeoParquet at all. `build/point_builder.py`'s GeoArrow
 branch is fixed here to de-quantize back to lon/lat and write a GeoArrow-native
 `struct<x: double, y: double>` `geometry` column plus `geo` metadata.
 
@@ -16,11 +16,11 @@ import pyarrow.parquet as pq
 import pytest
 
 from co_geoparquet.manifest.format import Manifest
-from co_geoparquet.pipeline import FeatureConfig, FeaturePipeline
+from co_geoparquet.pipeline import PointConfig, PointPipeline
 
 
 def _fcfg(tmp_path, **kw):
-    return FeatureConfig(out_parquet=tmp_path / "p.parquet", out_manifest=tmp_path / "p.gpqm",
+    return PointConfig(out_parquet=tmp_path / "p.parquet", out_manifest=tmp_path / "p.gpqm",
                          row_group_size=2_000, **kw)
 
 
@@ -31,7 +31,7 @@ def _fcfg(tmp_path, **kw):
 class TestStreamingPointGeoArrowIsRealGeoParquet:
     def test_geometry_column_is_a_struct_of_two_doubles(self, tmp_path, geoparquet_points):
         cfg = _fcfg(tmp_path)
-        result = FeaturePipeline(cfg).build(geoparquet_points)
+        result = PointPipeline(cfg).build(geoparquet_points)
         s = pq.ParquetFile(result.parquet).schema_arrow
         assert "geometry" in s.names
         t = s.field("geometry").type
@@ -40,7 +40,7 @@ class TestStreamingPointGeoArrowIsRealGeoParquet:
 
     def test_geo_file_metadata_is_present(self, tmp_path, geoparquet_points):
         cfg = _fcfg(tmp_path)
-        result = FeaturePipeline(cfg).build(geoparquet_points)
+        result = PointPipeline(cfg).build(geoparquet_points)
         meta = pq.ParquetFile(result.parquet).metadata.metadata
         assert meta is not None and b"geo" in meta
         geo = json.loads(meta[b"geo"])
@@ -54,7 +54,7 @@ class TestStreamingPointGeoArrowIsRealGeoParquet:
 # ---------------------------------------------------------------------------
 
 #: Both `lod_column` modes: the level rides through the streaming sort as a hidden
-#: column (`build/density_builder.py`'s `_LEVEL`) and is only projected into the output when
+#: column (`build/point_builder.py`'s `_LEVEL`) and is only projected into the output when
 #: asked for, so the two modes take different projection paths to the same rows -
 #: reproducibility has to hold in each. Off is the default and therefore the shipped
 #: shape; on is what a consumer opting into `WHERE lod_level <= 1` gets.
@@ -64,10 +64,10 @@ _BOTH_MODES = pytest.mark.parametrize("lod_column", [False, True])
 def _build_twice_geoarrow(tmp_path, src, lod_column=False):
     cfg_a = _fcfg(tmp_path / "a", lod_column=lod_column)
     (tmp_path / "a").mkdir()
-    r_a = FeaturePipeline(cfg_a).build(str(src))
+    r_a = PointPipeline(cfg_a).build(str(src))
     cfg_b = _fcfg(tmp_path / "b", lod_column=lod_column)
     (tmp_path / "b").mkdir()
-    r_b = FeaturePipeline(cfg_b).build(str(src))
+    r_b = PointPipeline(cfg_b).build(str(src))
     return cfg_a, r_a, cfg_b, r_b
 
 
@@ -106,10 +106,10 @@ class TestPointGeoArrowBuildIsReproducible:
 def _build_twice_wkb(tmp_path, src, lod_column=False):
     cfg_a = _fcfg(tmp_path / "a", encoding="wkb", lod_column=lod_column)
     (tmp_path / "a").mkdir()
-    r_a = FeaturePipeline(cfg_a).build(str(src))
+    r_a = PointPipeline(cfg_a).build(str(src))
     cfg_b = _fcfg(tmp_path / "b", encoding="wkb", lod_column=lod_column)
     (tmp_path / "b").mkdir()
-    r_b = FeaturePipeline(cfg_b).build(str(src))
+    r_b = PointPipeline(cfg_b).build(str(src))
     return cfg_a, r_a, cfg_b, r_b
 
 
@@ -148,7 +148,7 @@ class TestPointWKBBuildIsReproducible:
 
 def test_duckdb_core_spatial_reads_streaming_point_wkb(tmp_path, geoparquet_points):
     cfg = _fcfg(tmp_path, encoding="wkb")
-    result = FeaturePipeline(cfg).build(geoparquet_points)
+    result = PointPipeline(cfg).build(geoparquet_points)
 
     con = duckdb.connect()
     con.execute("INSTALL spatial; LOAD spatial;")
@@ -163,7 +163,7 @@ def test_duckdb_core_spatial_reads_streaming_point_wkb(tmp_path, geoparquet_poin
 
 # ---------------------------------------------------------------------------
 # 6. Task 18: Hilbert-tie sort stability. `build/feature.py`'s np.lexsort is
-#    stable (ties keep source order); `build/density_builder.py`'s DuckDB ORDER BY was
+#    stable (ties keep source order); `build/point_builder.py`'s DuckDB ORDER BY was
 #    not, so two points quantizing to the exact same 31-bit grid cell (see
 #    core/quantize.py's docstring: 18.7mm at the equator) could come out in a
 #    different order between the two paths - byte-identity broken, but only

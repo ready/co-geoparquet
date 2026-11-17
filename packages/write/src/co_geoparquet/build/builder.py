@@ -17,10 +17,9 @@ What differs between data shapes is a handful of hooks:
     _header(...)       the manifest header's builder-specific keys
     _stats(...)        the builder-specific stats
 
-`DensityBuilder` (points) and `FeatureBuilder` (lines and polygons) are the two.
-
-The knobs that belong to one shape stay on that subclass, so a caller cannot pass `alpha`
-to a feature build or `oversize_span` to a density one and have it silently ignored.
+`PointBuilder` (points) and `GeometryBuilder` (lines and polygons) are the two. Each is
+made from its build's config (`pipeline.PointConfig`, `pipeline.GeometryConfig`), so what
+a build can be told is declared once, on the config, and never re-listed here.
 """
 import os
 from contextlib import contextmanager
@@ -61,16 +60,17 @@ class ArtifactBuilder:
     #: Whether the manifest carries each row group's largest feature extent.
     writes_extent = False
 
-    def __init__(self, out_parquet, out_manifest, *, encoding="geoarrow",
-                 row_group_size=10_000, lod_column=False, attribute_offsets=None,
-                 threads=10):
-        self.out_parquet = str(out_parquet)
-        self.out_manifest = str(out_manifest)
-        self.encoding = encoding
-        self.row_group_size = row_group_size
-        self.lod_column = lod_column
-        self.attribute_offsets = attribute_offsets
-        self.threads = threads
+    def __init__(self, config):
+        #: The build's config: `BuildConfig`'s output contract plus the subclass's own.
+        self.config = config
+
+    @property
+    def out_parquet(self):
+        return str(self.config.out_parquet)
+
+    @property
+    def out_manifest(self):
+        return str(self.config.out_manifest)
 
     # --- hooks -------------------------------------------------------------------------
 
@@ -115,23 +115,24 @@ class ArtifactBuilder:
     def build(self, src):
         """Write the artifact from `src`, and return the stats dict: `rows`, `layers`,
         `row_groups`, `parquet_bytes`, `manifest_bytes`, plus the builder's own."""
-        if self.encoding not in VALID_ENCODINGS:
+        cfg = self.config
+        if cfg.encoding not in VALID_ENCODINGS:
             raise ValueError(
-                f"encoding must be one of {VALID_ENCODINGS!r}, got {self.encoding!r}")
+                f"encoding must be one of {VALID_ENCODINGS!r}, got {cfg.encoding!r}")
         with self._sorted(src) as run:
             groups = self._write(run)
         md = pq.ParquetFile(self.out_parquet).metadata
         assert md.num_row_groups == len(groups), (
             f"writer emitted {md.num_row_groups} row groups, tracked {len(groups)}")
-        spans = ArtifactSpans(self.out_parquet, md, self.encoding, self.attribute_offsets,
+        spans = ArtifactSpans(self.out_parquet, md, cfg.encoding, cfg.attribute_offsets,
                               vertex_err=self.writes_vertex_err)
         layers = self._layers(groups, spans)
         head, middle = self._header(run, groups, spans)
         header = {**head,
                   "parquet": os.path.basename(self.out_parquet),
-                  "encoding": self.encoding,
+                  "encoding": cfg.encoding,
                   # Present only when the column is.
-                  **({"lod_column": True} if self.lod_column else {}),
+                  **({"lod_column": True} if cfg.lod_column else {}),
                   **middle,
                   **spans.attribute_header(),
                   **spans.footer_free_header(run.bbox, [run.geometry_type], run.codec)}
@@ -147,7 +148,7 @@ class ArtifactBuilder:
 
     def _write(self, run):
         """Cut the sorted batches into row groups and write them: one `RowGroup` each."""
-        cutter = RowGroupCutter(self.row_group_size, self._target_bytes())
+        cutter = RowGroupCutter(self.config.row_group_size, self._target_bytes())
         writer, groups, written = None, [], 0
 
         def chunks():
@@ -180,7 +181,7 @@ class ArtifactBuilder:
         when asked for - renamed in place, so it sits after the attributes and before
         `geometry` - and the geometry built by the subclass."""
         out = chunk.drop_columns([c for c in _HIDDEN if c in chunk.column_names])
-        if self.lod_column:
+        if self.config.lod_column:
             out = out.rename_columns([LOD_COLUMN if n == LEVEL_COLUMN else n
                                       for n in out.column_names])
         else:

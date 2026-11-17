@@ -11,13 +11,13 @@ runs.
 ## Marginal cost falls as input grows
 
 LOD assignment runs in DuckDB SQL over coordinates only (`lod.py`, called from
-`build/density_builder.py`) — O(N), on a small constant, and under the same
+`build/point_builder.py`) — O(N), on a small constant, and under the same
 `memory_limit` as the sort. The LOD ladder governs which features appear at which level,
 not how memory scales with input size.
 
 Marginal memory cost per feature *falls* as input size grows: 1,461 → 870 → 638
 bytes/feature at 100k → 400k → 800k features — measured on the streaming
-`VertexPipeline` path (see [Measurements](/MEASUREMENTS#older-measurements)).
+`GeometryPipeline` path (see [Measurements](/MEASUREMENTS#older-measurements)).
 
 Every artifact this repo publishes is built this way, from 682k to 125M rows, in 4.4 s to
 664.9 s ([Measurements §1](/MEASUREMENTS)):

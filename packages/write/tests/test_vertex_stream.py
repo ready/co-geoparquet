@@ -6,7 +6,7 @@ so a source column actually named `lod_level` stays a passthrough attribute.
 
 Two of the tests below check Stage 2 (this file, DuckDB-based) against
 `GeoArrowGeometry`'s primitives (`feature_stats()`, still used by Stage 4's
-per-batch write - see `build/feature_builder.py`'s `_prepare_batch`), since the
+per-batch write - see `build/geometry_builder.py`'s `_prepare_batch`), since the
 two independently compute the same quantities (Hilbert key, level
 distribution) and must agree for the sort/write to stay consistent with the
 level assignment that decided it.
@@ -20,10 +20,10 @@ import pytest
 
 from co_geoparquet.io.geometry import GeoArrowGeometry
 from co_geoparquet.io.writer import LEVEL_COLUMN as _LEVEL
-from co_geoparquet.build.feature_builder import (assign_levels, spilling_sort,
+from co_geoparquet.build.stages import (assign_levels, spilling_sort,
                                                stream_sorted)
 from co_geoparquet.io.reader import feature_metadata
-from co_geoparquet.pipeline import VertexConfig, VertexPipeline
+from co_geoparquet.pipeline import GeometryConfig, GeometryPipeline
 
 ROAD_CLASSES = ("motorway", "trunk", "primary", "secondary", "tertiary", "residential",
                 "unclassified", "living_street", "service", "pedestrian", "footway",
@@ -143,10 +143,10 @@ def test_level_distribution_matches_the_written_artifact(buildings_geoparquet):
     got = np.bincount(np.asarray(lut.column("lod_level")), minlength=5)
     assert (got > 0).sum() > 1, "fixture/level_bytes too coarse to spread levels"
 
-    cfg = VertexConfig(out_parquet=buildings_geoparquet.parent / "ref.parquet",
+    cfg = GeometryConfig(out_parquet=buildings_geoparquet.parent / "ref.parquet",
                        out_manifest=buildings_geoparquet.parent / "ref.gpqm",
                        level_bytes=800, lod_column=True)
-    VertexPipeline(cfg).build(buildings_geoparquet)
+    GeometryPipeline(cfg).build(buildings_geoparquet)
     written = pq.read_table(cfg.out_parquet).column("lod_level")
     want = np.bincount(np.asarray(written, dtype=np.int64), minlength=5)
 

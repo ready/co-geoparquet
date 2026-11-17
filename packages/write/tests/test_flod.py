@@ -402,7 +402,7 @@ def test_a_small_input_gets_one_level(lod_levels):
 def _stroke_table(lod_levels, classes, ends, length, **kw):
     """`lod_levels` for the stroke selector with a class per segment."""
     import pyarrow as pa
-    from co_geoparquet.build.feature_builder import assign_levels
+    from co_geoparquet.build.stages import assign_levels
     n = len(ends)
     e = np.asarray(ends, np.int64)
     cols = {"feature_index": np.arange(n), "lod_input": np.asarray(length, float),

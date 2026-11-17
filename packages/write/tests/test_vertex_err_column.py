@@ -478,7 +478,7 @@ def _points_src(path, n=2_000, seed=7):
 
 
 def test_multipoint_is_refused_rather_than_given_a_meaningless_column(tmp_path):
-    """A MultiPoint reaches VertexPipeline (nesting depth 1) and has the same
+    """A MultiPoint reaches GeometryPipeline (nesting depth 1) and has the same
     Arrow shape as a LineString, so nothing structural stops DP from running down
     it - and the result would be a deterministic column of nonsense over an
     unordered bag of points. Refused on the geometry type instead."""

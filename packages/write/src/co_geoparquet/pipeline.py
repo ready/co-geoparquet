@@ -1,9 +1,9 @@
 """Configuration objects and pipeline classes over the build primitives.
 
-Both paths write one row per feature — FeaturePipeline for points, VertexPipeline
-for lines and polygons (named for history; it no longer chunks by vertex). LOD
-selects which features appear at a given level in both; neither decimates a
-feature's own vertices.
+Both paths write one row per feature — `PointPipeline` for points, `GeometryPipeline`
+for lines and polygons, each with its config (`PointConfig`, `GeometryConfig`). LOD
+selects which features appear at a given level in both; neither decimates a feature's
+own vertices.
 
 These classes orchestrate and never compute. Every algorithm lives in `build/`
 and `lod.py`; anything here that starts doing arithmetic on coordinates belongs
@@ -14,8 +14,7 @@ import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .build import DensityBuilder, FeatureBuilder
-from .build.density_builder import PointSource
+from .build import GeometryBuilder, PointBuilder, PointSource
 from .io.reader import GeoParquetReader
 from .io.writer import RESERVED_PREFIX, VALID_ENCODINGS, VERTEX_ERR_COLUMN
 from . import lod
@@ -41,7 +40,7 @@ class BuildConfig:
     OFF by default, and for a plainer reason than `lod_column`: it is roughly a
     byte per vertex of data nothing in the current read path uses yet, and it only
     means anything for lines and polygons. Declared here rather than on
-    `VertexConfig` so `co_geoparquet.build(..., vertex_err=True)` and `co-geoparquet build
+    `GeometryConfig` so `co_geoparquet.build(..., vertex_err=True)` and `co-geoparquet build
     --vertex-err` are accepted whatever the input geometry turns out to be; a
     POINT build warns and ignores it (a point has no chord to deviate from)
     rather than failing.
@@ -61,6 +60,9 @@ class BuildConfig:
     #: its size per column -- which is what narrowing is for on a wide input. Both pipelines
     #: honour it; see docs/FORMAT.md, "Attribute columns".
     attribute_offsets: tuple[str, ...] | None = None
+    #: Where DuckDB spills its sort when it outgrows `memory_limit`; `None` is its default
+    #: temporary directory. Both pipelines sort through DuckDB, so both honour it.
+    spill_dir: Path | None = None
 
     def __post_init__(self):
         if self.encoding not in VALID_ENCODINGS:
@@ -69,12 +71,12 @@ class BuildConfig:
 
 
 @dataclass(frozen=True)
-class FeatureConfig(BuildConfig):
-    """One row per feature. LOD selects which features appear."""
+class PointConfig(BuildConfig):
+    """A point build (GeoParquet Point geometry): one row per point, levelled by a
+    spatial quota per cell (`targets`, `alpha`)."""
     targets: tuple | None = None
     alpha: float = 0.6
     batch_rows: int = 200_000
-    spill_dir: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -138,7 +140,7 @@ class _Pipeline:
         return self.build(src)
 
 
-class FeaturePipeline(_Pipeline):
+class PointPipeline(_Pipeline):
     """build -> write, for data whose features occupy one row each (GeoParquet points)."""
 
     def _check_source(self, src):
@@ -173,21 +175,14 @@ class FeaturePipeline(_Pipeline):
                 f"{VERTEX_ERR_COLUMN!r} column.",
                 UserWarning, stacklevel=4)
         self._check_source(reader)
-        builder = DensityBuilder(
-            cfg.out_parquet, cfg.out_manifest,
-            memory_limit=cfg.memory_limit, threads=cfg.threads,
-            batch_rows=cfg.batch_rows, spill_dir=cfg.spill_dir,
-            encoding=cfg.encoding, row_group_size=cfg.row_group_size,
-            targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha,
-            lod_column=cfg.lod_column, attribute_offsets=cfg.attribute_offsets)
-        return builder, PointSource(str(reader.path), reader.geometry_column)
+        return PointBuilder(cfg), PointSource(str(reader.path), reader.geometry_column)
 
 
 
 @dataclass(frozen=True)
-class VertexConfig(BuildConfig):
+class GeometryConfig(BuildConfig):
     """One row per feature (GeoParquet line/polygon). LOD selects which features
-    appear, same as FeatureConfig; there is no vertex-level decimation, so there is
+    appear, same as PointConfig; there is no vertex-level decimation, so there is
     no `tolerances` or chunking threshold to configure.
 
     `level_bytes`/`level_ratio` are the LOD ladder's cumulative geometry-byte
@@ -222,30 +217,14 @@ class VertexConfig(BuildConfig):
     level_ratio: int = lod.LEVEL_RATIO
 
 
-class VertexPipeline(_Pipeline):
+class GeometryPipeline(_Pipeline):
     """WKB -> feature levels -> one-row-per-feature GeoParquet geometry artifact."""
 
     def _builder(self, reader):
-        """The source is never decoded whole: `FeatureBuilder` reads it in batches, which
-        is what keeps a line/polygon input tractable (a road segment reaches 4,057
+        """The source is never decoded whole: `GeometryBuilder` reads it in batches,
+        which is what keeps a line/polygon input tractable (a road segment reaches 4,057
         vertices)."""
-        cfg = self.config
-        # The class selector ranks by it; the stroke selector (lines' default) ranks by
-        # it first when there is a `class_order`. Unused by the area selector.
-        class_column = ("class" if cfg.selector == "class" or cfg.class_order is not None
-                        else None)
-        builder = FeatureBuilder(
-            cfg.out_parquet, cfg.out_manifest,
-            selector=cfg.selector, class_column=class_column,
-            n_levels=cfg.n_feature_levels, class_order=cfg.class_order,
-            level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio,
-            oversize_span=cfg.oversize_span, row_group_size=cfg.row_group_size,
-            target_bytes=cfg.target_bytes, threads=cfg.threads,
-            sidecar_memory_limit=cfg.memory_limit, sort_memory_limit=cfg.memory_limit,
-            batch_size=cfg.batch_size, encoding=cfg.encoding,
-            lod_column=cfg.lod_column, vertex_err=cfg.vertex_err,
-            attribute_offsets=cfg.attribute_offsets)
-        return builder, reader
+        return GeometryBuilder(self.config), reader
 
 
 
@@ -253,12 +232,12 @@ def build(src, out_parquet, out_manifest=None, *, encoding="geoarrow", **kw):
     """Build a cloud-optimized artifact from a GeoParquet file.
 
     The geometry's GeoArrow nesting depth selects the pipeline: depth 0 (points)
-    goes through FeaturePipeline, depth >= 1 (lines, polygons) through
-    VertexPipeline. Both write one row per feature, and both stream.
+    goes through PointPipeline, depth >= 1 (lines, polygons) through
+    GeometryPipeline. Both write one row per feature, and both stream.
 
     `encoding` is `"geoarrow"` (default) or `"wkb"` — see `BuildConfig.encoding`.
     This function does not resolve it independently: it is forwarded straight
-    into `FeatureConfig`/`VertexConfig`, whose own default is the same
+    into `PointConfig`/`GeometryConfig`, whose own default is the same
     `"geoarrow"`, so calling `co_geoparquet.build()` and constructing a config
     directly always agree on the default with no separate resolution path to
     drift.
@@ -274,8 +253,8 @@ def build(src, out_parquet, out_manifest=None, *, encoding="geoarrow", **kw):
     memory_limit = kw.get("memory_limit", BuildConfig.memory_limit)
     with GeoParquetReader(src, threads=threads, memory_limit=memory_limit) as reader:
         depth = reader.depth
-        cls = FeatureConfig if depth == 0 else VertexConfig
-        pipe = FeaturePipeline if depth == 0 else VertexPipeline
+        cls = PointConfig if depth == 0 else GeometryConfig
+        pipe = PointPipeline if depth == 0 else GeometryPipeline
         cfg = cls(out_parquet=out_parquet, out_manifest=out_manifest,
                   encoding=encoding, **kw)
         return pipe(cfg).build(reader)
