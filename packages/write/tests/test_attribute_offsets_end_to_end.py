@@ -11,10 +11,10 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Polygon, to_wkb
 
-from co_geoparquet.io.writer import _attribute_span
+from co_geoparquet.manifest.spans import _attribute_span
 from co_geoparquet.manifest.format import Manifest
-from co_geoparquet.pipeline import (FeatureConfig, FeaturePipeline, VertexConfig,
-                                    VertexPipeline)
+from co_geoparquet.pipeline import (PointConfig, PointPipeline, GeometryConfig,
+                                    GeometryPipeline)
 
 
 @pytest.fixture
@@ -39,9 +39,9 @@ def src(tmp_path):
 
 def _build(src, out, **kw):
     manifest = out.with_suffix(".gpqm")
-    cfg = VertexConfig(out_parquet=out, out_manifest=manifest,
+    cfg = GeometryConfig(out_parquet=out, out_manifest=manifest,
                        row_group_size=100, **kw)
-    VertexPipeline(cfg).run(str(src))
+    GeometryPipeline(cfg).run(str(src))
     return Manifest.read(manifest)
 
 
@@ -112,8 +112,8 @@ def points_src(tmp_path):
 def test_point_pipeline_addresses_attributes(points_src, tmp_path):
     out = tmp_path / "p.parquet"
     manifest = out.with_suffix(".gpqm")
-    cfg = FeatureConfig(out_parquet=out, out_manifest=manifest, row_group_size=500)
-    FeaturePipeline(cfg).run(str(points_src))
+    cfg = PointConfig(out_parquet=out, out_manifest=manifest, row_group_size=500)
+    PointPipeline(cfg).run(str(points_src))
     m = Manifest.read(manifest)
 
     names = [a["name"] for a in m.header["attributes"]]
@@ -135,7 +135,7 @@ def test_point_pipeline_addresses_attributes(points_src, tmp_path):
 def test_point_pipeline_honours_none(points_src, tmp_path):
     out = tmp_path / "none.parquet"
     manifest = out.with_suffix(".gpqm")
-    FeaturePipeline(FeatureConfig(out_parquet=out, out_manifest=manifest,
+    PointPipeline(PointConfig(out_parquet=out, out_manifest=manifest,
                                   row_group_size=500, attribute_offsets=())).run(str(points_src))
     m = Manifest.read(manifest)
     assert "attributes" not in m.header

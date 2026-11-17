@@ -87,7 +87,7 @@ field to deck.gl as elevation unless the reader strips it. co-geoparquet uses th
 
 ## 3. What co-geoparquet writes and reads
 
-**Writer** (`co-geoparquet build --vertex-err`, `VertexConfig.vertex_err=True`; lines and polygons; off by
+**Writer** (`co-geoparquet build --vertex-err`, `GeometryConfig.vertex_err=True`; lines and polygons; off by
 default, and strictly additive: turning it on appends a column and leaves every geometry
 byte unchanged):
 

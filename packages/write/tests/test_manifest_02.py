@@ -22,7 +22,7 @@ import pytest
 from shapely import Point, Polygon, to_wkb
 
 import co_geoparquet
-from co_geoparquet.io.footer import geometry_schema_elements, schema_elements
+from co_geoparquet.manifest.footer import geometry_schema_elements, schema_elements
 from co_geoparquet.manifest.format import FieldSet, Layer, Manifest
 
 _WKB_META = {"version": "1.1.0", "primary_column": "geometry",

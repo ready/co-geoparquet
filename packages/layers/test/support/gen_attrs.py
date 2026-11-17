@@ -17,7 +17,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from shapely import Polygon, to_wkb
 
-from co_geoparquet.pipeline import VertexConfig, VertexPipeline
+from co_geoparquet.pipeline import GeometryConfig, GeometryPipeline
 
 DATA = Path(__file__).resolve().parents[4] / "viewer" / "data"
 
@@ -43,8 +43,8 @@ def main() -> None:
     pq.write_table(table.replace_schema_metadata({"geo": json.dumps(geo)}), src)
 
     out = DATA / "attrs.parquet"
-    cfg = VertexConfig(out_parquet=out, out_manifest=DATA / "attrs.gpqm", row_group_size=100)
-    VertexPipeline(cfg).run(str(src))
+    cfg = GeometryConfig(out_parquet=out, out_manifest=DATA / "attrs.gpqm", row_group_size=100)
+    GeometryPipeline(cfg).run(str(src))
     src.unlink()
     print(f"wrote {out} and {DATA / 'attrs.gpqm'}")
 

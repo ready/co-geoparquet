@@ -6,8 +6,8 @@ live in the sibling `@ready.net/co-geoparquet-layers` package (`packages/layers`
 """
 __version__ = "0.1.7"  # x-release-please-version
 
-from .pipeline import (BuildConfig, BuildResult, FeatureConfig,  # noqa: E402
-                       FeaturePipeline, VertexConfig, VertexPipeline, build)
+from .pipeline import (BuildConfig, BuildResult, GeometryConfig,  # noqa: E402
+                       GeometryPipeline, PointConfig, PointPipeline, build)
 
-__all__ = ["BuildConfig", "BuildResult", "FeatureConfig", "FeaturePipeline",
-           "VertexConfig", "VertexPipeline", "build", "__version__"]
+__all__ = ["BuildConfig", "BuildResult", "GeometryConfig", "GeometryPipeline",
+           "PointConfig", "PointPipeline", "build", "__version__"]

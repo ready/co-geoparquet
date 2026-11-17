@@ -1,0 +1,182 @@
+"""PointPipeline orchestrates; it must not compute.
+
+Every number it reports has to come from the primitives it calls, so these tests
+compare its output against calling build() directly.
+
+Input is GeoParquet (a `geometry` column plus `geo` file metadata), not the old
+pre-quantized `x`/`y`/`hilbert` shape: `PointPipeline.build()` reads a
+GeoParquet path and has DuckDB do the quantize-and-Hilbert-index step as it reads
+(`build/point_builder.py`'s `PointSource`), where it used to expect that step already
+done by `co_geoparquet.io.ingest`.
+"""
+import dataclasses
+import json
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from shapely import Point, to_wkb
+
+from co_geoparquet.build.point_builder import PointBuilder
+from co_geoparquet.pipeline import PointConfig
+from co_geoparquet.core.hilbert import xy_to_hilbert
+from co_geoparquet.core.quantize import lonlat_to_xy
+from co_geoparquet.pipeline import BuildResult, PointConfig, PointPipeline
+
+TARGETS = [1_000, 5_000, 20_000]
+
+
+def _write_geoparquet_points(path, lon, lat, note):
+    meta = {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+    geoms = [to_wkb(Point(lo, la)) for lo, la in zip(lon, lat)]
+    t = pa.table({"geometry": pa.array(geoms, pa.binary()), "note": pa.array(note)})
+    t = t.replace_schema_metadata({"geo": json.dumps(meta)})
+    pq.write_table(t, path)
+    return path
+
+
+@pytest.fixture
+def ingested(tmp_path):
+    """A GeoParquet source: 60,000 renderable points plus 500 NaN ones.
+
+    The NaN points stand in for the old ingest path's "null geometry" rows —
+    kept in the output, but unrenderable (`hilbert = -1`) because their
+    coordinates are not finite.
+    """
+    rng = np.random.default_rng(3)
+    n = 60_000
+    lon = rng.uniform(-130.0, -60.0, n)
+    lat = rng.uniform(20.0, 50.0, n)
+    lon = np.concatenate([lon, np.full(500, np.nan)])
+    lat = np.concatenate([lat, np.full(500, np.nan)])
+    note = ["n"] * len(lon)
+    p = tmp_path / "ing.parquet"
+    _write_geoparquet_points(p, lon, lat, note)
+    return p
+
+
+def _config(tmp_path, **kw):
+    return PointConfig(out_parquet=tmp_path / "out.parquet",
+                         out_manifest=tmp_path / "out.gpqm",
+                         row_group_size=2_000, targets=TARGETS, **kw)
+
+
+def test_config_is_frozen(tmp_path):
+    cfg = _config(tmp_path)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        cfg.alpha = 0.9
+
+
+def test_config_has_no_layout_or_cell_order(tmp_path):
+    """C6."""
+    names = {f.name for f in __import__("dataclasses").fields(_config(tmp_path))}
+    assert "layout" not in names
+    assert "cell_order" not in names
+
+
+def test_build_returns_a_typed_result(tmp_path, ingested):
+    result = PointPipeline(_config(tmp_path)).build(ingested)
+    assert isinstance(result, BuildResult)
+    assert result.parquet == tmp_path / "out.parquet"
+    assert result.manifest == tmp_path / "out.gpqm"
+    assert result.rows == 60_500
+    assert result.levels == 4
+    assert result.parquet_bytes > 0
+    assert result.manifest_bytes > 0
+    assert result.seconds >= 0
+
+
+def test_pipeline_output_matches_calling_build_directly(tmp_path, ingested):
+    """The class orchestrates; it must not change what the builder produces from the
+    same source and config."""
+    direct = PointBuilder(PointConfig(out_parquet=str(tmp_path / "d.parquet"),
+                                      out_manifest=str(tmp_path / "d.gpqm"),
+                                      row_group_size=2_000, targets=TARGETS)).build(ingested)
+    result = PointPipeline(_config(tmp_path)).build(ingested)
+
+    assert result.rows == direct["rows"]
+    assert result.levels == direct["layers"]
+    assert (tmp_path / "out.parquet").read_bytes() == (tmp_path / "d.parquet").read_bytes()
+
+
+def test_stages_records_timings(tmp_path, ingested):
+    result = PointPipeline(_config(tmp_path)).build(ingested)
+    assert "build" in result.stages
+    assert result.stages["build"] >= 0
+
+
+def test_non_finite_coordinates_are_marked_unrenderable(tmp_path):
+    """A NaN point must survive into the output but be marked hilbert = -1.
+
+    Asserted against concrete values, not against a second copy of the same
+    logic: the byte-comparison test above proves two implementations agree,
+    which cannot catch a bug present in both.
+    """
+    geoms = [Point(-118.24, 34.05), Point(float("nan"), float("nan")),
+             Point(-122.42, 37.77)]
+    meta = {"version": "1.1.0", "primary_column": "geometry",
+            "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+    t = pa.table({"geometry": pa.array([to_wkb(g) for g in geoms], pa.binary()),
+                  "name": pa.array(["la", "bad", "sf"])})
+    src = tmp_path / "withnan.parquet"
+    pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), src)
+
+    from co_geoparquet import lod
+    from co_geoparquet.build.point_builder import PointSource
+    from co_geoparquet.io.duckdb import connect
+    con = lod.prepare(connect(spatial=True))
+    quantized = con.sql(PointSource(str(src), "geometry").sql() + " ORDER BY _pos"
+                        ).to_arrow_table()
+
+    h = quantized.column("__cogp_hilbert").to_numpy()
+    assert h[1] == -1, "the NaN point must be marked unrenderable"
+    assert h[0] != -1 and h[2] != -1, "valid points must keep a real index"
+
+    # the two valid rows must carry the independently-computed index
+    x0, y0 = lonlat_to_xy(np.array([-118.24]), np.array([34.05]))
+    assert h[0] == xy_to_hilbert(x0, y0)[0]
+
+    assert quantized.num_rows == 3, "the bad row is kept, not dropped"
+    assert quantized.column("name").to_pylist() == ["la", "bad", "sf"]
+
+
+def test_a_successful_build_leaves_no_ingest_intermediate(tmp_path, ingested):
+    """A successful point build writes TWO files beside each other, and nothing else.
+
+    It once staged a quantized copy of the input at `<out_parquet>.ingested.parquet`
+    and never removed it - a full second copy of the input beside every artifact
+    (4.5 GB for the Overture US points build). Now nothing is staged at all.
+    """
+    out = tmp_path / "artifact"
+    out.mkdir()
+    cfg = PointConfig(out_parquet=out / "out.parquet",
+                        out_manifest=out / "out.gpqm",
+                        row_group_size=2_000, targets=TARGETS)
+    PointPipeline(cfg).build(ingested)
+
+    assert sorted(p.name for p in out.iterdir()) == ["out.gpqm", "out.parquet"]
+
+
+def test_a_failed_build_leaves_nothing_behind(tmp_path, ingested, monkeypatch):
+    """There is no intermediate any more - the source is quantized as DuckDB reads it -
+    so a failed build has nothing to leave behind either. It used to keep a full copy of
+    its input at `<out_parquet>.ingested.parquet`."""
+    from co_geoparquet import lod
+
+    def boom(*a, **kw):
+        raise RuntimeError("builder blew up")
+
+    monkeypatch.setattr(lod, "density_levels", boom)
+
+    out = tmp_path / "artifact"
+    out.mkdir()
+    cfg = PointConfig(out_parquet=out / "out.parquet",
+                        out_manifest=out / "out.gpqm",
+                        row_group_size=2_000, targets=TARGETS)
+    with pytest.raises(RuntimeError, match="builder blew up"):
+        PointPipeline(cfg).build(ingested)
+
+    assert list(out.iterdir()) == []

@@ -69,8 +69,8 @@ def test_a_projected_crs_is_rejected_through_co_geoparquet_build(tmp_path):
     """`GeoParquetReader.__init__` validates CRS, but until `co_geoparquet.build()`
     constructs one for every input, the gap is open at the public API: a Web
     Mercator (EPSG:3857) file would build successfully, silently quantizing
-    projected coordinates into garbage. Point (depth 0, FeaturePipeline) and
-    polygon (depth 2, VertexPipeline) inputs take different branches of
+    projected coordinates into garbage. Point (depth 0, PointPipeline) and
+    polygon (depth 2, GeometryPipeline) inputs take different branches of
     `build()`, so both must reject."""
     import co_geoparquet
 
@@ -178,7 +178,7 @@ def test_close_releases_the_connection(polygons):
 
 def test_a_whole_build_opens_one_connection(tmp_path, monkeypatch):
     """Four footer reads and four DuckDB connections per streaming build was
-    the thing the reader exists to fix. `build/feature_builder.py` still opens
+    the thing the reader exists to fix. `build/geometry_builder.py` still opens
     its own two - a documented follow-up - so this pins the read side only,
     through a REAL `co_geoparquet.build()` rather than the reader in
     isolation: that is also what lets it pin the connection's parameters, not

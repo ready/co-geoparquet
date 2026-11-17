@@ -17,9 +17,10 @@ import pytest
 
 from co_geoparquet.core.quantize import lonlat_to_xy
 from co_geoparquet.io.geometry import _flatten_with_counts
-from co_geoparquet.build.feature_builder import FeatureBuilder
+from co_geoparquet.build.geometry_builder import GeometryBuilder
+from co_geoparquet.pipeline import GeometryConfig
 from co_geoparquet.manifest.format import Manifest
-from co_geoparquet.pipeline import VertexConfig, VertexPipeline
+from co_geoparquet.pipeline import GeometryConfig, GeometryPipeline
 
 BUILDINGS_LA = str(Path(__file__).parent / "data" / "buildings_la_sample.parquet")
 
@@ -60,7 +61,7 @@ def _uneven_dataset(tmp_path, n=1500, seed=0, name="uneven.parquet"):
 def _build(tmp_path, src, **kw):
     tmp_path.mkdir(parents=True, exist_ok=True)
     out_p, out_m = tmp_path / "g.parquet", tmp_path / "g.gpqm"
-    stats = FeatureBuilder(str(out_p), str(out_m), **kw).build(str(src))
+    stats = GeometryBuilder(GeometryConfig(out_parquet=str(out_p), out_manifest=str(out_m), **kw)).build(str(src))
     return out_p, out_m, stats
 
 
@@ -286,9 +287,9 @@ class TestMaxExtentReallyBoundsFeatures:
         src = tmp_path / "polys.parquet"
         pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), src)
 
-        cfg = VertexConfig(out_parquet=tmp_path / "g.parquet", out_manifest=tmp_path / "g.gpqm",
+        cfg = GeometryConfig(out_parquet=tmp_path / "g.parquet", out_manifest=tmp_path / "g.gpqm",
                            row_group_size=20, level_bytes=8192)
-        VertexPipeline(cfg).build(src)
+        GeometryPipeline(cfg).build(src)
 
         m = Manifest.read(str(cfg.out_manifest))
         pf = pq.ParquetFile(str(cfg.out_parquet))
@@ -313,16 +314,16 @@ class TestMaxExtentReallyBoundsFeatures:
 
 
 class TestWiring:
-    """Step 4: `target_bytes` on VertexConfig, routed through
-    `VertexPipeline.build()` for line/polygon input."""
+    """Step 4: `target_bytes` on GeometryConfig, routed through
+    `GeometryPipeline.build()` for line/polygon input."""
 
     def test_vertex_config_has_target_bytes_default(self, tmp_path):
-        cfg = VertexConfig(out_parquet=tmp_path / "g.parquet", out_manifest=tmp_path / "g.gpqm")
+        cfg = GeometryConfig(out_parquet=tmp_path / "g.parquet", out_manifest=tmp_path / "g.gpqm")
         assert cfg.target_bytes == 262_144
 
     def test_vertex_pipeline_build_routes_line_polygon_input(self, tmp_path):
         src = _uneven_dataset(tmp_path, n=250, seed=5, name="wired.parquet")
-        # VertexPipeline.build() reads GeoParquet via GeoParquetReader, which
+        # GeometryPipeline.build() reads GeoParquet via GeoParquetReader, which
         # requires a `geometry` column + `geo` metadata -- write that shape too.
         raw = pq.read_table(src)
         meta = {"version": "1.1.0", "primary_column": "geometry",
@@ -332,8 +333,8 @@ class TestWiring:
         p = tmp_path / "wired_geo.parquet"
         pq.write_table(geo_t, p)
 
-        cfg = VertexConfig(out_parquet=tmp_path / "w.parquet", out_manifest=tmp_path / "w.gpqm")
-        result = VertexPipeline(cfg).build(p)
+        cfg = GeometryConfig(out_parquet=tmp_path / "w.parquet", out_manifest=tmp_path / "w.gpqm")
+        result = GeometryPipeline(cfg).build(p)
         assert result.features == 250
         assert pq.read_table(result.parquet).num_rows == 250
 

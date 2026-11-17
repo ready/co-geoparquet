@@ -249,12 +249,11 @@ so one range still fetches both. Off by default — ~1.2 B/vertex compressed, +1
 structure; [FORMAT](/FORMAT#vertex-err-per-vertex-douglas–peucker-importance) specifies the
 encoding.
 
-::: tip One intermediate file, on the point path
-A point build stages `<OUTPUT>.parquet.ingested.parquet` — the quantized-and-indexed table
-the builder reads back — and removes it once the build succeeds, so a successful run leaves
-the two files above and nothing else. A **failed** build keeps it deliberately: it is what
-the failing call read, so it can be handed straight back to the builder to reproduce the
-failure without re-quantizing. Safe to delete.
+::: tip No intermediate files
+A build writes the two files above and nothing else, failed or not. A point input is
+quantized and Hilbert-indexed by DuckDB as it is read, rather than staged as a copy first
+(which was 4.5 GB for the Overture US points), and DuckDB spills its sort to its own
+temporary directory (`--spill-dir`), which it cleans up itself.
 :::
 
 ### The manifest

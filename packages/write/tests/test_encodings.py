@@ -21,7 +21,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from co_geoparquet.manifest.format import FieldSet, Manifest
-from co_geoparquet.pipeline import BuildConfig, FeatureConfig, VertexConfig
+from co_geoparquet.pipeline import BuildConfig, PointConfig, GeometryConfig
 
 
 def test_geoarrow_output_has_a_struct_geometry_column(tmp_path, geoparquet_points):
@@ -81,13 +81,13 @@ def test_both_entry_points_default_to_the_same_encoding(tmp_path, geoparquet_poi
     r = co_geoparquet.build(geoparquet_points, tmp_path / "g.parquet")
     assert Manifest.read(str(r.manifest)).header["encoding"] == "geoarrow"
 
-    cfg = FeatureConfig(out_parquet=tmp_path / "d.parquet", out_manifest=tmp_path / "d.gpqm")
+    cfg = PointConfig(out_parquet=tmp_path / "d.parquet", out_manifest=tmp_path / "d.gpqm")
     assert cfg.encoding == "geoarrow"
     assert cfg.encoding == Manifest.read(str(r.manifest)).header["encoding"]
 
     assert BuildConfig(out_parquet=tmp_path / "x", out_manifest=tmp_path / "y").encoding \
         == "geoarrow"
-    assert VertexConfig(out_parquet=tmp_path / "x", out_manifest=tmp_path / "y").encoding \
+    assert GeometryConfig(out_parquet=tmp_path / "x", out_manifest=tmp_path / "y").encoding \
         == "geoarrow"
 
 

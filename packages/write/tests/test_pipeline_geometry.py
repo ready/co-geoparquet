@@ -5,18 +5,18 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.build.feature_builder import assign_levels
+from co_geoparquet.build.stages import assign_levels
 from co_geoparquet.manifest.format import Manifest
-from co_geoparquet.pipeline import BuildResult, VertexConfig, VertexPipeline
+from co_geoparquet.pipeline import BuildResult, GeometryConfig, GeometryPipeline
 
 
 def _levels(cfg, src):
-    """`VertexPipeline` has no direct level-assignment entry point any more -
-    `assign_levels` (build/feature_builder.py, Stage 2) is what `.build()` itself
+    """`GeometryPipeline` has no direct level-assignment entry point any more -
+    `assign_levels` (build/stages.py, Stage 2) is what `.build()` itself
     calls to get one, over the same config fields `pipeline.py`'s
-    `_DensityBuilder` passes it. That does NOT include `assign_levels`'s
+    `GeometryPipeline._builder` passes it. That does NOT include `assign_levels`'s
     `ratio` parameter (the count ladder's own ratio, distinct from
-    `level_ratio`) - `_DensityBuilder` never wires `cfg.level_ratio` through
+    `level_ratio`) - `GeometryPipeline._builder` never wires `cfg.level_ratio` through
     to it either, so both leave it at its default."""
     class_column = "class" if cfg.selector == "class" else None
     lut = assign_levels(str(src), selector=cfg.selector, class_column=class_column,
@@ -76,16 +76,16 @@ def buildings_geoparquet(tmp_path):
 
 
 def _config(tmp_path, **kw):
-    return VertexConfig(out_parquet=tmp_path / "g.parquet",
+    return GeometryConfig(out_parquet=tmp_path / "g.parquet",
                         out_manifest=tmp_path / "g.gpqm", **kw)
 
 
 def test_defaults_carry_no_taxonomy_and_no_vertex_tolerances(tmp_path):
-    """VertexConfig no longer has `tolerances`: there is no vertex-level decimation
+    """GeometryConfig no longer has `tolerances`: there is no vertex-level decimation
     left to configure now that a feature is written whole, one row each."""
     cfg = _config(tmp_path)
     assert not hasattr(cfg, "tolerances")
-    assert cfg.n_feature_levels == 4
+    assert cfg.n_feature_levels is None  # as many budgets as the data needs
     assert cfg.selector is None        # picked per geometry family at build time
     assert cfg.class_order is None      # no provider taxonomy baked in
 
@@ -109,7 +109,7 @@ def test_the_class_selector_uses_the_class_column(tmp_path, buildings):
 
 
 def test_build_produces_an_artifact_and_a_versioned_manifest(tmp_path, buildings_geoparquet):
-    result = VertexPipeline(_config(tmp_path)).build(buildings_geoparquet)
+    result = GeometryPipeline(_config(tmp_path)).build(buildings_geoparquet)
     assert isinstance(result, BuildResult)
     assert result.features == 400
     assert result.parquet.exists()
@@ -200,10 +200,20 @@ def test_levels_and_build_agree_on_a_geometry_named_geoparquet(tmp_path):
     # `lod_column=True`: the comparison is against the levels the artifact
     # records, and the column is opt-in (tests/test_lod_column_optin.py).
     cfg = _config(tmp_path, lod_column=True)
-    pipeline = VertexPipeline(cfg)
+    pipeline = GeometryPipeline(cfg)
     levels_direct = _levels(cfg, p)
     result = pipeline.build(p)
     assert result.features == 20
 
     levels_built = pq.read_table(result.parquet).column("lod_level").to_pylist()
     assert sorted(levels_direct.tolist()) == sorted(levels_built)
+
+
+def test_a_line_or_polygon_build_honours_spill_dir(tmp_path, buildings_geoparquet):
+    """`spill_dir` is on `BuildConfig`: both builds sort through DuckDB, so both take it.
+    It used to be a points-only field, and `co-geoparquet build --spill-dir` on a line or
+    polygon input failed with a TypeError before doing anything."""
+    spill = tmp_path / "spill"
+    spill.mkdir()
+    result = GeometryPipeline(_config(tmp_path, spill_dir=spill)).build(buildings_geoparquet)
+    assert result.rows == 400

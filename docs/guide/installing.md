@@ -55,6 +55,14 @@ co_geoparquet.__version__
 co-geoparquet --help
 ```
 
+The writer runs its scans and its level assignment in DuckDB, and installs two DuckDB
+extensions the first time a build needs them: `spatial` (every build) and `onager`, a
+community extension that builds road strokes (line builds with the default `stroke`
+selector). DuckDB downloads each one once into `~/.duckdb/extensions`. On a machine with
+no network access, install them ahead of time from a connected one with the same DuckDB
+version — `INSTALL spatial; INSTALL onager FROM community;` — and copy that directory
+across.
+
 ## How the npm package is published
 
 The `publish-npm` job in `.github/workflows/release-please.yml` publishes to npmjs.com

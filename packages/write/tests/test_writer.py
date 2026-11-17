@@ -10,8 +10,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from co_geoparquet.io.writer import (geoarrow_write_opts, NULL_LEVEL, WKB_WRITE_OPTS,
-                            _column_span_single, column_spans, make_layer)
+from co_geoparquet.columns import NULL_LEVEL
+from co_geoparquet.manifest.spans import _column_span_single, column_spans, make_layer
+from co_geoparquet.io.writer import geoarrow_write_opts, WKB_WRITE_OPTS
 from co_geoparquet.manifest.format import FieldSet
 
 

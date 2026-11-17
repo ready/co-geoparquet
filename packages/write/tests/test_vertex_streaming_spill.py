@@ -29,7 +29,7 @@ import pytest
 import threading
 import time
 
-from co_geoparquet.build.feature_builder import spilling_sort
+from co_geoparquet.build.stages import spilling_sort
 
 #: The spilling sort can only be PROVEN to spill against a working set far larger than the
 #: memory limit under test, so this module needs a genuinely large file and cannot use the
