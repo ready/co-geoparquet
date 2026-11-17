@@ -1,4 +1,4 @@
-"""The quantized point rows `DensityBuilder` reads: `PointSource`, a GeoParquet point
+"""The quantized point rows `PointBuilder` reads: `PointSource`, a GeoParquet point
 file quantized by DuckDB as it is read, with nothing written. These tests pin the one
 thing that must not change - those rows.
 """
@@ -53,7 +53,7 @@ def points_src(tmp_path):
 def _staging(src, tmp_path=None, tag=None):
     """The rows `PointSource` yields for `src`, in source order, without `_pos`/`_ok`."""
     from co_geoparquet import lod
-    from co_geoparquet.build.density_builder import PointSource
+    from co_geoparquet.build.point_builder import PointSource
     from co_geoparquet.io.duckdb import connect
     con = lod.prepare(connect(spatial=True))
     t = con.sql(PointSource(str(src), "geometry").sql() + " ORDER BY _pos").to_arrow_table()
@@ -100,20 +100,20 @@ def test_empty_point_input_through_the_real_entry_point_raises_a_clean_error(
     """`co_geoparquet.build()` on an empty point file must fail the way it did
     before the batched read: a `ValueError` naming the problem, not an
     `AttributeError` from GeoArrow trying to infer a type with no geometry to
-    look at, and not a `FileNotFoundError` from `DensityBuilder` being handed
+    look at, and not a `FileNotFoundError` from `PointBuilder` being handed
     a staging file that was never written (when there was one).
 
     This goes through the actual public entry point rather than
-    `FeaturePipeline` directly, because that is exactly the path the two
+    `PointPipeline` directly, because that is exactly the path the two
     regressions this test guards against were found on:
     `GeoParquetReader.depth` (module-level `build()`'s pipeline dispatch) and
-    the old staging step's zero-batch case (inside `FeaturePipeline.build`) both
+    the old staging step's zero-batch case (inside `PointPipeline.build`) both
     sit between `co_geoparquet.build()` and the code the other tests in this
     file exercise directly.
     """
     # Not just "empty": that word alone also appears in the unrelated "every
     # geometry in the input is empty or null" message `_decode_wkb` raises for
-    # an all-empty-geometry column, and in DensityBuilder's "input stream was
+    # an all-empty-geometry column, and in PointBuilder's "input stream was
     # empty". Anchoring on `GeoParquetReader.depth`'s own wording pins WHICH of
     # the two regressions this test guards against actually fired.
     with pytest.raises(ValueError, match="geometry column 'geometry' is empty"):
@@ -123,7 +123,7 @@ def test_empty_point_input_through_the_real_entry_point_raises_a_clean_error(
 
 def test_staging_of_an_empty_source_is_a_valid_zero_row_parquet(
         empty_points_src, tmp_path):
-    """A 0-row source still has the quantized schema, so `DensityBuilder` reaches its
+    """A 0-row source still has the quantized schema, so `PointBuilder` reaches its
     own "input stream was empty" guard."""
     t = _staging(empty_points_src, tmp_path)
     assert t.num_rows == 0

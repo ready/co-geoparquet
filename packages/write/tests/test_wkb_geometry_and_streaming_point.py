@@ -1,6 +1,6 @@
 """Task 7: extend WKB output to the build paths that previously raised
-NotImplementedError - VertexPipeline (lines/polygons) and FeaturePipeline
-(points). VertexPipeline had an in-memory variant at the time; it no longer
+NotImplementedError - GeometryPipeline (lines/polygons) and PointPipeline
+(points). GeometryPipeline had an in-memory variant at the time; it no longer
 exists, so this file now covers the one streaming path each pipeline has.
 
 Mirrors `tests/test_encodings.py` (the point path's WKB tests) and
@@ -17,7 +17,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from co_geoparquet.manifest.format import FieldSet, Manifest
-from co_geoparquet.pipeline import FeatureConfig, FeaturePipeline, VertexConfig, VertexPipeline
+from co_geoparquet.pipeline import PointConfig, PointPipeline, GeometryConfig, GeometryPipeline
 
 #: A committed 35,000-row slice of real building footprints (60 of them MultiPolygon, so the
 #: depth-3 path is exercised). Small enough to live in the repo, which is what lets this file
@@ -33,7 +33,7 @@ BUILDINGS_LA = str(Path(__file__).parent / "data" / "buildings_la_sample.parquet
 def la_buildings_geoparquet(tmp_path_factory):
     """A real slice of LA building footprints (depth-3 MultiPolygon), written
     as GeoParquet (`geometry` column + `geo` metadata) - the shape
-    `VertexPipeline` needs."""
+    `GeometryPipeline` needs."""
     p = tmp_path_factory.mktemp("wkb_geom") / "la_slice.parquet"
     con = duckdb.connect()
     con.execute("INSTALL spatial; LOAD spatial; SET enable_geoparquet_conversion=false;")
@@ -70,12 +70,12 @@ def _vcfg(tmp_path, **kw):
     defaults = dict(row_group_size=2_000, target_bytes=131_072,
                     n_feature_levels=4, selector="area")
     defaults.update(kw)
-    return VertexConfig(out_parquet=tmp_path / "g.parquet", out_manifest=tmp_path / "g.gpqm",
+    return GeometryConfig(out_parquet=tmp_path / "g.parquet", out_manifest=tmp_path / "g.gpqm",
                         **defaults)
 
 
 def _fcfg(tmp_path, **kw):
-    return FeatureConfig(out_parquet=tmp_path / "p.parquet", out_manifest=tmp_path / "p.gpqm",
+    return PointConfig(out_parquet=tmp_path / "p.parquet", out_manifest=tmp_path / "p.gpqm",
                          row_group_size=2_000, **kw)
 
 
@@ -86,7 +86,7 @@ def _fcfg(tmp_path, **kw):
 class TestVertexStreamingWKB:
     def test_wkb_works_streaming(self, tmp_path, la_buildings_geoparquet):
         cfg = _vcfg(tmp_path, encoding="wkb", batch_size=5_000)
-        result = VertexPipeline(cfg).build(la_buildings_geoparquet)
+        result = GeometryPipeline(cfg).build(la_buildings_geoparquet)
         assert result.parquet.exists()
         s = pq.ParquetFile(result.parquet).schema_arrow
         assert "geometry" in s.names
@@ -95,7 +95,7 @@ class TestVertexStreamingWKB:
 
     def test_manifest_has_the_dilated_02_fields(self, tmp_path, la_buildings_geoparquet):
         cfg = _vcfg(tmp_path, encoding="wkb", batch_size=5_000)
-        result = VertexPipeline(cfg).build(la_buildings_geoparquet)
+        result = GeometryPipeline(cfg).build(la_buildings_geoparquet)
         m = Manifest.read(str(result.manifest))
         assert m.header["fields"] == FieldSet.for_artifact(extent=True).names
         assert "byte_offset_x" not in m.header["fields"]
@@ -107,7 +107,7 @@ class TestVertexStreamingWKB:
 
     def test_geo_metadata_says_wkb(self, tmp_path, la_buildings_geoparquet):
         cfg = _vcfg(tmp_path, encoding="wkb", batch_size=5_000)
-        result = VertexPipeline(cfg).build(la_buildings_geoparquet)
+        result = GeometryPipeline(cfg).build(la_buildings_geoparquet)
         meta = pq.ParquetFile(result.parquet).metadata.metadata
         geo = json.loads(meta[b"geo"])
         assert geo["columns"]["geometry"]["encoding"] == "WKB"
@@ -120,7 +120,7 @@ class TestVertexStreamingWKB:
 class TestPointStreamingWKB:
     def test_wkb_works_streaming(self, tmp_path, geoparquet_points):
         cfg = _fcfg(tmp_path, encoding="wkb")
-        result = FeaturePipeline(cfg).build(geoparquet_points)
+        result = PointPipeline(cfg).build(geoparquet_points)
         assert result.parquet.exists()
         s = pq.ParquetFile(result.parquet).schema_arrow
         assert "geometry" in s.names
@@ -129,7 +129,7 @@ class TestPointStreamingWKB:
 
     def test_manifest_has_the_base_02_fields(self, tmp_path, geoparquet_points):
         cfg = _fcfg(tmp_path, encoding="wkb")
-        result = FeaturePipeline(cfg).build(geoparquet_points)
+        result = PointPipeline(cfg).build(geoparquet_points)
         m = Manifest.read(str(result.manifest))
         assert m.header["fields"] == FieldSet.base().names
         assert "byte_offset_x" not in m.header["fields"]
@@ -140,7 +140,7 @@ class TestPointStreamingWKB:
 
     def test_geo_metadata_says_wkb(self, tmp_path, geoparquet_points):
         cfg = _fcfg(tmp_path, encoding="wkb")
-        result = FeaturePipeline(cfg).build(geoparquet_points)
+        result = PointPipeline(cfg).build(geoparquet_points)
         meta = pq.ParquetFile(result.parquet).metadata.metadata
         assert b"geo" in meta
         geo = json.loads(meta[b"geo"])
@@ -150,8 +150,8 @@ class TestPointStreamingWKB:
 # ---------------------------------------------------------------------------
 # 5. The streaming WKB build is deterministic: the same input, built twice,
 #    produces byte-identical Parquet and manifest layers. (There is only one
-#    build path now - `VertexPipeline.build` is an unconditional
-#    `FeatureBuilder` build - so this is no longer a streaming-vs-in-memory
+#    build path now - `GeometryPipeline.build` is an unconditional
+#    `GeometryBuilder` build - so this is no longer a streaming-vs-in-memory
 #    comparison; it is a reproducibility check on that one path.)
 # ---------------------------------------------------------------------------
 
@@ -160,10 +160,10 @@ def _build_twice(tmp_path, src):
     otherwise identical config."""
     cfg_a = _vcfg(tmp_path / "a", encoding="wkb", batch_size=5_000)
     (tmp_path / "a").mkdir()
-    r_a = VertexPipeline(cfg_a).build(str(src))
+    r_a = GeometryPipeline(cfg_a).build(str(src))
     cfg_b = _vcfg(tmp_path / "b", encoding="wkb", batch_size=5_000)
     (tmp_path / "b").mkdir()
-    r_b = VertexPipeline(cfg_b).build(str(src))
+    r_b = GeometryPipeline(cfg_b).build(str(src))
     return cfg_a, r_a, cfg_b, r_b
 
 
@@ -205,7 +205,7 @@ class TestVertexStreamingWKBBuildIsDeterministic:
 
 def test_vertex_geoarrow_default_still_uses_dilated_fields(tmp_path, la_buildings_geoparquet):
     cfg = _vcfg(tmp_path)
-    result = VertexPipeline(cfg).build(la_buildings_geoparquet)
+    result = GeometryPipeline(cfg).build(la_buildings_geoparquet)
     m = Manifest.read(str(result.manifest))
     assert m.header["fields"] == FieldSet.for_artifact(extent=True).names
     assert m.header["encoding"] == "geoarrow"
@@ -218,7 +218,7 @@ def test_point_streaming_geoarrow_default_carries_encoding_header(tmp_path, geop
     columns as the legacy quantized `x: int32, y: int32` layout, which is not
     what this GeoArrow-native `struct<x: double, y: double>` payload is)."""
     cfg = _fcfg(tmp_path)
-    result = FeaturePipeline(cfg).build(geoparquet_points)
+    result = PointPipeline(cfg).build(geoparquet_points)
     m = Manifest.read(str(result.manifest))
     assert m.header["encoding"] == "geoarrow"
     assert m.header["fields"] == FieldSet.base().names
@@ -233,14 +233,14 @@ def test_manifest_encoding_header_never_absent(tmp_path, geoparquet_points,
                                                 la_buildings_geoparquet, grain, encoding):
     """Table-driven guard: every grain/encoding combination this package can
     build must carry a non-absent `encoding` header key, so a future path
-    cannot silently omit it the way DensityBuilder's GeoArrow branch used to
+    cannot silently omit it the way PointBuilder's GeoArrow branch used to
     (see docs/FORMAT.md's backward-compatibility rule)."""
     if grain == "feature":
         cfg = _fcfg(tmp_path, encoding=encoding)
-        result = FeaturePipeline(cfg).build(geoparquet_points)
+        result = PointPipeline(cfg).build(geoparquet_points)
     else:
         cfg = _vcfg(tmp_path, encoding=encoding)
-        result = VertexPipeline(cfg).build(la_buildings_geoparquet)
+        result = GeometryPipeline(cfg).build(la_buildings_geoparquet)
     m = Manifest.read(str(result.manifest))
     assert "encoding" in m.header, f"{grain}/{encoding}: no encoding key"
     assert m.header["encoding"] == encoding
@@ -253,7 +253,7 @@ def test_manifest_encoding_header_never_absent(tmp_path, geoparquet_points,
 class TestDuckDBReadsWKBOutput:
     def test_duckdb_core_spatial_reads_streaming_point_wkb(self, tmp_path, geoparquet_points):
         cfg = _fcfg(tmp_path, encoding="wkb")
-        result = FeaturePipeline(cfg).build(geoparquet_points)
+        result = PointPipeline(cfg).build(geoparquet_points)
 
         con = duckdb.connect()
         con.execute("INSTALL spatial; LOAD spatial;")
@@ -266,7 +266,7 @@ class TestDuckDBReadsWKBOutput:
 
     def test_duckdb_core_spatial_reads_vertex_wkb(self, tmp_path, la_buildings_geoparquet):
         cfg = _vcfg(tmp_path, encoding="wkb")
-        result = VertexPipeline(cfg).build(la_buildings_geoparquet)
+        result = GeometryPipeline(cfg).build(la_buildings_geoparquet)
 
         con = duckdb.connect()
         con.execute("INSTALL spatial; LOAD spatial;")
@@ -321,7 +321,7 @@ class TestDegenerateGeometryExcludedInWKBMode:
     def test_degenerate_rows_excluded_from_layers(self, tmp_path):
         src, n = _degenerate_geoparquet(tmp_path)
         cfg = _vcfg(tmp_path, encoding="wkb", row_group_size=100, target_bytes=1 << 30)
-        result = VertexPipeline(cfg).build(src)
+        result = GeometryPipeline(cfg).build(src)
         assert result.rows == n
         m = Manifest.read(str(result.manifest))
         rows_in_layers = sum(int(l.row_count.sum()) for l in m.layers)

@@ -1,4 +1,4 @@
-"""Spatial narrowing for vertex-grain layers: `max_extent` and query-box dilation.
+"""Spatial narrowing for geometry layers: `max_extent` and query-box dilation.
 
 Manifest 0.1 also declared four per-row-group `bbox_*` arrays as an alternative to
 this one - the EXACT variant against the DILATED one - but nothing ever wrote them,

@@ -1,7 +1,7 @@
 """A passthrough attribute column named `x`/`y`/`hilbert` used to crash the build,
 or worse, silently shadow the real coordinate leaf in the manifest.
 
-`FeaturePipeline._quantize_and_index` (pipeline.py) appends internal columns to
+`PointPipeline._quantize_and_index` (pipeline.py) appends internal columns to
 carry quantized coordinates and the Hilbert index into the low-level builder.
 Before the fix those were literally named `x`, `y`, `hilbert` - and `x`/`y` are
 extremely common attribute names, so a real-world input with its own `x`/`y`
@@ -40,7 +40,7 @@ from shapely import Point, to_wkb
 
 import co_geoparquet
 from co_geoparquet.core.quantize import lonlat_to_xy
-from co_geoparquet.pipeline import FeatureConfig, FeaturePipeline
+from co_geoparquet.pipeline import PointConfig, PointPipeline
 
 
 def _geoparquet_with_xyzabc(path, n=500, seed=0):
@@ -154,9 +154,9 @@ def test_a_column_named_with_the_reserved_prefix_raises(tmp_path):
     src = tmp_path / "reserved.parquet"
     pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), src)
 
-    cfg = FeatureConfig(out_parquet=tmp_path / "o.parquet", out_manifest=tmp_path / "o.gpqm")
+    cfg = PointConfig(out_parquet=tmp_path / "o.parquet", out_manifest=tmp_path / "o.gpqm")
     with pytest.raises(ValueError, match="__cogp_"):
-        FeaturePipeline(cfg).build(src)
+        PointPipeline(cfg).build(src)
 
 
 def _geoparquet_with_lod_level(path, n=300, seed=4):

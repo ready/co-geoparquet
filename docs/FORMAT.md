@@ -62,7 +62,7 @@ Keys written by `co-geoparquet` 0.2:
 | `attributes` | Present only on an artifact whose manifest addresses passthrough attribute columns (`--attribute-offsets`, on by default). A JSON array, one entry per addressed column, in the order their `byte_offset_attrN`/`byte_length_attrN` field pairs appear in `fields`. Each entry is `{"name": <column name>, "parquet_schema": [...]}`, the subtree copied verbatim out of the written file's footer in the same form as the top-level `parquet_schema`. Absent when nothing is addressed. See "Attribute columns" below | both |
 | `alpha`, `targets` | LOD assignment parameters (the point pipeline's density quota; the geometry pipeline ranks by feature area or class and cuts at `level_bytes` instead) | points only |
 | `renderable_rows` | Rows with valid geometry | points only |
-| `kind` | `"geometry"` on vertex-grain artifacts; absent on feature-grain | geometry only |
+| `kind` | `"geometry"` on geometry artifacts; absent on point artifacts | geometry only |
 | `features` | Features written. One row per feature, so always equal to `rows`; kept as a distinct key so a consumer never has to assume that | geometry only |
 | `renderable_features` | Features with renderable geometry, i.e. `>= 2` finite vertices | geometry only |
 | `target_bytes` | Geometry-byte budget that closes a row group early (the vertex path's row groups are byte-bounded as well as row-bounded) | geometry only |
@@ -126,7 +126,7 @@ byte span follows — see "Output encoding" below. (`vertex_err` is the one colu
 that wants to decode it needs the footer for its schema subtree, or a hand-written one —
 see "`vertex_err`" below.)
 
-"points" is `build/density_builder.py`; "geometry" is `build/feature_builder.py`.
+"points" is `build/point_builder.py`; "geometry" is `build/geometry_builder.py`.
 
 Readers MUST ignore unknown keys, such as the `layout` and `cell_order` an earlier
 implementation wrote.
@@ -139,7 +139,7 @@ surfaced as `ready.footerReason` and `stats().source`. Renders either way, never
 
 ## A missing `encoding` key is significant
 
-Every pipeline writes `encoding`. A feature-grain artifact whose header has no `encoding`
+Every pipeline writes `encoding`. A point artifact whose header has no `encoding`
 key at all, as opposed to a different value, describes the quantized `x: int32, y: int32`
 column layout rather than the `geometry: struct<x: double, y: double>` layout below, and a
 reader MUST treat it that way.
@@ -155,14 +155,14 @@ directly: `int32` for the quantized layout, `double` for the current one.
 
 ## Output encoding
 
-Feature-grain artifacts (`FeaturePipeline`, one row per point feature) are written as
+Point artifacts (`PointPipeline`, one row per point feature) are written as
 real GeoParquet, in one of two encodings (`co_geoparquet.build(..., encoding=...)`,
 `BuildConfig.encoding`, default `"geoarrow"`):
 
 - **`"geoarrow"`** (default) — `geometry: struct<x: double, y: double>`, a GeoArrow-native
   point encoding, de-quantized back to lon/lat degrees. Its `x` and `y` leaf columns are
   written with Parquet's `BYTE_STREAM_SPLIT` encoding — the point pipelines only; the
-  vertex pipeline never applies it, on either encoding, because it measured byte-identical
+  geometry pipeline never applies it, on either encoding, because it measured byte-identical
   with and without on nested geometry. Chosen by default because the renderer (deck.gl via
   `@geoarrow/deck.gl-layers`) reads it natively and it is smaller.
 - **`"wkb"`** — `geometry: binary`, standard WKB. Exists for tooling that only reads plain
@@ -295,7 +295,7 @@ A WKB reader has no split to do: one leaf, one chunk, `num_values == row_count`.
 A GeoArrow artifact's Parquet bytes and manifest are unaffected by the `encoding`
 parameter's existence.
 
-Vertex-grain artifacts (`VertexPipeline`, lines and polygons) are also real GeoParquet, in
+Geometry artifacts (`GeometryPipeline`, lines and polygons) are also real GeoParquet, in
 either encoding — see "Point and vertex output" below.
 
 **All four grain x encoding combinations — {point, line/polygon} x {geoarrow, wkb} —
@@ -306,10 +306,10 @@ produce valid GeoParquet.**
 `co-geoparquet` has two build pipelines, chosen by the input geometry's nesting depth.
 **Both write one row per feature and both produce valid GeoParquet.**
 
-- **`FeaturePipeline` (points, depth 0)** — one row per feature. Output is the
+- **`PointPipeline` (points, depth 0)** — one row per feature. Output is the
   `geometry: struct<x, y>` (geoarrow) or `geometry: binary` (wkb) + `geo` metadata layout
   described in "Output encoding" above.
-- **`VertexPipeline` (lines and polygons, depth >= 1)** — also one row per feature. The
+- **`GeometryPipeline` (lines and polygons, depth >= 1)** — also one row per feature. The
   `geometry` column carries the feature's *full* geometry, GeoArrow-native and nested to
   whatever depth the family needs (e.g. `list<struct<x, y>>` for a line, one more list
   level for a polygon's rings), or its WKB conversion when `encoding="wkb"`. Alongside it:
@@ -332,13 +332,13 @@ tolerance at view time while the stored geometry keeps every vertex in drawing o
 
 The manifest's `kind: "geometry"` header key still distinguishes a line/polygon-grain
 artifact from a point-grain one (row-group planning and the manifest's field set differ —
-byte-bounded row groups and a `max_extent`/dilated-extent field for vertex-grain, described
+byte-bounded row groups and a `max_extent`/dilated-extent field for geometry artifacts, described
 below and in "Types"). Check `kind` to know which column layout to expect, not whether the
 file is GeoParquet — every artifact is.
 
 ### `max_extent`: readers MUST dilate the query box
 
-A vertex-grain layer's `hilbert_start` breakpoints index each feature by the **centre** of
+A geometry layer's `hilbert_start` breakpoints index each feature by the **centre** of
 its quantized bounding box, not by the box itself, so the curve position of a large
 polygon says nothing about how far it reaches. `max_extent` is what closes that gap: one
 int64 per row group, in order-31 grid units, holding `max(bbox_width, bbox_height)` over
@@ -604,7 +604,7 @@ themselves have no container fields and *are* compared byte-for-byte.
 
 **The two pipelines stream differently**, because their per-feature cost differs:
 
-- **Lines and polygons (`VertexPipeline`, `build/feature_builder.py`)** — a four-stage path:
+- **Lines and polygons (`GeometryPipeline`, `build/geometry_builder.py`)** — a four-stage path:
   1. **Sidecar** (`GeoParquetReader.sidecar()`)
      — a single DuckDB scan producing one small row per feature (`feature_index`, `lod_input`,
      quantized bbox center/extent, `renderable`), computed via `ST_Area`/`ST_XMin`/etc. inside
@@ -624,10 +624,10 @@ themselves have no container fields and *are* compared byte-for-byte.
   itself was verified on the full 2,957,071-row LA buildings file: it spills 300-660 MB
   of temp files under a 600 MB-1 GB `memory_limit` and completes.
 
-- **Points (`FeaturePipeline`, `build/density_builder.py`)** — simpler, because a point's cost is
+- **Points (`PointPipeline`, `build/point_builder.py`)** — simpler, because a point's cost is
   fixed-width and small. The ingest step already quantizes lon/lat and computes each row's
   Hilbert index eagerly (16 bytes/row: `x`, `y`, `hilbert`) as part of ingest, before batching
-  begins. `DensityBuilder` then runs LOD assignment in numpy over just those
+  begins. `PointBuilder` then runs LOD assignment in numpy over just those
   three small columns, and DuckDB performs the same spilling `ORDER BY` as above, streamed
   out via `to_arrow_reader` and row-grouped by row count alone (`row_group_size`) — point
   rows are fixed-width, so `build/rowgroup.py`'s byte-bounded planner is unneeded here and
@@ -852,7 +852,7 @@ a wire contract — a wrong width produces a manifest that fails only at read ti
 |---|---|---|
 | `hilbert_start`, `row_start`, `byte_offset_geom` | int64 | always |
 | `byte_length_geom`, `row_count`, `num_values` | int32 | always |
-| `max_extent` | int64 | vertex-grain (line/polygon) artifacts only |
+| `max_extent` | int64 | geometry (line/polygon) artifacts only |
 | `byte_length_verr` | int32 | `--vertex-err` only |
 | `byte_offset_attrN` | int64 | addressed attributes only |
 | `byte_length_attrN` | int32 | addressed attributes only |

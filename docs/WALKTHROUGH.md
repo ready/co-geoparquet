@@ -49,8 +49,8 @@ Hilbert ascends inside every level and resets at each level boundary — look at
 sort is:
 
 ```sql
-ORDER BY lod_level, hilbert, _pos           -- build/density_builder.py (points)
-ORDER BY lod_level, hilbert, feature_index  -- build/feature_builder.py (lines/polygons)
+ORDER BY lod_level, hilbert, _pos           -- build/point_builder.py (points)
+ORDER BY lod_level, hilbert, feature_index  -- build/geometry_builder.py (lines/polygons)
 ```
 
 That is what makes each level a contiguous block, which is what makes a level's row

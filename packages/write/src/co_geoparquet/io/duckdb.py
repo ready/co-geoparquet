@@ -2,7 +2,7 @@
 
 `connect()` is the one place that sets up a connection for every caller that
 scans a source file through DuckDB: `io/reader.py`'s `GeoParquetReader`,
-`build/density_builder.py`'s `DensityBuilder`, and `build/feature_builder.py`'s
+`build/point_builder.py`'s `PointBuilder`, and `build/geometry_builder.py`'s
 `stream_sorted` and `_geometry_summary`. Nothing here reads a source file
 itself - that is each caller's own query, built with whatever columns and
 predicates it needs.

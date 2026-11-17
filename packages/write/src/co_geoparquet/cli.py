@@ -4,26 +4,26 @@
     co-geoparquet inspect ARTIFACT.gpqm
 
 Both subcommands are thin shells. `build` does argument parsing and reporting
-only; every option maps straight onto a `BuildConfig`/`FeatureConfig`/
-`VertexConfig` field (see `pipeline.py`) and is forwarded, unmodified, into
-`co_geoparquet.build()` — which already knows how to pick FeaturePipeline vs
-VertexPipeline, validate the config, and run it. `inspect` reads a `.gpqm` via
+only; every option maps straight onto a `BuildConfig`/`PointConfig`/
+`GeometryConfig` field (see `pipeline.py`) and is forwarded, unmodified, into
+`co_geoparquet.build()` — which already knows how to pick PointPipeline vs
+GeometryPipeline, validate the config, and run it. `inspect` reads a `.gpqm` via
 `co_geoparquet.manifest.format.Manifest.read` and formats what is already there; it
 computes nothing new.
 
 Option coverage, against the dataclass fields in `pipeline.py`:
 
   BuildConfig      out_manifest, row_group_size, threads, memory_limit,
-                   encoding, lod_column, vertex_err — all exposed (--manifest,
-                   --row-group-size, --threads, --memory-limit, --encoding,
-                   --lod-column, --vertex-err). `out_parquet` is the positional
-                   OUTPUT argument, not a flag.
+                   encoding, lod_column, vertex_err, attribute_offsets, spill_dir
+                   — all exposed (--manifest, --row-group-size, --threads,
+                   --memory-limit, --encoding, --lod-column, --vertex-err,
+                   --attribute-offsets, --spill-dir). `out_parquet` is the
+                   positional OUTPUT argument, not a flag.
 
-  FeatureConfig    (points) adds targets, alpha, batch_rows,
-                   spill_dir — all exposed (--targets, --alpha,
-                   --batch-rows, --spill-dir).
+  PointConfig    (points) adds targets, alpha, batch_rows — all exposed
+                   (--targets, --alpha, --batch-rows).
 
-  VertexConfig     (lines/polygons) adds n_feature_levels, oversize_span,
+  GeometryConfig     (lines/polygons) adds n_feature_levels, oversize_span,
                    selector, class_order, target_bytes, batch_size,
                    level_bytes, level_ratio.
                    All exposed EXCEPT `oversize_span`: it is a threshold in
@@ -36,7 +36,7 @@ Option coverage, against the dataclass fields in `pipeline.py`:
                    promotion. Left out.
 
 A flag whose Config does not apply to the input actually being built (e.g.
---selector on a point file, which is FeatureConfig-only) is forwarded anyway
+--selector on a point file, which is PointConfig-only) is forwarded anyway
 and rejected by the dataclass itself with a TypeError — cli.py does not
 duplicate that check, only formats the message (see `main`).
 """
@@ -67,7 +67,7 @@ def _level_bytes(s):
     Parsed here rather than as argparse's `type=` because the count ladder IS
     `level_bytes=None`, which argparse cannot tell apart from "the flag was never
     given" - and those two mean different things (`_build_kwargs` forwards only
-    what the user actually set, so the VertexConfig default owns the rest).
+    what the user actually set, so the GeometryConfig default owns the rest).
     """
     v = s.strip().lower()
     if v in ("none", "0"):
@@ -157,7 +157,8 @@ def _add_build_args(sub):
         help="[points] rows per streamed batch (default: 200000)")
     sub.add_argument(
         "--spill-dir", type=Path, default=None, dest="spill_dir", metavar="DIR",
-        help="[points] directory for spill files (default: system temp)")
+        help="directory DuckDB spills its sort to when it outgrows --memory-limit "
+             "(default: its own temporary directory)")
 
 
 def _add_inspect_args(sub):
@@ -186,7 +187,7 @@ def build_parser():
 
 def _build_kwargs(args):
     """Only the options the user actually set, so `co_geoparquet.build()`'s own
-    FeatureConfig/VertexConfig defaults apply to everything else — the CLI
+    PointConfig/GeometryConfig defaults apply to everything else — the CLI
     never hardcodes a default a dataclass already owns."""
     kw = {}
     if args.lod_column:

@@ -61,7 +61,7 @@ def _batches_with_actionable_overflow(reader, batch_rows):
 class PointSource:
     """A GeoParquet point file, quantized as it is read - no copy of it is written.
 
-    `sql()` is the relation `DensityBuilder` reads: every source column but the geometry,
+    `sql()` is the relation `PointBuilder` reads: every source column but the geometry,
     then the int32 grid (`__cogp_x`/`__cogp_y`), `__cogp_hilbert`, and the exact source
     `__cogp_lon`/`__cogp_lat` for the writer to emit verbatim. A row whose coordinate is
     not finite - NaN, infinite, a null geometry or `POINT EMPTY` - is kept, marked
@@ -95,7 +95,7 @@ class PointSource:
 
 
 def _relation(source):
-    """The SQL `DensityBuilder` reads either input through - a `PointSource`, or a Parquet
+    """The SQL `PointBuilder` reads either input through - a `PointSource`, or a Parquet
     file already carrying the quantized `__cogp_*` columns - with each row's position as
     `_pos` and its renderability as `_ok`."""
     if isinstance(source, PointSource):
@@ -195,7 +195,7 @@ def _chunk_lonlat(chunk):
 
 def _to_output_chunk(chunk, bbox, encoding):
     """One chunk's hidden `_x`/`_y` (quantized int32, aliased from the sort query -- see
-    `DensityBuilder`) converted to the output `geometry` column, and dropped.
+    `PointBuilder`) converted to the output `geometry` column, and dropped.
 
     De-quantize-then-convert, applied per row group rather than once over the whole table,
     so this never materialises the full geometry column at once. The two encodings share
@@ -213,37 +213,14 @@ def _to_output_chunk(chunk, bbox, encoding):
     return out.replace_schema_metadata({"geo": json.dumps(meta)})
 
 
-class DensityBuilder(ArtifactBuilder):
-    """Writes GeoParquet, streaming: a `geometry` column - GeoArrow-native
-    `struct<x: double, y: double>` by default, or a flat binary WKB leaf when
-    `encoding="wkb"` - plus `geo` file metadata. Both branches de-quantize
-    the int32 grid back to float64 lon/lat per row group rather than publishing
-    the quantized grid directly, which is what this path used to do for
-    `encoding="geoarrow"` - that quantized-grid output was never valid
-    GeoParquet (no `geo` metadata, integer coordinates) and is not produced
-    any more.
+class PointBuilder(ArtifactBuilder):
+    """Writes a point artifact, as its `PointConfig` says: a `geometry` column -
+    GeoArrow-native `struct<x: double, y: double>` by default, or a flat binary WKB leaf
+    with `encoding="wkb"` - carrying the SOURCE coordinates verbatim, plus `geo` metadata.
 
-    `lod_column=False` (the default) keeps the per-row `lod_level` column out of
-    the output - the ORDER BY still sorts on the level (it rides through the
-    sort as `_lv`, a hidden column like `_h`), and row groups still never
-    straddle one, so turning the column on changes nothing else about the
-    output.
+    `lod_column=False` (the default) keeps the per-row level out of the output; it still
+    decides the sort and the row-group boundaries either way.
     """
-
-    def __init__(self, out_parquet, out_manifest, *, targets=None, alpha=0.6,
-                 row_group_size=10_000, memory_limit="8GB", threads=10,
-                 batch_rows=200_000, spill_dir=None, encoding="geoarrow",
-                 lod_column=False, attribute_offsets=None):
-        super().__init__(out_parquet, out_manifest, encoding=encoding,
-                         row_group_size=row_group_size, lod_column=lod_column,
-                         attribute_offsets=attribute_offsets, threads=threads)
-        #: Cumulative per-level feature counts; `None` derives them from the input size.
-        self.targets = targets
-        #: Density-quota exponent - see `lod.density_levels`.
-        self.alpha = alpha
-        self.memory_limit = memory_limit
-        self.batch_rows = batch_rows
-        self.spill_dir = spill_dir
 
     @contextmanager
     def _sorted(self, source):
@@ -253,45 +230,48 @@ class DensityBuilder(ArtifactBuilder):
         # The shared factory, not a local connection: it also sets
         # `enable_geoparquet_conversion=false`, without which DuckDB would decode a real
         # GeoParquet's geometry column itself and collide with `ST_GeomFromWKB`.
-        con = lod.prepare(_connect(threads=self.threads, memory_limit=self.memory_limit))
+        cfg = self.config
+        con = lod.prepare(_connect(threads=cfg.threads, memory_limit=cfg.memory_limit))
         try:
             rel = _relation(source)
             names = [r[0] for r in con.sql(f"DESCRIBE ({rel})").fetchall()
                      if r[0] not in ("_pos", "_ok")]
             check_geometry_column_free(names)
-            check_lod_column_free(names, self.lod_column)
+            check_lod_column_free(names, cfg.lod_column)
             n_rows = con.sql(f"SELECT count(*) FROM ({rel})").fetchall()[0][0]
             if n_rows == 0:
                 # Before level assignment and the bbox, rather than left to surface as
                 # something that says nothing about the input. Same message the geometry
                 # build gives.
                 raise ValueError("no rows to write: the input stream was empty")
-            targets = (list(self.targets) if self.targets is not None
+            targets = (list(cfg.targets) if cfg.targets is not None
                        else lod.point_targets(n_rows))
-            if self.spill_dir:
-                con.execute(f"SET temp_directory='{self.spill_dir}';")
+            if cfg.spill_dir:
+                con.execute(f"SET temp_directory='{cfg.spill_dir}';")
             exact = {COGP_LON, COGP_LAT}.issubset(names)
-            n_good, n_null, bbox = _point_levels(con, rel, targets, self.alpha, exact)
+            n_good, n_null, bbox = _point_levels(con, rel, targets, cfg.alpha, exact)
             yield SortedInput(
                 batches=_batches_with_actionable_overflow(
-                    _sort(con, rel, exact).to_arrow_reader(self.batch_rows),
-                    self.batch_rows),
+                    _sort(con, rel, exact).to_arrow_reader(cfg.batch_rows),
+                    cfg.batch_rows),
                 bbox=bbox, geometry_type="Point",
                 info={"targets": targets, "renderable": n_good, "null": n_null})
         finally:
             con.close()
 
     def _geometry(self, chunk, run):
-        return _to_output_chunk(chunk, run.bbox, self.encoding)
+        return _to_output_chunk(chunk, run.bbox, self.config.encoding)
 
     def _write_options(self, schema):
         # Read off the written schema rather than spelled: pyarrow ignores an unmatched
         # column path silently.
-        return geoarrow_write_opts(schema) if self.encoding == "geoarrow" else WKB_WRITE_OPTS
+        return (geoarrow_write_opts(schema) if self.config.encoding == "geoarrow"
+                else WKB_WRITE_OPTS)
 
     def _header(self, run, groups, spans):
-        return ({"version": "0.2", "order": ORDER, "row_group_size": self.row_group_size,
-                 "alpha": self.alpha, "targets": list(run.info["targets"]),
+        cfg = self.config
+        return ({"version": "0.2", "order": ORDER, "row_group_size": cfg.row_group_size,
+                 "alpha": cfg.alpha, "targets": list(run.info["targets"]),
                  "rows": rows_in(groups), "renderable_rows": run.info["renderable"]}, {})
 
     def _stats(self, run, groups, spans):

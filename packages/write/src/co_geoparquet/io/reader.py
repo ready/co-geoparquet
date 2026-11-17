@@ -149,7 +149,7 @@ def feature_metadata(con, src, geom_col, *, selector="area", class_column=None):
     Arrow table.
 
     The build itself never calls this - it keeps the same rows in a DuckDB table and
-    ranks them there (`build/feature_builder.py`'s `assign_levels`). This is the same
+    ranks them there (`build/stages.py`'s `assign_levels`). This is the same
     scan handed back to Python, for a caller that wants to look at it.
 
     `con` must have the spatial extension loaded and `enable_geoparquet_conversion`

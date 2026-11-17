@@ -191,7 +191,7 @@ def _polygon_vertex_err(work, name):
 #: name -> (builder, one-line description of what this fixture is here to pin down)
 FIXTURES = {
     "points_geoarrow": (_points_geoarrow,
-                        "FeaturePipeline, default encoding: manifest 0.2's one "
+                        "PointPipeline, default encoding: manifest 0.2's one "
                         "geometry span over the adjacent x/y leaves (the base field set), "
                         "num_values == row_count"),
     "points_wkb": (_points_wkb,
@@ -203,7 +203,7 @@ FIXTURES = {
                                "geometry alone, and the geometry spans shift by the extra "
                                "column chunk"),
     "polygon_geoarrow": (_polygon_geoarrow,
-                         "VertexPipeline: kind=geometry and the dilated field set "
+                         "GeometryPipeline: kind=geometry and the dilated field set "
                          "(base plus max_extent); num_values counts "
                          "vertices, not rows"),
     "polygon_geoarrow_verr": (_polygon_vertex_err,

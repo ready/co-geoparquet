@@ -18,7 +18,7 @@ import pyarrow as pa
 
 from ..io.writer import LEVEL_COLUMN
 
-#: Same default as `VertexConfig.target_bytes`.
+#: Same default as `GeometryConfig.target_bytes`.
 DEFAULT_TARGET_BYTES = 262_144
 
 #: The hidden per-row column the cut reads beside the sort's level (`LEVEL_COLUMN`) when

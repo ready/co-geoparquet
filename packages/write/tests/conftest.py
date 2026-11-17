@@ -63,7 +63,7 @@ def lod_levels():
     -> the lookup table `assign_levels` returns for those made-up features. `ladder`
     takes `assign_levels`' own keywords: `level_bytes`, `level_ratio`, `n_levels`,
     `ratio`, `targets`, `class_order`."""
-    from co_geoparquet.build.feature_builder import assign_levels
+    from co_geoparquet.build.stages import assign_levels
 
     def run(selector, *, area=None, classes=None, length=None, npoints=None,
             renderable=None, ends=None, **ladder):

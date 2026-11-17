@@ -4,7 +4,7 @@ The point pipeline used to write the DE-QUANTIZED grid value: ingest dropped the
 geometry, kept `__cogp_x`/`__cogp_y` as int32, and the writer reconstructed lon/lat from
 them. That snapped every point to the 18.7mm ORDER=31 grid, so the artifact was never
 bit-faithful to its input -- while paying float64 storage for about 31 bits per axis. The
-line and polygon path never had this, because `build/feature_builder.py` reads source
+line and polygon path never had this, because `build/geometry_builder.py` reads source
 coordinates and quantizes only to derive the Hilbert key.
 
 These tests fail against that old behaviour: a grid round trip leaves ZERO of 20,000 real
@@ -108,9 +108,10 @@ def test_a_prequantized_input_still_builds(tmp_path):
     ing = tmp_path / "ing.parquet"
     pq.write_table(t, ing)
 
-    from co_geoparquet.build.density_builder import DensityBuilder
-    r = DensityBuilder(str(tmp_path / "o.parquet"), str(tmp_path / "o.gpqm"),
-                        row_group_size=128).build(str(ing))
+    from co_geoparquet.build.point_builder import PointBuilder
+    from co_geoparquet.pipeline import PointConfig
+    r = PointBuilder(PointConfig(out_parquet=str(tmp_path / "o.parquet"), out_manifest=str(tmp_path / "o.gpqm"),
+                        row_group_size=128)).build(str(ing))
     assert r["rows"] == 500
     _, gx, gy = None, *(lambda t: (np.asarray(t.column("geometry").combine_chunks().field("x")),
                                    np.asarray(t.column("geometry").combine_chunks().field("y"))))(

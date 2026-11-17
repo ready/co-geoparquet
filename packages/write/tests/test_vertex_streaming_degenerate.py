@@ -7,7 +7,7 @@ line/polygon build applies. `io/reader.py`'s `feature_metadata` (Stage 1)
 computes the same determination in SQL (`ST_NPoints >= 2` plus a per-vertex
 `bool_and(isfinite(x) AND isfinite(y))` -- see that module's docstring for why
 DuckDB's own bbox aggregates can't be reused for the finiteness half) and
-`build/feature_builder.py`'s `assign_levels` (Stage 2) forces `lod_level =
+`build/stages.py`'s `assign_levels` (Stage 2) forces `lod_level =
 io.writer.NULL_LEVEL` (255) from it, before the Stage 3 sort -- so degenerate
 rows land in the tail rather than scattered wherever their (otherwise
 meaningless) area rank would have placed them. The feature is kept as a row
@@ -27,7 +27,7 @@ import pytest
 
 from co_geoparquet.io.writer import NULL_LEVEL
 from co_geoparquet.manifest.format import Manifest
-from co_geoparquet.pipeline import VertexConfig, VertexPipeline
+from co_geoparquet.pipeline import GeometryConfig, GeometryPipeline
 
 
 def _polygon_wkb(rings):
@@ -106,9 +106,9 @@ def _build(tmp_path, name, src, **extra):
     common = dict(row_group_size=100, target_bytes=1 << 30, n_feature_levels=4,
                   selector="area", level_bytes=160, lod_column=True, batch_size=1000)
     common.update(extra)
-    cfg = VertexConfig(out_parquet=tmp_path / f"{name}.parquet",
+    cfg = GeometryConfig(out_parquet=tmp_path / f"{name}.parquet",
                        out_manifest=tmp_path / f"{name}.gpqm", **common)
-    r = VertexPipeline(cfg).build(str(src))
+    r = GeometryPipeline(cfg).build(str(src))
     return cfg, r
 
 

@@ -199,7 +199,7 @@ Figures from earlier runs that the prose and the code comments still rest on. Th
 re-measured against the six artifacts above, which is why they are collected here rather
 than quoted as current.
 
-**Marginal build memory, streaming `VertexPipeline`.** 1,461 → 870 → 638 bytes/feature at
+**Marginal build memory, streaming `GeometryPipeline`.** 1,461 → 870 → 638 bytes/feature at
 100k → 400k → 800k features, against a flat ~2,667 bytes/feature for a naive whole-table
 build — which extrapolates to ~43 GB for California's 16.1M building footprints. Spilling
 was verified separately on the full 2,957,071-row LA buildings file: 300–660 MB of temp

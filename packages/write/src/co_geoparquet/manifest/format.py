@@ -55,7 +55,7 @@ class FieldSet:
         ("byte_length_geom", "<i4"),
         ("num_values", "<i4"),
     )
-    #: One array holding the row group's largest feature extent, for vertex-grain
+    #: One array holding the row group's largest feature extent, for geometry
     #: artifacts. The Hilbert breakpoints already say which row groups hold *centroids* in
     #: a region, and a feature can stick out by at most that extent - so a reader expands
     #: the query box instead of the manifest storing the index box. Measured at +17% on
@@ -108,7 +108,7 @@ class FieldSet:
     def for_artifact(cls, extent=False, vertex_err=False, attributes=0):
         """The set a build declares, composed in prefix-chain order.
 
-        `extent` adds `max_extent` (vertex-grain builds), `vertex_err` adds
+        `extent` adds `max_extent` (geometry builds), `vertex_err` adds
         `byte_length_verr`, and `attributes` appends that many offset/length pairs.
         """
         specs = cls._BASE

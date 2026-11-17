@@ -25,11 +25,11 @@ import pyarrow.parquet as pq
 import pytest
 
 from co_geoparquet.io.geometry import GeoArrowGeometry
-from co_geoparquet.build.feature_builder import assign_levels
+from co_geoparquet.build.stages import assign_levels
 from co_geoparquet.io.reader import GeoParquetReader
 from co_geoparquet import lod
 from co_geoparquet.manifest.format import Manifest
-from co_geoparquet.pipeline import VertexConfig, VertexPipeline
+from co_geoparquet.pipeline import GeometryConfig, GeometryPipeline
 
 _GEO_META = {"version": "1.1.0", "primary_column": "geometry",
              "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
@@ -103,16 +103,16 @@ def multipolygons_with_holes(tmp_path):
 
 
 def _cfg(tmp_path, name="g", **kw):
-    return VertexConfig(out_parquet=tmp_path / f"{name}.parquet",
+    return GeometryConfig(out_parquet=tmp_path / f"{name}.parquet",
                         out_manifest=tmp_path / f"{name}.gpqm", **kw)
 
 
 def _levels(cfg, src):
-    """`VertexPipeline` has no direct level-assignment entry point - `assign_levels`
+    """`GeometryPipeline` has no direct level-assignment entry point - `assign_levels`
     (Stage 2) is what `.build()` itself calls, over the same config fields
-    `pipeline.py`'s `VertexPipeline._builder` passes it. That does NOT include
+    `pipeline.py`'s `GeometryPipeline._builder` passes it. That does NOT include
     `assign_levels`'s `ratio` parameter (the count ladder's own ratio, distinct
-    from `level_ratio`) - `VertexPipeline._builder` never wires `cfg.level_ratio`
+    from `level_ratio`) - `GeometryPipeline._builder` never wires `cfg.level_ratio`
     through to it either, so both leave it at its default."""
     class_column = "class" if cfg.selector == "class" else None
     lut = assign_levels(str(src), selector=cfg.selector, class_column=class_column,
@@ -170,7 +170,7 @@ def test_level_zero_geometry_bytes_stay_within_level_bytes(
     src, npoints = polygons_with_known_vertex_counts
     level_bytes = 4_096
     cfg = _cfg(tmp_path, level_bytes=level_bytes, row_group_size=16)
-    pipeline = VertexPipeline(cfg)
+    pipeline = GeometryPipeline(cfg)
 
     lv = _levels(cfg, src)
     result = pipeline.build(src)
@@ -194,7 +194,7 @@ def test_the_default_budget_puts_a_small_file_entirely_in_level_zero(
     tests now pass an explicit small `level_bytes`."""
     src, npoints = polygons_with_known_vertex_counts
     assert int(npoints.sum()) * lod.BYTES_PER_VERTEX < lod.LEVEL_BYTES
-    result = VertexPipeline(_cfg(tmp_path)).build(src)
+    result = GeometryPipeline(_cfg(tmp_path)).build(src)
     assert len(Manifest.read(str(result.manifest)).layers) == 1
 
 
@@ -232,7 +232,7 @@ def test_the_header_records_how_the_ladder_was_cut(
     cannot tell how L0 was chosen."""
     src, _npoints = polygons_with_known_vertex_counts
     cfg = _cfg(tmp_path, level_bytes=4_096, level_ratio=2)
-    result = VertexPipeline(cfg).build(src)
+    result = GeometryPipeline(cfg).build(src)
     header = Manifest.read(str(result.manifest)).header
     assert header["level_bytes"] == 4_096
     assert header["level_ratio"] == 2
@@ -241,7 +241,7 @@ def test_the_header_records_how_the_ladder_was_cut(
 def test_the_header_says_null_level_bytes_for_the_count_ladder(
         tmp_path, polygons_with_known_vertex_counts):
     src, _npoints = polygons_with_known_vertex_counts
-    result = VertexPipeline(_cfg(tmp_path, level_bytes=None)).build(src)
+    result = GeometryPipeline(_cfg(tmp_path, level_bytes=None)).build(src)
     assert Manifest.read(str(result.manifest)).header["level_bytes"] is None
 
 
@@ -324,7 +324,7 @@ def test_the_stroke_selector_caps_vertex_err_and_records_level_codes(tmp_path):
     wkb.append(to_wkb(LineString([(-117.0, 33.0), (-117.0, 33.0001)])))   # short, alone
     src = _write_geoparquet(tmp_path / "strokes.parquet", wkb)
     cfg = _cfg(tmp_path, selector="stroke", vertex_err=True)
-    VertexPipeline(cfg).build(str(src))
+    GeometryPipeline(cfg).build(str(src))
 
     header = Manifest.read(cfg.out_manifest).header
     assert header["vertex_err"]["feature_cap"] is True

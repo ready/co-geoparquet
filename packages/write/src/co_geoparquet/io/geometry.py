@@ -6,7 +6,7 @@ per-vertex error column.
 `GeoArrowGeometry.from_wkb` decodes once; `.leaf`/`.counts` are computed on
 first use and cached, so a caller wanting several of `coords`, `feature_stats`
 and `extents` together only pays for one pass over the geometry's list
-nesting - what lets `build/feature_builder.py`'s per-batch prep read that
+nesting - what lets `build/geometry_builder.py`'s per-batch prep read that
 nesting once for `counts` and `extents()`. The opt-in `vertex_err` column needs
 RING boundaries, which the feature-level cache cannot supply, so it runs
 `_ring_bounds` of its own - but it takes the cached per-feature `counts` rather
@@ -133,7 +133,7 @@ class GeoArrowGeometry:
     def extents(self):
         """Quantized bbox extent per feature - `max(x1-x0, y1-y0)`.
 
-        The one value `build/feature_builder.py`'s batch prep wants. Runs the same
+        The one value `build/geometry_builder.py`'s batch prep wants. Runs the same
         per-feature loop as `feature_stats` but skips its Hilbert index: the
         streaming batch prep takes `_h` from the sidecar's precomputed `hilbert`
         column instead, so computing one here would be work nothing reads.
@@ -163,14 +163,14 @@ def _decode_wkb(wkb, promote_multi=False):
     This keeps the full ring/part nesting intact -- it IS the column we write,
     not an input to further flattening.
 
-    `promote_multi` matters because `build/feature_builder.py` decodes one batch at a
+    `promote_multi` matters because `build/geometry_builder.py` decodes one batch at a
     time. Forcing it the same way for every batch of one file (see that module's
     `_geometry_summary`)
     stops a batch boundary splitting one homogeneous decode into two different Parquet
     schemas: a batch of only single-part features must still decode to the same GeoArrow type
     as one that is not, whenever ANY feature in the file is multi-part. The default is off
     because a single batch, decoded on its own, has no way to know whether some other batch
-    in the same file is multi-part; `feature_builder.py` pre-scans the file for that and passes
+    in the same file is multi-part; `geometry_builder.py` pre-scans the file for that and passes
     `promote_multi=True` down when it finds one.
     """
     arr = pa.array(np.asarray(wkb, dtype=object), type=pa.large_binary())
@@ -213,11 +213,11 @@ def _decode_wkb(wkb, promote_multi=False):
 
 def _wkb_storage(nested_storage, geom_type):
     """Convert a nested GeoArrow storage array (as `_decode_wkb` returns it, and
-    as `build/feature_builder.py`'s `_prepare_batch` obtains it through
+    as `build/geometry_builder.py`'s `_prepare_batch` obtains it through
     `GeoArrowGeometry.from_wkb`, extension type already stripped) back into a flat
     binary WKB `geometry` leaf.
 
-    Same conversion `build/density_builder.py` does for points
+    Same conversion `build/point_builder.py` does for points
     (`ga.point().wrap_array(...)` then `ga.as_wkb(...)`), generalised to
     whichever of the six GeoParquet geometry families `geom_type` names -
     including depth-3 MultiPolygon, which real building footprints are.
@@ -273,8 +273,8 @@ _VERR_FIELD = pa.field("element", pa.uint8(), nullable=False)
 #: a LineString (`list<struct<x, y>>`), so nothing about the array says which it is -
 #: and running Douglas-Peucker down a bag of unordered points would produce a
 #: perfectly deterministic column of nonsense. Refused explicitly instead, on the
-#: geometry TYPE, which `build/feature_builder.py` knows before it writes anything. Plain
-#: Point never reaches here at all (FeaturePipeline handles depth 0, and warns).
+#: geometry TYPE, which `build/geometry_builder.py` knows before it writes anything. Plain
+#: Point never reaches here at all (PointPipeline handles depth 0, and warns).
 _VERR_UNSUPPORTED = ("Point", "MultiPoint")
 
 
@@ -344,7 +344,7 @@ def _feature_stats(geom, min_vertices=2, with_hilbert=True):
     """Per-feature centroid, extent and renderability, batched Hilbert index.
 
     A feature with fewer than `min_vertices` coordinates or a non-finite one is
-    unrenderable (mirrors build/density_builder.py's `good` mask for points) — kept as a
+    unrenderable (mirrors build/point_builder.py's `good` mask for points) — kept as a
     row, never dropped, just excluded from every manifest layer.
 
     `with_hilbert=False` (from `extents()`) skips only the final

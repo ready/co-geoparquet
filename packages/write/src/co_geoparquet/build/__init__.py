@@ -1,23 +1,24 @@
 """The algorithms that write an artifact: one write, one builder per data shape.
 
-    builder           ArtifactBuilder   the write every artifact shares - row groups,
-                                        Parquet, manifest - and the hooks a shape fills in
-    density_builder   DensityBuilder    points: a spatial quota per cell
-                                        (`lod.density_levels`), read through `PointSource`
-    feature_builder   FeatureBuilder    lines and polygons: ranked by area, class or stroke
-                                        and cut at byte or count budgets (`lod.assign`)
-    rowgroup          RowGroupCutter    where a row group closes, and the `RowGroup` record
+    builder            ArtifactBuilder   the write every artifact shares - row groups,
+                                         Parquet, manifest - and the hooks a shape fills in
+    point_builder      PointBuilder      points: a spatial quota per cell
+                                         (`lod.density_levels`), read through `PointSource`
+    geometry_builder   GeometryBuilder   lines and polygons, decoded per sorted batch
+    stages                               lines and polygons, Stages 1-3: the per-feature
+                                         table, its levels (`lod.assign`), the sort
+    rowgroup           RowGroupCutter    where a row group closes, and the `RowGroup` record
 
-Both stream - neither materialises the sorted table. `feature_builder` also exposes its
-stages (`assign_levels`, `stream_sorted`, `spilling_sort`) as functions, because each has
-its own contract and is exercised on its own.
+A builder is made from its build's config (`pipeline.PointConfig` for points,
+`pipeline.GeometryConfig` for lines and polygons). Both stream - neither materialises the
+sorted table.
 """
 from .builder import ArtifactBuilder, SortedInput
-from .density_builder import DensityBuilder, PointSource
-from .feature_builder import (FeatureBuilder, assign_levels, spilling_sort,
-                              stream_sorted)
+from .geometry_builder import GeometryBuilder
+from .point_builder import PointBuilder, PointSource
 from .rowgroup import RowGroup, RowGroupCutter
+from .stages import assign_levels, spilling_sort, stream_sorted
 
-__all__ = ["ArtifactBuilder", "DensityBuilder", "FeatureBuilder", "PointSource",
+__all__ = ["ArtifactBuilder", "GeometryBuilder", "PointBuilder", "PointSource",
            "RowGroup", "RowGroupCutter", "SortedInput",
            "assign_levels", "spilling_sort", "stream_sorted"]

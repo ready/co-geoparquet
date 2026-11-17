@@ -1,12 +1,12 @@
-"""FeaturePipeline orchestrates; it must not compute.
+"""PointPipeline orchestrates; it must not compute.
 
 Every number it reports has to come from the primitives it calls, so these tests
 compare its output against calling build() directly.
 
 Input is GeoParquet (a `geometry` column plus `geo` file metadata), not the old
-pre-quantized `x`/`y`/`hilbert` shape: `FeaturePipeline.build()` reads a
+pre-quantized `x`/`y`/`hilbert` shape: `PointPipeline.build()` reads a
 GeoParquet path and has DuckDB do the quantize-and-Hilbert-index step as it reads
-(`build/density_builder.py`'s `PointSource`), where it used to expect that step already
+(`build/point_builder.py`'s `PointSource`), where it used to expect that step already
 done by `co_geoparquet.io.ingest`.
 """
 import dataclasses
@@ -19,10 +19,11 @@ import pyarrow.parquet as pq
 import pytest
 from shapely import Point, to_wkb
 
-from co_geoparquet.build.density_builder import DensityBuilder
+from co_geoparquet.build.point_builder import PointBuilder
+from co_geoparquet.pipeline import PointConfig
 from co_geoparquet.core.hilbert import xy_to_hilbert
 from co_geoparquet.core.quantize import lonlat_to_xy
-from co_geoparquet.pipeline import BuildResult, FeatureConfig, FeaturePipeline
+from co_geoparquet.pipeline import BuildResult, PointConfig, PointPipeline
 
 TARGETS = [1_000, 5_000, 20_000]
 
@@ -60,9 +61,9 @@ def ingested(tmp_path):
 def _ingested_equivalent(tmp_path, ingested_geoparquet):
     """Reproduce the old pre-quantized `x`/`y`/`hilbert` shape by hand.
 
-    Used only to give `co_geoparquet.build.density_builder.DensityBuilder()` — the low-level
+    Used only to give `co_geoparquet.build.PointBuilder` — the low-level
     primitive, which still expects that shape — a direct point of comparison against
-    `FeaturePipeline.build()`, which now does this quantize step internally.
+    `PointPipeline.build()`, which now does this quantize step internally.
     """
     from co_geoparquet.io.reader import _check_crs, geometry_column_of
     from co_geoparquet.io.geometry import GeoArrowGeometry
@@ -92,7 +93,7 @@ def _ingested_equivalent(tmp_path, ingested_geoparquet):
     # up to the 18.7mm grid step -- which is a real difference, not a test artifact.
     table = table.append_column("__cogp_lon", pa.array(lon))
     table = table.append_column("__cogp_lat", pa.array(lat))
-    # Match FeaturePipeline._quantize_and_index: drop the stale `geo` schema
+    # Match PointPipeline._quantize_and_index: drop the stale `geo` schema
     # metadata, which still names the geometry column this table no longer has,
     # or the two paths' final output tables would end up with different footer
     # metadata and stop being byte-identical.
@@ -103,7 +104,7 @@ def _ingested_equivalent(tmp_path, ingested_geoparquet):
 
 
 def _config(tmp_path, **kw):
-    return FeatureConfig(out_parquet=tmp_path / "out.parquet",
+    return PointConfig(out_parquet=tmp_path / "out.parquet",
                          out_manifest=tmp_path / "out.gpqm",
                          row_group_size=2_000, targets=TARGETS, **kw)
 
@@ -122,7 +123,7 @@ def test_config_has_no_layout_or_cell_order(tmp_path):
 
 
 def test_build_returns_a_typed_result(tmp_path, ingested):
-    result = FeaturePipeline(_config(tmp_path)).build(ingested)
+    result = PointPipeline(_config(tmp_path)).build(ingested)
     assert isinstance(result, BuildResult)
     assert result.parquet == tmp_path / "out.parquet"
     assert result.manifest == tmp_path / "out.gpqm"
@@ -136,15 +137,14 @@ def test_build_returns_a_typed_result(tmp_path, ingested):
 def test_pipeline_output_matches_calling_build_directly(tmp_path, ingested):
     """The class orchestrates; it must not change what the primitive produces.
 
-    `FeaturePipeline.build()` now does the quantize-and-Hilbert-index step itself
+    `PointPipeline.build()` now does the quantize-and-Hilbert-index step itself
     (there is no separate `ingest` primitive any more), so the comparison point is
-    calling `co_geoparquet.build.density_builder.DensityBuilder()` directly on that same
+    calling `co_geoparquet.build.PointBuilder` directly on that same
     quantized shape, reproduced by hand from the same GeoParquet source.
     """
     equiv = _ingested_equivalent(tmp_path, ingested)
-    direct = DensityBuilder(str(tmp_path / "d.parquet"),
-                             str(tmp_path / "d.gpqm"), row_group_size=2_000, targets=TARGETS).build(str(equiv))
-    result = FeaturePipeline(_config(tmp_path)).build(ingested)
+    direct = PointBuilder(PointConfig(out_parquet=str(tmp_path / "d.parquet"), out_manifest=str(tmp_path / "d.gpqm"), row_group_size=2_000, targets=TARGETS)).build(str(equiv))
+    result = PointPipeline(_config(tmp_path)).build(ingested)
 
     assert result.rows == direct["rows"]
     assert result.levels == direct["layers"]
@@ -152,7 +152,7 @@ def test_pipeline_output_matches_calling_build_directly(tmp_path, ingested):
 
 
 def test_stages_records_timings(tmp_path, ingested):
-    result = FeaturePipeline(_config(tmp_path)).build(ingested)
+    result = PointPipeline(_config(tmp_path)).build(ingested)
     assert "build" in result.stages
     assert result.stages["build"] >= 0
 
@@ -174,7 +174,7 @@ def test_non_finite_coordinates_are_marked_unrenderable(tmp_path):
     pq.write_table(t.replace_schema_metadata({"geo": json.dumps(meta)}), src)
 
     from co_geoparquet import lod
-    from co_geoparquet.build.density_builder import PointSource
+    from co_geoparquet.build.point_builder import PointSource
     from co_geoparquet.io.duckdb import connect
     con = lod.prepare(connect(spatial=True))
     quantized = con.sql(PointSource(str(src), "geometry").sql() + " ORDER BY _pos"
@@ -201,10 +201,10 @@ def test_a_successful_build_leaves_no_ingest_intermediate(tmp_path, ingested):
     """
     out = tmp_path / "artifact"
     out.mkdir()
-    cfg = FeatureConfig(out_parquet=out / "out.parquet",
+    cfg = PointConfig(out_parquet=out / "out.parquet",
                         out_manifest=out / "out.gpqm",
                         row_group_size=2_000, targets=TARGETS)
-    FeaturePipeline(cfg).build(ingested)
+    PointPipeline(cfg).build(ingested)
 
     assert sorted(p.name for p in out.iterdir()) == ["out.gpqm", "out.parquet"]
 
@@ -222,10 +222,10 @@ def test_a_failed_build_leaves_nothing_behind(tmp_path, ingested, monkeypatch):
 
     out = tmp_path / "artifact"
     out.mkdir()
-    cfg = FeatureConfig(out_parquet=out / "out.parquet",
+    cfg = PointConfig(out_parquet=out / "out.parquet",
                         out_manifest=out / "out.gpqm",
                         row_group_size=2_000, targets=TARGETS)
     with pytest.raises(RuntimeError, match="builder blew up"):
-        FeaturePipeline(cfg).build(ingested)
+        PointPipeline(cfg).build(ingested)
 
     assert list(out.iterdir()) == []
