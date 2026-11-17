@@ -13,52 +13,20 @@ import pyarrow as pa
 
 from .. import lod
 from ..core.hilbert import ORDER
-from ..io.duckdb import connect
 from ..io.geometry import GeoArrowGeometry
 from ..io.reader import GeoParquetReader
-from ..io.writer import (VERTEX_ERR_COLUMN, VERTEX_ERR_HEADER, check_lod_column_free,
-                         check_vertex_err_free, geo_metadata)
-from ..lod import STROKE_CODE_COLUMN
-from .builder import (EXTENT_COLUMN, HILBERT_COLUMN, ArtifactBuilder, SortedInput,
-                      renderable_rows, rows_in)
-from .rowgroup import BYTES_COLUMN
-from .stages import _level_codes_of, assign_levels, stream_sorted
-
-
-def _geometry_summary(src, geom_col, threads, memory_limit):
-    """One combined DuckDB pass over the whole file: the bbox (for `geo` file
-    metadata - unknown until every batch is seen, so it must be precomputed
-    rather than accumulated, since a `pq.ParquetWriter`'s schema, metadata
-    included, is fixed at construction) and whether ANY feature is a
-    Multi*/GeometryCollection type (see `_prepare_batch`'s `promote_multi`).
-
-    Same cost class as Stage 1/2's own `ST_Area`/`ST_Centroid`/`ST_XMin` passes
-    - scanning and simple per-row spatial functions, never a coordinate or
-    Python-object materialisation.
-    """
-    con = connect(threads=threads, memory_limit=memory_limit, spatial=True)
-    src_str = str(src).replace("'", "''")
-    geom_expr = f'ST_GeomFromWKB("{geom_col}")'
-    query = f"""
-        SELECT min(ST_XMin({geom_expr})) AS lon_min, max(ST_XMax({geom_expr})) AS lon_max,
-               min(ST_YMin({geom_expr})) AS lat_min, max(ST_YMax({geom_expr})) AS lat_max,
-               bool_or(starts_with(ST_GeometryType({geom_expr})::VARCHAR, 'MULTI')
-                       OR ST_GeometryType({geom_expr})::VARCHAR = 'GEOMETRYCOLLECTION') AS has_multi
-        FROM read_parquet('{src_str}')
-    """
-    lon_min, lon_max, lat_min, lat_max, has_multi = con.execute(query).fetchone()
-    if lon_min is None:
-        bbox = [0.0, 0.0, 0.0, 0.0]
-    else:
-        bbox = [float(lon_min), float(lat_min), float(lon_max), float(lat_max)]
-    return bbox, bool(has_multi)
+from ..columns import BYTES_COLUMN, HILBERT_COLUMN, STROKE_CODE_COLUMN, VERTEX_ERR_COLUMN
+from ..io.writer import (VERTEX_ERR_HEADER, check_lod_column_free, check_vertex_err_free,
+                         geo_metadata)
+from .builder import ArtifactBuilder, SortedInput, renderable_rows, rows_in
+from .stages import rank, scan_features, stream_sorted
 
 
 def _prepare_batch(tb, geom_col, promote_multi, vertex_err=False):
     """Decode one sorted batch's geometry: returns the table the write cuts - every
-    source attribute, the decoded `geometry`, and the hidden `_lv`/`_h` plus `_bytes`
-    (raw coordinate bytes, what the row-group byte budget counts) and `_ext` (quantized
-    bbox extent, for the manifest's `max_extent`) - and the batch's geometry type.
+    source attribute, the decoded `geometry`, the hidden `_lv`/`_ext` the sort carried,
+    `_h` (its `hilbert`), and `_bytes` (raw coordinate bytes, what the row-group byte
+    budget counts) - and the batch's geometry type.
 
     `vertex_err=True` also appends `vertex_err` BEFORE `geometry`, from this batch's
     already-decoded nested array - never by decoding the WKB a second time. Position
@@ -80,7 +48,6 @@ def _prepare_batch(tb, geom_col, promote_multi, vertex_err=False):
     table = (attrs.append_column("geometry", geom.array)
                   .append_column(BYTES_COLUMN, pa.array(geom.counts.astype(np.int64) * 16,
                                                         type=pa.int64()))
-                  .append_column(EXTENT_COLUMN, pa.array(geom.extents().astype(np.int64)))
                   .append_column(HILBERT_COLUMN, tb.column("hilbert")))
     return table, geom.geom_type
 
@@ -128,8 +95,9 @@ class GeometryBuilder(ArtifactBuilder):
 
     @contextmanager
     def _sorted(self, src):
-        """Stages 1-3 over `src` (a path or an open `GeoParquetReader`, left open): the
-        per-feature table, its levels (`assign_levels`), and the spilling sort."""
+        """Stages 1-3 over `src` (a path or an open `GeoParquetReader`, left open), all on
+        the reader's one connection: the per-feature table, its levels, and the spilling
+        sort - no per-feature array leaves DuckDB on the way."""
         cfg = self.config
         reader = src if isinstance(src, GeoParquetReader) else GeoParquetReader(
             src, threads=cfg.threads, memory_limit=cfg.memory_limit)
@@ -137,21 +105,21 @@ class GeometryBuilder(ArtifactBuilder):
             check_lod_column_free(reader.schema.names, cfg.lod_column)
             check_vertex_err_free(reader.schema.names, cfg.vertex_err)
             selector = cfg.selector or lod.default_selector(reader.geom_type)
-            lut = assign_levels(reader=reader, selector=selector,
-                                class_column=self.class_column,
-                                n_levels=cfg.n_feature_levels,
-                                class_order=cfg.class_order, level_bytes=cfg.level_bytes,
-                                level_ratio=cfg.level_ratio,
-                                oversize_span=cfg.oversize_span)
-            bbox, has_multi = _geometry_summary(reader.path, reader.geometry_column,
-                                                cfg.threads, cfg.memory_limit)
-            yield SortedInput(
-                batches=stream_sorted(reader.path, lut, batch_size=cfg.batch_size,
-                                      threads=cfg.threads, memory_limit=cfg.memory_limit,
-                                      temp_directory=cfg.spill_dir),
-                bbox=bbox,
-                info={"geom_col": reader.geometry_column, "promote_multi": has_multi,
-                      "level_codes": _level_codes_of(lut)})
+            bbox, has_multi = scan_features(reader, selector, self.class_column)
+            codes = rank(reader.connection, "_cogp_features", selector=selector,
+                         n_levels=cfg.n_feature_levels, class_order=cfg.class_order,
+                         level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio,
+                         oversize_span=cfg.oversize_span)
+            batches = stream_sorted(reader.path, "_cogp_lut", con=reader.connection,
+                                    batch_size=cfg.batch_size, temp_directory=cfg.spill_dir)
+            try:
+                yield SortedInput(
+                    batches=batches, bbox=bbox,
+                    info={"geom_col": reader.geometry_column, "promote_multi": has_multi,
+                          "level_codes": codes})
+            finally:
+                batches.close()
+                reader.connection.execute("DROP TABLE IF EXISTS _cogp_lut")
         finally:
             if reader is not src:
                 reader.close()

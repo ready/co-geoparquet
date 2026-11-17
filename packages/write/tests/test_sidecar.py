@@ -140,3 +140,25 @@ def test_row_order_is_preserved(tmp_path):
     assert t.column("feature_index").to_pylist() == list(range(10))
     areas = t.column("lod_input").to_pylist()
     assert areas == sorted(areas, reverse=True)
+
+
+def test_ext_is_the_quantized_bbox_extent(tmp_path):
+    """`ext` - what the manifest's `max_extent` and the oversize rule read - is the
+    feature's quantized bbox extent, `max(x1 - x0, y1 - y0)`, computed here straight off
+    each polygon's own coordinates."""
+    import numpy as np
+    from shapely import Polygon, to_wkb
+    from co_geoparquet.core.quantize import lonlat_to_xy
+
+    polys = [Polygon([(-118.3, 34.0), (-118.29, 34.0), (-118.3, 34.001)]),
+             Polygon([(-120.0, 35.0), (-119.0, 35.0), (-119.0, 35.5), (-120.0, 35.5)])]
+    src = tmp_path / "ext.parquet"
+    pq.write_table(pa.table({"wkb": pa.array([to_wkb(p) for p in polys], pa.binary())}), src)
+    with GeoParquetReader(src) as r:
+        got = r.sidecar(selector="area").column("ext").to_pylist()
+    want = []
+    for poly in polys:
+        lon, lat = zip(*poly.exterior.coords)
+        x, y = lonlat_to_xy(np.asarray(lon), np.asarray(lat))
+        want.append(max(int(x.max()) - int(x.min()), int(y.max()) - int(y.min())))
+    assert got == want

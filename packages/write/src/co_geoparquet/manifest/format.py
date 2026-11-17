@@ -67,7 +67,7 @@ class FieldSet:
     #: the column is written immediately before `geometry`, so its chunk ends exactly where
     #: the geometry span begins and `byte_offset_geom - byte_length_verr` addresses it -
     #: which also means a reader wanting both fetches one contiguous range.
-    #: `io/writer.py`'s `_verr_length` asserts that adjacency at write time.
+    #: `manifest/spans.py`'s `_verr_length` asserts that adjacency at write time.
     _VERR = (("byte_length_verr", "<i4"),)
 
     #: Every fixed name any version has declared, so `Manifest.read` narrows each array to

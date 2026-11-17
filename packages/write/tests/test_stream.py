@@ -12,20 +12,17 @@ TARGETS = [1_000, 5_000, 20_000]
 
 
 @pytest.fixture
-def ingested(tmp_path):
+def ingested(tmp_path, write_points):
+    """60,000 points plus 400 NaN ones; `note` repeats every 97 rows."""
+    from co_geoparquet.core.quantize import xy_to_lonlat
     rng = np.random.default_rng(5)
     n = 60_000
-    x = rng.integers(1_000_000_000, 1_100_000_000, n).astype(np.int32)
-    y = rng.integers(1_000_000_000, 1_100_000_000, n).astype(np.int32)
-    h = xy_to_hilbert(x, y)
-    x = np.concatenate([x, np.zeros(400, np.int32)])
-    y = np.concatenate([y, np.zeros(400, np.int32)])
-    h = np.concatenate([h, np.full(400, -1, np.int64)])
-    t = pa.table({"__cogp_x": pa.array(x), "__cogp_y": pa.array(y), "__cogp_hilbert": pa.array(h),
-                  "note": pa.array([f"n{i%97}" for i in range(len(x))])})
-    p = tmp_path / "ing.parquet"
-    pq.write_table(t, p)
-    return str(p)
+    lon, lat = xy_to_lonlat(rng.integers(1_000_000_000, 1_100_000_000, n),
+                            rng.integers(1_000_000_000, 1_100_000_000, n))
+    lon = np.concatenate([lon, np.full(400, np.nan)])
+    lat = np.concatenate([lat, np.full(400, np.nan)])
+    return write_points(tmp_path / "ing.parquet", lon, lat,
+                        note=[f"n{i % 97}" for i in range(len(lon))])
 
 
 def _run(tmp_path, ingested, **kw):
@@ -43,19 +40,28 @@ def test_streaming_carries_the_attribute_columns(tmp_path, ingested, point_level
 
     The sort key is public and deterministic - `lod.density_levels`, then
     hilbert, then source position as the final tie-break, exactly
-    `PointBuilder`'s `ORDER BY _lv, s.__cogp_hilbert, s._pos` - so
-    it is reproduced here from the same fixture inputs, independently of the
-    build, and used to permute the SOURCE `note` column. The result is
+    `PointBuilder`'s `ORDER BY _lv, s.__cogp_hilbert, s._pos` - so it is
+    reproduced here from the source coordinates, quantized by `core/quantize.py`
+    independently of the build, and used to permute the SOURCE `note` column. The result is
     compared ordered, position for position, against the actual output.
     """
-    from co_geoparquet.io.writer import NULL_LEVEL
+    from co_geoparquet.columns import NULL_LEVEL
+
+    from co_geoparquet.core.quantize import lonlat_to_xy
 
     src = pq.read_table(ingested)
-    x = src.column("__cogp_x").to_numpy()
-    y = src.column("__cogp_y").to_numpy()
-    h = src.column("__cogp_hilbert").to_numpy()
+    # A little-endian 2D WKB point is 21 bytes: order, type, then x and y as float64.
+    raw = np.frombuffer(b"".join(src.column("geometry").to_pylist()), dtype=np.uint8
+                        ).reshape(-1, 21)
+    lon = raw[:, 5:13].copy().view("<f8").ravel()
+    lat = raw[:, 13:21].copy().view("<f8").ravel()
     notes = np.asarray(src.column("note").to_pylist())
-    good = h >= 0
+    good = np.isfinite(lon) & np.isfinite(lat)
+    x = np.zeros(len(lon), np.int64)
+    y = np.zeros(len(lon), np.int64)
+    x[good], y[good] = lonlat_to_xy(lon[good], lat[good])
+    h = np.full(len(lon), -1, np.int64)
+    h[good] = xy_to_hilbert(x[good], y[good])
 
     level = np.full(len(h), NULL_LEVEL, dtype=np.uint8)
     level[good] = point_levels(x[good], y[good], TARGETS, alpha=0.6)
@@ -137,7 +143,8 @@ def test_batch_size_does_not_change_the_output(tmp_path, ingested):
             assert np.array_equal(getattr(a, f), getattr(b, f)), f
     t1 = pq.read_table(tmp_path / "s1.parquet", columns=["geometry.x", "geometry.y"])
     t2 = pq.read_table(tmp_path / "s2.parquet", columns=["geometry.x", "geometry.y"])
-    assert np.array_equal(t1.column("x").to_numpy(), t2.column("x").to_numpy())
+    # The NaN points are written as they came, NaN.
+    assert np.array_equal(t1.column("x").to_numpy(), t2.column("x").to_numpy(), equal_nan=True)
 
 
 def test_a_build_leaves_only_its_artifact_behind(tmp_path, ingested):

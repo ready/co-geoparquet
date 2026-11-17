@@ -58,51 +58,6 @@ def ingested(tmp_path):
     return p
 
 
-def _ingested_equivalent(tmp_path, ingested_geoparquet):
-    """Reproduce the old pre-quantized `x`/`y`/`hilbert` shape by hand.
-
-    Used only to give `co_geoparquet.build.PointBuilder` — the low-level
-    primitive, which still expects that shape — a direct point of comparison against
-    `PointPipeline.build()`, which now does this quantize step internally.
-    """
-    from co_geoparquet.io.reader import _check_crs, geometry_column_of
-    from co_geoparquet.io.geometry import GeoArrowGeometry
-
-    table = pq.read_table(ingested_geoparquet)
-    col = geometry_column_of(table.column_names, table.schema.metadata)
-    _check_crs(table.schema.metadata, col)
-    wkb = np.asarray(table.column(col).to_pylist(), dtype=object)
-    lon, lat = GeoArrowGeometry.from_wkb(wkb).coords()
-    lon = np.asarray(lon, dtype=np.float64)
-    lat = np.asarray(lat, dtype=np.float64)
-    good = np.isfinite(lon) & np.isfinite(lat)
-
-    x = np.zeros(len(lon), dtype=np.int32)
-    y = np.zeros(len(lon), dtype=np.int32)
-    x[good], y[good] = lonlat_to_xy(lon[good], lat[good])
-    h = np.full(len(lon), -1, dtype=np.int64)
-    h[good] = xy_to_hilbert(x[good], y[good])
-
-    table = table.drop_columns([col])
-    table = table.append_column("__cogp_x", pa.array(x))
-    table = table.append_column("__cogp_y", pa.array(y))
-    table = table.append_column("__cogp_hilbert", pa.array(h))
-    # The exact source coordinates, which `_quantize_and_index` also carries so the writer
-    # can emit them verbatim instead of de-quantizing the grid. Omitting them here would
-    # send the primitive down its lossy fallback path and the two outputs would differ by
-    # up to the 18.7mm grid step -- which is a real difference, not a test artifact.
-    table = table.append_column("__cogp_lon", pa.array(lon))
-    table = table.append_column("__cogp_lat", pa.array(lat))
-    # Match PointPipeline._quantize_and_index: drop the stale `geo` schema
-    # metadata, which still names the geometry column this table no longer has,
-    # or the two paths' final output tables would end up with different footer
-    # metadata and stop being byte-identical.
-    table = table.replace_schema_metadata(None)
-    p = tmp_path / "ing_equiv.parquet"
-    pq.write_table(table, p)
-    return p
-
-
 def _config(tmp_path, **kw):
     return PointConfig(out_parquet=tmp_path / "out.parquet",
                          out_manifest=tmp_path / "out.gpqm",
@@ -135,15 +90,11 @@ def test_build_returns_a_typed_result(tmp_path, ingested):
 
 
 def test_pipeline_output_matches_calling_build_directly(tmp_path, ingested):
-    """The class orchestrates; it must not change what the primitive produces.
-
-    `PointPipeline.build()` now does the quantize-and-Hilbert-index step itself
-    (there is no separate `ingest` primitive any more), so the comparison point is
-    calling `co_geoparquet.build.PointBuilder` directly on that same
-    quantized shape, reproduced by hand from the same GeoParquet source.
-    """
-    equiv = _ingested_equivalent(tmp_path, ingested)
-    direct = PointBuilder(PointConfig(out_parquet=str(tmp_path / "d.parquet"), out_manifest=str(tmp_path / "d.gpqm"), row_group_size=2_000, targets=TARGETS)).build(str(equiv))
+    """The class orchestrates; it must not change what the builder produces from the
+    same source and config."""
+    direct = PointBuilder(PointConfig(out_parquet=str(tmp_path / "d.parquet"),
+                                      out_manifest=str(tmp_path / "d.gpqm"),
+                                      row_group_size=2_000, targets=TARGETS)).build(ingested)
     result = PointPipeline(_config(tmp_path)).build(ingested)
 
     assert result.rows == direct["rows"]

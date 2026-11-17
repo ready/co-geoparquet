@@ -12,8 +12,7 @@ import pytest
 import shapely
 
 import co_geoparquet
-from co_geoparquet.io.writer import (COGP_HILBERT, COGP_LAT, COGP_LON,
-                                     COGP_X, COGP_Y)
+from co_geoparquet.columns import COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y
 
 
 def _equal_nan_safe(a, b):

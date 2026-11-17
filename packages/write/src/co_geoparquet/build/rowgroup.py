@@ -16,14 +16,10 @@ from dataclasses import dataclass
 import numpy as np
 import pyarrow as pa
 
-from ..io.writer import LEVEL_COLUMN
+from ..columns import BYTES_COLUMN, LEVEL_COLUMN
 
 #: Same default as `GeometryConfig.target_bytes`.
 DEFAULT_TARGET_BYTES = 262_144
-
-#: The hidden per-row column the cut reads beside the sort's level (`LEVEL_COLUMN`) when
-#: the build budgets bytes: each row's raw geometry bytes.
-BYTES_COLUMN = "_bytes"
 
 
 @dataclass(frozen=True)

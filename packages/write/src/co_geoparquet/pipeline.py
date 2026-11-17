@@ -14,9 +14,10 @@ import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .build import GeometryBuilder, PointBuilder, PointSource
+from .build import GeometryBuilder, PointBuilder
 from .io.reader import GeoParquetReader
-from .io.writer import RESERVED_PREFIX, VALID_ENCODINGS, VERTEX_ERR_COLUMN
+from .columns import VERTEX_ERR_COLUMN
+from .io.writer import VALID_ENCODINGS
 from . import lod
 
 
@@ -94,16 +95,6 @@ class BuildResult:
 
 
 
-def _check_no_reserved_columns(names):
-    collisions = [n for n in names if n.startswith(RESERVED_PREFIX)]
-    if collisions:
-        raise ValueError(
-            f"input column(s) {collisions} use the {RESERVED_PREFIX!r} prefix, "
-            "which co-geoparquet reserves for its own internal columns. Rename them in "
-            "the input before building."
-        )
-
-
 class _Pipeline:
     """What both pipelines share: a config in, a `BuildResult` out.
 
@@ -143,28 +134,9 @@ class _Pipeline:
 class PointPipeline(_Pipeline):
     """build -> write, for data whose features occupy one row each (GeoParquet points)."""
 
-    def _check_source(self, src):
-        """Refuse what a point build cannot write before any work starts: an input column
-        using the reserved `__cogp_` prefix, and a geometry column that is not all points.
-        The family is checked per row because the pipeline was picked from the first."""
-        _check_no_reserved_columns(src.schema.names)
-        g = f'ST_GeomFromWKB("{src.geometry_column}")'
-        path = str(src.path).replace("'", "''")
-        other = src.connection.sql(f"""
-            SELECT count(*) FROM read_parquet('{path}')
-            WHERE ST_GeometryType({g})::VARCHAR <> 'POINT'
-        """).fetchall()[0][0]
-        if other:
-            # An artifact is one family by construction: the manifest declares one
-            # geometry column of one nesting depth.
-            raise TypeError(
-                "the geometry column mixes geometry families (e.g. points and lines, or "
-                "lines and polygons). An artifact holds one family: split the input by "
-                "geometry type and build each separately.")
-
     def _builder(self, reader):
-        """A point occupies one row, so quantizing is per row: DuckDB does it as it reads
-        (`PointSource`), and the source is never held whole or copied."""
+        """A point occupies one row, so quantizing is per row: `PointBuilder` has DuckDB do
+        it as it reads, and the source is never held whole or copied."""
         cfg = self.config
         if cfg.vertex_err:
             # Not an error: `vertex_err` lives on BuildConfig so one flag works for any
@@ -174,8 +146,7 @@ class PointPipeline(_Pipeline):
                 "vertex error to record. Ignoring it; the output carries no "
                 f"{VERTEX_ERR_COLUMN!r} column.",
                 UserWarning, stacklevel=4)
-        self._check_source(reader)
-        return PointBuilder(cfg), PointSource(str(reader.path), reader.geometry_column)
+        return PointBuilder(cfg), reader
 
 
 
