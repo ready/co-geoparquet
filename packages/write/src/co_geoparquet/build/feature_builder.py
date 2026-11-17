@@ -1,7 +1,9 @@
-"""Stages 2-3 of the streaming vertex build path: assign LOD levels and Hilbert
-order over `io/reader.py`'s cheap Stage 1 metadata, then join that assignment
-back to the source and stream it out sorted by `(lod_level, hilbert)` via
-DuckDB's spilling external sort.
+"""The line/polygon builder, and its Stages 1-3: assign LOD levels and Hilbert
+order over a cheap per-feature table, then join that assignment back to the source
+and stream it out sorted by `(lod_level, hilbert)` via DuckDB's spilling external
+sort. Stage 4 - row groups, Parquet, manifest - is `ArtifactBuilder.build`
+(`build/builder.py`); `FeatureBuilder` supplies its hooks: the decode before the
+cut (`_prepare`), WKB re-encoding after it (`_geometry`), and the header.
 
 Stage 1 (already built, `io/reader.py`'s `feature_metadata`) produces one small
 row per feature - `feature_index`, `lod_input`, `cx`, `cy`, `ext`, `renderable`,
@@ -38,26 +40,23 @@ DuckDB for that - see `io/geometry.py`'s benchmark table) - DuckDB's job here is
 scanning and its spilling sort, not decoding.
 """
 import json
-import os
 import warnings
+from contextlib import contextmanager
 
 import numpy as np
 import pyarrow as pa
-import pyarrow.parquet as pq
 
 from .. import lod
-from ..io.geometry import GeoArrowGeometry
-from ..build.rowgroup import DEFAULT_TARGET_BYTES, find_take as _find_take
 from ..core.hilbert import ORDER
 from ..io.duckdb import connect
+from ..io.geometry import GeoArrowGeometry
 from ..io.reader import GeoParquetReader
-from ..io.writer import (LEVEL_COLUMN, LOD_COLUMN, NULL_LEVEL, VALID_ENCODINGS,
-                          VERTEX_ERR_COLUMN, WKB_WRITE_OPTS,
-                          VERTEX_ERR_HEADER, check_lod_column_free,
-                          check_vertex_err_free, ArtifactSpans, geo_metadata, make_layer)
+from ..io.writer import (VERTEX_ERR_COLUMN, VERTEX_ERR_HEADER, check_lod_column_free,
+                         check_vertex_err_free, geo_metadata)
 from ..lod import STROKE_CODE_COLUMN
-from .builder import ArtifactBuilder
-from ..manifest.format import FieldSet, Manifest
+from .builder import (EXTENT_COLUMN, HILBERT_COLUMN, ArtifactBuilder, SortedInput,
+                      renderable_rows, rows_in)
+from .rowgroup import BYTES_COLUMN, DEFAULT_TARGET_BYTES
 
 #: Same default as `VertexConfig.oversize_span`.
 DEFAULT_OVERSIZE_SPAN = 2**31 // 64
@@ -240,24 +239,6 @@ def spilling_sort(src, *, selector=None, geometry_column=None, class_column=None
                              temp_directory=temp_directory)
 
 
-# ---------------------------------------------------------------------------
-# Stage 4: consume Stage 3's sorted batches and write the artifact.
-#
-# Point rows are fixed width, so N rows is predictable bytes. Geometry rows are
-# not - LA buildings average 11.6 vertices but the largest has 679, and a road
-# segment reaches 4,057. A fixed row count therefore produces wildly uneven row
-# groups, and the row group is the atomic fetch unit: an outsized one forces a
-# reader to download far more than the viewport needs. So a row group here
-# closes when EITHER the row count reaches `row_group_size` OR accumulated
-# geometry bytes reach `target_bytes`, whichever comes first - and a row group
-# never straddles an LOD level; a level boundary always forces a close too.
-#
-# Geometry bytes means raw coordinate volume, 16 B/vertex (two float64 x/y),
-# not compressed page size - compressed size isn't known until after a row
-# group is written, too late to use as the closing decision, and 16 B/vertex
-# is exactly `target_bytes`'s own unit (262144 = 16384 vertices).
-# ---------------------------------------------------------------------------
-
 
 
 
@@ -290,47 +271,19 @@ def _geometry_summary(src, geom_col, threads, memory_limit):
     return bbox, bool(has_multi)
 
 
-def _prepare_batch(tb, geom_col, promote_multi, geom_type_box, vertex_err=False):
-    """Decode one Stage-3 batch's geometry and attach the hidden per-row
-    columns the row-group-boundary decision needs: `_bytes` (raw coordinate
-    byte volume), `_ext` (quantized bbox extent, for the manifest's
-    `max_extent` - matches `io/geometry.py`'s `GeoArrowGeometry.feature_stats`),
-    and `_h` (hilbert, carried through only to seed each row group's manifest
-    entry).
+def _prepare_batch(tb, geom_col, promote_multi, vertex_err=False):
+    """Decode one sorted batch's geometry: returns the table the write cuts - every
+    source attribute, the decoded `geometry`, and the hidden `_lv`/`_h` plus `_bytes`
+    (raw coordinate bytes, what the row-group byte budget counts) and `_ext` (quantized
+    bbox extent, for the manifest's `max_extent`) - and the batch's geometry type.
 
-    Returns a table with the column set the writer expects (every source
-    attribute except the raw geometry column, plus the decoded `geometry`)
-    plus those three hidden columns and the sort's own `_lv` level, all four
-    dropped again in `_write_geometry_stream.flush` right before
-    `write_table` - where `_lv` is instead renamed to `lod_level`, in place, when
-    the caller asked for the column.
-
-    `vertex_err=True` additionally appends `vertex_err` BEFORE `geometry`, from
-    THIS batch's already-decoded nested array (`GeoArrowGeometry.vertex_err`) -
-    never by decoding the batch's WKB a second time, and never by re-deriving
-    rings from the flat coordinates. Position matters as much as content: the
-    manifest's `vertex_err` byte range assumes the column sits immediately
-    before `geometry` (docs/FORMAT.md's "vertex_err" section), so this is where
-    it must land.
+    `vertex_err=True` also appends `vertex_err` BEFORE `geometry`, from this batch's
+    already-decoded nested array - never by decoding the WKB a second time. Position
+    matters as much as content: the manifest's `vertex_err` byte range assumes the
+    column sits immediately before `geometry` (docs/FORMAT.md's "vertex_err").
     """
     wkb = np.asarray(tb.column(geom_col).to_pylist(), dtype=object)
     geom = GeoArrowGeometry.from_wkb(wkb, promote_multi)
-    geom_type = geom.geom_type
-    if geom_type_box.get("t") is None:
-        geom_type_box["t"] = geom_type
-    elif geom_type_box["t"] != geom_type:
-        raise ValueError(
-            f"batch decoded as geometry type {geom_type!r}, but an earlier batch in "
-            f"the same stream decoded as {geom_type_box['t']!r}; a GeoParquet "
-            "geometry column must be one consistent type end to end"
-        )
-
-    counts = geom.counts
-    # extents() skips the Hilbert index feature_stats() computes: `_h` below comes
-    # from the sidecar's precomputed `hilbert` column, so computing it again per
-    # batch is work nothing reads.
-    ext = geom.extents()
-
     attrs = tb.drop_columns([geom_col, "feature_index", "hilbert"])
     cap = None
     if STROKE_CODE_COLUMN in attrs.column_names:
@@ -341,11 +294,12 @@ def _prepare_batch(tb, geom_col, promote_multi, geom_type_box, vertex_err=False)
         if cap is not None:
             verr = _cap_vertex_err(verr, cap)
         attrs = attrs.append_column(VERTEX_ERR_COLUMN, verr)
-    return (attrs.append_column("geometry", geom.array)
-                 .append_column("_bytes", pa.array(counts.astype(np.int64) * 16,
-                                                    type=pa.int64()))
-                 .append_column("_ext", pa.array(ext.astype(np.int64)))
-                 .append_column("_h", tb.column("hilbert")))
+    table = (attrs.append_column("geometry", geom.array)
+                  .append_column(BYTES_COLUMN, pa.array(geom.counts.astype(np.int64) * 16,
+                                                        type=pa.int64()))
+                  .append_column(EXTENT_COLUMN, pa.array(geom.extents().astype(np.int64)))
+                  .append_column(HILBERT_COLUMN, tb.column("hilbert")))
+    return table, geom.geom_type
 
 
 def _cap_vertex_err(verr, cap):
@@ -361,176 +315,6 @@ def _cap_vertex_err(verr, cap):
     # it, the Parquet leaf turns optional and no longer matches what readers expect.
     return type(verr).from_arrays(pa.array(offsets - offsets[0], type=verr.offsets.type),
                                   pa.array(capped, type=pa.uint8()), type=verr.type)
-
-
-def _write_geometry_stream(batches, geom_col, out_parquet, out_manifest, *,
-                           row_group_size, target_bytes, promote_multi, bbox, n_layers,
-                           level_bytes=None, level_ratio=lod.LEVEL_RATIO,
-                           encoding="geoarrow", lod_column=False, vertex_err=False,
-                           attribute_offsets=None, level_codes=None):
-    """Stage 4 proper: consume Stage 3's `(lod_level, hilbert)`-sorted
-    `RecordBatch`es and write the GeoParquet geometry artifact plus its
-    manifest - byte-bounded row groups, never straddling an LOD level.
-
-    Manifest assembly uses the same `column_spans`/`make_layer` machinery and
-    `FieldSet.for_artifact(extent=True)` (for `max_extent`) as the point pipeline's
-    writer, and the same pyarrow write options (`WKB_WRITE_OPTS`, no BYTE_STREAM_SPLIT -
-    measured byte-identical with and without on nested geometry). What is specific
-    to this streaming writer is entirely how row groups are decided, not what a row
-    group looks like once decided.
-
-    `encoding="wkb"` converts each flushed chunk's nested `geometry` column to
-    flat binary WKB via `GeoArrowGeometry.wkb_storage` right before writing -
-    everything upstream (row-group boundary decisions, stats) still runs over
-    the nested storage.
-
-    `level_bytes`/`level_ratio` are recorded in the header and nothing else -
-    the ladder they describe was already cut in Stage 2.
-
-    `vertex_err=True` carries the per-vertex error column through from
-    `_prepare_batch` (which computes it per batch, from that batch's decoded
-    geometry) and records each row group's chunk length as `byte_length_verr` -
-    see `io/writer.py`'s `_verr_length` for why no offset is stored.
-
-    `level_codes` comes from the stroke selector: each level's `[min, max]` stroke code.
-    With `vertex_err` on, it is written to the header together with
-    `vertex_err.feature_cap`, which tells a reader every feature's codes are capped at its
-    stroke's importance (docs/FORMAT.md's "`vertex_err`").
-    """
-    writer = None
-    groups = []       # (level, hilbert_first, hilbert_last, row_start, row_count, max_extent)
-    written = 0
-    geom_type_box = {}
-    buf = []
-
-    def flush(chunk):
-        nonlocal written, writer
-        lv = chunk.column(LEVEL_COLUMN).to_numpy(zero_copy_only=False)
-        hh = chunk.column("_h").to_numpy(zero_copy_only=False)
-        ee = chunk.column("_ext").to_numpy(zero_copy_only=False)
-        if lod_column:
-            # Renamed in place rather than dropped and re-appended: `_lv` already
-            # sits where `lod_level` belongs (after the passthrough attributes,
-            # before `geometry`), so renaming keeps the column order fixed.
-            out = chunk.rename_columns([LOD_COLUMN if n == LEVEL_COLUMN else n
-                                        for n in chunk.column_names])
-            out = out.drop_columns(["_bytes", "_ext", "_h"])
-        else:
-            out = chunk.drop_columns(["_bytes", "_ext", "_h", LEVEL_COLUMN])
-        gt = geom_type_box["t"]
-        if encoding == "wkb":
-            geom_arr = out.column("geometry")
-            if isinstance(geom_arr, pa.ChunkedArray):
-                geom_arr = geom_arr.combine_chunks()
-            wkb_storage = GeoArrowGeometry(geom_arr, gt).wkb_storage()
-            out = out.drop_columns(["geometry"]).append_column("geometry", wkb_storage)
-        geo_encoding = "WKB" if encoding == "wkb" else gt.lower()
-        out = out.replace_schema_metadata(
-            {"geo": json.dumps(geo_metadata(bbox, encoding=geo_encoding, geometry_types=[gt]))})
-        if writer is None:
-            writer = pq.ParquetWriter(out_parquet, out.schema, **WKB_WRITE_OPTS)
-        writer.write_table(out, row_group_size=len(out))
-        groups.append((int(lv[0]), int(hh[0]), int(hh[-1]), written, len(out), int(ee.max())))
-        written += len(out)
-
-    for batch in batches:
-        tb = pa.Table.from_batches([batch])
-        if tb.num_rows == 0:
-            continue
-        prepared = _prepare_batch(tb, geom_col, promote_multi, geom_type_box,
-                                   vertex_err=vertex_err)
-        buf.append(prepared)
-        merged = pa.concat_tables(buf) if len(buf) > 1 else buf[0]
-        while True:
-            lv = merged.column(LEVEL_COLUMN).to_numpy(zero_copy_only=False)
-            byt = merged.column("_bytes").to_numpy(zero_copy_only=False)
-            take = _find_take(lv, byt, row_group_size, target_bytes, final=False)
-            if take is None:
-                buf = [merged]
-                break
-            flush(merged.slice(0, take))
-            merged = merged.slice(take)
-            if merged.num_rows == 0:
-                buf = []
-                break
-            buf = [merged]
-
-    if buf:
-        merged = pa.concat_tables(buf) if len(buf) > 1 else buf[0]
-        while merged.num_rows:
-            lv = merged.column(LEVEL_COLUMN).to_numpy(zero_copy_only=False)
-            byt = merged.column("_bytes").to_numpy(zero_copy_only=False)
-            take = _find_take(lv, byt, row_group_size, target_bytes, final=True)
-            flush(merged.slice(0, take))
-            merged = merged.slice(take)
-
-    if writer is None:
-        raise ValueError("no rows to write: the input stream was empty")
-    writer.close()
-    geom_type = geom_type_box["t"]
-
-    md = pq.ParquetFile(out_parquet).metadata
-    assert md.num_row_groups == len(groups), (
-        f"writer emitted {md.num_row_groups} row groups, tracked {len(groups)}")
-    sp = ArtifactSpans(out_parquet, md, encoding, attribute_offsets, vertex_err=vertex_err)
-
-    layers = []
-    for L in range(n_layers):
-        idxs = [i for i, g in enumerate(groups) if g[0] == L]
-        if not idxs:
-            continue
-        starts, rs, spans, rc, mx, vl = [], [], [], [], [], []
-        attr_spans = [[] for _ in sp.attr_names]
-        for i in idxs:
-            _, h0, _h1, row_start, count, ext_max = groups[i]
-            starts.append(h0)
-            rs.append(row_start)
-            spans.append(sp.span(i))
-            if vertex_err:
-                vl.append(sp.verr(i, spans[-1]))
-            for k, one in enumerate(sp.attrs(i)):
-                attr_spans[k].append(one)
-            rc.append(count)
-            mx.append(ext_max)
-        starts.append(groups[idxs[-1]][2] + 1)
-        layers.append(make_layer(starts, rs, spans=spans, row_counts=rc, max_extent=mx,
-                                  byte_length_verr=vl if vertex_err else None,
-                                  attribute_spans=attr_spans))
-
-    # The count of rows actually covered by a manifest layer, i.e. every group
-    # EXCEPT the NULL_LEVEL tail - not just `written` (every row, renderable or
-    # not).
-    n_good = sum(count for (lv, _h0, _h1, _row_start, count, _ext_max) in groups
-                if lv != NULL_LEVEL)
-
-    header = {
-        "kind": "geometry", "version": "0.2", "order": ORDER,
-        "row_group_size": row_group_size, "target_bytes": target_bytes,
-        "level_bytes": level_bytes, "level_ratio": level_ratio,
-        "rows": written, "features": written, "renderable_features": n_good,
-        "parquet": os.path.basename(out_parquet),
-        "encoding": encoding,
-        # Present only when the column is.
-        **({"lod_column": True} if lod_column else {}),
-        **({VERTEX_ERR_COLUMN: VERTEX_ERR_HEADER} if vertex_err else {}),
-        **({VERTEX_ERR_COLUMN: {**VERTEX_ERR_HEADER, "feature_cap": True},
-            "level_codes": level_codes} if vertex_err and level_codes is not None else {}),
-        **sp.attribute_header(),
-        **sp.footer_free_header(bbox, [geom_type],
-                             WKB_WRITE_OPTS["compression"]),
-    }
-    manifest_bytes = Manifest(header=header, layers=layers).write(
-        out_manifest,
-        fields=FieldSet.for_artifact(extent=True, vertex_err=vertex_err,
-                                     attributes=len(sp.attr_names)))
-
-    geom_bytes = sp.geometry_bytes()
-    return {
-        "rows": written, "features": written, "renderable_features": n_good,
-        "layers": len(layers), "row_groups": md.num_row_groups,
-        "parquet_bytes": os.path.getsize(out_parquet), "manifest_bytes": manifest_bytes,
-        "geom_bytes_per_feature": geom_bytes / max(1, written),
-    }
 
 
 class FeatureBuilder(ArtifactBuilder):
@@ -559,7 +343,7 @@ class FeatureBuilder(ArtifactBuilder):
     `stream_sorted`'s own connection.
 
     `encoding="wkb"` writes a flat binary `geometry` leaf instead of the
-    nested GeoArrow struct - see `_write_geometry_stream`.
+    nested GeoArrow struct - see `FeatureBuilder._geometry`.
     """
 
     def __init__(self, out_parquet, out_manifest, *, selector=None,
@@ -597,62 +381,90 @@ class FeatureBuilder(ArtifactBuilder):
         #: Opt-in per-vertex Douglas-Peucker importance column.
         self.vertex_err = vertex_err
 
-    def build(self, src):
-        """Write the artifact from a GeoParquet source (path or `GeoParquetReader`)."""
-        out_parquet, out_manifest = self.out_parquet, self.out_manifest
-        selector, geometry_column = self.selector, self.geometry_column
-        class_column, n_levels, ratio = self.class_column, self.n_levels, self.ratio
-        targets, class_order = self.targets, self.class_order
-        level_bytes, level_ratio = self.level_bytes, self.level_ratio
-        oversize_span, row_group_size = self.oversize_span, self.row_group_size
-        target_bytes, threads = self.target_bytes, self.threads
-        sidecar_memory_limit = self.sidecar_memory_limit
-        sort_memory_limit, temp_directory = self.sort_memory_limit, self.temp_directory
-        batch_size, encoding = self.batch_size, self.encoding
-        lod_column, vertex_err = self.lod_column, self.vertex_err
-        attribute_offsets = self.attribute_offsets
+    writes_extent = True
 
-        if encoding not in VALID_ENCODINGS:
-            raise ValueError(f"encoding must be one of {VALID_ENCODINGS!r}, got {encoding!r}")
+    @property
+    def writes_vertex_err(self):
+        return self.vertex_err
 
+    def _target_bytes(self):
+        return self.target_bytes
+
+    @contextmanager
+    def _sorted(self, src):
+        """Stages 1-3 over `src` (a path or an open `GeoParquetReader`, left open): the
+        per-feature table, its levels (`assign_levels`), and the spilling sort."""
         reader = src if isinstance(src, GeoParquetReader) else GeoParquetReader(
-            src, geometry_column=geometry_column, threads=threads,
-            memory_limit=sidecar_memory_limit)
+            src, geometry_column=self.geometry_column, threads=self.threads,
+            memory_limit=self.sidecar_memory_limit)
         try:
-            src_names = reader.schema.names
-            check_lod_column_free(src_names, lod_column)
-            check_vertex_err_free(src_names, vertex_err)
-            if selector is None:
-                selector = lod.default_selector(reader.geom_type)
-
+            check_lod_column_free(reader.schema.names, self.lod_column)
+            check_vertex_err_free(reader.schema.names, self.vertex_err)
+            selector = self.selector or lod.default_selector(reader.geom_type)
             lut = assign_levels(reader=reader, selector=selector,
-                                class_column=class_column, n_levels=n_levels, ratio=ratio,
-                                targets=targets, class_order=class_order,
-                                level_bytes=level_bytes, level_ratio=level_ratio,
-                                oversize_span=oversize_span)
-            # NULL_LEVEL (255) rows are excluded from this max: taking it over ALL
-            # rows would otherwise read n_layers as 256 the moment any feature is
-            # unrenderable.
-            lut_levels = np.asarray(lut.column("lod_level").to_pylist(), dtype=np.int64)
-            real_levels = lut_levels[lut_levels != NULL_LEVEL]
-            n_layers = int(real_levels.max()) + 1 if len(real_levels) else 0
-
-            geom_col = reader.geometry_column
-            bbox, has_multi = _geometry_summary(reader.path, geom_col, threads, sidecar_memory_limit)
-
-            batches = stream_sorted(reader.path, lut, geometry_column=geometry_column,
-                                    batch_size=batch_size, threads=threads,
-                                    memory_limit=sort_memory_limit,
-                                    temp_directory=temp_directory)
-
-            return _write_geometry_stream(batches, geom_col, out_parquet, out_manifest,
-                                          row_group_size=row_group_size, target_bytes=target_bytes,
-                                          promote_multi=has_multi, bbox=bbox, n_layers=n_layers,
-                                          level_bytes=level_bytes, level_ratio=level_ratio,
-                                          encoding=encoding, lod_column=lod_column,
-                                          vertex_err=vertex_err,
-                                          attribute_offsets=attribute_offsets,
-                                          level_codes=_level_codes_of(lut))
+                                class_column=self.class_column, n_levels=self.n_levels,
+                                ratio=self.ratio, targets=self.targets,
+                                class_order=self.class_order, level_bytes=self.level_bytes,
+                                level_ratio=self.level_ratio,
+                                oversize_span=self.oversize_span)
+            bbox, has_multi = _geometry_summary(reader.path, reader.geometry_column,
+                                                self.threads, self.sidecar_memory_limit)
+            yield SortedInput(
+                batches=stream_sorted(reader.path, lut, batch_size=self.batch_size,
+                                      threads=self.threads,
+                                      memory_limit=self.sort_memory_limit,
+                                      temp_directory=self.temp_directory),
+                bbox=bbox,
+                info={"geom_col": reader.geometry_column, "promote_multi": has_multi,
+                      "level_codes": _level_codes_of(lut)})
         finally:
             if reader is not src:
                 reader.close()
+
+    def _prepare(self, table, run):
+        table, geom_type = _prepare_batch(table, run.info["geom_col"],
+                                          run.info["promote_multi"], self.vertex_err)
+        if run.geometry_type is None:
+            run.geometry_type = geom_type
+        elif run.geometry_type != geom_type:
+            raise ValueError(
+                f"batch decoded as geometry type {geom_type!r}, but an earlier batch in "
+                f"the same stream decoded as {run.geometry_type!r}; a GeoParquet "
+                "geometry column must be one consistent type end to end")
+        return table
+
+    def _geometry(self, chunk, run):
+        """The decoded nested geometry as written: as is for GeoArrow, re-encoded as
+        flat WKB for `encoding="wkb"` - everything upstream (the cut, the stats) still
+        ran over the nested storage."""
+        gt = run.geometry_type
+        if self.encoding == "wkb":
+            geom = chunk.column("geometry")
+            if isinstance(geom, pa.ChunkedArray):
+                geom = geom.combine_chunks()
+            chunk = chunk.drop_columns(["geometry"]).append_column(
+                "geometry", GeoArrowGeometry(geom, gt).wkb_storage())
+        encoding = "WKB" if self.encoding == "wkb" else gt.lower()
+        return chunk.replace_schema_metadata({"geo": json.dumps(
+            geo_metadata(run.bbox, encoding=encoding, geometry_types=[gt]))})
+
+    def _header(self, run, groups, spans):
+        rows = rows_in(groups)
+        codes = run.info["level_codes"]
+        head = {"kind": "geometry", "version": "0.2", "order": ORDER,
+                "row_group_size": self.row_group_size, "target_bytes": self.target_bytes,
+                "level_bytes": self.level_bytes, "level_ratio": self.level_ratio,
+                "rows": rows, "features": rows,
+                "renderable_features": renderable_rows(groups)}
+        # The stroke selector's per-level code ranges go with `vertex_err`, which they
+        # cap: `feature_cap` tells a reader no vertex outranks its stroke.
+        middle = {**({VERTEX_ERR_COLUMN: VERTEX_ERR_HEADER} if self.vertex_err else {}),
+                  **({VERTEX_ERR_COLUMN: {**VERTEX_ERR_HEADER, "feature_cap": True},
+                      "level_codes": codes}
+                     if self.vertex_err and codes is not None else {})}
+        return head, middle
+
+    def _stats(self, run, groups, spans):
+        rows = rows_in(groups)
+        return {"features": rows, "renderable_features": renderable_rows(groups),
+                "geom_bytes_per_feature": spans.geometry_bytes() / max(1, rows)}

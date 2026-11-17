@@ -14,9 +14,9 @@ def _levels(cfg, src):
     """`VertexPipeline` has no direct level-assignment entry point any more -
     `assign_levels` (build/feature_builder.py, Stage 2) is what `.build()` itself
     calls to get one, over the same config fields `pipeline.py`'s
-    `_DensityBuilder` passes it. That does NOT include `assign_levels`'s
+    `VertexPipeline._builder` passes it. That does NOT include `assign_levels`'s
     `ratio` parameter (the count ladder's own ratio, distinct from
-    `level_ratio`) - `_DensityBuilder` never wires `cfg.level_ratio` through
+    `level_ratio`) - `VertexPipeline._builder` never wires `cfg.level_ratio` through
     to it either, so both leave it at its default."""
     class_column = "class" if cfg.selector == "class" else None
     lut = assign_levels(str(src), selector=cfg.selector, class_column=class_column,
