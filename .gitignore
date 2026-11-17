@@ -71,3 +71,6 @@ docs/.vitepress/dist/
 
 # Local-only dataset list for the standalone viewer (see viewer/datasets.local.example.js).
 viewer/datasets.local.js
+
+# Local scratch space for spikes and experiments (downloaded data, renders, logs).
+.tmp/

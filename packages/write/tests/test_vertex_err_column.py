@@ -37,7 +37,8 @@ import co_geoparquet
 from co_geoparquet.cli import main
 from co_geoparquet.core.quantize import lonlat_to_xy
 from co_geoparquet.core.simplify import VERR_LOG2_STEPS, quantize_errors, vertex_errors
-from co_geoparquet.io.writer import VERTEX_ERR_COLUMN, _resolve_leaf_index
+from co_geoparquet.columns import VERTEX_ERR_COLUMN
+from co_geoparquet.manifest.spans import _resolve_leaf_index
 from co_geoparquet.manifest.format import Manifest
 
 _GEO_META = {"version": "1.1.0", "primary_column": "geometry",
@@ -478,7 +479,7 @@ def _points_src(path, n=2_000, seed=7):
 
 
 def test_multipoint_is_refused_rather_than_given_a_meaningless_column(tmp_path):
-    """A MultiPoint reaches VertexPipeline (nesting depth 1) and has the same
+    """A MultiPoint reaches GeometryPipeline (nesting depth 1) and has the same
     Arrow shape as a LineString, so nothing structural stops DP from running down
     it - and the result would be a deterministic column of nonsense over an
     unordered bag of points. Refused on the geometry type instead."""

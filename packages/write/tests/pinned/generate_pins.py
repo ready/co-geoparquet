@@ -57,7 +57,7 @@ def _write(path, geoms, extra):
 
 
 #: One point input and one polygon input - the two row grains, which route to
-#: FeaturePipeline and VertexPipeline respectively.
+#: PointPipeline and GeometryPipeline respectively.
 PINS = {
     "points": (_points_src, dict(row_group_size=100)),
     "polygons": (_polygons_src, dict(row_group_size=100, level_bytes=320,

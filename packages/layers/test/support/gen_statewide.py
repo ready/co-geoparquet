@@ -22,7 +22,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from shapely import Point, to_wkb
 
-from co_geoparquet.pipeline import FeatureConfig, FeaturePipeline
+from co_geoparquet.pipeline import PointConfig, PointPipeline
 
 DATA = Path(__file__).resolve().parents[4] / "viewer" / "data"
 
@@ -45,10 +45,10 @@ def main() -> None:
     # Explicit targets rather than the derived ladder: a small fixture with a REAL ladder
     # is what `planView` needs to exercise level selection, and deriving one from 400k rows
     # would give a single rung.
-    cfg = FeatureConfig(out_parquet=out, out_manifest=DATA / "statewide.gpqm",
+    cfg = PointConfig(out_parquet=out, out_manifest=DATA / "statewide.gpqm",
                         row_group_size=2_000,
                         targets=(5_000, 20_000, 80_000, 320_000))
-    FeaturePipeline(cfg).run(str(src))
+    PointPipeline(cfg).run(str(src))
     src.unlink()
     # Only the manifest is committed: both tests decode the `.gpqm` and never open the
     # Parquet, and a 4.9 MB file nothing reads has no business in the repo.

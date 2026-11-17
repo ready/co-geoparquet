@@ -28,7 +28,7 @@ This file does that, keeping the same offline-safe convention:
 Rows are reordered by `(lod_level, hilbert)` during the build, so every check
 here joins output rows back to input rows via an attribute column
 (`id`/`name`) rather than comparing by position — see `pipeline.py`'s
-`FeaturePipeline`/`VertexPipeline` docstrings and the task-19 brief.
+`PointPipeline`/`GeometryPipeline` docstrings and the task-19 brief.
 """
 import json
 import math
@@ -46,7 +46,7 @@ from co_geoparquet.cli import main as cli_main
 
 #: Web Mercator quantization is documented (core/quantize.py) as 18.7 mm at
 #: the equator. This is the ceiling we assert against for POINT round-trips
-#: (which go through FeaturePipeline's int32 quantize/de-quantize); measured
+#: (which go through PointPipeline's int32 quantize/de-quantize); measured
 #: deviation over the fixtures below tops out around 10-11 mm, comfortably
 #: inside it. Line/polygon vertices are never quantized - `io/geometry.py`'s
 #: `GeoArrowGeometry.from_wkb` decodes WKB straight to full double-precision

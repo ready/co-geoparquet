@@ -1,19 +1,15 @@
 """A decoded GeoArrow geometry array, plus every primitive built on it: the WKB
-decode, per-feature bbox/centroid/Hilbert stats, the WKB round-trip a writer
-needs, the ring boundaries a Douglas-Peucker pass needs, and the opt-in
-per-vertex error column.
+decode, the WKB round-trip a writer needs, the ring boundaries a Douglas-Peucker
+pass needs, and the opt-in per-vertex error column. Per-feature stats - bbox
+centre, extent, renderability - are SQL (`lod.features_sql`), not this.
 
 `GeoArrowGeometry.from_wkb` decodes once; `.leaf`/`.counts` are computed on
-first use and cached, so a caller wanting several of `coords`, `feature_stats`
-and `extents` together only pays for one pass over the geometry's list
-nesting - what lets `build/feature_builder.py`'s per-batch prep read that
-nesting once for `counts` and `extents()`. The opt-in `vertex_err` column needs
-RING boundaries, which the feature-level cache cannot supply, so it runs
+first use and cached, so a caller wanting several of `coords` and `counts` only
+pays for one pass over the geometry's list nesting. The opt-in `vertex_err` column
+needs RING boundaries, which the feature-level cache cannot supply, so it runs
 `_ring_bounds` of its own - but it takes the cached per-feature `counts` rather
 than walking again for them. A batch built with `vertex_err=True` therefore reads
-the nesting twice in total: one shared walk for `counts`/`extents()`, plus
-`_ring_bounds`. Measured by instrumenting both walk functions and replaying
-`_prepare_batch`'s `counts` -> `extents()` -> `vertex_err()` sequence.
+the nesting twice in total.
 
 Measured on 400k real California buildings, all three routes producing byte-identical
 coordinates:
@@ -39,7 +35,6 @@ from geoarrow.types import GeometryType
 import numpy as np
 import pyarrow as pa
 
-from ..core.hilbert import xy_to_hilbert
 from ..core.quantize import lonlat_to_xy
 from ..core.simplify import VERR_INFINITE, quantize_errors, vertex_errors_ranges
 
@@ -84,13 +79,13 @@ class GeoArrowGeometry:
 
     `depth` is a dict lookup on `geom_type` decided at decode time. `counts` and
     `leaf` walk the list nesting on first use and cache the result (`_walk`), so
-    a caller wanting several of `feature_stats`/`extents`/`coords` together
+    a caller wanting several of `counts`/`coords` together
     shares one walk instead of repeating it. `wkb_storage` does not touch that
     cache at all - it re-serializes `array` through GeoArrow's own conversion,
     not a call to either walk function below. `vertex_err` shares the cached
     `counts` but still runs `_ring_bounds` for the ring boundaries the
     feature-level cache cannot supply, so it costs one additional walk - a caller
-    running `counts`/`extents()` and then `vertex_err()`, as `_prepare_batch` does
+    running `counts` and then `vertex_err()`, as `_prepare_batch` does
     when `vertex_err=True`, reads the nesting twice in total (measured by
     instrumenting both walk functions and replaying that exact call sequence).
     """
@@ -130,20 +125,6 @@ class GeoArrowGeometry:
         leaf, _ = self._walk()
         return np.asarray(leaf.field(0)), np.asarray(leaf.field(1))
 
-    def extents(self):
-        """Quantized bbox extent per feature - `max(x1-x0, y1-y0)`.
-
-        The one value `build/feature_builder.py`'s batch prep wants. Runs the same
-        per-feature loop as `feature_stats` but skips its Hilbert index: the
-        streaming batch prep takes `_h` from the sidecar's precomputed `hilbert`
-        column instead, so computing one here would be work nothing reads.
-        """
-        return _feature_stats(self, with_hilbert=False)[1]
-
-    def feature_stats(self, min_vertices=2):
-        """`(hilbert, ext, keep, lon, lat, finite)` - was `_feature_stats`."""
-        return _feature_stats(self, min_vertices=min_vertices)
-
     def wkb_storage(self):
         return _wkb_storage(self.array, self.geom_type)
 
@@ -163,14 +144,14 @@ def _decode_wkb(wkb, promote_multi=False):
     This keeps the full ring/part nesting intact -- it IS the column we write,
     not an input to further flattening.
 
-    `promote_multi` matters because `build/feature_builder.py` decodes one batch at a
+    `promote_multi` matters because `build/geometry_builder.py` decodes one batch at a
     time. Forcing it the same way for every batch of one file (see that module's
     `_geometry_summary`)
     stops a batch boundary splitting one homogeneous decode into two different Parquet
     schemas: a batch of only single-part features must still decode to the same GeoArrow type
     as one that is not, whenever ANY feature in the file is multi-part. The default is off
     because a single batch, decoded on its own, has no way to know whether some other batch
-    in the same file is multi-part; `feature_builder.py` pre-scans the file for that and passes
+    in the same file is multi-part; `geometry_builder.py` pre-scans the file for that and passes
     `promote_multi=True` down when it finds one.
     """
     arr = pa.array(np.asarray(wkb, dtype=object), type=pa.large_binary())
@@ -213,11 +194,11 @@ def _decode_wkb(wkb, promote_multi=False):
 
 def _wkb_storage(nested_storage, geom_type):
     """Convert a nested GeoArrow storage array (as `_decode_wkb` returns it, and
-    as `build/feature_builder.py`'s `_prepare_batch` obtains it through
+    as `build/geometry_builder.py`'s `_prepare_batch` obtains it through
     `GeoArrowGeometry.from_wkb`, extension type already stripped) back into a flat
     binary WKB `geometry` leaf.
 
-    Same conversion `build/density_builder.py` does for points
+    Same conversion `build/point_builder.py` does for points
     (`ga.point().wrap_array(...)` then `ga.as_wkb(...)`), generalised to
     whichever of the six GeoParquet geometry families `geom_type` names -
     including depth-3 MultiPolygon, which real building footprints are.
@@ -273,8 +254,8 @@ _VERR_FIELD = pa.field("element", pa.uint8(), nullable=False)
 #: a LineString (`list<struct<x, y>>`), so nothing about the array says which it is -
 #: and running Douglas-Peucker down a bag of unordered points would produce a
 #: perfectly deterministic column of nonsense. Refused explicitly instead, on the
-#: geometry TYPE, which `build/feature_builder.py` knows before it writes anything. Plain
-#: Point never reaches here at all (FeaturePipeline handles depth 0, and warns).
+#: geometry TYPE, which `build/geometry_builder.py` knows before it writes anything. Plain
+#: Point never reaches here at all (PointPipeline handles depth 0, and warns).
 _VERR_UNSUPPORTED = ("Point", "MultiPoint")
 
 
@@ -292,7 +273,7 @@ def vertex_err_array(geometry, geom_type=None, counts=None):
     A ring with any non-finite source coordinate gets 255 throughout: the grid
     value for a NaN is meaningless, so is any deviation computed from it, and 255
     means "keep" - over-keeping a feature that is already excluded from every
-    manifest layer (`_feature_stats` marks it unrenderable) is the harmless
+    manifest layer (Stage 1 marks it unrenderable) is the harmless
     direction. Deterministic, so the same input always produces the same column.
 
     `geom_type` is the GeoParquet family name, checked against
@@ -338,50 +319,6 @@ def vertex_err_array(geometry, geom_type=None, counts=None):
         pa.array(offsets.astype(np.int32), type=pa.int32()),
         pa.array(values, type=pa.uint8()),
         type=pa.list_(_VERR_FIELD))
-
-
-def _feature_stats(geom, min_vertices=2, with_hilbert=True):
-    """Per-feature centroid, extent and renderability, batched Hilbert index.
-
-    A feature with fewer than `min_vertices` coordinates or a non-finite one is
-    unrenderable (mirrors build/density_builder.py's `good` mask for points) — kept as a
-    row, never dropped, just excluded from every manifest layer.
-
-    `with_hilbert=False` (from `extents()`) skips only the final
-    `xy_to_hilbert` call; the centroid/extent loop above it is untouched, since
-    `io/reader.py`'s `feature_metadata` computes the same `cx`/`cy`/`ext` in SQL and the two must
-    agree row for row.
-    """
-    n_feat = len(geom.array)
-    leaf, counts = geom.leaf, geom.counts
-    lon = np.asarray(leaf.field(0))
-    lat = np.asarray(leaf.field(1))
-
-    x_all, y_all = lonlat_to_xy(lon, lat)
-    finite = np.isfinite(lon) & np.isfinite(lat)
-
-    offs = np.zeros(n_feat + 1, dtype=np.int64)
-    np.cumsum(counts, out=offs[1:])
-
-    cx = np.zeros(n_feat, dtype=np.int64)
-    cy = np.zeros(n_feat, dtype=np.int64)
-    ext = np.zeros(n_feat, dtype=np.int64)
-    keep = np.zeros(n_feat, dtype=bool)
-    for i in range(n_feat):
-        lo, hi = int(offs[i]), int(offs[i + 1])
-        if hi - lo < min_vertices or not finite[lo:hi].all():
-            continue
-        xs, ys = x_all[lo:hi], y_all[lo:hi]
-        x0, x1 = int(xs.min()), int(xs.max())
-        y0, y1 = int(ys.min()), int(ys.max())
-        cx[i], cy[i] = (x0 + x1) // 2, (y0 + y1) // 2
-        ext[i] = max(x1 - x0, y1 - y0)
-        keep[i] = True
-
-    h = np.full(n_feat, -1, dtype=np.int64)
-    if with_hilbert and keep.any():
-        h[keep] = xy_to_hilbert(cx[keep], cy[keep])
-    return h, ext, keep, lon, lat, finite
 
 
 def _flatten_with_counts(cur):
