@@ -151,7 +151,7 @@ class TestPointStreamingWKB:
 # 5. The streaming WKB build is deterministic: the same input, built twice,
 #    produces byte-identical Parquet and manifest layers. (There is only one
 #    build path now - `VertexPipeline.build` is an unconditional
-#    `_DensityBuilder` call - so this is no longer a streaming-vs-in-memory
+#    `FeatureBuilder` build - so this is no longer a streaming-vs-in-memory
 #    comparison; it is a reproducibility check on that one path.)
 # ---------------------------------------------------------------------------
 

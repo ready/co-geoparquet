@@ -14,7 +14,7 @@ import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .build import DensityBuilder
+from .build import DensityBuilder, FeatureBuilder
 from .build.density_builder import PointSource
 from .io.reader import GeoParquetReader
 from .io.writer import RESERVED_PREFIX, VALID_ENCODINGS, VERTEX_ERR_COLUMN
@@ -103,17 +103,36 @@ def _check_no_reserved_columns(names):
 
 
 class _Pipeline:
-    """What both pipelines share: they hold a config, and `run` is an alias for `build`.
+    """What both pipelines share: a config in, a `BuildResult` out.
 
-    `run` existed twice, identically, as a two-line method. It stays as the name callers
-    use; it is just not written out once per subclass any more.
+    `build` opens the source once, as a `GeoParquetReader`, hands it to the builder the
+    subclass makes from its config (`_builder`), and reports the builder's stats. A
+    pipeline decides which builder and what to feed it; the builder does the work.
     """
 
     def __init__(self, config: BuildConfig):
         self.config = config
 
-    def build(self, src) -> BuildResult:
+    def _builder(self, reader):
+        """`(builder, input)` for one open source."""
         raise NotImplementedError
+
+    def build(self, src) -> BuildResult:
+        """Build from a GeoParquet path or an open `GeoParquetReader` (left open)."""
+        cfg = self.config
+        if not isinstance(src, GeoParquetReader):
+            with GeoParquetReader(src, threads=cfg.threads,
+                                  memory_limit=cfg.memory_limit) as reader:
+                return self.build(reader)
+        t0 = time.perf_counter()
+        builder, source = self._builder(src)
+        stats = builder.build(source)
+        seconds = time.perf_counter() - t0
+        return BuildResult(
+            parquet=Path(cfg.out_parquet), manifest=Path(cfg.out_manifest),
+            rows=stats["rows"], features=stats.get("features"), levels=stats["layers"],
+            parquet_bytes=stats["parquet_bytes"], manifest_bytes=stats["manifest_bytes"],
+            seconds=seconds, stages={"build": seconds})
 
     def run(self, src) -> BuildResult:
         return self.build(src)
@@ -141,57 +160,27 @@ class FeaturePipeline(_Pipeline):
                 "lines and polygons). An artifact holds one family: split the input by "
                 "geometry type and build each separately.")
 
-    def build(self, src) -> BuildResult:
-        """Build from a GeoParquet path or an open `GeoParquetReader`.
-
-        A point occupies one row, so quantizing is per row: DuckDB does it while it
-        reads, and the source is never held whole or copied.
-        """
-        if not isinstance(src, GeoParquetReader):
-            with GeoParquetReader(src, threads=self.config.threads,
-                                 memory_limit=self.config.memory_limit) as reader:
-                return self.build(reader)
-
+    def _builder(self, reader):
+        """A point occupies one row, so quantizing is per row: DuckDB does it as it reads
+        (`PointSource`), and the source is never held whole or copied."""
         cfg = self.config
-        t0 = time.perf_counter()
-
         if cfg.vertex_err:
-            # Not an error: `vertex_err` lives on BuildConfig so one flag works
-            # for any input (see BuildConfig), and a user pointing it at a point
-            # file has asked for something that does not exist rather than
-            # something wrong. A point IS its own geometry - there is no chord it
-            # deviates from - so there is nothing to record.
+            # Not an error: `vertex_err` lives on BuildConfig so one flag works for any
+            # input, and a point has no chord to deviate from - nothing to record.
             warnings.warn(
                 "vertex_err=True has no effect on a point build: a point has no "
                 "vertex error to record. Ignoring it; the output carries no "
                 f"{VERTEX_ERR_COLUMN!r} column.",
-                UserWarning, stacklevel=3)
-
-        # Quantized as it is read: the builder's DuckDB connection computes the grid
-        # coordinates and the Hilbert key from the source in place, so no copy of the
-        # input is written (4.5 GB on the Overture US points, when there was one).
-        self._check_source(src)
-        stats = DensityBuilder(
+                UserWarning, stacklevel=4)
+        self._check_source(reader)
+        builder = DensityBuilder(
             cfg.out_parquet, cfg.out_manifest,
             memory_limit=cfg.memory_limit, threads=cfg.threads,
             batch_rows=cfg.batch_rows, spill_dir=cfg.spill_dir,
             encoding=cfg.encoding, row_group_size=cfg.row_group_size,
             targets=cfg.targets and list(cfg.targets), alpha=cfg.alpha,
-            lod_column=cfg.lod_column,
-            attribute_offsets=cfg.attribute_offsets).build(
-                PointSource(str(src.path), src.geometry_column))
-
-        seconds = time.perf_counter() - t0
-        return self._result(stats, seconds)
-
-    def _result(self, stats, seconds) -> BuildResult:
-        cfg = self.config
-        return BuildResult(
-            parquet=Path(cfg.out_parquet), manifest=Path(cfg.out_manifest),
-            rows=stats["rows"], features=None, levels=stats["layers"],
-            parquet_bytes=stats["parquet_bytes"],
-            manifest_bytes=stats["manifest_bytes"],
-            seconds=seconds, stages={"build": seconds})
+            lod_column=cfg.lod_column, attribute_offsets=cfg.attribute_offsets)
+        return builder, PointSource(str(reader.path), reader.geometry_column)
 
 
 
@@ -236,29 +225,16 @@ class VertexConfig(BuildConfig):
 class VertexPipeline(_Pipeline):
     """WKB -> feature levels -> one-row-per-feature GeoParquet geometry artifact."""
 
-    def build(self, src) -> BuildResult:
-        """Build from a GeoParquet path or an open `GeoParquetReader`, streaming.
-
-        The source is never decoded whole: `build/feature_builder.py` reads it in
-        batches, which is what keeps a line/polygon input tractable (a road
-        segment reaches 4,057 vertices).
-        """
-        if not isinstance(src, GeoParquetReader):
-            with GeoParquetReader(src, threads=self.config.threads,
-                                 memory_limit=self.config.memory_limit) as reader:
-                return self.build(reader)
-        return self._DensityBuilder(src)
-
-    def _DensityBuilder(self, src) -> BuildResult:
+    def _builder(self, reader):
+        """The source is never decoded whole: `FeatureBuilder` reads it in batches, which
+        is what keeps a line/polygon input tractable (a road segment reaches 4,057
+        vertices)."""
         cfg = self.config
-        from .build import FeatureBuilder
-
-        t0 = time.perf_counter()
         # The class selector ranks by it; the stroke selector (lines' default) ranks by
         # it first when there is a `class_order`. Unused by the area selector.
         class_column = ("class" if cfg.selector == "class" or cfg.class_order is not None
                         else None)
-        stats = FeatureBuilder(
+        builder = FeatureBuilder(
             cfg.out_parquet, cfg.out_manifest,
             selector=cfg.selector, class_column=class_column,
             n_levels=cfg.n_feature_levels, class_order=cfg.class_order,
@@ -268,15 +244,8 @@ class VertexPipeline(_Pipeline):
             sidecar_memory_limit=cfg.memory_limit, sort_memory_limit=cfg.memory_limit,
             batch_size=cfg.batch_size, encoding=cfg.encoding,
             lod_column=cfg.lod_column, vertex_err=cfg.vertex_err,
-            attribute_offsets=cfg.attribute_offsets).build(src)
-        seconds = time.perf_counter() - t0
-
-        return BuildResult(
-            parquet=Path(cfg.out_parquet), manifest=Path(cfg.out_manifest),
-            rows=stats["rows"], features=stats["features"], levels=stats["layers"],
-            parquet_bytes=stats["parquet_bytes"],
-            manifest_bytes=stats["manifest_bytes"],
-            seconds=seconds, stages={"build": seconds})
+            attribute_offsets=cfg.attribute_offsets)
+        return builder, reader
 
 
 

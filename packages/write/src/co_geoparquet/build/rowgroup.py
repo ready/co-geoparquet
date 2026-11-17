@@ -1,97 +1,98 @@
-"""Byte-bounded row-group planning for `build/feature_builder.py`: a row group
-closes when EITHER `row_group_size` rows or `target_bytes` of accumulated
-geometry bytes have been reached, whichever comes first, and never straddles
-an LOD level.
+"""Row groups: where one closes, and what is recorded about each.
 
-`build/density_builder.py` (the point path) is NOT built on this module. Points are
-fixed-width, so a plain row-count flush (slicing at `row_group_size`) is
-exactly right - there is no geometry-byte budget to plan against.
+A row group is the atomic fetch unit, so its size is a reader's cost. One closes at
+whichever comes first: an LOD level change (a row group never straddles one - the
+manifest's layer index IS the level), `row_group_size` rows, or - for geometry, whose
+rows are not fixed width (an LA building averages 11.6 vertices, a road segment reaches
+4,057) - `target_bytes` of raw geometry. Points are fixed width, so they cut on the
+first two alone.
+
+Raw geometry means coordinate volume, 16 B per vertex (two float64), not compressed page
+size: that is not known until after a row group is written, too late to decide where it
+closes. 16 B per vertex is `target_bytes`' own unit (262,144 B = 16,384 vertices).
 """
-import numpy as np
+from dataclasses import dataclass
 
-#: Same default as `VertexConfig.target_bytes` - the byte budget a row group
-#: closes against (in addition to `row_group_size`), so an outsized geometry
-#: row group - the atomic fetch unit - never forces a reader to pull far more
-#: than a viewport needs.
+import numpy as np
+import pyarrow as pa
+
+from ..io.writer import LEVEL_COLUMN
+
+#: Same default as `VertexConfig.target_bytes`.
 DEFAULT_TARGET_BYTES = 262_144
+
+#: The hidden per-row column the cut reads beside the sort's level (`LEVEL_COLUMN`) when
+#: the build budgets bytes: each row's raw geometry bytes.
+BYTES_COLUMN = "_bytes"
+
+
+@dataclass(frozen=True)
+class RowGroup:
+    """One written row group, as the manifest records it."""
+    level: int
+    hilbert_first: int
+    hilbert_last: int
+    row_start: int
+    row_count: int
+    #: The largest quantized feature extent in the group (geometry only).
+    max_extent: int | None = None
 
 
 def find_take(level, byte_per_row, row_group_size, target_bytes, final):
-    """How many of the pending rows (a prefix of `level`/`byte_per_row`) to
-    close as the next row group, or `None` if nothing in the buffer yet FORCES
-    a close (more data might still extend this group) - unless `final`, where
-    whatever is present must be flushed regardless (there is no more data, or
-    none is expected, to wait for).
+    """How many of the pending rows to close as the next row group, or `None` when
+    nothing yet forces a close and more rows may still extend it - unless `final`, when
+    whatever is pending is flushed.
 
-    A close is forced by whichever comes first: an LOD level change (`level`
-    differs from `level[0]`), accumulated geometry bytes reaching
-    `target_bytes` (`byte_per_row`'s running sum, closing AT the row that
-    crosses the line - never later - so a row group is never more than one
-    feature's geometry over budget), or the row count reaching
-    `row_group_size`.
+    Bytes close AT the row that crosses `target_bytes`, never later, so a row group is
+    never more than one feature's geometry over budget.
     """
     n = len(level)
+    forced = []
     level_diff = np.flatnonzero(level != level[0])
-    cum = np.cumsum(byte_per_row)
-    byte_over = np.flatnonzero(cum >= target_bytes)
-
-    genuine = []
     if len(level_diff):
-        genuine.append(int(level_diff[0]))
-    if len(byte_over):
-        genuine.append(int(byte_over[0]) + 1)
+        forced.append(int(level_diff[0]))
+    if target_bytes is not None:
+        over = np.flatnonzero(np.cumsum(byte_per_row) >= target_bytes)
+        if len(over):
+            forced.append(int(over[0]) + 1)
     if n >= row_group_size:
-        genuine.append(row_group_size)
-
-    if genuine:
-        return min(genuine)
+        forced.append(row_group_size)
+    if forced:
+        return min(forced)
     return n if final else None
 
 
-def plan_byte_bounded_row_groups(level, byte_per_row, row_group_size, target_bytes):
-    """Full-array row-group plan over an already `(level, hilbert)`-sorted
-    array: apply `find_take` repeatedly until every row is covered.
+class RowGroupCutter:
+    """Cuts a stream of `(level, hilbert)`-sorted tables into row groups.
 
-    Unlike the streaming path - which must wait for more batches when no
-    boundary is visible yet in what has arrived so far - the whole array is
-    already in memory here, so every call is `final=True`: there is no more
-    data to wait for, and each step always makes forward progress.
-
-    Returns `[(level, lo, hi), ...]` row-index bounds covering
-    `[0, len(level))`, in order. `level` may include a distinguished "not a
-    real LOD level" sentinel (e.g. `NULL_LEVEL`) for a trailing block of
-    unrenderable rows - it is planned exactly like any other level value here;
-    a caller decides separately which entries feed a manifest layer.
+    `push` takes the next table and yields every row group it completes; `finish` yields
+    the rest. Rows are carried across pushes until a boundary is certain, so where a
+    group closes never depends on how the input happened to be batched.
     """
-    n = len(level)
-    # The same closing rule as `find_take`, evaluated with two precomputed arrays instead of
-    # by re-scanning the remaining suffix on every row group.
-    #
-    # Calling `find_take(level[lo:], byte_per_row[lo:], ...)` in a loop is quadratic: each
-    # call runs `flatnonzero` and `cumsum` over everything left, so the total is
-    # O(n^2 / row_group_size). Measured on this machine at row_group_size=10,000: 0.026 s at
-    # 400k rows, 0.41 s at 1.6M, 6.5 s at 6.4M -- 4x the rows for 16x the time, which puts a
-    # 125M-row build into tens of minutes of planning alone. The boundaries this produces are
-    # identical; only the work to find them changes.
-    cum = np.cumsum(byte_per_row)
-    # Row indices where the level changes, so the next change after `lo` is one lookup.
-    changes = np.flatnonzero(level[1:] != level[:-1]) + 1
 
-    plan = []
-    lo = 0
-    while lo < n:
-        # First level change strictly after `lo`; `n` when this is the last level.
-        ci = int(np.searchsorted(changes, lo, side="right"))
-        take = (int(changes[ci]) if ci < len(changes) else n) - lo
+    def __init__(self, row_group_size, target_bytes=None):
+        self.row_group_size = row_group_size
+        self.target_bytes = target_bytes
+        self._pending = None
 
-        # First row at which the bytes accumulated since `lo` reach the budget, closing AT
-        # that row so a row group is never more than one feature's geometry over budget.
-        base = int(cum[lo - 1]) if lo > 0 else 0
-        over = int(np.searchsorted(cum, base + target_bytes, side="left"))
-        if over < n:
-            take = min(take, over - lo + 1)
+    def push(self, table):
+        if table.num_rows:
+            self._pending = (table if self._pending is None
+                             else pa.concat_tables([self._pending, table]))
+            yield from self._cut(final=False)
 
-        take = min(take, row_group_size)
-        plan.append((int(level[lo]), lo, lo + take))
-        lo += take
-    return plan
+    def finish(self):
+        yield from self._cut(final=True)
+
+    def _cut(self, final):
+        while self._pending is not None and self._pending.num_rows:
+            t = self._pending
+            level = t.column(LEVEL_COLUMN).to_numpy(zero_copy_only=False)
+            size = (t.column(BYTES_COLUMN).to_numpy(zero_copy_only=False)
+                    if self.target_bytes is not None else None)
+            take = find_take(level, size, self.row_group_size, self.target_bytes, final)
+            if take is None:
+                return
+            yield t.slice(0, take)
+            self._pending = t.slice(take)
+        self._pending = None
