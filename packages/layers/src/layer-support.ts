@@ -5,7 +5,7 @@
  * `@geoarrow/deck.gl-geoarrow` layer instances, and importing that package pulls in its
  * compiled `dist/layers/a5-layer.js`, which is broken under plain Node ESM (see the
  * containment comment in `index.ts` and the module docstring in `layers.ts`). Everything
- * in *this* module imports only `apache-arrow`, `@loaders.gl/geoarrow` (metadata and
+ * in *this* module imports only `apache-arrow`, `@loaders.gl/core/geoarrow` (metadata and
  * layout inspection only -- no loaders, no workers, and it resolves cleanly under plain
  * Node ESM), and this package's own `buffer.ts` / `manifest.ts` / `geoarrow.ts` /
  * `view-plan.ts`, none of which has that problem (and the
@@ -18,8 +18,8 @@
  * exported because an app driving its own render loop over the same streaming path needs
  * exactly the same set arithmetic to decide what stays on screen.
  */
-import type { RecordBatch } from "apache-arrow";
-import { getGeoArrowGeometryInfo } from "@loaders.gl/geoarrow";
+import { Field, type RecordBatch } from "apache-arrow";
+import { getGeoArrowGeometryInfo } from "@loaders.gl/core/geoarrow";
 
 import { probeExists } from "./buffer.js";
 import type { FetchLike, FetchStats } from "./buffer.js";
@@ -28,30 +28,25 @@ import type { GeometryFamily } from "./geoarrow.js";
 import { geoArrowType } from "./geometry-types.js";
 import type { Bbox, ViewPlan } from "./query.js";
 import type { RowGroupFetcher } from "./view-plan.js";
+import type { COGeoParquetSource } from "./source.js";
 
 /**
- * What `COGeoParquetLayer` hands to its `onFetcher` prop when it opened the artifact itself
- * (i.e. the caller passed no `fetchRowGroup`) -- the handle an app needs for the two things
- * the layer cannot do for it: frame the artifact (`ready.bbox`) and show what has crossed
- * the wire (`stats()`).
+ * The internal reader handle behind a source: what `hyparquet.ts`'s fetcher and
+ * `plain.ts`'s `PlainSource` both provide, and what `source.ts` drives. Not exported from
+ * the package barrel -- the public handle is the `COGeoParquetSource` class.
  *
- * Structurally the `HyparquetFetcher` that `@ready.net/co-geoparquet-layers/hyparquet` returns, minus its
- * `fetchRowGroup`, and restated here WITHOUT hyparquet's own types so that `layers.d.ts`
- * stays type-checkable for a consumer who never installed hyparquet (it is an optional peer
- * dependency). `metadata` is therefore `unknown` here: a caller who actually wants the
- * typed `FileMetaData` should construct the fetcher themselves via
- * `createHyparquetFetcher` and pass its `fetchRowGroup` in, which is the more explicit
- * arrangement anyway.
+ * Restated WITHOUT hyparquet's own types so that this module stays type-checkable for a
+ * consumer who never installed hyparquet (an optional peer dependency); `metadata` is
+ * therefore `unknown` here.
  *
  * `fetchRowGroup` is not part of THIS interface because the two read paths do not share
  * one: a manifest-backed read goes through hyparquet's `RowGroupFetcher`
  * ({@link COGeoParquetFetcher} below), while a manifest-less one goes through parquet-wasm,
  * which produces Arrow record batches directly and has no `FeatureBatch` stage to expose
- * (`@ready.net/co-geoparquet-layers/plain`). Everything an app actually reads off the handle -- `ready`,
- * `schema()`, `stats()` -- is common to both, so `onFetcher` is typed against the common
- * part.
+ * (`@ready.net/co-geoparquet-layers/plain`). Everything common to both -- `ready`,
+ * `schema()`, `stats()` -- is typed here.
  */
-export interface COGeoParquetSource {
+export interface ReaderHandle {
   readonly ready: Promise<{
     /** GeoArrow nesting depth (0 Point .. 3 MultiPolygon), from the manifest's own
      *  `geometry_types` (layout 0.2) or the Parquet's GeoParquet `geo` metadata. */
@@ -80,10 +75,10 @@ export interface COGeoParquetSource {
   dispose(): void;
 }
 
-/** A {@link COGeoParquetSource} that also turns row ranges into decoded columns -- what
- *  `@ready.net/co-geoparquet-layers/hyparquet`'s `createHyparquetFetcher` returns, and what a caller passes to
- *  `COGeoParquetLayer`'s `fetchRowGroup` prop or to `streamViewPlan` directly. */
-export interface COGeoParquetFetcher extends COGeoParquetSource {
+/** A {@link ReaderHandle} that also turns row ranges into decoded columns -- what
+ *  `@ready.net/co-geoparquet-layers/hyparquet`'s `createHyparquetFetcher` returns (deprecated
+ *  subpath). */
+export interface COGeoParquetFetcher extends ReaderHandle {
   readonly fetchRowGroup: RowGroupFetcher;
 }
 
@@ -113,7 +108,7 @@ export interface COGeoParquetColumn {
 }
 
 /** Wire counters plus what the fetcher's two caches are doing -- the whole data source for
- *  a stats overlay. Named here rather than in `hyparquet.ts` so `layers.ts` can type `onFetcher`
+ *  a stats overlay. Named here rather than in `hyparquet.ts` so `source.ts` can type it
  *  without importing that module (see {@link COGeoParquetFetcher}); `hyparquet.ts`
  *  re-exports it as its own `HyparquetStats`. */
 export interface COGeoParquetFetchStats extends FetchStats {
@@ -165,74 +160,61 @@ export interface COGeoParquetLoadStats {
   readonly qMin: number;
 }
 
-/**
- * Where `COGeoParquetLayer` should get its manifest from -- one of three answers, in
- * decreasing order of how much the caller already knows:
- *
- *   - `"url"`: a manifest URL it fetches itself (via `io.ts`'s `readManifest`);
- *   - `"inline"`: one the caller already has in hand (tests, SSR, or sharing a single
- *     fetch across multiple layers);
- *   - `"parquet"`: NO manifest was named at all, only the Parquet -- so the layer looks for
- *     the companion manifest BESIDE it ({@link companionManifestUrl}) and, if there is
- *     none, either fails or reads the file as plain GeoParquet
- *     ({@link planParquetSource}).
- */
-export type ManifestSource =
-  | { readonly kind: "url"; readonly url: string }
-  | { readonly kind: "inline"; readonly manifest: Manifest }
-  | { readonly kind: "parquet"; readonly parquetUrl: string };
+/** Props earlier releases of `COGeoParquetLayer` took, and what replaces each. */
+const REMOVED_LAYER_PROPS: readonly (readonly [prop: string, replacement: string])[] = [
+  ["manifestUrl", "`source` (the manifest is always the companion `<name>.gpqm` beside the Parquet)"],
+  ["manifest", "`source` (the manifest is always the companion `<name>.gpqm` beside the Parquet)"],
+  ["fetchRowGroup", "`source` (a `COGeoParquetSource`; to read through another Parquet reader, hand the source's batches to your own layer)"],
+  ["onFetcher", "`onSource` (the handle's `ready`/`schema()`/`stats()`/`dispose()` are now `getMetadata()`/`getColumns()`/`getTelemetry()`/`close()`)"],
+];
 
 /**
- * Validate and normalize `COGeoParquetLayer`'s `manifestUrl` / `manifest` / `parquetUrl`
- * props: exactly one of the three names the artifact. Split out as its own pure function so
- * this validation -- easy to get subtly wrong, e.g. silently preferring one prop when both
- * are set -- is unit-testable without constructing the layer itself.
+ * The upgrade notice for any REMOVED prop `props` still sets, or `null` when it sets none.
  *
- * `parquetUrl` carries TWO meanings, distinguished by whether a manifest source is also
- * present, and both are deliberate:
- *
- *   - ALONE, it is the artifact-naming prop this function returns as `kind: "parquet"`: the
- *     caller has a `.parquet` URL and nothing else, which is the ordinary situation for
- *     anyone who did not build a co-geoparquet artifact.
- *   - BESIDE `manifestUrl` or `manifest`, it is instead
- *     the companion-Parquet OVERRIDE (see {@link resolveParquetUrl}): the manifest is the
- *     source, and this says where its companion file actually lives (a mirror, a signed
- *     URL, or an inline manifest with no base URL to resolve against). It is not a second
- *     source, so it is not a conflict.
- *
- * `manifestUrl` and `manifest` together IS a conflict -- two manifests, no rule for
- * choosing -- and so is naming nothing at all.
+ * deck.gl ignores a prop a layer does not declare, so without this an app upgraded with
+ * `manifestUrl` (or `fetchRowGroup`, ...) still in place gets a silently blank layer --
+ * no request, no error. A pure function so the wording is testable without the layer.
  */
-export function resolveManifestSource(props: {
-  readonly manifestUrl?: string | null | undefined;
-  readonly manifest?: Manifest | null | undefined;
-  readonly parquetUrl?: string | null | undefined;
-}): ManifestSource {
-  const hasUrl = props.manifestUrl !== undefined && props.manifestUrl !== null;
-  const hasManifest = props.manifest !== undefined && props.manifest !== null;
-  const hasParquet = props.parquetUrl !== undefined && props.parquetUrl !== null;
-  if (hasUrl && hasManifest) {
-    throw new Error(
-      "COGeoParquetLayer: exactly one of `manifestUrl`, `manifest` or `parquetUrl` must be " +
-        "supplied to name the artifact (`manifestUrl` and `manifest` both were)",
-    );
-  }
-  if (hasUrl) {
-    // Non-null: hasUrl is true only when props.manifestUrl is neither undefined nor null.
-    return { kind: "url", url: props.manifestUrl! };
-  }
-  if (hasManifest) {
-    // Non-null: hasManifest is true only when props.manifest is neither undefined nor null.
-    return { kind: "inline", manifest: props.manifest! };
-  }
-  if (hasParquet) {
-    // Non-null: hasParquet is true only when props.parquetUrl is neither undefined nor null.
-    return { kind: "parquet", parquetUrl: props.parquetUrl! };
-  }
-  throw new Error(
-    "COGeoParquetLayer: exactly one of `manifestUrl`, `manifest` or `parquetUrl` must be " +
-      "supplied to name the artifact (neither was)",
+export function removedLayerPropsNotice(props: object): string | null {
+  const bag = props as Readonly<Record<string, unknown>>;
+  const present = REMOVED_LAYER_PROPS.filter(([prop]) => bag[prop] !== undefined && bag[prop] !== null);
+  if (present.length === 0) return null;
+  return (
+    "COGeoParquetLayer: " +
+    present.map(([prop, replacement]) => `\`${prop}\` was removed; use ${replacement}`).join("; ") +
+    ". The removed prop is ignored -- see the migration note in the deck.gl layer guide."
   );
+}
+
+/**
+ * Resolve `COGeoParquetLayer`'s `source` / `parquetUrl` props to the source the layer reads
+ * through, and whether the layer OWNS it (built it, so must close it). Split out as its own
+ * pure function so the rule -- easy to get subtly wrong, e.g. silently preferring one prop
+ * when both are set -- is unit-testable without constructing the layer itself.
+ *
+ *   - `source` wins over `parquetUrl` (the deprecated shorthand for a string `source`);
+ *   - a string (from either prop) is handed to `build`, and the result is owned;
+ *   - a source object is used as-is and is NOT owned -- the caller may share it, so the
+ *     layer never closes it;
+ *   - neither set (absent or `null`) gives `null`: nothing to draw yet;
+ *   - both set to different values throws. The same string in both is not a conflict.
+ */
+export function resolveLayerSource(
+  props: {
+    readonly source?: string | COGeoParquetSource | null | undefined;
+    readonly parquetUrl?: string | null | undefined;
+  },
+  build: (url: string) => COGeoParquetSource,
+): { source: COGeoParquetSource; owned: boolean } | null {
+  const source = props.source ?? null;
+  const parquetUrl = props.parquetUrl ?? null;
+  if (source !== null && parquetUrl !== null && source !== parquetUrl) {
+    throw new Error("COGeoParquetLayer: pass either source or parquetUrl, not both");
+  }
+  const named = source ?? parquetUrl;
+  if (named === null) return null;
+  if (typeof named === "string") return { source: build(named), owned: true };
+  return { source: named, owned: false };
 }
 
 /** Parquet file extensions {@link companionManifestUrl} recognises, matched
@@ -448,13 +430,12 @@ export async function planParquetSource(
  * warning about a large download. Now that falling back is the DEFAULT route for a bare
  * `.parquet`, an ordinary successful load must not announce itself like an incident -- so
  * this names the file and the route and stops. An app that wants to show the size has it on
- * the source handle (`ready.byteLength`, via `onFetcher`) and can present it in its own UI,
+ * the source handle (`getMetadata()`' `byteLength`, via `COGeoParquetLayer`'s `onSource`) and can present it in its own UI,
  * where a number belongs.
  *
  * A pure function, and exported, so that "no sizes in the notice" is a property with a test
- * rather than a convention: the string is built inside `layers.ts`'s `_openPlain`, which
- * cannot be imported under plain Node at all (see that module's docstring), so a message
- * composed inline there could never be checked.
+ * rather than a convention: it is printed by `source.ts` when it opens a manifest-less file,
+ * and a message composed inline there would be checked only by capturing `console.warn`.
  */
 export function plainModeNotice(parquetUrl: string): string {
   return (
@@ -632,11 +613,8 @@ export function resolveParquetUrl(
  * IS the GeoArrow layout and a `BYTE_ARRAY` leaf IS WKB, whichever way the `encoding` key
  * went missing. Only a header that says neither is refused as legacy.
  *
- * Called from `layers.ts`'s `_openManifest`, for both `manifestUrl`- and
- * `manifest`-supplied sources (see `resolveManifestSource`) -- a caller who already has a
- * decoded `Manifest` in hand bypasses `io.ts`'s `readManifest` entirely, so the guard
- * cannot live there alone; it has to run wherever `COGeoParquetLayer` actually obtains its
- * manifest. Kept here (not inline in the untestable `layers.ts`) so both rejection paths,
+ * Called from `source.ts` wherever it obtains a manifest, so a rejected encoding
+ * surfaces the same way for every caller of the source. Kept here (not inline in the untestable `layers.ts`) so both rejection paths,
  * and the accepting `"geoarrow"` case, are exercised directly under `node --test`.
  */
 export function assertRenderableEncoding(header: ManifestHeader): void {
@@ -789,7 +767,7 @@ export function familyForRecordBatch(batch: RecordBatch): GeometryFamily {
 
 /**
  * Check every GeoArrow-tagged column in `batch` against the physical Arrow type underneath
- * it, via `@loaders.gl/geoarrow`'s `getGeoArrowGeometryInfo`.
+ * it, via `@loaders.gl/core/geoarrow`'s `getGeoArrowGeometryInfo`.
  *
  * The `ARROW:extension:name` tag and the Arrow type are two independent claims about one
  * column, and nothing in the format forces them to agree. For an artifact this package
@@ -817,7 +795,12 @@ export function assertGeoArrowLayout(batch: RecordBatch): void {
     // check: any other extension tag belongs to something this package does not draw.
     if (tag === undefined || geoArrowType(tag) === undefined) continue;
 
-    const info = getGeoArrowGeometryInfo(field);
+    // loaders.gl 5 reads the extension tag too: it returns null for a mismatched tag and
+    // narrows `compatibleEncodings` to the tag when they agree. This check wants the
+    // answer from the physical type alone, so inspect the field with the tag removed.
+    const untagged = new Map(field.metadata);
+    untagged.delete("ARROW:extension:name");
+    const info = getGeoArrowGeometryInfo(new Field(field.name, field.type, field.nullable, untagged));
     if (info === null) {
       throw new Error(
         `COGeoParquetLayer: column "${field.name}" is tagged ${JSON.stringify(tag)} but its ` +
@@ -836,3 +819,12 @@ export function assertGeoArrowLayout(batch: RecordBatch): void {
     }
   }
 }
+
+/** Rows expected on screen per view (`planView`'s budget) when the caller says nothing --
+ *  `COGeoParquetLayer`'s `budget` default and `COGeoParquetSource`'s read default, one value
+ *  so the two cannot drift apart. */
+export const DEFAULT_BUDGET = 60_000;
+/** Cap on the Hilbert ranges a view decomposes into; the layer's `maxRanges` default. */
+export const DEFAULT_MAX_RANGES = 32;
+/** Thinning tolerance in screen pixels; the layer's `simplify` default. */
+export const DEFAULT_SIMPLIFY = 1;

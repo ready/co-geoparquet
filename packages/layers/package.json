@@ -42,15 +42,21 @@
     "test": "node --test dist/test/*.test.js"
   },
   "peerDependencies": {
-    "@deck.gl/core": "^9.3.0",
+    "@deck.gl/core": "^10.0.0-alpha.2",
     "@geoarrow/deck.gl-geoarrow": "^0.4.2",
-    "@loaders.gl/geoarrow": "^4.4.5",
-    "apache-arrow": ">=15",
+    "@loaders.gl/core": "^5.0.1",
+    "apache-arrow": ">=21",
     "hyparquet": "^1.29.2",
     "hyparquet-compressors": "^1.1.1",
     "parquet-wasm": "^0.6.1"
   },
   "peerDependenciesMeta": {
+    "@deck.gl/core": {
+      "optional": true
+    },
+    "@geoarrow/deck.gl-geoarrow": {
+      "optional": true
+    },
     "hyparquet": {
       "optional": true
     },
@@ -62,20 +68,33 @@
     }
   },
   "devDependencies": {
-    "@deck.gl/aggregation-layers": "^9.4.0",
-    "@deck.gl/core": "^9.4.0",
-    "@deck.gl/geo-layers": "^9.4.0",
-    "@deck.gl/layers": "^9.4.0",
+    "@deck.gl/aggregation-layers": "10.0.0-alpha.2",
+    "@deck.gl/core": "10.0.0-alpha.2",
+    "@deck.gl/extensions": "10.0.0-alpha.2",
+    "@deck.gl/geo-layers": "10.0.0-alpha.2",
+    "@deck.gl/layers": "10.0.0-alpha.2",
+    "@deck.gl/mesh-layers": "10.0.0-alpha.2",
     "@geoarrow/deck.gl-geoarrow": "^0.4.2",
     "@geoarrow/geoarrow-js": "^0.3.3",
-    "@loaders.gl/geoarrow": "4.4.5",
+    "@loaders.gl/core": "5.0.1",
+    "@luma.gl/core": "10.0.0-beta.3",
+    "@luma.gl/engine": "10.0.0-beta.3",
     "@math.gl/polygon": "^4.1.0",
     "@types/node": "^22.0.0",
-    "apache-arrow": "^17.0.0",
+    "apache-arrow": "^21.0.0",
     "hyparquet": "1.29.2",
     "hyparquet-compressors": "1.1.1",
     "parquet-wasm": "^0.6.1",
     "typescript": "^5.6.0"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "overrides": {
+    "@loaders.gl/core": "5.0.1",
+    "@geoarrow/deck.gl-geoarrow": {
+      "@deck.gl/core": "$@deck.gl/core",
+      "@deck.gl/layers": "$@deck.gl/layers",
+      "@deck.gl/geo-layers": "$@deck.gl/geo-layers",
+      "@deck.gl/aggregation-layers": "$@deck.gl/aggregation-layers"
+    }
+  }
 }

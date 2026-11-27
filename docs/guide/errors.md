@@ -9,7 +9,7 @@ that surfaced them would flash an error on every pan.
 ```js
 new COGeoParquetLayer({
   id: "buildings",
-  manifestUrl: "https://…/ca-buildings.gpqm",
+  source: "https://…/ca-buildings.parquet",
   onError: (err) => {
     switch (err?.name) {
       case "ObjectChangedError":        return say("Artifact changed on the server. Reload.");
@@ -55,8 +55,8 @@ garbage rather than raising anything. Publishing under
 
 ::: warning Unreachable on the plain path
 The [plain GeoParquet path](/guide/plain-geoparquet) cannot raise this, because there is no
-pin to violate: parquet-wasm owns its own fetches, so `stats().etagEnforcement` is
-`"unpinned"` and `ready.etag` is `null`. A manifest-less file replaced mid-read is read as a
+pin to violate: parquet-wasm owns its own fetches, so `getTelemetry().etagEnforcement` is
+`"unpinned"` and the metadata's `etag` is `null`. A manifest-less file replaced mid-read is read as a
 mix of versions, silently. That is one more reason to build an artifact.
 :::
 
@@ -65,7 +65,7 @@ mix of versions, silently. That is one more reason to build an artifact.
 A `.parquet` URL with no `.gpqm` beside it, under `missingManifest: "error"`. Not raised by
 default — `"plain"`, the default, renders the file whole instead.
 
-It carries `parquetUrl`, the `manifestUrl` that was probed, and the HTTP `status` the probe
+It carries `parquetUrl`, the `manifestUrl` that was probed (the companion `<name>.gpqm`), and the HTTP `status` the probe
 answered with (`403` gets its own wording, since on most hosts that is a permissions or CORS
 problem rather than a missing file). The two ways forward are dropping back to the default
 `missingManifest: "plain"` to [render the file whole](/guide/plain-geoparquet), or
@@ -102,11 +102,6 @@ header's own `parquet_schema` has been consulted, when it carries one: that key 
 geometry column's Parquet schema, so a group element there is GeoArrow and a `BYTE_ARRAY`
 leaf is WKB, whichever way the `encoding` key went missing.
 
-**A relative `manifestUrl` with nothing to resolve it against.** In a browser `./data/x.gpqm`
-resolves against the page. Outside one (SSR, a Node test) there is no page, so it is refused
-rather than resolved against an invented base that no fetch could serve. Pass an absolute
-`manifestUrl`, or pass `parquetUrl` explicitly.
-
 ## What is not an error
 
 | Situation | What actually happens |
@@ -115,34 +110,31 @@ rather than resolved against an invented base that no fetch could serve. Pass an
 | `simplify` set on an artifact with no `vertex_err` column | Silent no-op |
 | `simplify` set on the [plain path](/guide/plain-geoparquet) | Silent no-op, pinned at `qMin: 0` — no manifest declares the column's quantisation, so it is not read at all ([FORMAT](/FORMAT#reader-recipe)) |
 | `columns` set on the plain path | Ignored — the table *is* the file, so every column comes along anyway |
-| A bucket that forbids `If-Match` in CORS (a bare `TypeError` from the refused preflight, or a `403`) | The reader retries that read once without the header, drops it for the session, and records `stats().etagEnforcement === "response-etag"`. A `412` is *not* this case: it is a real precondition failure, and it raises `ObjectChangedError` |
+| A bucket that forbids `If-Match` in CORS (a bare `TypeError` from the refused preflight, or a `403`) | The reader retries that read once without the header, drops it for the session, and records `getTelemetry().etagEnforcement === "response-etag"`. A `412` is *not* this case: it is a real precondition failure, and it raises `ObjectChangedError` |
 | A row group selects zero rows after `lod_level` filtering | An empty batch, drawn as nothing |
 | `sublayer` returns `null` | Nothing is drawn, and the fetch/decode path keeps running — which is how you isolate a memory leak |
 
 ## Diagnosing
 
-`onFetcher` gives you the handle the errors came from:
+`onSource` gives you the source the errors came from:
 
 ```js
-onFetcher: async (f) => {
-  if (!f) return;                       // finalized, fetcher disposed
-  const ready = await f.ready;
-  console.log(ready.source, ready.footerReason, ready.etag);
-  console.log(f.stats());               // requests, bytes, coalescedSpans, footerBytes
+onSource: async (source) => {
+  if (!source) return;                  // finalized, source closed
+  const { formatSpecificMetadata: m } = await source.getMetadata({ formatSpecificMetadata: true });
+  console.log(m.source, m.footerReason, m.etag);
+  console.log(source.getTelemetry());   // requests, bytes, coalescedSpans, footerBytes
 }
 ```
 
-`ready.footerReason` is the useful one when a read is slower than it should be: it is
-`null` when no footer was read, and otherwise **names the missing manifest header key** —
+`footerReason` is the useful one when a read is slower than it should be: it is
+`null` when no footer was read, and otherwise **names the missing manifest header key** --
 i.e. what a rebuild with the current writer would fix.
 
-On the plain path the handle is the same shape but thinner: `source` is `"plain"`, `etag`
-is `null` (the read is unpinned), `footerReason` is a sentence saying the file has no
-manifest and is being read whole, and `stats()` reports `footerBytes: 0` with no decode
-cache — parquet-wasm reads the file's metadata inside the wasm module, where this package
-cannot count the bytes. It is typed as `COGeoParquetSource` (`ready` / `schema()` /
-`stats()` / `dispose()`) rather than `COGeoParquetFetcher`, because the two read paths do
-not share a `fetchRowGroup`.
+On the plain path the same call answers with `source: "plain"`, `etag: null` (the read is
+unpinned), `footerReason` a sentence saying the file has no manifest and is being read
+whole, and `getTelemetry()` reports `footerBytes: 0` with no decode cache -- parquet-wasm
+reads the file's metadata inside the wasm module, where this package cannot count the bytes.
 
 In the [demo viewer](/viewer), `__cogpDiag()` in the console dumps the same counters:
 plans issued, in-flight and peak in-flight reads, requests, `coalescedSpans`, and whether

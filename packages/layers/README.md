@@ -23,39 +23,35 @@ Required:
 
 | Package | Why |
 |---|---|
-| `@deck.gl/core` ^9.3 | The layer is a `CompositeLayer` |
+| `@deck.gl/core` ^10.0.0-alpha.2 | The layer is a `CompositeLayer` |
 | `@geoarrow/deck.gl-geoarrow` ^0.4.2 | Draws the GeoArrow columns; brings its own deck.gl layer packages |
-| `@loaders.gl/geoarrow` ^4.4.5 | GeoArrow metadata and layout inspection — needed even for a barrel-only import |
-| `apache-arrow` >=15 | The record batches the layer hands to deck.gl |
+| `@loaders.gl/core` ^5.0.1 | `COGeoParquetSource` is a loaders.gl 5 `DataSource` |
+| `apache-arrow` >=21 | The record batches the source yields |
+
+On deck.gl 10.0.0-alpha.2 an app also needs two npm `overrides` (deck.gl alpha.2 pins
+`@loaders.gl/core` 5.0.0-rc.2, and `@geoarrow/deck.gl-geoarrow` 0.4.2 peers deck.gl ^9) — copy
+them from this package's `package.json`; see
+[Installing](https://github.com/ready/co-geoparquet/blob/master/docs/guide/installing.md).
 
 Optional, each reached through a dynamic `import()` so you only install what you use:
 
 | Package | Needed for |
 |---|---|
-| `hyparquet`, `hyparquet-compressors` | The built-in fetcher (the `./hyparquet` export). Skip both if you [bring your own reader](https://github.com/ready/co-geoparquet/blob/master/docs/guide/byo-reader.md) |
-| `parquet-wasm` ^0.6 | Reading a plain `.parquet` with no manifest (the `./plain` export). Carries a 5.5 MB wasm binary |
+| `hyparquet`, `hyparquet-compressors` | Reading an artifact through its manifest |
+| `parquet-wasm` ^0.6 | Reading a plain `.parquet` with no manifest. Carries a 5.5 MB wasm binary |
 
 ## Usage
 
 ```js
 import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 
-new COGeoParquetLayer({ id: "buildings", manifestUrl: "https://…/buildings.gpqm" });
+new COGeoParquetLayer({ id: "buildings", source: "https://…/buildings.parquet" });
 ```
 
-The layer resolves the companion Parquet from the manifest's own `parquet` field, plans
-the current view into byte ranges, fetches the row groups it needs, and picks its deck.gl
-sublayer (Scatterplot / Path / Polygon) from the geometry it actually finds — you never
-pass a geometry type.
-
-A bare Parquet URL works too:
-
-```js
-new COGeoParquetLayer({ id: "someones-file", parquetUrl: "https://…/buildings.parquet" });
-```
-
-It probes for `buildings.gpqm` beside the file with a one-byte range GET. Found, the read
-is the ordinary LOD-planned one. Not found, the file is read as **plain GeoParquet** —
+The layer probes for `buildings.gpqm` beside the file with a one-byte range GET. Found, it
+plans the current view into byte ranges, fetches the row groups it needs, and picks its
+deck.gl sublayer (Scatterplot / Path / Polygon) from the geometry it actually finds — you
+never pass a geometry type. Not found, the file is read as **plain GeoParquet** —
 whole, every row group, no viewport planning — which is what makes a `.parquet` link
 someone sent you render at all. Pass `missingManifest: "error"` if you would rather hear
 about a missing manifest than work around it.
@@ -64,10 +60,10 @@ about a missing manifest than work around it.
 
 | Import | Contains |
 |---|---|
-| `@ready.net/co-geoparquet-layers` | Manifest decoding, view planning, the byte-range stack, error types. No Parquet reader, no deck.gl |
+| `@ready.net/co-geoparquet-layers` | `COGeoParquetSource` (a loaders.gl 5 `DataSource`), manifest decoding, view planning, the byte-range stack, error types. No Parquet reader, no deck.gl |
 | `@ready.net/co-geoparquet-layers/layers` | `COGeoParquetLayer`. Separate because it pulls in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolve under plain Node |
-| `@ready.net/co-geoparquet-layers/hyparquet` | `createHyparquetFetcher`, the default row-group reader |
-| `@ready.net/co-geoparquet-layers/plain` | `openPlainParquet`, the manifest-less read |
+| `@ready.net/co-geoparquet-layers/hyparquet` | **Deprecated**, kept for one release: `createHyparquetFetcher`. Use the source |
+| `@ready.net/co-geoparquet-layers/plain` | **Deprecated**, kept for one release: `openPlainParquet`. Use the source |
 
 ## Documentation
 
@@ -75,7 +71,7 @@ about a missing manifest than work around it.
 - [Attribute columns and styling](https://github.com/ready/co-geoparquet/blob/master/docs/guide/attributes.md)
 - [Simplify by zoom](https://github.com/ready/co-geoparquet/blob/master/docs/guide/simplify.md)
 - [Plain GeoParquet without a manifest](https://github.com/ready/co-geoparquet/blob/master/docs/guide/plain-geoparquet.md)
-- [Bring your own reader](https://github.com/ready/co-geoparquet/blob/master/docs/guide/byo-reader.md)
+- [Using the source without deck.gl](https://github.com/ready/co-geoparquet/blob/master/docs/guide/source.md)
 - [Errors](https://github.com/ready/co-geoparquet/blob/master/docs/guide/errors.md)
 - [Format specification](https://github.com/ready/co-geoparquet/blob/master/docs/FORMAT.md)
 

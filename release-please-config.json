@@ -11,7 +11,7 @@
       "package-name": "@ready.net/co-geoparquet-layers",
       "changelog-path": "CHANGELOG.md",
       "extra-files": [
-        "src/index.ts"
+        "src/version.ts"
       ]
     },
     "packages/write": {

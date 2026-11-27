@@ -51,15 +51,15 @@ and geometry byte span.
 cd packages/layers
 npm install
 npm run build     # tsc -p tsconfig.json -> dist/
-npm test          # node --test dist/test/*.test.js — 345 tests
+npm test          # node --test dist/test/*.test.js
 ```
 
 `npm run build` is not optional: `dist/` is gitignored, and the layer is imported from
-it. Peer dependencies are **`@deck.gl/core` 9.3**, **`@geoarrow/deck.gl-geoarrow` 0.4**
-(which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`),
-**`apache-arrow` 15+** and **`@loaders.gl/geoarrow` 4.4**; `hyparquet` and `hyparquet-compressors` are *optional*
-peers, needed only if you use the built-in fetcher rather than
-[your own](/guide/byo-reader).
+it. Peer dependencies are **`@deck.gl/core` 10.0.0-alpha.2**, **`@geoarrow/deck.gl-geoarrow`
+0.4.2** (which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`),
+**`@loaders.gl/core` 5.0.1** and **`apache-arrow` 21+**; `hyparquet` + `hyparquet-compressors`
+(the manifest path) and `parquet-wasm` (the plain path) are *optional* peers. An app on
+deck.gl 10 alpha needs two `overrides`; see [Installing](/guide/installing#node-ready-net-co-geoparquet-layers).
 
 ## Put it on screen
 
@@ -68,12 +68,12 @@ import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 
 new COGeoParquetLayer({
   id: "buildings",
-  manifestUrl: "https://data.example.com/cogp/ca-buildings.gpqm",  // wherever you put it
+  source: "https://data.example.com/cogp/ca-buildings.parquet",  // wherever you put it
 })
 ```
 
-That is the whole minimal case. Given a manifest URL the layer resolves the companion
-Parquet from the manifest's own `parquet` field, plans the viewport, streams the selected
+That is the whole minimal case. Given the Parquet URL the layer looks for the companion
+`ca-buildings.gpqm` beside it, plans the viewport, streams the selected
 row groups, and picks its own deck.gl sublayer (Scatterplot / Path / Polygon) from the
 geometry family the data turns out to contain.
 
@@ -106,4 +106,5 @@ fastest path to a picture is the demo viewer:
 
 - [Concepts](/guide/concepts) — Hilbert order, the LOD ladder, the manifest.
 - [Creating artifacts](/guide/creating-artifacts) — every `co-geoparquet build` option.
+- [Using the source without deck.gl](/guide/source) — the same reads, no layer.
 - [How a read works](/WALKTHROUGH) — the same path, traced over ten real points.

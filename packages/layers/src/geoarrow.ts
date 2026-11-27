@@ -778,6 +778,17 @@ function attributeData(name: string, column: AttributeColumn): Data {
 }
 
 /**
+ * The Arrow type {@link buildRecordBatch} gives an attribute column whose non-null values
+ * look like `sample` -- by running `sample` through the very function a real column goes
+ * through, so a schema announced up front cannot disagree with the batches read later
+ * (`source.ts`'s `getSchema`). `null`/`undefined` answers `Null`, exactly as an all-null
+ * column does; a nested sample throws, as the column would.
+ */
+export function attributeFieldType(name: string, sample: unknown): DataType {
+  return attributeData(name, [sample]).type;
+}
+
+/**
  * Build an `apache-arrow` `RecordBatch` (`lod_level`, `geometry`, then any attribute
  * columns the batch carries) from a {@link FeatureBatch}, ready to hand to a
  * `@geoarrow/deck.gl-geoarrow` layer's `data` prop. The `geometry` field carries

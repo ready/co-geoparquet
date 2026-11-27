@@ -24,7 +24,8 @@
  * It reads the file WHOLE -- every row group, every row, at one level (0) -- because that
  * is what a file with no LOD ladder and no Hilbert index means. There is no viewport
  * planning, so `budget`/`maxRanges` do nothing and `onPlan` never fires; the caller is
- * warned, with the file's size, before the download starts (`layers.ts`'s `_openPlain`).
+ * told, once the file's metadata is read and before any row group is fetched
+ * (`source.ts`'s `console.warn(plainModeNotice(...))`).
  *
  * What it DOES keep is progressive rendering, which is the whole reason it yields per row
  * group rather than handing back one table: one {@link DrawableRowGroup} per row group, in
@@ -85,7 +86,7 @@ import { DEFAULT_CONCURRENCY, limiter, probeObject } from "./buffer.js";
 import type { FetchLike, FetchStats } from "./buffer.js";
 import { createFetchStats } from "./buffer.js";
 import { UnsupportedGeoParquetError, assertGeoArrowLayout } from "./layer-support.js";
-import type { COGeoParquetColumn, COGeoParquetFetchStats, COGeoParquetSource } from "./layer-support.js";
+import type { COGeoParquetColumn, COGeoParquetFetchStats, ReaderHandle } from "./layer-support.js";
 import type { GeometryDepth, GeometryFamily } from "./geoarrow.js";
 import { geoArrowType } from "./geometry-types.js";
 import type { Bbox } from "./query.js";
@@ -136,7 +137,7 @@ export function plainGeometry(geo: GeoMetadata | null, parquetUrl: string): Plai
   return { column, encoding: encoding!.toLowerCase(), depth, extensionName, family };
 }
 
-/** What {@link PlainSource.ready} resolves to -- the {@link COGeoParquetSource} contract
+/** What {@link PlainSource.ready} resolves to -- the {@link ReaderHandle} contract
  *  plus the two things only this path knows: which column the file calls its geometry, and
  *  which GeoArrow encoding it is in. */
 export interface PlainReady {
@@ -150,17 +151,17 @@ export interface PlainReady {
   readonly footerReason: string;
   /** parquet-wasm's `ParquetMetaData` is a wasm handle rather than a plain object, and is
    *  freed with this source, so it is deliberately not surfaced. `null` keeps the
-   *  {@link COGeoParquetSource} shape without handing out a pointer. */
+   *  {@link ReaderHandle} shape without handing out a pointer. */
   readonly metadata: null;
   readonly geometryColumn: string;
   readonly encoding: string;
 }
 
 /** A manifest-less GeoParquet, open and ready to stream. Satisfies
- *  {@link COGeoParquetSource} -- so `COGeoParquetLayer` reports it through `onFetcher` and
+ *  {@link ReaderHandle} -- so `COGeoParquetSource` drives it through that contract and
  *  a HUD reads `ready`/`schema()`/`stats()` off it exactly as on the manifest path -- plus
  *  {@link stream}, which replaces `view-plan.ts`'s `streamViewPlan` on this path. */
-export interface PlainSource extends COGeoParquetSource {
+export interface PlainSource extends ReaderHandle {
   readonly ready: Promise<PlainReady>;
   /**
    * Every row group of the file, as one drawable Arrow batch each, in ARRIVAL order.
@@ -175,6 +176,10 @@ export interface PlainSource extends COGeoParquetSource {
    * view is expected, and the layer discards a stale generation's results anyway.
    */
   stream(signal?: AbortSignal): AsyncGenerator<DrawableRowGroup, void, void>;
+  /** The Arrow schema {@link stream}'s batches carry -- the file's own, from the metadata
+   *  parquet-wasm already read, with the geometry field tagged as {@link tagGeometry} tags
+   *  it. Costs no request. */
+  arrowSchema(): Promise<Schema>;
 }
 
 export interface PlainSourceOptions {
@@ -237,14 +242,7 @@ function coordCount(data: Data): number {
  * HTTP listener, which everything else on this path needs.
  */
 export function tagGeometry(batch: RecordBatch, column: string, extensionName: string): RecordBatch {
-  const fields = batch.schema.fields.map((field) => field.name !== column
-    ? field
-    : Field.new({
-      name: field.name,
-      type: field.type,
-      nullable: field.nullable,
-      metadata: new Map([...field.metadata, ["ARROW:extension:name", extensionName]]),
-    }));
+  const fields = tagFields(batch.schema, column, extensionName);
   const data = makeData({
     type: new Struct(fields),
     length: batch.numRows,
@@ -253,6 +251,18 @@ export function tagGeometry(batch: RecordBatch, column: string, extensionName: s
   const tagged = new RecordBatch(new Schema(fields, batch.schema.metadata), data);
   assertGeoArrowLayout(tagged);
   return tagged;
+}
+
+/** `schema`'s fields with `ARROW:extension:name` written on the geometry column's. */
+function tagFields(schema: Schema, column: string, extensionName: string): Field[] {
+  return schema.fields.map((field) => field.name !== column
+    ? field
+    : Field.new({
+      name: field.name,
+      type: field.type,
+      nullable: field.nullable,
+      metadata: new Map([...field.metadata, ["ARROW:extension:name", extensionName]]),
+    }));
 }
 
 /** One top-level column of the table, for a column picker. `type` is the ARROW type here
@@ -275,8 +285,13 @@ function columnsOf(schema: Schema): COGeoParquetColumn[] {
  * read (by parquet-wasm, over ranges) and its `geo` metadata checked -- and REJECTS, before
  * any row group is fetched, if the geometry is something these layers cannot draw.
  *
- * `COGeoParquetLayer`'s `missingManifest: "plain"` is the intended caller; the whole-file
- * warning lives there, with the size this `ready` reports.
+ * `COGeoParquetSource` (`missingManifest: "plain"`) is the intended caller; the whole-file
+ * notice (`layer-support.ts`'s `plainModeNotice`) is printed by `source.ts` once this
+ * `ready` resolves.
+ *
+ * @deprecated Use `createCOGeoParquetSource` / `COGeoParquetSourceLoader` from the main entry
+ * point, which route a manifest-less file through this module when `missingManifest` is
+ * `"plain"`. This subpath stays for one more release.
  */
 export function openPlainParquet(options: PlainSourceOptions): PlainSource {
   const { parquetUrl, concurrency = DEFAULT_CONCURRENCY, fetchImpl } = options;
@@ -476,6 +491,11 @@ export function openPlainParquet(options: PlainSourceOptions): PlainSource {
     ready: opened.then((o) => o.ready),
     stream,
     schema: async () => columnsOf((await opened).schema),
+    arrowSchema: async () => {
+      const open = await opened;
+      return new Schema(
+        tagFields(open.schema, open.geometry.column, open.geometry.extensionName), open.schema.metadata);
+    },
     stats: (): COGeoParquetFetchStats => ({
       ...stats,
       // No decode cache on this path: the layer holds the Arrow batches it drew, and a

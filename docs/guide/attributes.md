@@ -8,7 +8,7 @@ new COGeoParquetLayer({
   // The column belongs in the id: `columns` decides how the fetcher READS, and the layer
   // settles that once when it initializes. A new id is how deck.gl is told to start over.
   id: "buildings-class",
-  manifestUrl: "https://…/ca-buildings.gpqm",
+  source: "https://…/ca-buildings.parquet",
   columns: ["class"],
   polygonProps: {
     getFillColor: ({ index, data }) => {
@@ -47,7 +47,9 @@ is a plain `getChild(name).get(index)` — null-safe, because a row group may ca
 **Nothing, if the manifest addresses the column.** An artifact built with
 `--attribute-offsets` (the default) records each passthrough column's byte range per row
 group, so a reader fetches one the same way it fetches geometry: from the manifest, with no
-footer read. `ready.source` stays `"manifest"` and `stats().footerBytes` stays `0`.
+footer read. `getTelemetry().source` (and `formatSpecificMetadata.source` from
+`getMetadata({ formatSpecificMetadata: true })`) stays `"manifest"` and
+`getTelemetry().footerBytes` stays `0`.
 
 **One Parquet footer read, if it does not.** That is the case for an artifact built with
 `--attribute-offsets none`, for one built before the feature existed, and for any column the
@@ -80,26 +82,27 @@ designing around:
   The trade moves to the manifest, which grows by about a fifth per addressed column — see
   [`--attribute-offsets`](/guide/creating-artifacts#attribute-offsets).
 
-`onFetcher`'s `stats()` reports `footerBytes` so an app can show what it paid, and
-`ready`'s `source` reports `"manifest"` (footer-free) versus `"footer"`.
+`getTelemetry()` (reached through `onSource`) reports `footerBytes` so an app can show what
+it paid, and `getMetadata({ formatSpecificMetadata: true })`'s `source` reports `"manifest"`
+(footer-free) versus `"footer"`.
 
 ::: info Free on the plain path
 A [plain GeoParquet](/guide/plain-geoparquet) read carries **every** column and `columns` is
 ignored: the table *is* the file, so there is nothing to select and no footer step to pay
-for. `schema()` answers from metadata already in hand at 0 extra bytes, and recolouring by
+for. `getColumns()` answers from metadata already in hand at 0 extra bytes, and recolouring by
 another attribute costs no requests and no new layer `id` — the one place this API is
-cheaper without a manifest than with one. `stats().footerBytes` stays `0`.
+cheaper without a manifest than with one. `getTelemetry().footerBytes` stays `0`.
 :::
 
 ## Discovering the columns
 
-`fetcher.schema()` lists the file's top-level columns, reading the footer once and lazily
+`source.getColumns()` lists the file's top-level columns, reading the footer once and lazily
 — an app that never asks never pays for it, and on the plain path it costs nothing at all:
 
 ```js
-onFetcher: async (f) => {
-  if (!f) return;
-  for (const col of await f.schema()) console.log(col);
+onSource: async (source) => {
+  if (!source) return;
+  for (const col of await source.getColumns()) console.log(col);
 }
 ```
 

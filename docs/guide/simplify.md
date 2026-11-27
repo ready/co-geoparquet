@@ -5,7 +5,7 @@
 ```js
 new COGeoParquetLayer({
   id: "buildings",
-  manifestUrl: "https://…/la-buildings.gpqm",
+  source: "https://…/la-buildings.parquet",
   simplify: 1,        // default: one screen pixel. `false` disables it.
 })
 ```

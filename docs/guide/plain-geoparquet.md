@@ -11,25 +11,24 @@ should be reported rather than worked around.
 ```js
 new COGeoParquetLayer({
   id: "someone-elses-file",
-  parquetUrl: "https://…/buildings.parquet",
+  source: "https://…/buildings.parquet",
   // missingManifest defaults to "plain"; pass "error" to refuse instead
 })
 ```
 
-Given a `.parquet` URL **alone**, the layer probes `<same>.gpqm` beside it with a one-byte
+Given a `.parquet` URL, the source probes `<same>.gpqm` beside it with a one-byte
 range GET. `.parq` and `.pq` are recognised too, case-insensitively, and a query string is
 carried over untouched.
 
 - **If the manifest is there**, it is used and the read is the ordinary LOD-planned one.
   The manifest's own `parquet` field is ignored in favour of the URL you gave — so a
-  mirrored or signed Parquet URL needs no manifest edit. `onFetcher`'s
-  `stats().manifestUrl` records which manifest was found.
+  mirrored or signed Parquet URL needs no manifest edit. `getTelemetry().manifestUrl`
+  records which manifest was found.
 - **If it is missing**, `missingManifest` decides.
 
-`parquetUrl` *alongside* a `manifestUrl` or `manifest` means something different: it is the
-companion-Parquet override, and the manifest is still the source. Only a `parquetUrl`
-given alone means "go find the manifest beside this file". See
-[the prop table](/guide/deckgl-layer#where-the-data-comes-from).
+The manifest is always the companion `<name>.gpqm` beside the Parquet: there is no manifest
+URL or inline manifest input any more. (`parquetUrl` is a deprecated alias of a string
+`source`.)
 
 ## `missingManifest`
 
@@ -41,8 +40,8 @@ given alone means "go find the manifest beside this file". See
 `"plain"` is the default so that a bare `.parquet` link renders through the GeoArrow layers
 the way any other GeoArrow tool would draw it. The layer prints one notice saying it took
 that route; the notice carries no figures, so an ordinary load does not read like a warning.
-If you want the file's size, it is on the source handle `onFetcher` gives you
-(`ready.byteLength`).
+If you want the file's size, it is `byteLength` in
+`source.getMetadata({ formatSpecificMetadata: true })`, with the source from `onSource`.
 
 Pass `"error"` when a `.parquet` without a manifest means something went wrong upstream
 rather than a file to read anyway — the plain path does download the entire file, and for a
@@ -63,7 +62,7 @@ other GeoArrow tool uses:
 
     parquet-wasm → Arrow record batches → the same per-row-group GeoArrow sublayers
 
-That is `@ready.net/co-geoparquet-layers/plain` (`openPlainParquet`, `packages/layers/src/plain.ts`). What the
+That is `packages/layers/src/plain.ts`, which `COGeoParquetSource` reaches for you (the `@ready.net/co-geoparquet-layers/plain` subpath and `openPlainParquet` are deprecated, kept for one more release). What the
 two paths still share is the *shape* of what arrives — one drawable row group at a time, in
 arrival order — so the per-row-group sublayers, the `(level, group)` key arithmetic and the
 synthetic constant plan are the same code the planned path uses.
@@ -81,7 +80,7 @@ resolving it (and its own `.wasm`) through an import map from a CDN.
 - **The whole file is downloaded on first load**, wherever the camera is. There is no
   spatial index to consult without a manifest. The layer prints one notice naming the file
   and the route it took; it carries no size or row-group figures, since this is the default
-  path and not an incident. The size is on the source handle (`ready.byteLength`) if you
+  path and not an incident. The size is `byteLength` in the source's `getMetadata({ formatSpecificMetadata: true })` if you
   want to show it.
 - **One read per row group, and the file is fetched exactly once end to end.** Each read is
   `{offset: rowStart, limit: rowCount, batchSize: rowCount}` — the row group's own row
@@ -92,11 +91,11 @@ resolving it (and its own `.wasm`) through an import map from a CDN.
   and cancellable.
 - **Every column comes along, for free.** In this mode the table *is* the file, so
   `columns` is **ignored** — there is nothing to select — and an attribute-column picker
-  works with **no footer step at all**: `schema()` answers from metadata already in hand, at
+  works with **no footer step at all**: `getColumns()` answers from metadata already in hand, at
   0 extra bytes. Recolouring by another attribute costs no refetch and no new layer `id`.
 - **There is no plan.** `onPlan` is never called, and `budget` / `maxRanges` do nothing.
 - **There are no LOD levels.** `onLodLoad` reports level 0 and every row group.
-- **`stats().source` reports `"plain"`.**
+- **`getMetadata({ formatSpecificMetadata: true }).source` reports `"plain"`.**
 
 ### And what it does not have
 
@@ -108,17 +107,22 @@ before you reach for this mode:
   (`vertex_err: {"encoding": "log2x8"}`), so a file with no manifest declares no scale — and
   the reader does not read a column of that name even if the Parquet happens to have one,
   rather than thresholding bytes against a tolerance nobody stated. `onLodLoad` reports
-  `qMin: 0` and `stats()` reports `verticesDrawn === verticesDecoded`, whatever `simplify`
+  `qMin: 0` and `getTelemetry()` reports `verticesDrawn === verticesDecoded`, whatever `simplify`
   says. This is normative in [FORMAT](/FORMAT#reader-recipe).
 - **No ETag pin.** parquet-wasm owns its own fetches (inside the wasm module), so there is
   no request for this package to attach `If-Match` to and no response header to compare:
-  `stats().etagEnforcement` is `"unpinned"` and `ready.etag` is `null`. A file replaced on
+  `getTelemetry().etagEnforcement` is `"unpinned"` and the metadata's `etag` is `null`. A file replaced on
   the server mid-read would be read as a mix of versions, undetected — which is
   [`ObjectChangedError`](/guide/errors#objectchangederror)'s whole job on the planned path.
-- **`fetchRowGroup` is ignored.** A caller-supplied fetcher reads a manifest's plan, and
-  there is no plan to read.
+- **`core.fetch` covers only the companion probe.** parquet-wasm owns its HTTP, so a custom
+  `fetch` (auth headers, retries, a test double) set through `core.fetch` reaches the
+  `<name>.gpqm` probe and the size probe, and nothing else on this path.
+- **Batches from `readRowGroups()` / `rebuild()` are not type-conformed.** A row group whose
+  attribute is entirely null is typed `Null`. Use `read()` / `query()`, which conform every
+  batch to the announced schema, when you concatenate. See
+  [Using the source without deck.gl](/guide/source).
 
-`stats()` is correspondingly thinner: `footerBytes` is `0` (parquet-wasm reads the file's
+`getTelemetry()` is correspondingly thinner: `footerBytes` is `0` (parquet-wasm reads the file's
 metadata itself, inside the wasm module, so those bytes are not observable here — reported
 as 0 rather than guessed at), and the decode-cache counters
 (`cachedRowGroups` / `cacheBytes` / `cacheEvicted`) are `0` because there is no decode cache
@@ -190,11 +194,11 @@ bag of points as a path.
 | Situation | Do this |
 |---|---|
 | A file you control, of any size | [Build an artifact](/guide/creating-artifacts). Two files, one command |
-| Someone else's small file, once | `parquetUrl` alone, which finds no manifest and reads it whole |
+| Someone else's small file, once | a `.parquet` URL as `source`, which finds no manifest and reads it whole |
 | Someone else's large file | Build an artifact from it. The plain path will work and will download the whole thing |
-| A `.parquet` URL that *might* have a manifest | `parquetUrl` alone. The probe costs one range request and finds it if it is there |
+| A `.parquet` URL that *might* have a manifest | a `.parquet` URL as `source`. The probe costs one range request and finds it if it is there |
 
 ## Next
 
 - [Errors](/guide/errors) — the three named failures.
-- [Bring your own reader](/guide/byo-reader) — reading through something else entirely.
+- [Using the source without deck.gl](/guide/source) — `read()`, `query()`, `explain()`.

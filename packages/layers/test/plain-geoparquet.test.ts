@@ -10,8 +10,8 @@
  *   1. **`companionManifestUrl`** -- the URL derivation. Pure string arithmetic, and the
  *      one place a typo would produce a probe of the wrong object (which, in `"plain"`
  *      mode, would silently download a whole file instead of reading its manifest).
- *   2. **`resolveManifestSource`** -- prop normalisation, now over three ways to name an
- *      artifact rather than two.
+ *   2. (Prop normalisation moved to `resolveLayerSource`, tested in
+ *      `layer-support.test.ts`.)
  *   3. **`planParquetSource`** -- the probe and the decision it drives, against a fake
  *      `fetch`: 206/200 mean the manifest is there, 403/404/a network failure mean it is
  *      not, and what happens then is the caller's `missingManifest` choice --
@@ -45,17 +45,13 @@ import {
   plainModeNotice,
   plainManifest,
   plainPlan,
-  resolveManifestSource,
 } from "../src/layer-support.js";
 import { createHyparquetFetcher, rowsToFeatureBatch } from "../src/hyparquet.js";
 import { requireField } from "../src/manifest.js";
-import type { Manifest } from "../src/manifest.js";
 import type { FetchLike } from "../src/buffer.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const LINES = path.join(REPO_ROOT, "viewer/data/lines.parquet");
-
-const STUB_MANIFEST: Manifest = { magic: "GPQM3", header: { fields: [] }, layers: [] };
 
 // ---- 1. companionManifestUrl ----------------------------------------------------------
 
@@ -98,44 +94,6 @@ test("companionManifestUrl: no recognized extension appends .gpqm rather than gu
   // The probe is what settles whether the companion exists, so appending is safe and keeps
   // an extensionless object (an S3 key without a suffix) loadable at all.
   assert.equal(companionManifestUrl("https://host/objects/abc123"), "https://host/objects/abc123.gpqm");
-});
-
-// ---- 2. resolveManifestSource, now over three props -----------------------------------
-
-test("resolveManifestSource: a parquetUrl alone resolves to kind 'parquet'", () => {
-  assert.deepEqual(
-    resolveManifestSource({ parquetUrl: "https://host/x.parquet" }),
-    { kind: "parquet", parquetUrl: "https://host/x.parquet" });
-});
-
-test("resolveManifestSource: none of the three supplied names all three", () => {
-  assert.throws(() => resolveManifestSource({}), (err: unknown) => {
-    assert.ok(err instanceof Error);
-    assert.match(err.message, /manifestUrl/);
-    assert.match(err.message, /manifest/);
-    assert.match(err.message, /parquetUrl/);
-    assert.match(err.message, /neither was|none was/);
-    return true;
-  });
-});
-
-test("resolveManifestSource: manifestUrl and manifest together still throw", () => {
-  assert.throws(
-    () => resolveManifestSource({ manifestUrl: "x.gpqm", manifest: STUB_MANIFEST }),
-    /both were|only one/);
-});
-
-test("resolveManifestSource: parquetUrl BESIDE a manifest source keeps its old meaning", () => {
-  // `parquetUrl` predates this feature as the companion-Parquet OVERRIDE (see
-  // `resolveParquetUrl`): with a manifest in hand it names where the Parquet lives, and the
-  // manifest -- not a probe -- is the source. Only a parquetUrl ALONE means "go find the
-  // manifest beside this file".
-  assert.deepEqual(
-    resolveManifestSource({ manifestUrl: "x.gpqm", parquetUrl: "https://mirror/x.parquet" }),
-    { kind: "url", url: "x.gpqm" });
-  assert.deepEqual(
-    resolveManifestSource({ manifest: STUB_MANIFEST, parquetUrl: "https://mirror/x.parquet" }),
-    { kind: "inline", manifest: STUB_MANIFEST });
 });
 
 // ---- 3. the probe, and the decision it drives -----------------------------------------

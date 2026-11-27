@@ -20,6 +20,21 @@ It is a build-free page — plain ES modules, deck.gl and Arrow pulled from a CD
 import map — driving `COGeoParquetLayer` against artifacts read straight from object
 storage.
 
+::: warning Status: the embedded viewer is currently broken on deck.gl 10
+The repo viewer (`viewer/index.html`, with its esm.sh import map) targets deck.gl
+10.0.0-alpha.2 and does not draw yet. Its modules resolve and the artifact loads (the HUD
+fills in, row groups are fetched), but nothing appears on the map. The two errors the page
+logs:
+
+- `Shader module name collision: Multiple different module objects share the name
+  "geometry"`, on every `ScatterplotLayer` / `SolidPolygonLayer`: the CDN serves duplicate
+  copies of the shader modules.
+- `Tileset2D requires an adapter for non-viewport traversal`, from the `MVTLayer` basemap.
+
+This is a status note, not a fix; the package itself is covered by its tests, and the layer
+works in a bundled app (see [Installing](/guide/installing)).
+:::
+
 Pick an artifact from the row above the map, or paste a URL into the viewer's own **load
 by URL** box (give it a `.parquet`, or the `.gpqm` directly). Any host that serves
 Range requests with CORS will do — see [Cloud storage](/guide/cloud-storage). Everything else in the
@@ -149,7 +164,9 @@ pasting anything:
 ```
 
 Either form works: point it at the `.parquet` and the page finds the manifest beside it
-(same name, `.gpqm`), or name the `.gpqm` directly and skip that probe. A `.parquet` with no
+(same name, `.gpqm`), or name the `.gpqm` and the page reads its companion `.parquet`. The
+companion probe runs either way: the source always looks for the manifest beside the
+Parquet, so naming the `.gpqm` saves no request. A `.parquet` with no
 manifest beside it is governed by the page's **missing manifest** toggle under the URL box
 (`plain` by default, which downloads the file whole; `error` to refuse instead);
 [`?missingManifest=error`](/guide/plain-geoparquet) presets the strict mode, and on the plain

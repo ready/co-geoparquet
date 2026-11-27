@@ -35,9 +35,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import http from "node:http";
-import type { AddressInfo } from "node:net";
-import { createReadStream, existsSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -47,6 +45,7 @@ import type { RecordBatch } from "apache-arrow";
 import { openPlainParquet, plainGeometry, tagGeometry } from "../src/plain.js";
 import { buildRecordBatch } from "../src/geoarrow.js";
 import { UnsupportedGeoParquetError, familyForRecordBatch } from "../src/layer-support.js";
+import { httpFileServer } from "./support/file-fetch.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const DATA = path.join(REPO_ROOT, "viewer/data");
@@ -62,65 +61,8 @@ const plainTest = (name: string, fn: () => void | Promise<void>): void => {
   else test(name, { skip }, fn);
 };
 
-/**
- * A real range server over `viewer/data`, recording every request it saw.
- *
- * Range semantics are not optional: object_store asks `HEAD` for the size, then reads the
- * footer in two ranges, then one range per row group -- so a server that ignored `Range`
- * would turn every row-group read into a whole-file download and the byte assertions below
- * would pass for the wrong reason.
- */
-async function dataServer(): Promise<{
-  origin: string;
-  seen: { method: string; range: string | null }[];
-  bytes: number;
-  close: () => Promise<void>;
-}> {
-  const seen: { method: string; range: string | null }[] = [];
-  let bytes = 0;
-  const server = http.createServer((req, res) => {
-    const name = decodeURIComponent((req.url ?? "/").replace(/^\//, "").split("?")[0]!);
-    const file = path.join(DATA, name);
-    seen.push({ method: req.method ?? "GET", range: req.headers.range ?? null });
-    if (!file.startsWith(DATA) || !existsSync(file)) {
-      res.writeHead(404).end();
-      return;
-    }
-    const size = statSync(file).size;
-    res.setHeader("Accept-Ranges", "bytes");
-    const match = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? "");
-    if (match) {
-      const start = Number(match[1]);
-      const end = match[2] === "" ? size - 1 : Math.min(Number(match[2]), size - 1);
-      bytes += end - start + 1;
-      res.writeHead(206, {
-        "Content-Type": "application/octet-stream",
-        "Content-Range": `bytes ${start}-${end}/${size}`,
-        "Content-Length": end - start + 1,
-        ETag: '"plain-test"',
-      });
-      createReadStream(file, { start, end }).pipe(res);
-      return;
-    }
-    // A HEAD gets these headers and no body (node suppresses it), which is what
-    // object_store's size probe wants; a bodied GET is the fallback nothing here uses.
-    if (req.method !== "HEAD") bytes += size;
-    res.writeHead(200, {
-      "Content-Type": "application/octet-stream",
-      "Content-Length": size,
-      ETag: '"plain-test"',
-    });
-    createReadStream(file).pipe(res);
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  return {
-    origin: `http://127.0.0.1:${port}`,
-    seen,
-    get bytes() { return bytes; },
-    close: () => new Promise<void>((resolve) => { server.close(() => resolve()); }),
-  };
-}
+/** The shared range server over `viewer/data` (`test/support/file-fetch.ts`). */
+const dataServer = () => httpFileServer(DATA);
 
 /**
  * Wait until no row-group read is in flight.
