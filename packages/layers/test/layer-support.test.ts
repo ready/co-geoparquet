@@ -1,6 +1,6 @@
 /**
  * Pure-logic tests for `layer-support.ts`, the framework-free helpers behind
- * `layers.ts`'s `COGeoParquetLayer`: prop normalisation (`resolveManifestSource`),
+ * `layers.ts`'s `COGeoParquetLayer`: prop normalisation (`resolveLayerSource`),
  * viewport-bounds-to-`Bbox` derivation (`viewportBoundsToBbox`), and sublayer-family
  * selection from a built `RecordBatch` (`familyForRecordBatch`) across every documented
  * geometry nesting depth (0 Point .. 3 MultiPolygon) -- `COGeoParquetLayer` uses exactly
@@ -16,31 +16,76 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
-import { assertRenderableEncoding, familyForRecordBatch, planKeys, resolveManifestSource, resolveParquetUrl, retainKeys, rowGroupKey, viewportBoundsToBbox } from "../src/layer-support.js";
+import { assertRenderableEncoding, familyForRecordBatch, planKeys, removedLayerPropsNotice, resolveLayerSource, resolveParquetUrl, retainKeys, rowGroupKey, viewportBoundsToBbox } from "../src/layer-support.js";
 import { buildRecordBatch } from "../src/geoarrow.js";
+import { COGeoParquetSource, createCOGeoParquetSource } from "../src/source.js";
 import type { FeatureBatch } from "../src/geoarrow.js";
 import type { Manifest } from "../src/manifest.js";
 import type { ViewPlan } from "../src/query.js";
 
-const STUB_MANIFEST: Manifest = { magic: "GPQM3", header: { fields: [] }, layers: [] };
 
-test("resolveManifestSource: a URL alone resolves to kind 'url'", () => {
-  const source = resolveManifestSource({ manifestUrl: "buildings.parquet.manifest" });
-  assert.deepEqual(source, { kind: "url", url: "buildings.parquet.manifest" });
+// ---- resolveLayerSource -----------------------------------------------------------------
+
+/** A `build` that records every URL it was called with and returns a real (unopened --
+ *  construction does no I/O) source for it. */
+function recordingBuild(): { build: (url: string) => COGeoParquetSource; calls: string[] } {
+  const calls: string[] = [];
+  return { calls, build: (url) => { calls.push(url); return createCOGeoParquetSource(url); } };
+}
+
+test("resolveLayerSource: a string source is built once with that URL and is owned", () => {
+  const { build, calls } = recordingBuild();
+  const resolved = resolveLayerSource({ source: "https://host/x.parquet" }, build);
+  assert.ok(resolved !== null);
+  assert.equal(resolved.owned, true);
+  assert.ok(resolved.source instanceof COGeoParquetSource);
+  assert.equal(resolved.source.url, "https://host/x.parquet");
+  assert.deepEqual(calls, ["https://host/x.parquet"]);
 });
 
-test("resolveManifestSource: a manifest alone resolves to kind 'inline'", () => {
-  const source = resolveManifestSource({ manifest: STUB_MANIFEST });
-  assert.deepEqual(source, { kind: "inline", manifest: STUB_MANIFEST });
+test("resolveLayerSource: an object source is used as-is, not owned, and build is never called", () => {
+  const { build, calls } = recordingBuild();
+  const mine = createCOGeoParquetSource("https://host/x.parquet");
+  const resolved = resolveLayerSource({ source: mine }, build);
+  assert.ok(resolved !== null);
+  assert.equal(resolved.owned, false);
+  assert.equal(resolved.source, mine);
+  assert.deepEqual(calls, []);
 });
 
-test("resolveManifestSource: neither supplied throws, naming which case", () => {
-  assert.throws(() => resolveManifestSource({}), /neither was/);
-  assert.throws(() => resolveManifestSource({ manifestUrl: null, manifest: null }), /neither was/);
+test("resolveLayerSource: parquetUrl alone is built and owned", () => {
+  const { build, calls } = recordingBuild();
+  const resolved = resolveLayerSource({ parquetUrl: "https://host/y.parquet" }, build);
+  assert.ok(resolved !== null);
+  assert.equal(resolved.owned, true);
+  assert.equal(resolved.source.url, "https://host/y.parquet");
+  assert.deepEqual(calls, ["https://host/y.parquet"]);
 });
 
-test("resolveManifestSource: both supplied throws, naming which case", () => {
-  assert.throws(() => resolveManifestSource({ manifestUrl: "x.manifest", manifest: STUB_MANIFEST }), /both were/);
+test("resolveLayerSource: source and parquetUrl set to different values throws", () => {
+  const { build, calls } = recordingBuild();
+  const message = "COGeoParquetLayer: pass either source or parquetUrl, not both";
+  assert.throws(() => resolveLayerSource({ source: "a.parquet", parquetUrl: "b.parquet" }, build), { message });
+  assert.throws(
+    () => resolveLayerSource({ source: createCOGeoParquetSource("a.parquet"), parquetUrl: "a.parquet" }, build),
+    { message },
+  );
+  assert.deepEqual(calls, []);
+});
+
+test("resolveLayerSource: source and parquetUrl naming the same URL is not a conflict -- source wins", () => {
+  const { build, calls } = recordingBuild();
+  const resolved = resolveLayerSource({ source: "a.parquet", parquetUrl: "a.parquet" }, build);
+  assert.ok(resolved !== null);
+  assert.equal(resolved.owned, true);
+  assert.deepEqual(calls, ["a.parquet"]);
+});
+
+test("resolveLayerSource: neither set (absent or null) gives null", () => {
+  const { build, calls } = recordingBuild();
+  assert.equal(resolveLayerSource({}, build), null);
+  assert.equal(resolveLayerSource({ source: null, parquetUrl: null }, build), null);
+  assert.deepEqual(calls, []);
 });
 
 test("viewportBoundsToBbox: maps [minX,minY,maxX,maxY] to [west,south,east,north] in order", () => {
@@ -341,4 +386,19 @@ test("resolveParquetUrl: a manifest with no `parquet` field says so, and names t
   assert.throws(
     () => resolveParquetUrl(manifestWithCompanion(null), { manifestUrl: "https://host/x.gpqm" }),
     /no `parquet` field/);
+});
+
+test("removedLayerPropsNotice names each removed prop and its replacement", () => {
+  assert.equal(removedLayerPropsNotice({ source: "https://host/a.parquet" }), null);
+  assert.equal(removedLayerPropsNotice({ manifestUrl: null, fetchRowGroup: undefined }), null);
+  const one = removedLayerPropsNotice({ manifestUrl: "https://host/a.gpqm" })!;
+  assert.match(one, /`manifestUrl` was removed; use `source`/);
+  const all = removedLayerPropsNotice({
+    manifestUrl: "u", manifest: {}, fetchRowGroup: () => {}, onFetcher: () => {},
+  })!;
+  for (const prop of ["manifestUrl", "manifest", "fetchRowGroup", "onFetcher"]) {
+    assert.ok(all.includes(`\`${prop}\` was removed`), `${prop} is named`);
+  }
+  assert.match(all, /`onFetcher` was removed; use `onSource`/);
+  assert.match(all, /getMetadata\(\)`\/`getColumns\(\)`\/`getTelemetry\(\)`\/`close\(\)/);
 });

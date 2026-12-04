@@ -96,7 +96,7 @@ Neither alone is sufficient, which is why both are there. `If-Match` is not a
 CORS-safelisted request header, so a cross-origin range read carrying it needs the
 preflight to allow it. A bucket that does not gets its `OPTIONS` answered `403`, and the
 fetch fails with a bare `TypeError`. The reader handles that — it retries once without the
-header, drops it for the session, and records the downgrade in `stats().etagEnforcement`
+header, drops it for the session, and records the downgrade in `getTelemetry().etagEnforcement`
 as `"response-etag"` instead of `"if-match"` — but allowing `if-match` is what gets you the
 strong guarantee.
 

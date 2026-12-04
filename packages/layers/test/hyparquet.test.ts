@@ -25,7 +25,6 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { openSync, readSync, statSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -41,6 +40,7 @@ import {
 } from "../src/hyparquet.js";
 import { ObjectChangedError, isAbort } from "../src/buffer.js";
 import type { FetchLike } from "../src/buffer.js";
+import { fileServer } from "./support/file-fetch.js";
 import type { FeatureBatch } from "../src/geoarrow.js";
 
 // dist/test -> render -> packages -> co-geoparquet (same walk as conformance.test.ts).
@@ -215,65 +215,6 @@ test("CACHE_BYTE_BUDGET is 192 MiB, and DEFAULT_COLUMNS is the two columns co-ge
 });
 
 // ---- end to end, over a real artifact -------------------------------------------------
-
-/**
- * A `fetch` that serves a local file the way S3 does: `bytes=a-b` -> 206 with
- * `Content-Range`, HEAD -> 200 with `Content-Length`, plus an `ETag` and `If-Match`
- * enforcement (412) so the pinning path is the real one rather than a stub.
- */
-function fileServer(filePath: string, options: {
-  /** What the object's ETag is right now -- a function so a test can change it mid-session. */
-  etag?: () => string | null;
-  /** Called with the resolved range before each read, e.g. to abort a plan mid-flight. */
-  onRead?: (start: number, end: number) => void;
-} = {}) {
-  const fd = openSync(filePath, "r");
-  const size = statSync(filePath).size;
-  const currentEtag = options.etag ?? (() => '"tx-v1"');
-  const ranges: [number, number][] = [];
-  const ifMatches: (string | undefined)[] = [];
-  const impl: FetchLike = (_url, init = {}) => {
-    const headers = init.headers ?? {};
-    const etag = currentEtag();
-    const respond = (status: number, hdrs: Record<string, string>, body?: Buffer) => Promise.resolve({
-      status, ok: status >= 200 && status < 300,
-      headers: {
-        get: (name: string) => {
-          const found = Object.entries(hdrs).find(([k]) => k.toLowerCase() === name.toLowerCase());
-          return found?.[1] ?? null;
-        },
-      },
-      arrayBuffer: (): Promise<ArrayBuffer> => Promise.resolve(
-        body
-          ? new Uint8Array(body).slice().buffer
-          : new ArrayBuffer(0)),
-    });
-
-    const etagHeaders = etag === null ? {} : { ETag: etag };
-    if (init.method === "HEAD") {
-      return respond(200, { "Content-Length": String(size), ...etagHeaders });
-    }
-    const ifMatch = headers["If-Match"];
-    ifMatches.push(ifMatch);
-    if (ifMatch !== undefined && etag !== null && ifMatch !== etag) {
-      return respond(412, etagHeaders);
-    }
-    const m = /^bytes=(\d+)-(\d+)$/.exec(headers["Range"] ?? "");
-    if (!m) return respond(416, etagHeaders);
-    const start = Number(m[1]);
-    const end = Math.min(Number(m[2]), size - 1);
-    ranges.push([start, end + 1]);
-    const buf = Buffer.allocUnsafe(end - start + 1);
-    readSync(fd, buf, 0, buf.length, start);
-    options.onRead?.(start, end + 1);
-    return respond(206, {
-      "Content-Range": `bytes ${start}-${end}/${size}`,
-      "Content-Length": String(buf.length),
-      ...etagHeaders,
-    }, buf);
-  };
-  return { impl, ranges, ifMatches, size };
-}
 
 test("createHyparquetFetcher: ready reports depth, bbox, byte length and the pinned ETag", async () => {
   const server = fileServer(TX_PARQUET);
@@ -470,6 +411,7 @@ test("createHyparquetFetcher: a superseded plan's aborted reads are re-issued fo
       return range;
     });
 
+    const requestsBefore = fetcher.stats().requests;
     holding = true;
     const planA = new AbortController();
     const planB = new AbortController();
@@ -502,7 +444,14 @@ test("createHyparquetFetcher: a superseded plan's aborted reads are re-issued fo
       arrived.map((settled) => (settled as PromiseFulfilledResult<FeatureBatch>).value.lodLevel.length),
       groups.map((g) => g.end - g.start),
       "plan B must get every row group it planned");
-    assert.equal(fetcher.stats().retriedAfterForeignAbort, groups.length);
+    // Counted per WAITER (see `FetchStats.retriedAfterForeignAbort`): each of plan B's
+    // column-chunk reads inside a span re-enters the memo, so at least one per row group --
+    // while the wire shows exactly one re-issued request per row group, shared by them.
+    assert.ok(fetcher.stats().retriedAfterForeignAbort >= groups.length,
+      `retried ${fetcher.stats().retriedAfterForeignAbort} for ${groups.length} row groups`);
+    assert.equal(fetcher.stats().requests - requestsBefore, 2 * groups.length,
+      "plan A's reads, then one re-issue each for plan B");
+    assert.equal(fetcher.stats().aborted, groups.length);
     assert.equal(fetcher.stats().cachedRowGroups, groups.length);
     // Plan A's own calls still fail as aborted -- it IS cancelled, and its results are
     // nobody's to draw.

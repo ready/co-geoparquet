@@ -111,7 +111,7 @@ export default defineConfig({
           { text: "Attribute columns and styling", link: "/guide/attributes" },
           { text: "Simplify by zoom", link: "/guide/simplify" },
           { text: "Plain GeoParquet", link: "/guide/plain-geoparquet" },
-          { text: "Bring your own reader", link: "/guide/byo-reader" },
+          { text: "Using the source without deck.gl", link: "/guide/source" },
           { text: "Errors", link: "/guide/errors" },
         ],
       },

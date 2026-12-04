@@ -7,11 +7,11 @@
  * Everything else in this package is Parquet-reader-agnostic on purpose: `view-plan.ts`
  * takes a `RowGroupFetcher`, `geoarrow.ts` takes a `FeatureBatch`, and neither has any
  * idea what produced the rows. That is the right design for the package -- a consumer with
- * parquet-wasm, DuckDB-WASM, or a server-side decoder should not be made to ship hyparquet
+ * loaders.gl's `ParquetSource`, DuckDB-WASM, or a server-side decoder should not be made to ship hyparquet
  * -- but taken literally it would leave `COGeoParquetLayer` unusable out of the box: the
- * layer would push the byte-length probe, range coalescing, byte caching, the concurrency
+ * source would push the byte-length probe, range coalescing, byte caching, the concurrency
  * gate, the abortable reads, the hyparquet decode and the per-row-group decode cache ALL
- * onto the `fetchRowGroup` prop, so any real consumer would have to rebuild several hundred
+ * onto the caller, so any real consumer would have to rebuild several hundred
  * lines before they could draw anything.
  *
  * A separate export path is what makes both true at once. `hyparquet` and
@@ -21,10 +21,9 @@
  *   - `import { ... } from "@ready.net/co-geoparquet-layers"` pulls in no Parquet reader;
  *   - `import { createHyparquetFetcher } from "@ready.net/co-geoparquet-layers/hyparquet"` needs them, and
  *     npm tells the consumer so;
- *   - `layers.ts` reaches this module through a DYNAMIC `import("./hyparquet.js")`, only on
- *     the code path where a caller supplied no `fetchRowGroup` of their own -- a static
- *     import there would make hyparquet a hard requirement of the layer for everyone,
- *     including the callers who brought their own reader.
+ *   - `source.ts` reaches this module through a DYNAMIC `import("./hyparquet.js")`, only on
+ *     the manifest path -- a static import there would make hyparquet a hard requirement
+ *     of the package for everyone.
  *
  * The wire half of the job (coalescing, byte caching, concurrency, cancellation, the ETag
  * pin) lives in `buffer.ts`, which imports nothing at all; this module is the lid on top
@@ -73,7 +72,6 @@
 import { parquetMetadataAsync, parquetRead, parquetSchema } from "hyparquet";
 import { deserializeTCompactProtocol } from "hyparquet/src/thrift.js";
 import type {
-  AsyncBuffer as HyparquetAsyncBuffer,
   ColumnChunk,
   CompressionCodec,
   FileMetaData,
@@ -91,6 +89,7 @@ import {
   coalescedBuffer,
   createFetchStats,
   evictingCache,
+  isAbort,
   planSpansFromRanges,
   probeObject,
   rangeBuffer,
@@ -116,6 +115,7 @@ import { bboxFrom, geoBbox, geoEncoding, parseGeo } from "./geo.js";
 export { depthForGeometryTypes } from "./geometry-types.js";
 import type { Bbox } from "./query.js";
 import type { RowGroupFetcher } from "./view-plan.js";
+import { CACHE_BYTE_BUDGET, createDecodeCache } from "./decode-cache.js";
 
 /** The columns a read asks for by default: the geometry, and nothing else. Attribute
  *  columns a caller asked for come after it.
@@ -1080,111 +1080,10 @@ export function planManifestGeometry(
 /** A manifest header's `bbox`, validated the same way a `geo` block's is. */
 const headerBbox = bboxFrom;
 
-// ---- the decode cache -----------------------------------------------------------------
+// ---- the decode cache (moved to decode-cache.ts; re-exported for this subpath) -------
 
-/**
- * Decoded row-group cache budget, in bytes.
- *
- * An unbounded cache is fine while a view keeps re-selecting the same row groups, and fatal
- * once panning makes every plan select DIFFERENT ones. Each entry retains a fully decoded
- * batch -- float64 x/y plus offsets -- far larger than the compressed bytes that produced
- * it, so a long pan across a large artifact accumulates decoded geometry until the tab runs
- * out of memory, however little of it is still on screen.
- *
- * Bounded by BYTES rather than entry count because row-group sizes vary by two orders of
- * magnitude: 24 entries of 10k rows and 24 of 1M rows are not the same commitment. 192 MiB
- * holds the decoded rows of a single very wide view -- hundreds of row groups, on the order
- * of a hundred megabytes decoded -- with room to spare, and is comfortably less than a
- * browser tab's memory budget.
- */
-export const CACHE_BYTE_BUDGET = 192 * 1024 * 1024;
-
-/**
- * Rough retained size of a decoded batch, for bounding the cache by bytes not entries.
- *
- * Exact for the geometry arrays, an ESTIMATE for attribute columns: those arrive from
- * hyparquet as ordinary JS arrays of boxed values, whose real cost (a pointer slot plus a
- * heap object per element, plus UTF-16 characters for a string) is not something JS can
- * measure. 8 bytes per slot plus, for a string column, twice the first non-null value's
- * length per row is close enough for a cache budget -- the number that matters is that an
- * attribute-carrying batch is charged MORE than a geometry-only one, so requesting
- * attributes shrinks the cache's row-group capacity rather than silently overrunning the
- * budget it was given.
- */
-function batchBytes(batch: FeatureBatch): number {
-  let n = batch.x.byteLength + batch.y.byteLength + batch.lodLevel.byteLength;
-  for (const o of batch.offsets) n += o.byteLength;
-  for (const column of batch.attributes?.values() ?? []) n += attributeBytes(column);
-  return n;
-}
-
-function attributeBytes(column: AttributeColumn): number {
-  if (ArrayBuffer.isView(column)) return column.byteLength;
-  let perRow = 8;
-  for (let i = 0; i < column.length; i++) {
-    const value = column[i];
-    if (value === null || value === undefined) continue;
-    if (typeof value === "string") perRow += 2 * value.length;
-    break;
-  }
-  return column.length * perRow;
-}
-
-/** The byte-bounded per-row-group decode cache. See {@link CACHE_BYTE_BUDGET}. */
-export interface DecodeCache {
-  get(key: string): FeatureBatch | undefined;
-  put(key: string, batch: FeatureBatch): void;
-  clear(): void;
-  /** Entries held. */
-  readonly size: number;
-  /** Sum of {@link batchBytes} over the entries held. */
-  readonly bytes: number;
-  /** Entries evicted so far -- a number that climbs steadily means the budget is too small
-   *  for the way the caller pans, and every eviction is a re-decode later. */
-  readonly evicted: number;
-}
-
-/**
- * One entry per ROW GROUP, because that is what the streaming path asks for: a row group's
- * `level:start:end` is a property of the file, not of the viewport, so a pan re-uses every
- * entry for a row group it still selects. Keying by `loadViewPlan`'s coalesced RUNS instead
- * would mean a pan that moved one run boundary invalidated every row group in that run and
- * re-decoded all of them -- nested-object assembly over millions of vertices for a wide
- * view.
- *
- * Insertion order is eviction order (`Map` preserves it), which for a pan is close enough
- * to LRU without tracking access times. The last entry is never evicted: a row group bigger
- * than the whole budget must still be returnable.
- */
-export function createDecodeCache(
-  { cacheBytes = CACHE_BYTE_BUDGET }: { readonly cacheBytes?: number } = {},
-): DecodeCache {
-  const entries = new Map<string, FeatureBatch>();
-  let bytes = 0;
-  let evicted = 0;
-  return {
-    get: (key) => entries.get(key),
-    put(key, batch) {
-      entries.set(key, batch);
-      bytes += batchBytes(batch);
-      while (bytes > cacheBytes && entries.size > 1) {
-        // Non-null: `entries.size > 1`, so there is a first key.
-        const oldest = entries.keys().next().value!;
-        bytes -= batchBytes(entries.get(oldest)!);
-        entries.delete(oldest);
-        evicted += 1;
-      }
-    },
-    clear() {
-      entries.clear();
-      bytes = 0;
-    },
-    get size() { return entries.size; },
-    get bytes() { return bytes; },
-    get evicted() { return evicted; },
-  };
-}
-
+export { CACHE_BYTE_BUDGET, createDecodeCache } from "./decode-cache.js";
+export type { DecodeCache } from "./decode-cache.js";
 // ---- the fetcher -----------------------------------------------------------------------
 
 /** What {@link HyparquetFetcher.ready} resolves to once the object has been probed (and, on
@@ -1229,8 +1128,8 @@ function rowGroupRows(metadata: FileMetaData): number[] {
 
 /** {@link FetchStats} plus what this module's own two caches are doing (see
  *  {@link createDecodeCache} and `buffer.ts`'s `planSpans`). Declared in
- *  `layer-support.ts` -- which has no hyparquet dependency -- so `layers.ts` can type its
- *  `onFetcher` prop against it without making hyparquet a hard requirement of the layer. */
+ *  `layer-support.ts` -- which has no hyparquet dependency -- so `source.ts` can type its
+ *  stats against it without making hyparquet a hard requirement. */
 export type HyparquetStats = COGeoParquetFetchStats;
 
 export interface HyparquetFetcherOptions {
@@ -1365,20 +1264,30 @@ export interface HyparquetFetcher {
  *
  * ## Cancellation
  *
- * `RowGroupFetcher` receives the current plan's `signal` per call, and `streamViewPlan`
- * dispatches every row group of a plan with the SAME signal -- so latching the most
- * recently seen one and letting `rangeBuffer` read it per request cancels exactly the
- * superseded plan's reads, with no wiring on the caller's side. A read that has not been
- * issued yet is simply never issued; one already in flight is aborted; and a batch that
- * finished decoding after its plan was superseded is NOT cached, because a cache hit means
- * "decoded for the current plan".
+ * `RowGroupFetcher` receives its plan's `signal` per call, and every byte read that call
+ * makes carries THAT signal down the stack (`AsyncBuffer.slice`'s third argument), linked
+ * with the fetcher's own disposal -- so aborting a plan cancels exactly that plan's reads,
+ * with no wiring on the caller's side, and no other plan's. A read that has not been issued
+ * yet is simply never issued; one already in flight is aborted; and a batch that finished
+ * decoding after its plan was aborted is NOT cached, because a cache hit means "decoded for
+ * a live plan".
  *
- * The same latch is handed to the two MEMO layers (`buffer.ts`'s `ForeignAbortOptions`), and
- * that is not redundant: they share one in-flight read between plans, so the plan that
- * supersedes another routinely waits on a promise tied to the dead plan's signal. Without
- * the latch there, the replacement plan dies of an abort that was never its own -- which
- * shows up on every load against a remote host with real latency, and is invisible against
- * a local server. `stats().retriedAfterForeignAbort` counts those re-issues.
+ * Per request, not a single latched "current plan" signal: several plans can be live at
+ * once on one fetcher (two layers sharing a source, a `query()` beside a layer), and one of
+ * them ending -- completed, or left early -- must not cancel the others, nor a later
+ * footer read.
+ *
+ * The two MEMO layers (`buffer.ts`'s `ForeignAbortOptions`) ask the same per-call signal
+ * whether an abort was the waiter's own: they share one in-flight read between plans, so
+ * the plan that supersedes another routinely waits on a promise tied to the dead plan's
+ * signal. Without that check, the replacement plan dies of an abort that was never its
+ * own -- which shows up on every load against a remote host with real latency, and is
+ * invisible against a local server. `stats().retriedAfterForeignAbort` counts those
+ * re-issues.
+ *
+ * @deprecated Use `createCOGeoParquetSource` / `COGeoParquetSourceLoader` from the main entry
+ * point, which route the manifest path through this module for you. This subpath stays for
+ * one more release.
  */
 export function createHyparquetFetcher(options: HyparquetFetcherOptions): HyparquetFetcher {
   const {
@@ -1397,17 +1306,13 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
    *  0.2 manifest saves a reader. */
   let footerBytes = 0;
 
-  /** Aborted by {@link HyparquetFetcher.dispose}: outranks the current plan's signal, so a
-   *  disposed fetcher issues nothing even if the last plan it saw is still live. */
+  /** Aborted by {@link HyparquetFetcher.dispose}: linked into every plan's per-request
+   *  signal, so a disposed fetcher issues nothing even while a plan it served is live. */
   const own = new AbortController();
-  /** The most recent plan's signal (see the "Cancellation" section above). */
-  let planSignal: AbortSignal | undefined;
-  /** The signal a read issued RIGHT NOW belongs to: this fetcher's own once disposed,
-   *  otherwise the latest plan's. Handed to `rangeBuffer` (which reads it per issue) and to
-   *  both memo layers (which read it per rejection, to tell a superseded plan's abort from
-   *  the current plan's -- see `buffer.ts`'s `ForeignAbortOptions`). */
-  const currentSignal = (): AbortSignal | undefined =>
-    (own.signal.aborted ? own.signal : planSignal);
+  /** The signal of a read that carries none of its own -- the footer, the probe's range
+   *  reads: this fetcher's lifetime. Row-group reads pass their plan's signal per slice
+   *  instead (see the "Cancellation" section above), which outranks this accessor. */
+  const currentSignal = (): AbortSignal => own.signal;
 
   /** The probe and the raw cache-and-abort buffer: needed by both paths, and by
    *  {@link HyparquetFetcher.schema} even when neither path read a footer. */
@@ -1436,21 +1341,30 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
    *  a wrapper that sees exactly the footer reader's own slices) so a caller can show what
    *  it cost. */
   let footerOnce: Promise<FileMetaData> | undefined;
-  const footer = (): Promise<FileMetaData> => (footerOnce ??= (async () => {
-    const { base } = await probed;
-    const counted: AsyncBuffer = {
-      byteLength: base.byteLength,
-      slice: (start, end) => {
-        footerBytes += (end ?? base.byteLength) - start;
-        return base.slice(start, end);
-      },
-    };
-    return parquetMetadataAsync(counted);
-  })());
+  const footer = (): Promise<FileMetaData> => {
+    if (footerOnce !== undefined) return footerOnce;
+    const promise = (async () => {
+      const { base } = await probed;
+      const counted: AsyncBuffer = {
+        byteLength: base.byteLength,
+        slice: (start, end) => {
+          footerBytes += (end ?? base.byteLength) - start;
+          return base.slice(start, end);
+        },
+      };
+      return parquetMetadataAsync(counted);
+    })();
+    footerOnce = promise;
+    // An ABORTED footer read is not an answer about the file: forget it, so the next caller
+    // tries again (a disposed fetcher then fails again, as it should). Any other failure
+    // is the file's, and stays.
+    promise.catch((e: unknown) => { if (isAbort(e) && footerOnce === promise) footerOnce = undefined; });
+    return promise;
+  };
 
   const opened = (async (): Promise<{
     ready: HyparquetReady;
-    file: HyparquetAsyncBuffer;
+    file: CoalescedBuffer;
     geometry: ManifestGeometryPlan | null;
     readColumns: readonly string[];
     geometryColumn: string;
@@ -1592,9 +1506,6 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
 
   const fetchRowGroup: RowGroupFetcher = async ({ level, start, end, signal }) => {
     const { ready, file, geometry, readColumns, geometryColumn, vertexErrColumn } = await opened;
-    // Latched before any read is issued, so the reads this call triggers are cancellable by
-    // the plan that asked for them.
-    if (signal !== undefined) planSignal = signal;
 
     // `streamViewPlan` calls this once per row group, so `[start, end)` are that row
     // group's own row bounds -- the same key every view that selects it produces.
@@ -1602,31 +1513,51 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
     const cached = cache.get(key);
     if (cached) return cached;
 
-    // On the footer-free path the two GeoArrow leaves' boundary inside the manifest's one
-    // geometry range is found by walking page headers -- over the span this read is about
-    // to fetch anyway, so it costs no request of its own.
-    if (geometry !== null) await geometry.resolveLeaves(start, file);
+    // Every byte this call reads carries THIS plan's signal (linked with disposal), so the
+    // plan that asked for them -- and only it -- can cancel them. See "Cancellation" above.
+    const link = linkAbort(signal, own.signal);
+    try {
+      const scoped: AsyncBuffer = {
+        byteLength: file.byteLength,
+        slice: (from, to) => file.slice(from, to, link.signal),
+      };
 
-    let rows: unknown[][] | undefined;
-    await parquetRead({
-      file,
-      metadata: ready.metadata,
-      columns: [...readColumns],
-      rowStart: start,
-      rowEnd: end,
-      compressors,
-      onComplete: (decoded) => { rows = decoded; },
-    });
-    if (signal?.aborted || own.signal.aborted) throw abortError();
-    if (rows === undefined) {
-      // `parquetRead` resolving without calling `onComplete` would mean silently rendering
-      // nothing for this row group, which is worse than failing.
-      throw new Error(`hyparquet returned no rows for level ${level} rows [${start}, ${end})`);
+      // On the footer-free path the two GeoArrow leaves' boundary inside the manifest's one
+      // geometry range is found by walking page headers -- over the span this read is about
+      // to fetch anyway, so it costs no request of its own. The walk is memoised per row
+      // group and shared between plans, so a waiter can join one a plan that has since been
+      // aborted started: re-tried once, as the byte memos do, when the abort was not ours.
+      if (geometry !== null) {
+        await geometry.resolveLeaves(start, scoped).catch((e: unknown) => {
+          if (!isAbort(e) || link.signal.aborted) throw e;
+          stats.retriedAfterForeignAbort += 1;
+          return geometry.resolveLeaves(start, scoped);
+        });
+      }
+
+      let rows: unknown[][] | undefined;
+      await parquetRead({
+        file: scoped,
+        metadata: ready.metadata,
+        columns: [...readColumns],
+        rowStart: start,
+        rowEnd: end,
+        compressors,
+        onComplete: (decoded) => { rows = decoded; },
+      });
+      if (link.signal.aborted) throw abortError();
+      if (rows === undefined) {
+        // `parquetRead` resolving without calling `onComplete` would mean silently rendering
+        // nothing for this row group, which is worse than failing.
+        throw new Error(`hyparquet returned no rows for level ${level} rows [${start}, ${end})`);
+      }
+      const batch = rowsToFeatureBatch(
+        rows, ready.depth, { columns: readColumns, level, geometryColumn, vertexErrColumn });
+      cache.put(key, batch);
+      return batch;
+    } finally {
+      link.unlink();
     }
-    const batch = rowsToFeatureBatch(
-      rows, ready.depth, { columns: readColumns, level, geometryColumn, vertexErrColumn });
-    cache.put(key, batch);
-    return batch;
   };
 
   return {
@@ -1646,6 +1577,34 @@ export function createHyparquetFetcher(options: HyparquetFetcherOptions): Hyparq
     dispose() {
       own.abort();
       cache.clear();
+    },
+  };
+}
+
+/**
+ * One signal that aborts when either input does, plus `unlink` to drop the listeners it
+ * put on them -- the fetcher's own signal outlives every plan, so a listener per call left
+ * behind on it would accumulate for the fetcher's lifetime. `plan` may be absent (a caller
+ * driving `fetchRowGroup` without a plan): then `lifetime` alone, unlinked.
+ */
+function linkAbort(
+  plan: AbortSignal | undefined,
+  lifetime: AbortSignal,
+): { signal: AbortSignal; unlink: () => void } {
+  if (plan === undefined) return { signal: lifetime, unlink: () => {} };
+  const linked = new AbortController();
+  if (plan.aborted || lifetime.aborted) {
+    linked.abort();
+    return { signal: linked.signal, unlink: () => {} };
+  }
+  const abort = (): void => { linked.abort(); };
+  plan.addEventListener("abort", abort, { once: true });
+  lifetime.addEventListener("abort", abort, { once: true });
+  return {
+    signal: linked.signal,
+    unlink: () => {
+      plan.removeEventListener("abort", abort);
+      lifetime.removeEventListener("abort", abort);
     },
   };
 }

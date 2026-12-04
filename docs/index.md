@@ -69,7 +69,7 @@ footer read.
 ```js
 import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 
-new COGeoParquetLayer({ id: "mine", manifestUrl: "https://…/out.gpqm" })
+new COGeoParquetLayer({ id: "mine", source: "https://…/out.parquet" })
 ```
 
 [![3.0M LA buildings at z13, drawn from the LOD level a 5,000-row budget selected](./la-buildings-z13.jpeg)](/viewer)

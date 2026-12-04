@@ -14,7 +14,7 @@
 <div id="hud">
   <div class="masthead">
     <h1>co-geoparquet</h1>
-    <span data-tip="Row groups are read over HTTP Range with hyparquet, each request pinned to the object's ETag. A .parquet with no manifest beside it goes through parquet-wasm instead: the whole file, every column, no LOD ladder.">viewer</span>
+    <span data-tip="Row groups are read over HTTP Range with hyparquet, each request pinned to the object's ETag. A .parquet with no manifest beside it goes through loaders.gl's ParquetSource instead: the whole file, every column, no LOD ladder.">viewer</span>
   </div>
 
   <div class="row" id="datasets">
@@ -145,42 +145,54 @@
 <!-- The bare specifiers @ready.net/co-geoparquet-layers's compiled `dist/src/*.js` carries at
      runtime, and nothing else.
 
-     `@loaders.gl/geoarrow` is a STATIC import of layer-support.ts, which the main barrel
-     re-exports, so it is needed before anything is drawn -- unlike the three below. Pinned to
+     `@loaders.gl/core/geoarrow` (from layer-support.js) and `@loaders.gl/core/loader-utils` +
+     `@loaders.gl/core/schema-utils` (from source.js) are STATIC imports of modules layers.js
+     loads, so they are needed before anything is drawn -- unlike the readers below. Pinned to
      the same `apache-arrow` as everything else for the reason spelled out at the bottom.
 
      `hyparquet`, `hyparquet/src/thrift.js` and `hyparquet-compressors` are reached through a
-     DYNAMIC import() from layers.js, taken whenever no `fetchRowGroup` prop was supplied --
-     which is this page's case. A dynamic import is still resolved by the import map, so these
-     entries are what make the layer's convenience path work in a browser at all. `thrift.js`
+     DYNAMIC import() from source.js, taken on the manifest path -- which is this page's
+     case for a `.gpqm` dataset. A dynamic import is still resolved by the import map, so these
+     entries are what make the manifest path work in a browser at all. `thrift.js`
      is the footer-free path's one extra dependency: splitting a manifest's single geometry
      byte range into its x and y leaves means parsing Parquet page headers, and hyparquet
      already ships a thrift-compact reader for exactly that.
 
-     `parquet-wasm` is loaded by plain.js -- the MANIFEST-LESS path, reached through its own
-     dynamic import() only when a pasted `.parquet` has no `.gpqm` beside it and
-     `missingManifest` is `plain`. It is the `esm` build specifically: that one instantiates
-     its 5.5 MB `parquet_wasm_bg.wasm` lazily via `new URL(..., import.meta.url)`, which
-     resolves against the CDN path below and so must sit beside the module, as it does on
-     jsdelivr. Nothing on the manifest path touches it.
+     `@loaders.gl/tables/parquet` and `@loaders.gl/core` (its main entry, for `createDataSource`)
+     are loaded by plain.js -- the MANIFEST-LESS path, reached through its own dynamic import()
+     only when a pasted `.parquet` has no `.gpqm` beside it and `missingManifest` is `plain`.
+     There is no wasm binary to resolve. Nothing on the manifest path touches them.
 
-     LOAD-BEARING: the deck.gl / GeoArrow / arrow URLs are byte-identical to the ones app.js
-     imports statically, `?deps=` and all. The browser treats two imports of the same resolved
-     URL as ONE module, so layers.js's `CompositeLayer` and app.js's `Deck` come from the same
-     @deck.gl/core instance, and the `RecordBatch` the package builds is `instanceof` the
-     classes @geoarrow/geoarrow-js checks against. Different URLs here would load a second copy
-     of each and fail SILENTLY. -->
+     LOAD-BEARING: there is exactly one deck.gl on this page. deck.gl's prebuilt bundle is
+     loaded as a classic script just below, before any module runs, and every `@deck.gl/*`
+     specifier maps to ./deck-shim.js, which re-exports `globalThis.deck`. Per-package esm.sh
+     builds would each pull in their own @deck.gl/core and luma.gl, and every layer would fail
+     with "Shader module name collision". GeoArrow's layers are built with those packages
+     marked `?external=`, so they resolve through this map too.
+
+     The same goes for `apache-arrow`: one URL, so the `RecordBatch` the package builds is
+     `instanceof` the classes @geoarrow/geoarrow-js checks against. A second copy would fail
+     SILENTLY. -->
+<script src="https://cdn.jsdelivr.net/npm/deck.gl@10.0.0-alpha.3/dist.min.js"></script>
 <script type="importmap">
 {
   "imports": {
-    "apache-arrow": "https://esm.sh/apache-arrow@17.0.0",
-    "@deck.gl/core": "https://esm.sh/@deck.gl/core@9.4.0?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0",
-    "@geoarrow/deck.gl-geoarrow": "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0",
-    "@loaders.gl/geoarrow": "https://esm.sh/@loaders.gl/geoarrow@4.4.5?deps=apache-arrow@17.0.0",
+    "apache-arrow": "https://esm.sh/apache-arrow@21.2.0",
+    "@deck.gl/core": "./deck-shim.js",
+    "@deck.gl/layers": "./deck-shim.js",
+    "@deck.gl/geo-layers": "./deck-shim.js",
+    "@deck.gl/aggregation-layers": "./deck-shim.js",
+    "@deck.gl/extensions": "./deck-shim.js",
+    "@deck.gl/mesh-layers": "./deck-shim.js",
+    "@geoarrow/deck.gl-geoarrow": "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?external=@deck.gl/core,@deck.gl/layers,@deck.gl/geo-layers,@deck.gl/aggregation-layers,apache-arrow",
+    "@loaders.gl/core/geoarrow": "https://esm.sh/@loaders.gl/core@5.0.4/geoarrow?deps=apache-arrow@21.2.0",
+    "@loaders.gl/core/loader-utils": "https://esm.sh/@loaders.gl/core@5.0.4/loader-utils?deps=apache-arrow@21.2.0",
+    "@loaders.gl/core/schema-utils": "https://esm.sh/@loaders.gl/core@5.0.4/schema-utils?deps=apache-arrow@21.2.0",
     "hyparquet": "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/+esm",
     "hyparquet/src/thrift.js": "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/src/thrift.js",
     "hyparquet-compressors": "https://cdn.jsdelivr.net/npm/hyparquet-compressors@1.1.1/+esm",
-    "parquet-wasm": "https://cdn.jsdelivr.net/npm/parquet-wasm@0.6.1/esm/parquet_wasm.js"
+    "@loaders.gl/core": "https://esm.sh/@loaders.gl/core@5.0.4?deps=apache-arrow@21.2.0",
+    "@loaders.gl/tables/parquet": "https://esm.sh/@loaders.gl/tables@5.0.4/parquet?deps=@loaders.gl/core@5.0.4,apache-arrow@21.2.0"
   }
 }
 </script>

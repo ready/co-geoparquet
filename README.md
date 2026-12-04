@@ -69,17 +69,18 @@ them:
 ```js
 import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 
-new COGeoParquetLayer({ id: "mine", manifestUrl: "https://…/out.gpqm" });
+new COGeoParquetLayer({ id: "mine", source: "https://…/out.parquet" });
 ```
 
-The layer resolves the companion Parquet from the manifest, plans the view, fetches the
-row groups, and picks its own deck.gl sublayer from the geometry it finds.
+The layer looks for `out.gpqm` beside the Parquet, plans the view, fetches the
+row groups, and picks its own deck.gl sublayer from the geometry it finds. The reading is
+done by `COGeoParquetSource`, a loaders.gl 5 `DataSource` you can also
+[use without deck.gl](docs/guide/source.md).
 
-A bare Parquet URL works too — handed one, the layer looks for the manifest beside it and
-uses it if it is there, and otherwise reads the file as ordinary GeoParquet:
+A `.parquet` with no manifest beside it works too — the layer reads it as ordinary GeoParquet:
 
 ```js
-new COGeoParquetLayer({ id: "theirs", parquetUrl: "https://…/buildings.parquet" });
+new COGeoParquetLayer({ id: "theirs", source: "https://…/buildings.parquet" });
 ```
 
 That second path reads the file whole, with no viewport planning, so it is a way to open
@@ -107,7 +108,7 @@ the `docs` workflow.
   [Attribute columns and styling](docs/guide/attributes.md) ·
   [Simplify by zoom](docs/guide/simplify.md) ·
   [Plain GeoParquet without a manifest](docs/guide/plain-geoparquet.md) ·
-  [Bring your own reader](docs/guide/byo-reader.md) ·
+  [Using the source without deck.gl](docs/guide/source.md) ·
   [Errors](docs/guide/errors.md)
 - **Reference:** [Format specification](docs/FORMAT.md) ·
   [Measurements](docs/MEASUREMENTS.md) ·

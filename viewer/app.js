@@ -11,12 +11,12 @@
  * the concurrency gate, the abortable range reads and their wire counters, the hyparquet
  * decode into `FeatureBatch`, the byte-bounded per-row-group decode cache, and the
  * plan/prune/stream/repaint loop over `streamViewPlan` -- lived HERE, ~500 lines of it,
- * because `COGeoParquetLayer` pushed all of it onto its `fetchRowGroup` prop to stay
- * Parquet-reader-agnostic. That made this demo a poor demo: it showed how to rebuild the
+ * because the layer then left all of it to its caller (a `fetchRowGroup` prop, since
+ * removed) to stay Parquet-reader-agnostic. That made this demo a poor demo: it showed how to rebuild the
  * package rather than how to use it, and any real consumer would have had to copy it.
  *
  * All of it now lives in the package (`buffer.ts` for the wire, `hyparquet.ts` for the
- * default fetcher, `layers.ts` for the loop), and what remains here is what a demo should
+ * reader, `source.ts` for the `COGeoParquetSource`, `layers.ts` for the loop), and what remains here is what a demo should
  * be: the props, the callbacks, and the HUD.
  *
  *   - `sublayer` is the whole reason this used to run its own render loop. The layer's
@@ -30,9 +30,9 @@
  *     FAMILY becomes known (from the data, on the first arrival) -- which is what decides
  *     which layer buttons are offered.
  *   - `onLodLoad` feeds the whole-view HUD numbers.
- *   - `onFetcher` hands over the default fetcher the layer built for itself, which is the
- *     only place the artifact's bbox (for `fitToArtifact`), its true byte length, and the
- *     wire/cache counters behind the "downloaded" table and `__cogpDiag` come from.
+ *   - `onSource` hands over the `COGeoParquetSource` the layer built for itself, which is
+ *     the only place the artifact's bbox (for `fitToArtifact`), its true byte length, and
+ *     the wire/cache counters behind the "downloaded" table and `__cogpDiag` come from.
  *   - `onError` shows a failure in the HUD instead of the console -- including
  *     `ObjectChangedError`, i.e. "this artifact was replaced on the server mid-session,
  *     reload", which is the one failure a retry cannot fix.
@@ -46,32 +46,25 @@
  *   makes tsc preserve the `src/` subfolder under `outDir: "dist"`) -- a pre-existing
  *   mismatch in that package's package.json, not something this viewer needed to fix since
  *   it never goes through package resolution at all.
- * - deck.gl (`@deck.gl/core`, `@deck.gl/layers`, `@deck.gl/geo-layers`,
- *   `@deck.gl/aggregation-layers`) and `@geoarrow/deck.gl-geoarrow` + its `apache-arrow` /
- *   `@geoarrow/geoarrow-js` peers: loaded from **esm.sh**, not jsdelivr's `/+esm`. Both
- *   bundle an npm package into a browser-ready ES module with no build step, but jsdelivr's
- *   `/+esm` resolves each package's dependencies INDEPENDENTLY, and for this exact package
- *   set that produces two different modules both named `@luma.gl/core` at slightly
- *   different versions (one via `@deck.gl/core`'s own direct dependency, another via
- *   `@luma.gl/engine`'s nested one) -- confirmed directly: even `import "@deck.gl/core"`
- *   ALONE from jsdelivr's `/+esm`, nothing else, throws `luma.gl - multiple versions
- *   detected` at construction time, across every 9.3.x patch tried. esm.sh's `?deps=`
- *   query param lets a caller pin shared/nested dependencies explicitly so the whole
- *   graph converges on one version each; `DEPS` below does that for every package shared
- *   across this import graph (`@deck.gl/*` and `apache-arrow`), confirmed empirically (a
- *   `Deck` instance constructs and a `GeoArrowScatterplotLayer` renders real data with this
- *   exact set). This matters beyond just avoiding a thrown error: the browser's module
- *   cache treats two `import`s of the identical resolved URL as one singleton module, so
- *   `@ready.net/co-geoparquet-layers`'s own `apache-arrow`-built `RecordBatch` (via the import map in
- *   index.html) and `@geoarrow/geoarrow-js`'s internal `instanceof Struct`/`instanceof
- *   List` runtime type checks need to share the same class identities -- a version mismatch
- *   here would fail silently (no thrown error, just geometry nobody recognizes) rather than
- *   loudly. The import map maps the same specifiers to the same URLs, so the copies
- *   `layers.js` and this file each import are one module, not two.
+ * - deck.gl: ONE copy, from deck.gl's own prebuilt bundle (`deck.gl/dist.min.js`, loaded as a
+ *   classic script in index.html). The import map points every `@deck.gl/*` specifier at
+ *   `./deck-shim.js`, which re-exports `globalThis.deck`, so this file, the package's
+ *   compiled `dist/src/*.js` and `@geoarrow/deck.gl-geoarrow` all share the same classes
+ *   and the same luma.gl shader modules. Per-package CDN builds do not work for deck.gl 10:
+ *   jsdelivr's `/+esm` and esm.sh's `?deps=` both give each deck.gl package its own copy of
+ *   `@deck.gl/core` and luma.gl, and every layer then fails with "Shader module name
+ *   collision". Marking them `?external=` instead leaves a hundred-odd deep luma.gl imports
+ *   for the import map to resolve.
+ * - `@geoarrow/deck.gl-geoarrow` and `apache-arrow`: from **esm.sh**, with the deck.gl
+ *   packages and `apache-arrow` marked `?external=` so they resolve through the import map.
+ *   `apache-arrow` has one URL for the whole page: the package's `RecordBatch` and
+ *   `@geoarrow/geoarrow-js`'s `instanceof Struct`/`instanceof List` checks must share class
+ *   identities, and a second copy would fail SILENTLY (no error, just geometry nobody
+ *   recognizes).
  * - Parquet reading: `hyparquet` + `hyparquet-compressors` (co-geoparquet writes zstd-compressed
  *   Parquet), from jsdelivr's `/+esm`. This file no longer imports them -- the package's
- *   `dist/src/hyparquet.js` does, and `COGeoParquetLayer` reaches that module through a
- *   dynamic `import("./hyparquet.js")` only when no `fetchRowGroup` prop was supplied. That
+ *   `dist/src/hyparquet.js` does, and `COGeoParquetSource` reaches that module through a
+ *   dynamic `import("./hyparquet.js")` from `source.js`, on the manifest path only. That
  *   compiled module still carries BARE specifiers (`"hyparquet"`,
  *   `"hyparquet-compressors"`), which a page has to resolve, so index.html's import map now
  *   names them alongside `apache-arrow`, `@deck.gl/core` and
@@ -80,15 +73,11 @@
  */
 import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
 
-// Every package below that can appear more than once in the dependency graph (deck.gl's
-// own family, plus apache-arrow) is pinned to the SAME set via esm.sh's `?deps=` query
-// param -- see the docstring above for why. Static `import ... from` specifiers must be
-// string literals (unlike dynamic `import()`), hence the query string is spelled out in
-// full on each line rather than built from a shared constant -- keep these in sync with
-// index.html's import map by hand if a version ever changes.
-import { Deck, WebMercatorViewport } from "https://esm.sh/@deck.gl/core@9.4.0?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0";
-import { BitmapLayer, PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "https://esm.sh/@deck.gl/layers@9.4.0?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0";
-import { TileLayer, MVTLayer } from "https://esm.sh/@deck.gl/geo-layers@9.4.0?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0";
+// Bare specifiers: index.html's import map sends `@deck.gl/*` to ./deck-shim.js (the one
+// deck.gl bundle) and GeoArrow to esm.sh with deck.gl and arrow external. See above.
+import { Deck, WebMercatorViewport } from "@deck.gl/core";
+import { BitmapLayer, PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "@deck.gl/layers";
+import { TileLayer, MVTLayer } from "@deck.gl/geo-layers";
 import {
   GeoArrowScatterplotLayer,
   GeoArrowPathLayer,
@@ -97,7 +86,7 @@ import {
   GeoArrowHeatmapLayer,
   GeoArrowColumnLayer,
   GeoArrowPointCloudLayer,
-} from "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?deps=@deck.gl/core@9.4.0,@deck.gl/layers@9.4.0,@deck.gl/geo-layers@9.4.0,@deck.gl/aggregation-layers@9.4.0,apache-arrow@17.0.0";
+} from "@geoarrow/deck.gl-geoarrow";
 
 // Two more independently-deletable, decoupled panels, ported from the reference viewer's
 // `manifest-inspector.js` / `hilbert-overlay.js` (see those files' own docstrings for what
@@ -404,8 +393,8 @@ const LAYER_REGISTRY = buildLayerRegistry();
  * wrong state". Framing the whole extent is also the view that shows what this format is
  * for: the coarsest LOD level over the entire dataset, one round trip.
  *
- * The bbox comes from the artifact's own GeoParquet `geo` metadata, via the fetcher's
- * `ready` promise (`hyparquet.ts#bboxFromParquet`), so this works for a pasted URL with
+ * The bbox comes from the artifact's own metadata, via the source's `getMetadata()`
+ * (`formatSpecificMetadata.bbox`), so this works for a pasted URL with
  * nothing known about it in advance. Artifacts without a readable bbox simply keep the
  * current camera. Moving the camera is enough to make the layer re-plan -- its own
  * `updateState` sees the viewport change -- so nothing has to be kicked by hand here.
@@ -438,7 +427,7 @@ const state = {
    *  the one it used, which is what the inspector and the Hilbert overlay read. */
   manifest: null,
   /**
-   * Where the current load's byte offsets came from, from `fetcher.ready` -- `"manifest"`,
+   * Where the current load's byte offsets came from, from the source's `getMetadata()` -- `"manifest"`,
    * `"footer"` or `"plain"`; `null` before anything has opened.
    *
    * Worth its own field rather than being read off `state.manifest`, because `"plain"` is
@@ -473,13 +462,14 @@ const state = {
   missingManifest:
     new URLSearchParams(location.search).get("missingManifest") === "error" ? "error" : "plain",
   /**
-   * The default hyparquet fetcher `COGeoParquetLayer` built for itself, handed over by
-   * `onFetcher`. The only source for the artifact's bbox/byte length (`ready`) and for the
-   * wire and cache counters (`stats()`) the "downloaded" table and `__cogpDiag` report --
-   * all of which this file used to own as `state.wire` / `state.cache` / `state.fileBytes`.
+   * The `COGeoParquetSource` `COGeoParquetLayer` built for itself, handed over by
+   * `onSource`. The only source for the artifact's bbox/byte length (`getMetadata()`) and
+   * for the wire and cache counters (`getTelemetry()`) the "downloaded" table and
+   * `__cogpDiag` report -- all of which this file used to own as `state.wire` /
+   * `state.cache` / `state.fileBytes`.
    */
-  fetcher: null,
-  /** Baseline `stats()` at the start of the current plan, so the HUD can show bytes and
+  dataSource: null,
+  /** Baseline `getTelemetry()` at the start of the current plan, so the HUD can show bytes and
    *  requests for THIS VIEW rather than for the session. */
   wire0: null,
   /** Row groups arrived / selected by the current plan, from `onRowGroup`. */
@@ -509,12 +499,12 @@ const state = {
   hilbertOrder: null, // null = auto (orderForBounds)
   lastPlan: null, // { bbox, plan } from the most recent onPlan, for the overlay
   pickedRg: null,
-  /** The companion Parquet's top-level columns, from `fetcher.schema()` -- `null` until the
+  /** The companion Parquet's top-level columns, from `dataSource.getColumns()` -- `null` until the
    *  attribute panel asks for them, because asking reads the footer. */
   schemaColumns: null,
   /** Attribute column currently colouring the map, or `null` for `lod_level`. Also what the
    *  layer is asked to CARRY (`columns: [colorColumn]`), which is why changing it gives the
-   *  layer a new id: the fetcher reads different columns. */
+   *  layer a new id: the source reads different columns. */
   colorColumn: null,
   /** `[min, max]` observed so far for a numeric `colorColumn`, widened as row groups
    *  arrive. A viewer never holds the whole column -- only the row groups the current view
@@ -525,8 +515,8 @@ const state = {
   /** Row-group keys already folded into `domain`, so a repaint does not rescan them. */
   domainSeen: new Set(),
   /** Whether the camera has been framed on the current dataset. `fitToArtifact` must fire
-   *  once per DATASET, not once per fetcher: picking an attribute column rebuilds the layer
-   *  (and therefore its fetcher), and yanking the camera back to the whole state because
+   *  once per DATASET, not once per source: picking an attribute column rebuilds the layer
+   *  (and therefore its source), and yanking the camera back to the whole state because
    *  the user chose a colour would be maddening. */
   fitted: null,
 };
@@ -722,8 +712,13 @@ function buildSublayerFactory() {
     // deck.gl caches generated attributes per sublayer, so without this a row group drawn
     // before the domain widened would keep its old colours while its neighbours got new
     // ones. Colouring by `lod_level` has a constant key, so it costs nothing there.
+    // The chosen layer type goes into the id. deck.gl matches sublayers by id alone and hands
+    // a new layer the old one's state, so switching from outline to filled under the same
+    // `L{level}:{group}` id gave GeoArrowSolidPolygonLayer the outline layer's state: it was
+    // never initialized, never triangulated its data, and drew nothing.
     return chosen.build({
       ...props,
+      id: `${props.id}-${chosen.id}`,
       updateTriggers: { ...props.updateTriggers, getFillColor: state.domainKey, getColor: state.domainKey },
     });
   };
@@ -768,24 +763,31 @@ let sublayerFactory = buildSublayerFactory();
 /**
  * The one data layer. Reconstructed on every `repaint()` -- which is how deck.gl is meant
  * to be driven: layers are immutable prop descriptors, and deck.gl matches them across
- * renders by `id`, so the SAME `COGeoParquetLayer` instance state (manifest, fetcher, the
+ * renders by `id`, so the SAME `COGeoParquetLayer` instance state (manifest, source, the
  * row groups on screen) survives every repaint. The `id` carries the dataset, so switching
  * datasets is what tears the old one down -- and its `finalizeState` is what disposes the
- * fetcher, cancelling in-flight reads and dropping the decode cache.
+ * source, cancelling in-flight reads and dropping the decode cache.
  *
- * One URL is the only input, and it can be either kind. `manifestUrl` names the manifest
- * directly; `parquetUrl` names the Parquet and lets the layer look for the manifest beside
- * it (and, per `missingManifest`, either fail or read the file as plain GeoParquet). Either
- * way the companion Parquet, the geometry nesting depth and the geometry family are all
- * read from the artifact itself.
+ * One URL is the only input: the layer's `source` is always the PARQUET, and the layer
+ * looks for the manifest beside it (and, per `missingManifest`, either fails or reads the
+ * file as plain GeoParquet). A dataset named by its `.gpqm` is handed over as its companion
+ * Parquet -- the same name, `.parquet` (`sourceUrlOf`) -- with `missingManifest: "error"`,
+ * since a manifest the user named must exist. The geometry nesting depth and the geometry
+ * family are read from the artifact itself.
  */
+/** The Parquet URL a dataset is read from: its own `parquet`, or the companion of its
+ *  `manifest` (`x.gpqm` -> `x.parquet`, the pair `co-geoparquet build` writes). */
+function sourceUrlOf(ds) {
+  return ds.parquet ?? ds.manifest.replace(/\.gpqm(?=$|[?#])/i, ".parquet");
+}
+
 function cogpLayer() {
   const ds = DATASETS[state.datasetId];
   if (!ds) return [];
   return [
     new COGeoParquetLayer({
       // The chosen attribute column is part of the id, deliberately. `columns` decides how
-      // the layer's fetcher READS -- geometry alone (footer-free, for a 0.2 artifact) or
+      // the layer's source READS -- geometry alone (footer-free, for a 0.2 artifact) or
       // geometry plus attribute chunks located from the footer -- and the layer settles
       // that once, when it initializes. A new id is how deck.gl is told to start over, and
       // it is the same thing a dataset switch does.
@@ -793,8 +795,9 @@ function cogpLayer() {
       // `missingManifest` joins the id for a `.parquet` dataset for exactly the same
       // reason: the layer probes for the manifest once, when it initializes, so flipping the
       // toggle has to re-open the layer or it would change nothing. It is left OUT of the id
-      // for a `.gpqm` dataset, where the prop is never consulted and including it would
-      // throw away a loaded artifact on an irrelevant click.
+      // for a `.gpqm` dataset, where it is pinned to "error" (a manifest the user named must
+      // exist), so it never changes and including it would throw away a loaded artifact on
+      // an irrelevant click.
       // ...EXCEPT on a plain read, where it deliberately is not. A manifest-less file is
       // read as its whole TABLE -- every column comes along, because there is nothing to
       // select from and no footer step to pay for -- so choosing a colour column needs no
@@ -804,9 +807,8 @@ function cogpLayer() {
       // null, so this pins the component at its initial value rather than changing it.
       id: `co-geoparquet-${state.datasetId}-${state.source === "plain" ? "geometry" : state.colorColumn ?? "geometry"}` +
         (ds.parquet ? `-${state.missingManifest}` : ""),
-      ...(ds.parquet
-        ? { parquetUrl: ds.parquet, missingManifest: state.missingManifest }
-        : { manifestUrl: ds.manifest }),
+      source: sourceUrlOf(ds),
+      missingManifest: ds.parquet ? state.missingManifest : "error",
       // Ignored on the plain path (see above), so it is not sent there at all.
       ...(state.colorColumn && state.source !== "plain" ? { columns: [state.colorColumn] } : {}),
       budget: state.budget,
@@ -823,7 +825,7 @@ function cogpLayer() {
       onPlan: onPlan,
       onRowGroup: onRowGroup,
       onLodLoad: onLodLoad,
-      onFetcher: onFetcher,
+      onSource: onSource,
       onError: showError,
     }),
   ];
@@ -846,7 +848,7 @@ function onPlan({ bbox, plan, manifest }) {
   state.lastPlan = { bbox, plan };
   state.plans += 1;
   state.arrived = 0;
-  const wire = state.fetcher?.stats();
+  const wire = state.dataSource?.getTelemetry();
   state.wire0 = wire ? { bytes: wire.bytes, requests: wire.requests } : null;
   inspector.observe({ bbox, plan, manifest });
   // Only now is the manifest in hand, so only now can the note say whether this artifact
@@ -878,27 +880,28 @@ function onLodLoad(stats) {
 }
 
 /**
- * The layer built the default hyparquet fetcher for itself (no `fetchRowGroup` prop), and
- * hands it over here.
+ * The layer built its `COGeoParquetSource` for itself (from `source`'s URL), and hands it
+ * over here.
  *
  * The `null` the layer sends on finalize is deliberately IGNORED: a dataset switch gives
  * the layer a new id, and deck.gl initializes the incoming layer before it finalizes the
- * outgoing one, so acting on that `null` would risk clearing the fetcher the new layer had
- * just published. `loadDataset` clears `state.fetcher` itself, at the one moment it is
+ * outgoing one, so acting on that `null` would risk clearing the source the new layer had
+ * just published. `loadDataset` clears `state.dataSource` itself, at the one moment it is
  * actually stale.
  */
-function onFetcher(fetcher) {
-  if (!fetcher) return;
-  state.fetcher = fetcher;
-  // A fresh fetcher reads different columns, so nothing learned from the previous one's
+function onSource(dataSource) {
+  if (!dataSource) return;
+  state.dataSource = dataSource;
+  // A fresh source reads different columns, so nothing learned from the previous one's
   // batches applies; the footer schema does (it describes the file, not the read).
   state.domain = null;
   state.domainKey = state.colorColumn ? `${state.colorColumn}:pending` : "";
   state.domainSeen = new Set();
-  fetcher.ready.then(({ bbox, byteLength, etag, source, footerReason }) => {
+  dataSource.getMetadata({ formatSpecificMetadata: true }).then(({ formatSpecificMetadata }) => {
+    const { bbox, byteLength, etag, source, footerReason } = formatSpecificMetadata;
     // A stale `ready` from a dataset that has since been switched away from must not move
     // the camera or relabel the HUD.
-    if (state.fetcher !== fetcher) return;
+    if (state.dataSource !== dataSource) return;
     // Before anything else: `plain` is what several controls below key off, and a plain
     // load never produces the `onPlan` that would otherwise have told this file anything.
     state.source = source;
@@ -936,7 +939,11 @@ function onFetcher(fetcher) {
       state.fitted = state.datasetId;
       fitToArtifact(bbox);
     }
-  }, showError);
+  }, showError).catch((e) => {
+    // A throw inside the handler above (not a getMetadata rejection, which showError took):
+    // log it rather than leave an unhandled rejection.
+    console.error("onSource handler failed", e);
+  });
 }
 
 // ---- attribute columns ----------------------------------------------------------------
@@ -945,18 +952,18 @@ function onFetcher(fetcher) {
  *  answer, so it costs a footer read -- which is why it is a button rather than something
  *  the page does on load. */
 async function loadAttributeColumns() {
-  const fetcher = state.fetcher;
-  if (!fetcher) return;
+  const dataSource = state.dataSource;
+  if (!dataSource) return;
   const plain = state.source === "plain";
   $("attrState").textContent = plain ? "reading table schema…" : "reading footer…";
   $("attrLoad").disabled = true;
   try {
-    const columns = await fetcher.schema();
-    if (state.fetcher !== fetcher) return;
+    const columns = await dataSource.getColumns();
+    if (state.dataSource !== dataSource) return;
     state.schemaColumns = columns;
-    const wire = fetcher.stats();
-    // On a plain read there is no footer step to report: parquet-wasm has the whole table's
-    // schema in hand from the metadata it already read, so listing the columns costs no
+    const wire = dataSource.getTelemetry();
+    // On a plain read there is no footer step to report: the plain source has the whole table's
+    // schema in hand from the footer ParquetSource already read, so listing the columns costs no
     // request at all -- which is the one thing this mode is better at than the manifest
     // path, and worth saying rather than showing a bare `0 B`.
     $("attrState").textContent = plain
@@ -1009,7 +1016,7 @@ function renderAttrButtons() {
       state.domainSeen = new Set();
       renderAttrButtons();
       // On the MANIFEST path a new layer id (see `cogpLayer`) tears the old layer down and
-      // opens a fetcher that reads the new column set -- a re-plan and a refetch, which is
+      // opens a source that reads the new column set -- a re-plan and a refetch, which is
       // the honest cost of asking for another column when only the footer says where its
       // chunks are.
       //
@@ -1223,7 +1230,7 @@ function renderSimplifyNote() {
  *  leaves alone. */
 function updateHud({ level, features }) {
   const plan = state.lastPlan?.plan;
-  const wire = state.fetcher?.stats();
+  const wire = state.dataSource?.getTelemetry();
   $("family").textContent = state.family ?? "–";
   $("lvl").textContent = state.manifest ? `L${level} of ${state.manifest.layers.length - 1}` : "–";
   $("feats").textContent = features.toLocaleString();
@@ -1241,14 +1248,14 @@ function updateHud({ level, features }) {
   // pays before its first pixel (10.40 MB for the California buildings artifact).
   //
   // A plain read reports 0 for a different reason and must not be shown as the good one:
-  // parquet-wasm reads the file's metadata itself, inside the wasm module, so those bytes
-  // are not observable here. Neutral, and the title says so -- a green "0 B" would tell the
+  // loaders.gl's ParquetSource reads the file's metadata itself, so those bytes
+  // are not counted here. Neutral, and the title says so -- a green "0 B" would tell the
   // user their file is a footer-free artifact, which is the opposite of what it is.
   const plain = state.source === "plain";
   $("footerb").textContent = wire ? (plain ? "n/a" : fmtB(wire.footerBytes)) : "–";
   $("footerb").className = plain ? "v dim" : wire && wire.footerBytes === 0 ? "v hi" : "v warn";
   $("footerb").title = plain
-    ? "plain GeoParquet: parquet-wasm reads the file's metadata inside the wasm module, so " +
+    ? "plain GeoParquet: loaders.gl's ParquetSource reads the file's metadata itself, so " +
       "those bytes are not counted here"
     : "";
   $("levels").innerHTML = (state.manifest?.layers ?? [])
@@ -1280,11 +1287,11 @@ function updateHud({ level, features }) {
   }
 
   // Actual file size vs. bytes actually fetched this session (the format's whole argument,
-  // made concrete). `state.fileBytes` comes from the fetcher's `ready.byteLength`, which is
+  // made concrete). `state.fileBytes` comes from the source's `getMetadata()` byteLength, which is
   // the TRUE Content-Length of the companion Parquet resolved via a Range probe (see
   // `buffer.ts`'s `probeObject`, and why HEAD cannot be trusted on a compressing server) --
   // not a manifest-declared estimate (docs/FORMAT.md's header has no total-file-size key;
-  // `rows`/`renderable_rows` count rows, not bytes). `stats().bytes` counts only genuine
+  // `rows`/`renderable_rows` count rows, not bytes). `getTelemetry().bytes` counts only genuine
   // cache-miss network reads (sub-slices of a coalesced span and byte-cache hits never
   // reach the layer that counts), so this ratio cannot be inflated by redundant reads.
   const fetched = wire ? wire.bytes : 0;
@@ -1303,8 +1310,8 @@ function updateHud({ level, features }) {
  * Synchronous, and shorter than it used to be by everything it no longer does: no manifest
  * fetch (`COGeoParquetLayer` reads it), no byte-length probe, no footer read, no buffer
  * stack construction, no depth derivation, no cache resets. Giving the layer a new `id`
- * (`co-geoparquet-${datasetId}`) is what makes deck.gl finalize the previous one, which disposes its
- * fetcher -- cancelling in-flight reads and dropping the decode cache -- and initialize a
+ * (`co-geoparquet-${datasetId}`) is what makes deck.gl finalize the previous one, which closes its
+ * source -- cancelling in-flight reads and dropping the decode cache -- and initialize a
  * fresh one that opens the new artifact.
  */
 function loadDataset(id) {
@@ -1315,15 +1322,15 @@ function loadDataset(id) {
 
   // Nothing about the outgoing artifact is valid for the incoming one (its manifest, its
   // family, its row-group keys and its wire counters all describe a different file), and
-  // `state.fetcher` in particular must not be read again until `onFetcher` hands over the
-  // new layer's own.
+  // `state.dataSource` in particular must not be read again until `onSource` hands over
+  // the new layer's own.
   state.manifest = null;
   // Cleared with the manifest, and for the same reason: until the incoming file's own
   // `ready` resolves, nothing is known about which read path it will take.
   state.source = null;
   state.family = null;
   state.layerId = null;
-  state.fetcher = null;
+  state.dataSource = null;
   state.wire0 = null;
   state.arrived = 0;
   state.plannedGroups = 0;
@@ -1430,7 +1437,7 @@ function isParquetUrl(url) {
  * be points, lines, polygons or multipolygons and nothing here has to be told which.
  *
  * The button label cannot say "plain" yet, because at paste time nobody knows whether the
- * manifest is there -- that is what the probe is for. `onFetcher`'s `ready` handler relabels
+ * manifest is there -- that is what the probe is for. `onSource`'s `getMetadata()` handler relabels
  * it once the layer reports `source: "plain"`.
  *
  * The host must serve HTTP Range requests and allow the `Range` header via CORS. Those
@@ -1651,7 +1658,7 @@ renderAttrButtons();
 // if it climbs without bound while zooming, superseded plans are still fetching and the
 // abort path is not working. `aborted` climbing instead is the fix doing its job.
 window.__cogpDiag = () => {
-  const wire = state.fetcher?.stats();
+  const wire = state.dataSource?.getTelemetry();
   return {
     dataset: state.datasetId,
     plans: state.plans,
@@ -1708,8 +1715,8 @@ window.__cogpDiag = () => {
     // plan no longer selects.
     rowGroupsDrawn: NO_RENDER ? 0 : state.arrived,
     plannedGroups: state.plannedGroups,
-    // Basemap tiles are fetched by deck.gl, not by the fetcher, so they never appear in
-    // `stats()`. Counting them here is what distinguishes "our data leaks" from "the
+    // Basemap tiles are fetched by deck.gl, not by the source, so they never appear in
+    // `getTelemetry()`. Counting them here is what distinguishes "our data leaks" from "the
     // basemap cache is eating the heap" in a crash log.
     basemap: state.basemap,
     basemapTiles: performance.getEntriesByType("resource")

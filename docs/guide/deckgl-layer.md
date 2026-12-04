@@ -1,8 +1,8 @@
 # The deck.gl layer
 
 `@ready.net/co-geoparquet-layers` is a TypeScript package: a manifest decoder, a
-viewport-to-byte-range query planner, and a deck.gl layer integration (strict mode, 345
-tests).
+viewport-to-byte-range query planner, a loaders.gl 5 `DataSource` ([`COGeoParquetSource`](/guide/source))
+and a deck.gl layer on top of it (strict mode).
 
 ## Install and import
 
@@ -25,25 +25,25 @@ npm test          # node --test dist/test/*.test.js
 `dist/` is gitignored, so that build is not optional in a checkout: the layer is imported
 from it, and the docs site and the demo viewer both read it from there.
 
-Peer dependencies: **`@deck.gl/core` 9.3**, **`@geoarrow/deck.gl-geoarrow` 0.4** (which
-brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`), **`apache-arrow`
-15+**, and **`@loaders.gl/geoarrow` 4.4** — the last one required even for a barrel-only
-import, since `layer-support.ts` reaches its `getGeoArrowGeometryInfo` statically. `hyparquet` and `hyparquet-compressors` are *optional*
-peers: the layer reaches them through a dynamic `import()` of the package's `./hyparquet`
-export, so a consumer who passes [their own `fetchRowGroup`](/guide/byo-reader) never
-installs them. **`parquet-wasm` 0.6** is optional for the same reason and by the same
-mechanism — it is reached only through `./plain`, on the manifest-less
-[plain path](/guide/plain-geoparquet), and it carries a 5.5 MB wasm binary nobody who only
-opens real artifacts should have to install. Check `peerDependenciesMeta` in
+Peer dependencies: **`@deck.gl/core` 10.0.0-alpha.3**, **`@geoarrow/deck.gl-geoarrow` 0.4.2**
+(which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`),
+**`@loaders.gl/core` 5.0.3+** and **`apache-arrow` 21+**. An app on deck.gl 10 needs one npm
+`overrides` entry, given in [Installing](/guide/installing#apps-on-deck-gl-10-one-override).
+`hyparquet` and `hyparquet-compressors` are *optional* peers, reached through a dynamic
+`import()` on the manifest path only. **`@loaders.gl/tables` 5.0.4+** is optional for the same reason
+and by the same mechanism: it is reached only on the manifest-less
+[plain path](/guide/plain-geoparquet), which nobody who only opens real artifacts should
+have to install it for. Check `peerDependenciesMeta` in
 `packages/layers/package.json` for the current set, since only the paths you actually use
 need installing.
 
 ### Why the layer has its own subpath
 
-`package.json`'s `exports` map publishes four entries: `.` (the barrel — manifest decode,
-`planView`, `ObjectChangedError`), `./layers` (the deck.gl layer, `COGeoParquetLayer`),
-`./hyparquet` (the default fetcher, `createHyparquetFetcher`) and `./plain` (the
-manifest-less reader, `openPlainParquet`).
+`package.json`'s `exports` map publishes four entries: `.` (the barrel — `COGeoParquetSource`,
+manifest decode, `planView`, `ObjectChangedError`), `./layers` (the deck.gl layer,
+`COGeoParquetLayer`), and the deprecated `./hyparquet` (`createHyparquetFetcher`) and `./plain`
+(`openPlainParquet`), which stay for one more release. The source reaches the last two
+for you; new code does not import them.
 `COGeoParquetLayer` is **not in the barrel**, because importing it
 pulls in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolve under
 plain Node — so re-exporting it from the barrel would break
@@ -66,25 +66,24 @@ import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
 ```
 
 ::: warning Import-map note
-In a browser the layer's dynamic `import()` resolves as `./hyparquet.js` (or `./plain.js`
+In a browser the source's dynamic `import()` resolves as `./hyparquet.js` (or `./plain.js`
 on the manifest-less path), a relative URL next to the compiled layer — so the page's import
 map must be able to resolve *that module's* own bare `hyparquet` /
-`hyparquet-compressors` / `parquet-wasm` specifiers, not just the layer's. `parquet-wasm`
-additionally fetches its own `.wasm` beside its ESM entry, so the mapped URL has to be one
-that resolves. `viewer/index.html` is a worked example of both.
+`hyparquet-compressors` / `@loaders.gl/tables/parquet` / `@loaders.gl/core` specifiers, not
+just the layer's. `viewer/index.html` is a worked example.
 :::
 
 ## The minimal layer
 
 ```js
-new COGeoParquetLayer({ id: "buildings", manifestUrl: "https://…/ca-buildings.gpqm" })
+new COGeoParquetLayer({ id: "buildings", source: "https://…/ca-buildings.parquet" })
 ```
 
-That is the whole minimal case: given a manifest URL the layer resolves the companion
-Parquet from the manifest's own `parquet` field, plans the viewport, and streams the
-selected row groups. It builds the default hyparquet-backed fetcher itself — byte probe,
+That is the whole minimal case: given the Parquet URL the layer builds a
+[`COGeoParquetSource`](/guide/source), which finds the companion `ca-buildings.gpqm` beside
+it, plans the viewport, and streams the selected row groups — byte probe,
 range coalescing, byte cache, concurrency gate, abortable reads, per-row-group decode cache
-— and it picks its own sublayer (Scatterplot / Path / Polygon) from the geometry family the
+all live in the source — and the layer picks its own sublayer (Scatterplot / Path / Polygon) from the geometry family the
 data turns out to contain, read off the batch's `ARROW:extension:name`.
 
 ## Coming from a regular deck.gl layer
@@ -97,9 +96,9 @@ hatch.
 
 Three things are genuinely different.
 
-**There is no `data` prop.** Exactly one of `manifestUrl` / `manifest` / `parquetUrl` names
-the artifact and the layer owns the fetching. `fetchRowGroup` swaps the reader out; nothing
-hands it rows.
+**There is no `data` prop.** `source` (a Parquet URL, or a `COGeoParquetSource` you built)
+names the artifact and the layer owns the fetching; nothing hands it rows. To feed a
+deck.gl layer batches yourself, use the [source on its own](/guide/source).
 
 **Accessors are nested per geometry family, not top-level.** A regular layer takes
 `getFillColor` directly. Here the family is discovered from the data — it is read off the
@@ -109,7 +108,7 @@ the geometry the artifact turns out to hold, and the other buckets are ignored:
 ```js
 new COGeoParquetLayer({
   id: "mixed",
-  manifestUrl: "https://…/whatever.gpqm",
+  source: "https://…/whatever.parquet",
   pointProps:   { getRadius: 4 },                 // used if it is Point
   lineProps:    { getWidth: 2 },                  // used if it is LineString
   polygonProps: { getFillColor: [110, 118, 132] } // used if it is Polygon/MultiPolygon
@@ -149,11 +148,11 @@ callback. It needs the batch in hand, so it is reachable from the
 **And two prop groups have no deck.gl equivalent at all:** read planning (`budget`,
 `maxRanges`, `simplify`, `maxDilation`, `concurrency`, `cacheBytes`, `columns`,
 `debounceMs`, `missingManifest`) and streaming callbacks (`onPlan`, `onRowGroup`,
-`onLodLoad`, `onFetcher`).
+`onLodLoad`, `onSource`).
 
 ## What happens on load
 
-On a manifest 0.2 artifact the open reads **no Parquet footer at all**: the manifest's
+On a manifest 0.2 artifact the source's open reads **no Parquet footer at all**: the manifest's
 header carries the bbox, geometry types, codec and Parquet schema, and its layers carry
 the geometry byte offsets, so the only network the open does is a one-byte range probe for
 the object's length and `ETag`.
@@ -177,23 +176,29 @@ one, the first row group is drawn at 181 ms against 321 ms for the last (§3).
 
 | Prop | Type | Notes |
 |---|---|---|
-| `manifestUrl` | `string` | Fetched and gzip-decoded once when the layer initializes |
-| `manifest` | `Manifest` | A manifest you already have in hand — for tests, SSR, or sharing one fetch across several layers |
-| `parquetUrl` | `string` | **Alone:** names the artifact by its Parquet file, and the manifest is looked for beside it. **Alongside a manifest:** the companion-Parquet override — normally unnecessary, but required when the manifest is passed inline, or when the Parquet lives somewhere the manifest does not name (a mirror, a signed URL) |
-| `missingManifest` | `"error" \| "plain"` | What to do when a `.parquet` URL has no manifest beside it. Default `"plain"` — see [Plain GeoParquet](/guide/plain-geoparquet) |
-| `fetchRowGroup` | `RowGroupFetcher` | [Bring your own Parquet reader](/guide/byo-reader) |
+| `source` | `string \| COGeoParquetSource` | A Parquet URL, or a source you built (`createCOGeoParquetSource`, or `createDataSource(url, [COGeoParquetSourceLoader])`) to share its options and `core.fetch`. A URL is read through a source the layer builds, owns and closes; one you pass in is yours to close. The manifest is always the companion `<name>.gpqm` beside the Parquet |
+| `parquetUrl` | `string` | **Deprecated:** a shorthand for a string `source`. Setting both to different values is an error, reported through `onError` |
+| `missingManifest` | `"error" \| "plain"` | What to do when a `.parquet` URL has no manifest beside it. Default `"plain"` — see [Plain GeoParquet](/guide/plain-geoparquet). Applies to a URL `source` only |
 
-Exactly one of `manifestUrl` / `manifest` / `parquetUrl` identifies the artifact: passing
-`manifestUrl` and `manifest` together throws, and so does passing none of the three.
-`parquetUrl` is the exception that is not a conflict — beside either manifest prop it keeps
-its older meaning as the companion-Parquet override (the manifest is still the source), and
-only a `parquetUrl` given *alone* means "go find the manifest beside this file".
+::: warning Upgrading from an earlier release
+The `manifestUrl`, `manifest`, `fetchRowGroup` and `onFetcher` props are gone. The layer
+reports any of them it still finds through `onError` (or one `console.warn` when `onError` is
+unset) and otherwise ignores it.
+
+- `manifestUrl` / `manifest` → `source`. To read a manifest from somewhere else, put it beside
+  the Parquet as `<name>.gpqm`.
+- `fetchRowGroup` → `source`. To read through another Parquet reader, use the
+  [source](/guide/source) and hand its batches to your own layer.
+- `onFetcher` → `onSource`, which hands you the `COGeoParquetSource`. Its methods replace the
+  old handle's: `ready` → `getMetadata()`, `schema()` → `getColumns()`, `stats()` →
+  `getTelemetry()`, `dispose()` → `close()`.
+:::
 
 ::: info Read once, at init
-`manifestUrl`, `manifest`, `parquetUrl`, `fetchRowGroup` and `columns` are all read
-**once**, when the layer initializes, because they decide how the fetcher reads. Give the
-layer a new `id` to change any of them. (`columns` is the exception on the
-[plain path](/guide/plain-geoparquet): it is ignored outright rather than read once, so
+`source`, `columns`, `concurrency`, `cacheBytes` and `missingManifest` are read **once**, when
+the layer initializes a source it builds, because they decide how the source reads. Give the
+layer a new `id` (or pass a new source) to change any of them. (`columns` is the exception on
+the [plain path](/guide/plain-geoparquet): it is ignored outright rather than read once, so
 recolouring by another attribute there needs neither a new `id` nor a refetch.)
 :::
 
@@ -207,8 +212,8 @@ recolouring by another attribute there needs neither a new `id` nor a refetch.)
 | `debounceMs` | `200` | Delay between a viewport/prop change and the next fetch, so a pan gesture does not re-plan every frame |
 | `simplify` | `1` | Screen-pixel tolerance for geometry thinning, or `false` for none — see [Simplify by zoom](/guide/simplify) |
 | `columns` | `null` | Passthrough attribute columns to carry through to every batch, e.g. `["class", "height"]` — see [Attribute columns](/guide/attributes). Ignored on the [plain path](/guide/plain-geoparquet), where every column is carried anyway |
-| `concurrency` | `8` | Range reads in flight, for the default fetcher. Sized for HTTP/1.1's ~6 connections per origin; try 16–32 behind an HTTP/2 CDN |
-| `cacheBytes` | 192 MiB | Decode-cache budget, for the default fetcher. Bounded by bytes, not entries, because row-group sizes vary by two orders of magnitude |
+| `concurrency` | `8` | Range reads in flight, for the source the layer builds. Sized for HTTP/1.1's ~6 connections per origin; try 16–32 behind an HTTP/2 CDN |
+| `cacheBytes` | 192 MiB | Decode-cache budget, for the source the layer builds. Bounded by bytes, not entries, because row-group sizes vary by two orders of magnitude |
 
 `budget` is the one to reach for first. [Measurements §6](/MEASUREMENTS) is a table of what
 the same three views select at three budgets, and the spread is large: statewide
@@ -246,7 +251,7 @@ props object: a constant, and a `{ index, data }` function.
 ```js
 new COGeoParquetLayer({
   id: "sensors",
-  manifestUrl: "https://…/sensors.gpqm",
+  source: "https://…/sensors.parquet",
   columns: ["reading"],
   pointProps: {
     radiusUnits: "pixels",
@@ -268,7 +273,7 @@ new COGeoParquetLayer({
 ```js
 new COGeoParquetLayer({
   id: "roads",
-  manifestUrl: "https://…/roads.gpqm",
+  source: "https://…/roads.parquet",
   lineProps: {
     widthUnits: "pixels",
     getWidth: 2,
@@ -283,7 +288,7 @@ new COGeoParquetLayer({
 ```js
 new COGeoParquetLayer({
   id: "buildings",
-  manifestUrl: "https://…/ca-buildings.gpqm",
+  source: "https://…/ca-buildings.parquet",
   polygonProps: {
     filled: true,
     stroked: false,
@@ -313,40 +318,36 @@ polygonProps: {
 | `onRowGroup` | `{ level, group, rows, arrived, planned, verticesDecoded, verticesDrawn }` | As each row group arrives — the only progress signal that moves while a view loads; `arrived / planned` is a progress fraction |
 | `onLodLoad` | `{ level, features, rowGroups, verticesDecoded, verticesDrawn, qMin }` | Once, when the *last* row group of a view has landed — long after the first pixels |
 | `onError` | `unknown` | [Real failures only](/guide/errors) |
-| `onFetcher` | `COGeoParquetSource \| null` | Once, with the source the layer built for itself; `null` when the layer is finalized and has disposed it |
+| `onSource` | `COGeoParquetSource \| null` | With the source the layer reads through, as soon as it resolves (built from a URL, or the one you passed); `null` when the layer is finalized or `source` changes to nothing |
 
 `onRowGroup`'s `verticesDecoded` / `verticesDrawn` are the running counterparts of
 `onLodLoad`'s whole-view figures, so a HUD can show
 [thinning](/guide/simplify) while a view is still loading.
 
-`onFetcher` is how an app reaches the two things only the fetcher knows:
+`onSource` is how an app reaches what only the source knows:
 
-- **`ready`** — the artifact's bbox (for framing the camera), its byte length, the `ETag`
-  reads are pinned to, and `source`: `"manifest"` for a footer-free read, `"footer"`
-  otherwise, `"plain"` for a manifest-less read.
-- **`stats()`** — bytes and requests actually on the wire, cache occupancy,
+- **`getMetadata({ formatSpecificMetadata: true })`** — the artifact's bounding box (for
+  framing the camera), its byte length, the `ETag` reads are pinned to, and `source`:
+  `"manifest"` for a footer-free read, `"footer"` otherwise, `"plain"` for a manifest-less
+  read. On the manifest path the decoded `manifest` is there too.
+- **`getColumns()`** — the file's columns, for a column picker.
+- **`getTelemetry()`** — bytes and requests actually on the wire, cache occupancy,
   `coalescedSpans`, `footerBytes`, and `etagEnforcement`.
 
-It is not called when you supplied your own `fetchRowGroup`, since you already hold
-whatever handle it came from.
-
-The type is `COGeoParquetSource` — `ready` / `schema()` / `stats()` / `dispose()`. It
-deliberately exposes no `fetchRowGroup`, because the two read paths do not share one:
-a manifest-backed read hands over the hyparquet fetcher, which has one, and
-a [plain read](/guide/plain-geoparquet) hands over the parquet-wasm source, which has no
-`FeatureBatch` stage to expose one from. Everything an app reads off this handle is common
-to both.
+The layer calls it for a source you passed in as well as one it built; closing a source you
+passed is still your job. See [Using the source without deck.gl](/guide/source) for the
+full surface.
 
 ## A fuller example
 
 ```js
 import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 
-let fetcher = null;
+let source = null;
 
 const layer = new COGeoParquetLayer({
   id: "buildings",
-  manifestUrl: "https://…/ca-buildings.gpqm",
+  source: "https://…/ca-buildings.parquet",
 
   budget: 5_000,          // a small first paint; raise it for detail
   simplify: 1,            // one screen pixel of vertex tolerance
@@ -354,13 +355,12 @@ const layer = new COGeoParquetLayer({
 
   polygonProps: { getFillColor: [110, 118, 132], filled: true, stroked: false },
 
-  onFetcher: (f) => {
-    fetcher = f;
-    // `ready.bbox` is the artifact's own extent, straight from the manifest header —
+  onSource: (s) => {
+    source = s;
+    // `boundingBox` is the artifact's own extent, straight from the manifest header —
     // available before a single row group has been fetched, so the camera can be framed
-    // on the data rather than on a guess.
-    // `bbox` is `null` when the artifact does not say, so guard it.
-    if (f) f.ready.then(({ bbox }) => bbox && frameCamera(bbox));
+    // on the data rather than on a guess. It is absent when the artifact does not say.
+    if (s) s.getMetadata().then(({ layers }) => layers[0]?.boundingBox && frameCamera(layers[0].boundingBox));
   },
   onRowGroup: ({ arrived, planned }) => setProgress(arrived / planned),
   onError: (err) => showError(err),
@@ -374,5 +374,5 @@ stays the reference.
 
 - [Attribute columns and styling](/guide/attributes)
 - [Simplify by zoom](/guide/simplify)
-- [Plain GeoParquet](/guide/plain-geoparquet) · [Bring your own reader](/guide/byo-reader) ·
+- [Plain GeoParquet](/guide/plain-geoparquet) · [Using the source without deck.gl](/guide/source) ·
   [Errors](/guide/errors)

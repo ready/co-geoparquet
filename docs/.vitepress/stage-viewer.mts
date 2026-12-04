@@ -53,6 +53,7 @@ const VIEWER_FILES = [
   "index.html",
   "viewer.css",
   "app.js",
+  "deck-shim.js",
   "tooltip.js",
   "hilbert-overlay.js",
   "manifest-inspector.js",
