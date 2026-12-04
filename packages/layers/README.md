@@ -25,18 +25,13 @@ Required:
 |---|---|
 | `@deck.gl/core` ^10.0.0-alpha.3 | The layer is a `CompositeLayer` |
 | `@geoarrow/deck.gl-geoarrow` ^0.4.2 | Draws the GeoArrow columns; brings its own deck.gl layer packages |
-| `@loaders.gl/core` ^5.0.3 | `COGeoParquetSource` is a loaders.gl 5 `DataSource` |
-| `@loaders.gl/tables` ^5.0.4 | Its `ParquetSource` reads the row groups, with or without a manifest |
+| `@loaders.gl/core` ^5.0.5 | `COGeoParquetSource` is a loaders.gl 5 `DataSource` |
+| `@loaders.gl/tables` ^5.0.5 | Its `ParquetSource` reads the row groups, with or without a manifest |
 | `apache-arrow` >=21 | The record batches the source yields |
 
 On deck.gl 10 an app also needs one npm `overrides` entry (`@geoarrow/deck.gl-geoarrow` 0.4.2
 peers deck.gl ^9) — copy it from this package's `package.json`; see
 [Installing](https://github.com/ready/co-geoparquet/blob/master/docs/guide/installing.md).
-
-Reading with the manifest's embedded footer (no footer read on open) needs loaders.gl's
-supplied-footer option, which is on loaders.gl master but not in a release yet; until it is,
-this repo vendors a master build (`scripts/vendor-loadersgl.sh`). With 5.0.4 the file's own
-footer is read instead.
 
 ## Usage
 

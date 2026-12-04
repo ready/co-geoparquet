@@ -1,1 +1,0 @@
-import{a as t}from"./chunk-MHYEGW4J.js";var r="5.0.0",o={},a={...t,id:"parquet",module:"tables",version:r,options:{parquet:o},dataType:null,batchType:null};async function n(){let{ParquetWriterWithEncoder:e}=await import("./parquet-writer-HAZ6CUTR.js");return e}var i={...a,preload:n};export{o as a,a as b,i as c};

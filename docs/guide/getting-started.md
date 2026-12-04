@@ -57,7 +57,7 @@ npm test          # node --test dist/test/*.test.js
 `npm run build` is not optional: `dist/` is gitignored, and the layer is imported from
 it. Peer dependencies are **`@deck.gl/core` 10.0.0-alpha.3**, **`@geoarrow/deck.gl-geoarrow`
 0.4.2** (which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`),
-**`@loaders.gl/core` 5.0.3+**, **`@loaders.gl/tables` 5.0.4+** (its `ParquetSource` reads
+**`@loaders.gl/core` 5.0.5+**, **`@loaders.gl/tables` 5.0.5+** (its `ParquetSource` reads
 both the manifest and the plain path) and **`apache-arrow` 21+**. An app on
 deck.gl 10 needs one `overrides` entry; see [Installing](/guide/installing#apps-on-deck-gl-10-one-override).
 

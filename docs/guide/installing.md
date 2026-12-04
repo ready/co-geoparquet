@@ -21,7 +21,7 @@ no registry configuration or token needed:
 npm install @ready.net/co-geoparquet-layers
 ```
 
-Peer dependencies are `@loaders.gl/core` (`^5.0.3`), `@loaders.gl/tables` (`^5.0.4`) and
+Peer dependencies are `@loaders.gl/core` (`^5.0.5`), `@loaders.gl/tables` (`^5.0.5`) and
 `apache-arrow` (`>=21`), all required. The rest are optional, so install only what you use:
 
 - `@deck.gl/core` (`^10.0.0-alpha.3`) and `@geoarrow/deck.gl-geoarrow` (`^0.4.2`): only the
@@ -34,13 +34,11 @@ so importing the package's main entry does not load it. A source-only install, w
 deck.gl at all:
 
 ```bash
-npm install @ready.net/co-geoparquet-layers @loaders.gl/core@5.0.4 @loaders.gl/tables@5.0.4 apache-arrow
+npm install @ready.net/co-geoparquet-layers @loaders.gl/core@5.0.5 @loaders.gl/tables@5.0.5 apache-arrow
 ```
 
 Opening an artifact from the footer its manifest carries (no footer read) uses
-`ParquetSource`'s supplied-footer option, which is on loaders.gl master but not yet in a
-release. This repo vendors a master build until one ships (`scripts/vendor-loadersgl.sh`,
-`viewer/vendor/README.md`); on 5.0.4 the file's own footer is read instead.
+`ParquetSource`'s supplied-footer option, which needs loaders.gl 5.0.5 or later.
 
 See [deck.gl layer](./deckgl-layer.md) for what each one is for, and
 `peerDependenciesMeta` in `packages/layers/package.json` for the current set.

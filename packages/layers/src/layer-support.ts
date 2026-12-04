@@ -434,8 +434,8 @@ export async function planParquetSource(
 export function plainModeNotice(parquetUrl: string): string {
   return (
     `COGeoParquetLayer: no co-geoparquet manifest beside ${parquetUrl}, so it is being read as ` +
-    "plain GeoParquet -- the whole file, with no LOD ladder, no viewport planning, no " +
-    "geometry simplification and no ETag pin. Build an artifact with " +
+    "plain GeoParquet -- the whole file, with no LOD ladder, no viewport planning and no " +
+    "geometry simplification. Build an artifact with " +
     "`co-geoparquet build <input> <output>` to read only what is on screen."
   );
 }

@@ -27,7 +27,7 @@ from it, and the docs site and the demo viewer both read it from there.
 
 Peer dependencies: **`@deck.gl/core` 10.0.0-alpha.3**, **`@geoarrow/deck.gl-geoarrow` 0.4.2**
 (which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`),
-**`@loaders.gl/core` 5.0.3+**, **`@loaders.gl/tables` 5.0.4+** and **`apache-arrow` 21+**.
+**`@loaders.gl/core` 5.0.5+**, **`@loaders.gl/tables` 5.0.5+** and **`apache-arrow` 21+**.
 An app on deck.gl 10 needs one npm `overrides` entry, given in
 [Installing](/guide/installing#apps-on-deck-gl-10-one-override). `@loaders.gl/tables`'
 `ParquetSource` reads every row group, on the manifest path and the manifest-less

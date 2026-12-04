@@ -1,1 +1,0 @@
-import{c as r}from"./chunk-LA3U2CWK.js";async function o(){let{ParquetLoaderWithParser:e}=await import("./parquet-loader-XVZM62ZW.js");return e}function t(){return typeof Worker<"u"?new Worker(new URL("../parquet-worker.js",import.meta.url),{type:"module"}):null}var n={...r,loadWorker:t,preload:o};export{n as a};

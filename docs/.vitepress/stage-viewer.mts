@@ -227,8 +227,6 @@ export async function stageViewer(outDir: string) {
   for (const name of VIEWER_FILES) {
     await fs.copyFile(path.join(REPO_ROOT, "viewer", name), path.join(viewerOut, name));
   }
-  // The prebuilt loaders.gl bundle the import map points at (see `viewer/vendor/README.md`).
-  await fs.cp(path.join(REPO_ROOT, "viewer", "vendor"), path.join(viewerOut, "vendor"), { recursive: true });
 
   const distOut = path.join(outDir, "packages", "layers", "dist", "src");
   await fs.mkdir(distOut, { recursive: true });

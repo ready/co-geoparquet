@@ -63,9 +63,8 @@
  *   recognizes).
  * - Parquet reading: loaders.gl's `ParquetSource` (`@loaders.gl/tables/parquet`), which this
  *   file never imports -- `COGeoParquetSource` reaches it through dynamic imports of
- *   `loaders-reader.js` (manifest path) and `plain.js` (no manifest). Until a loaders.gl
- *   release has the supplied-footer option, index.html's import map points the
- *   `@loaders.gl/*` specifiers at a local bundle of loaders.gl master in ./vendor/.
+ *   `loaders-reader.js` (manifest path) and `plain.js` (no manifest). index.html's import map
+ *   sends the `@loaders.gl/*` specifiers to esm.sh, built against the same `apache-arrow`.
  */
 import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
 

@@ -161,10 +161,11 @@ type _COGeoParquetLayerProps = {
    *   - **no `vertex_err`, so `simplify` is a no-op** -- the column's quantisation is
    *     declared by a manifest header and nothing else, so a manifest-less file has nothing
    *     that would license thresholding one (see `simplify`). `onLodLoad`'s `qMin` is `0`
-   *     and `verticesDrawn === verticesDecoded`;
-   *   - **no ETag pin**: `ParquetSource` sends no `If-Match` (though every request does go through
-   *     the caller's `fetch`). `getTelemetry().etagEnforcement` is `"unpinned"`, and a file replaced
-   *     on the server mid-read would be read as a mix of versions, undetected.
+   *     and `verticesDrawn === verticesDecoded`.
+   *
+   *   Object identity is still checked, as on the manifest path: `ParquetSource` compares every
+   *   response with the length and `ETag` the file was opened at, and a file replaced mid-read
+   *   fails with `ObjectChangedError`.
    *
    * `"error"` (opt-in): fail with a `MissingManifestError` (routed through `onError`,
    * leaving the layer empty), naming the URL that was probed, the status the probe got, and

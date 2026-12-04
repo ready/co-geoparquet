@@ -22,7 +22,7 @@ Add `@loaders.gl/core` 5, `@loaders.gl/tables` 5 (its `ParquetSource` reads arti
 manifest and [plain GeoParquet](/guide/plain-geoparquet) alike) and `apache-arrow`:
 
 ```bash
-npm install @ready.net/co-geoparquet-layers @loaders.gl/core@5.0.4 @loaders.gl/tables@5.0.4 apache-arrow
+npm install @ready.net/co-geoparquet-layers @loaders.gl/core@5.0.5 @loaders.gl/tables@5.0.5 apache-arrow
 ```
 
 See [Installing](/guide/installing) for the full peer list.
@@ -96,9 +96,8 @@ that the source fetches through its own `fetch`. `fileByteLength` and `etag` go 
 With both, opening sends no request for the Parquet at all; without `etag`, `ParquetSource`
 makes one one-byte request to learn it.
 
-Using a supplied footer needs `ParquetSource`'s `footer` option, which is on loaders.gl
-master but not in a release yet; the published `@loaders.gl/tables` 5.0.4 ignores it and
-reads the file's footer, and `footerBytes` shows what was read either way.
+Using a supplied footer needs `ParquetSource`'s `footer` option, new in loaders.gl 5.0.5.
+`footerBytes` shows how much footer was read: 0 when the supplied one was used.
 
 `getColumns()` reports Arrow types rather than Parquet physical types.
 

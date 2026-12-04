@@ -1,1 +1,0 @@
-var t={name:"Apache Parquet",category:"table",queryPushdownCapabilityHints:{projection:!0,predicate:!0,limit:!0},encoding:"parquet",format:"parquet",extensions:["parquet"],mimeTypes:["application/octet-stream"],binary:!0,tests:["PAR1","PARE"]};export{t as a};
