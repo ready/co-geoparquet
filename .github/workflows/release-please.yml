@@ -41,10 +41,15 @@ jobs:
   # npmjs.com trust THIS workflow file in ready/co-geoparquet, and `npm publish` trades the
   # job's OIDC token (`id-token: write`) for a one-time credential. No npm token is stored
   # here. Renaming this file breaks publishing until the trusted publisher is updated to match.
+  # The `npm` environment requires a maintainer's approval before the job starts, as `pypi`
+  # does below; if the trusted publisher on npmjs.com names an environment, it must be `npm`.
   publish-npm:
     needs: release-please
     if: needs.release-please.outputs.layers_release == 'true'
     runs-on: ubuntu-latest
+    environment:
+      name: npm
+      url: https://www.npmjs.com/package/@ready.net/co-geoparquet-layers
     permissions:
       contents: read
       id-token: write
