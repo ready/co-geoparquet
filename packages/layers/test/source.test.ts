@@ -25,9 +25,9 @@ import {
   createCOGeoParquetSource,
 } from "../src/source.js";
 import { MissingManifestError } from "../src/layer-support.js";
-import { createHyparquetFetcher } from "../src/hyparquet.js";
+import { createLoadersFetcher } from "../src/loaders-reader.js";
 import { decodeManifest } from "../src/manifest.js";
-import type { FetchLike } from "../src/buffer.js";
+import type { FetchLike } from "../src/net.js";
 import { fileServer, httpFileServer, routedFetch } from "./support/file-fetch.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
@@ -86,6 +86,7 @@ fixtureTest(["tx.parquet", "tx.gpqm"], VIEWER_FIXTURES, "manifest path metadata:
   const size = server.parquet.size;
   assert.ok(server.parquet.ranges.every(([, end]) => end <= size - 8),
     `no range touches the footer: ${JSON.stringify(server.parquet.ranges)}`);
+  // At most the one-byte request that sizes the object and pins its ETag.
   assert.equal(source.getTelemetry().footerBytes, 0);
   assert.equal(server.parquet.requests.length, 1, `only the 1-byte probe: ${JSON.stringify(server.parquet.requests)}`);
   await source.close();
@@ -153,6 +154,7 @@ fixtureTest(["tx.parquet", "tx.gpqm"], VIEWER_FIXTURES, "getSchema has geometry 
   assert.ok(names.includes("lod_level"), names.join());
   const geometry = schema.fields.find((f) => f.name === "geometry")!;
   assert.equal(geometry.metadata?.["ARROW:extension:name"], "geoarrow.point");
+  // At most the one-byte request that sizes the object and pins its ETag.
   assert.equal(source.getTelemetry().footerBytes, 0);
   await source.close();
 });
@@ -164,7 +166,16 @@ fixtureTest(["attrs.parquet", "attrs.gpqm"], ATTRS_FIXTURES, "getColumns lists a
   const source = createCOGeoParquetSource("https://host/attrs.parquet", { core: { fetch: asCoreFetch(fetch) } });
   const columns = await source.getColumns();
 
-  const fetcher = createHyparquetFetcher({ parquetUrl: "https://host/attrs.parquet", fetchImpl: parquet.impl });
+  // The reference: the file's own footer (the manifest's trimmed footer must list the same).
+  const bytes = gunzipSync(readFileSync(path.join(DATA, "attrs.gpqm")));
+  const { footer: _footer, parquet_bytes: _bytes, ...header } = decodeManifest(
+    bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)).header;
+  const fetcher = createLoadersFetcher({
+    parquetUrl: "https://host/attrs.parquet",
+    manifest: { ...decodeManifest(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)), header },
+    fetchImpl: fileServer(path.join(DATA, "attrs.parquet")).impl,
+  });
+  assert.equal((await fetcher.ready).source, "footer");
   const expected = await fetcher.schema();
   fetcher.dispose();
   assert.deepEqual(columns, expected);

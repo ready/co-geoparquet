@@ -8,15 +8,15 @@
  *
  * It used to be both. Everything that turns a manifest URL into pixels -- the byte-length
  * probe, the range coalescing planned from the Parquet footer, the evicting byte cache,
- * the concurrency gate, the abortable range reads and their wire counters, the hyparquet
+ * the concurrency gate, the abortable range reads and their wire counters, the Parquet
  * decode into `FeatureBatch`, the byte-bounded per-row-group decode cache, and the
  * plan/prune/stream/repaint loop over `streamViewPlan` -- lived HERE, ~500 lines of it,
  * because the layer then left all of it to its caller (a `fetchRowGroup` prop, since
  * removed) to stay Parquet-reader-agnostic. That made this demo a poor demo: it showed how to rebuild the
  * package rather than how to use it, and any real consumer would have had to copy it.
  *
- * All of it now lives in the package (`buffer.ts` for the wire, `hyparquet.ts` for the
- * reader, `source.ts` for the `COGeoParquetSource`, `layers.ts` for the loop), and what remains here is what a demo should
+ * All of it now lives in the package (`net.ts` for the wire helpers, `loaders-reader.ts`
+ * for the reader over loaders.gl's `ParquetSource`, `source.ts` for the `COGeoParquetSource`, `layers.ts` for the loop), and what remains here is what a demo should
  * be: the props, the callbacks, and the HUD.
  *
  *   - `sublayer` is the whole reason this used to run its own render loop. The layer's
@@ -61,15 +61,10 @@
  *   `@geoarrow/geoarrow-js`'s `instanceof Struct`/`instanceof List` checks must share class
  *   identities, and a second copy would fail SILENTLY (no error, just geometry nobody
  *   recognizes).
- * - Parquet reading: `hyparquet` + `hyparquet-compressors` (co-geoparquet writes zstd-compressed
- *   Parquet), from jsdelivr's `/+esm`. This file no longer imports them -- the package's
- *   `dist/src/hyparquet.js` does, and `COGeoParquetSource` reaches that module through a
- *   dynamic `import("./hyparquet.js")` from `source.js`, on the manifest path only. That
- *   compiled module still carries BARE specifiers (`"hyparquet"`,
- *   `"hyparquet-compressors"`), which a page has to resolve, so index.html's import map now
- *   names them alongside `apache-arrow`, `@deck.gl/core` and
- *   `@geoarrow/deck.gl-geoarrow` -- the four bare specifiers the compiled
- *   `dist/src/*.js` actually contain at runtime.
+ * - Parquet reading: loaders.gl's `ParquetSource` (`@loaders.gl/tables/parquet`), which this
+ *   file never imports -- `COGeoParquetSource` reaches it through dynamic imports of
+ *   `loaders-reader.js` (manifest path) and `plain.js` (no manifest). index.html's import map
+ *   sends the `@loaders.gl/*` specifiers to esm.sh, built against the same `apache-arrow`.
  */
 import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
 
@@ -787,8 +782,8 @@ function cogpLayer() {
   return [
     new COGeoParquetLayer({
       // The chosen attribute column is part of the id, deliberately. `columns` decides how
-      // the layer's source READS -- geometry alone (footer-free, for a 0.2 artifact) or
-      // geometry plus attribute chunks located from the footer -- and the layer settles
+      // the layer's source READS -- with the manifest's trimmed footer when every column is
+      // one the manifest describes, or with the file's own footer otherwise -- and the layer settles
       // that once, when it initializes. A new id is how deck.gl is told to start over, and
       // it is the same thing a dataset switch does.
       //
@@ -910,19 +905,19 @@ function onSource(dataSource) {
     state.fileBytes = byteLength;
     $("filetotal").textContent = fmtB(byteLength);
     // Shown because it is the thing that makes a mid-session artifact replacement
-    // detectable rather than silent (see `buffer.ts`'s ETag pinning): a dash here means the
-    // host exposes no `ETag` and reads are UNPINNED.
+    // detectable rather than silent (loaders.gl's `HttpFile` checks every response's ETag):
+    // "unpinned" here means the host exposes no `ETag` and only the length is checked.
     $("pin").textContent = etag ? etag.replace(/^"|"$/g, "").slice(0, 18) : "unpinned";
     $("pin").className = etag ? "v hi" : "v warn";
-    // The headline number of manifest layout 0.2: `manifest` means the Parquet footer was
-    // never fetched, and `footerReason` names what a 0.1 artifact is missing. `plain` is a
+    // The headline number: `manifest` means the file's own Parquet footer was never fetched
+    // (the manifest carried a trimmed one), and `footerReason` says why it was otherwise. `plain` is a
     // different statement entirely -- there is no manifest, so the whole file is being read
     // -- and it says so rather than showing a bare word that looks like a third layout.
     $("src").textContent = source === "plain"
       ? `plain (whole file, ${fmtB(byteLength)})`
       : source;
     $("src").className = source === "manifest" ? "v hi" : "v warn";
-    $("src").title = footerReason ?? "every byte offset came from the manifest";
+    $("src").title = footerReason ?? "the Parquet footer came from the manifest";
     // Only now is it known that there was no manifest, so only now can the dataset button
     // say so (see `loadRemote`).
     const ds = DATASETS[state.datasetId];
@@ -1244,13 +1239,14 @@ function updateHud({ level, features }) {
   $("reqs").textContent = wire && state.wire0 ? wire.requests - state.wire0.requests : "–";
   $("total").textContent = wire ? fmtB(wire.bytes) : "–";
   $("cache").textContent = wire ? `${wire.cachedRowGroups} row groups` : "–";
-  // 0 B here is the whole point of manifest layout 0.2 -- and the number a 0.1 artifact
-  // pays before its first pixel (10.40 MB for the California buildings artifact).
+  // 0 B here is the whole point of the manifest's embedded footer -- and the number an
+  // artifact without one pays before its first pixel (10.40 MB for the California
+  // buildings artifact).
   //
   // A plain read reports 0 for a different reason and must not be shown as the good one:
   // loaders.gl's ParquetSource reads the file's metadata itself, so those bytes
   // are not counted here. Neutral, and the title says so -- a green "0 B" would tell the
-  // user their file is a footer-free artifact, which is the opposite of what it is.
+  // user their file skipped its footer, which is the opposite of what happened.
   const plain = state.source === "plain";
   $("footerb").textContent = wire ? (plain ? "n/a" : fmtB(wire.footerBytes)) : "–";
   $("footerb").className = plain ? "v dim" : wire && wire.footerBytes === 0 ? "v hi" : "v warn";
@@ -1288,10 +1284,9 @@ function updateHud({ level, features }) {
 
   // Actual file size vs. bytes actually fetched this session (the format's whole argument,
   // made concrete). `state.fileBytes` comes from the source's `getMetadata()` byteLength, which is
-  // the TRUE Content-Length of the companion Parquet resolved via a Range probe (see
-  // `buffer.ts`'s `probeObject`, and why HEAD cannot be trusted on a compressing server) --
-  // not a manifest-declared estimate (docs/FORMAT.md's header has no total-file-size key;
-  // `rows`/`renderable_rows` count rows, not bytes). `getTelemetry().bytes` counts only genuine
+  // the Parquet file's byte length: the manifest's `parquet_bytes` when it has one (checked
+  // against every range response's total by loaders.gl's `HttpFile`), otherwise what
+  // `HttpFile`'s own probe found. `rows`/`renderable_rows` count rows, not bytes. `getTelemetry().bytes` counts only genuine
   // cache-miss network reads (sub-slices of a coalesced span and byte-cache hits never
   // reach the layer that counts), so this ratio cannot be inflated by redundant reads.
   const fetched = wire ? wire.bytes : 0;
@@ -1340,8 +1335,8 @@ function loadDataset(id) {
   state.fileBytes = 0;
   state.lastPlan = null;
   state.pickedRg = null;
-  // The incoming artifact's columns are its own; so is whether its manifest can be read
-  // footer-free. Colouring falls back to the LOD level, which every batch carries whether
+  // The incoming artifact's columns are its own; so is whether its manifest carries a
+  // footer. Colouring falls back to the LOD level, which every batch carries whether
   // or not the artifact has a `lod_level` COLUMN (it is opt-in in the writer now):
   // `@ready.net/co-geoparquet-layers` fills it from the manifest layer the row group came from, and
   // `buildRecordBatch` puts it on the RecordBatch either way.
@@ -1670,9 +1665,9 @@ window.__cogpDiag = () => {
     // -- if it drifts back towards three per row group, reads are missing their spans and
     // passing through uncoalesced.
     coalescedSpans: wire?.coalescedSpans ?? 0,
-    // Where the byte offsets came from, and what the footer cost. `source: "manifest"` with
-    // `footerBytes: 0` is a manifest layout 0.2 artifact read footer-free; `"footer"` means
-    // the manifest could not supply them (or attribute columns were requested), and
+    // Where the Parquet footer came from, and what it cost. `source: "manifest"` with
+    // `footerBytes: 0` is the manifest's trimmed footer in use; `"footer"` means the
+    // manifest had none (or a requested column is outside it), and
     // `ready.footerReason` -- shown as the "offsets from" row's tooltip -- says which.
     source: wire?.source ?? "unknown",
     footerBytes: wire?.footerBytes ?? 0,
@@ -1692,20 +1687,13 @@ window.__cogpDiag = () => {
     completed: wire?.completed ?? 0,
     aborted: wire?.aborted ?? 0,
     failed: wire?.failed ?? 0,
-    // Reads a plan re-issued because the in-flight read it was sharing belonged to a plan
-    // that had just been superseded (`buffer.ts`'s `ForeignAbortOptions`). Non-zero is
-    // normal over a high-latency origin -- notably the `fitToArtifact` re-frame on first
-    // load, which supersedes the initial plan while its span reads are still in flight --
-    // and is this hazard being survived. Before the retry existed the same situation left
-    // `rowGroupsDrawn` short of `plannedGroups` with `inflightNow: 0` and no error.
-    retriedAfterForeignAbort: wire?.retriedAfterForeignAbort ?? 0,
     fetchedMB: +(((wire?.bytes ?? 0) / 1048576).toFixed(1)),
     cachedRowGroups: wire?.cachedRowGroups ?? 0,
     cacheMB: +(((wire?.cacheBytes ?? 0) / 1048576).toFixed(1)),
     cacheEvicted: wire?.cacheEvicted ?? 0,
-    // The object version every range read is pinned to, and how the pin is enforced
-    // (`if-match` | `response-etag` | `unpinned`) -- see `buffer.ts`. `unpinned` means the
-    // host exposes no ETag, so an artifact replaced mid-session would NOT be detected.
+    // The object version every range response is checked against, and whether that check
+    // is in force (`response-etag` | `unpinned`) -- see `net.ts`. `unpinned` means the host
+    // exposes no ETag, so only a change of length would be detected.
     etag: wire?.etag ?? null,
     etagEnforcement: wire?.etagEnforcement ?? "unknown",
     // Progressive rendering draws one sublayer per ROW GROUP, so `arrived` is what deck.gl

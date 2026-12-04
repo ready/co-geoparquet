@@ -165,8 +165,8 @@ from" row then reads `plain (whole file, <size>)`. On that path the **simplify**
 greyed out with a note saying it needs a co-geoparquet manifest (it is greyed the same way on an
 artifact built without `--vertex-err`, and the HUD's threshold row reads `n/a`), the
 "footer read" row reads `n/a`
-(loaders.gl's `ParquetSource` reads the file's metadata itself, so those bytes are not counted), and the pin row reads
-`unpinned`. `?basemap=none|raster|vector` presets the basemap.
+(loaders.gl's `ParquetSource` reads the file's metadata itself, so those bytes are not counted), and the pin row shows
+the file's `ETag` as on the manifest path (`unpinned` when the host exposes none). `?basemap=none|raster|vector` presets the basemap.
 
 ## Working on the viewer and the docs together
 

@@ -74,41 +74,26 @@ On GCS the same policy in its own shape:
 gcloud storage buckets update gs://BUCKET --cors-file=cors.json
 ```
 
-::: warning `if-match` is the one that is easy to miss
-It is a request header, so it belongs in `AllowedHeaders`, and it is what makes ETag
-pinning enforceable by the server rather than only detectable by the client. See below.
-:::
+`if-match` and `if-none-match` in `AllowedHeaders` are harmless to keep but no longer
+needed by this reader: it sends `Range` only. `ETag` in `ExposeHeaders` is the one that
+matters — see below.
 
-## ETag pinning, and why `if-match` matters
+## ETag checking
 
 Reading an object over dozens of range requests takes seconds. An overwrite mid-read hands
 back bytes from two different versions of the file — a **torn read** that decodes to
 garbage rather than to an error, which is the worst failure mode there is.
 
-The reader pins every request to the `ETag` it saw at open, and enforces that two ways:
+loaders.gl's `HttpFile`, which both of this package's readers read through, records the
+object's length and `ETag` when it opens the file and checks **every range response**
+against them. A response from a different version fails the read instead of being decoded.
+`getTelemetry().etagEnforcement` is `"response-etag"` when that check is in force and
+`"unpinned"` when the host exposed no `ETag` (cross-origin, `ETag` missing from
+`ExposeHeaders`) — then only a change of length is caught.
 
-- **`If-Match`** on each range request, so the server refuses with `412` instead of
-  serving the wrong version's bytes; and
-- **a comparison of the `ETag` on each response**, which catches the same overwrite one
-  read later.
-
-Neither alone is sufficient, which is why both are there. `If-Match` is not a
-CORS-safelisted request header, so a cross-origin range read carrying it needs the
-preflight to allow it. A bucket that does not gets its `OPTIONS` answered `403`, and the
-fetch fails with a bare `TypeError`. The reader handles that — it retries once without the
-header, drops it for the session, and records the downgrade in `getTelemetry().etagEnforcement`
-as `"response-etag"` instead of `"if-match"` — but allowing `if-match` is what gets you the
-strong guarantee.
-
-`if-none-match` is what lets the browser revalidate instead of re-downloading. The reader
-never takes an object's version from the browser cache: the manifest fetch, the `.gpqm`
-existence probe, and the one-byte probe that sizes the Parquet and pins its `ETag` all go
-out with `cache: "no-cache"`. That costs a round trip that ends in `304` when nothing
-changed, and it holds even for an object served as `immutable`, which the browser would
-otherwise reuse for a year without asking. Range reads still come from the cache. A read
-carrying `If-Match` bypasses the browser cache anyway. In `"response-etag"` mode, a cached
-range whose `ETag` differs from the pin is read once more with `cache: "reload"`, and only a
-server that still answers with another `ETag` counts as a change.
+The reader never takes an object's version from the browser cache: the manifest fetch and
+the `.gpqm` existence probe go out with `cache: "no-cache"`, which costs a round trip that
+ends in `304` when nothing changed, and holds even for an object served as `immutable`.
 
 So a page loaded after an overwrite reads the new version, whatever the cache headers say. A
 page that was already open during the overwrite gets
@@ -130,7 +115,7 @@ s3://bucket/co-geoparquet/2026-09-04/ca-buildings.gpqm
 That gives you three things at once:
 
 - **No torn reads.** A session that opened yesterday's key keeps reading yesterday's
-  bytes; its `ETag` pin never fires because nothing under that key changed.
+  bytes; its `ETag` check never fires because nothing under that key changed.
 - **Nothing to purge.** The browser revalidates with whatever answers it, so with a CDN in
   front of the bucket an overwritten key has to be purged there too, or the CDN keeps
   answering with the old version. A new key has nothing cached anywhere.
@@ -145,7 +130,7 @@ override rather than editing the manifest.
 
 Bucket versioning (S3 object versions, GCS generations) is a weaker version of the same
 idea: it preserves the old bytes, but the *unqualified* key still returns the new ones
-mid-read, so a reader still needs the `ETag` pin.
+mid-read, so a reader still needs the `ETag` check.
 
 ## Cache headers worth setting
 
@@ -165,14 +150,14 @@ curl -sI -H 'Range: bytes=0-0' https://…/ca-buildings.parquet
 curl -si -X OPTIONS https://…/ca-buildings.parquet \
   -H 'Origin: https://example.com' \
   -H 'Access-Control-Request-Method: GET' \
-  -H 'Access-Control-Request-Headers: range, if-match' | head -20
+  -H 'Access-Control-Request-Headers: range' | head -20
 
 # 3. The manifest downloads and decodes:
 curl -s https://…/ca-buildings.gpqm | gzip -dc | head -c 8 | xxd
 ```
 
-Step 2 should come back `200`/`204` with `access-control-allow-headers` naming both
-`range` and `if-match`. Step 3 should print the `GPQM3` magic.
+Step 2 should come back `200`/`204` with `access-control-allow-headers` naming
+`range`. Step 3 should print the `GPQM3` magic.
 
 ## Next
 

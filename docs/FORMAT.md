@@ -132,12 +132,54 @@ see "`vertex_err`" below.)
 Readers MUST ignore unknown keys, such as the `layout` and `cell_order` an earlier
 implementation wrote.
 
-**A manifest missing any of these keys still works.** `bbox`, `geometry_types`, `codec` and
-`parquet_schema` are what let a reader skip the Parquet footer; a manifest that omits any of
-them is not rejected, it just costs a footer read. The reader reports which key sent it
-there — `packages/layers/src/hyparquet.ts`'s `planManifestGeometry` returns the reason,
-surfaced by `COGeoParquetSource` as `getTelemetry().source` and as `footerReason` in
-`getMetadata({ formatSpecificMetadata: true })`. Renders either way, never silently.
+**A manifest missing any of these keys still works.** A manifest that omits one is not
+rejected. The TypeScript reader (`packages/layers`) reads row groups through loaders.gl's
+`ParquetSource`, and opens the Parquet with the supplied `footer` below when the manifest has
+one; without it, `ParquetSource` reads the file's own footer, which costs that read and no
+more. Which happened is reported by `COGeoParquetSource` as `getTelemetry().footerBytes` and
+as `footerReason` in `getMetadata({ formatSpecificMetadata: true })`. Renders either way,
+never silently.
+
+### Supplied footer
+
+Two more keys, written by every build and addable to an existing artifact with
+`co-geoparquet embed-footer <artifact.parquet>`, let a reader open the companion Parquet
+without reading its footer:
+
+| Key | Meaning | Written by |
+|---|---|---|
+| `parquet_bytes` | The companion Parquet file's exact size in bytes | both |
+| `footer` | Standard padded base64 of a **bare** thrift `FileMetaData` (no 4-byte length, no `PAR1`): the written file's own footer, trimmed as below | both |
+
+A reader decodes `footer` and passes it, with `parquet_bytes`, to its Parquet reader — for
+loaders.gl's `ParquetSource`, as `parquet.footer` and `parquet.fileByteLength` — so the
+reader neither reads the footer nor probes for the header. A reader that also knows the
+object's ETag can pass it as `parquet.objectVersion` and send no request at all before the
+first row group; otherwise `ParquetSource` makes one one-byte request to learn it. The size
+and ETag are what tie the footer to the bytes it describes: a replaced object fails as a
+stale footer instead of being decoded against old offsets.
+
+The trim, applied to the written file's footer by `manifest/footer.py`'s `trimmed_footer`:
+
+- **Schema:** the root, with `num_children` rewritten, plus the top-level subtrees of the
+  geometry column, `vertex_err` when the artifact has it, and every column named in
+  `attributes`. Everything else is dropped — `lod_level` (the layer index is the level) and
+  any column the manifest does not address. Original order is kept.
+- **Row groups:** the same row groups in the same order, each with only the column chunks of
+  the kept leaves, in schema order. Every value a reader needs to locate and decode pages —
+  offsets, sizes, `num_values`, codec, encodings, the row group's own `num_rows` — is copied
+  unchanged. Cleared: `statistics`, `encoding_stats`, `size_statistics`,
+  `geospatial_statistics`, the bloom-filter location, the column/offset index locations, and
+  `sorting_columns` (it indexes the full file's leaves).
+- **`column_orders`:** trimmed to the kept leaves.
+- **Key-value metadata:** `geo` only. `ARROW:schema` is dropped: it describes every column of
+  the file, so beside a trimmed schema it would name columns the footer no longer has.
+- Every other field, including any newer than the writer, is copied through. The bytes are a
+  pure function of the file and the kept columns.
+
+A reader asked for a column the trimmed footer does not describe must read the file's own
+footer instead. Measured on the artifacts in `viewer/data`, the trimmed footer is 35–44 % of
+the real one (`tx.parquet`: 53,395 of 120,193 B), statistics being most of the difference.
 
 ## A missing `encoding` key is significant
 

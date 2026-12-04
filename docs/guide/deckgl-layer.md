@@ -27,23 +27,19 @@ from it, and the docs site and the demo viewer both read it from there.
 
 Peer dependencies: **`@deck.gl/core` 10.0.0-alpha.3**, **`@geoarrow/deck.gl-geoarrow` 0.4.2**
 (which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`),
-**`@loaders.gl/core` 5.0.3+** and **`apache-arrow` 21+**. An app on deck.gl 10 needs one npm
-`overrides` entry, given in [Installing](/guide/installing#apps-on-deck-gl-10-one-override).
-`hyparquet` and `hyparquet-compressors` are *optional* peers, reached through a dynamic
-`import()` on the manifest path only. **`@loaders.gl/tables` 5.0.4+** is optional for the same reason
-and by the same mechanism: it is reached only on the manifest-less
-[plain path](/guide/plain-geoparquet), which nobody who only opens real artifacts should
-have to install it for. Check `peerDependenciesMeta` in
-`packages/layers/package.json` for the current set, since only the paths you actually use
-need installing.
+**`@loaders.gl/core` 5.0.5+**, **`@loaders.gl/tables` 5.0.5+** and **`apache-arrow` 21+**.
+An app on deck.gl 10 needs one npm `overrides` entry, given in
+[Installing](/guide/installing#apps-on-deck-gl-10-one-override). `@loaders.gl/tables`'
+`ParquetSource` reads every row group, on the manifest path and the manifest-less
+[plain path](/guide/plain-geoparquet) alike; it is reached through a dynamic `import()`, so
+the main entry does not load it. Check `packages/layers/package.json` for the current set.
 
 ### Why the layer has its own subpath
 
-`package.json`'s `exports` map publishes four entries: `.` (the barrel — `COGeoParquetSource`,
+`package.json`'s `exports` map publishes three entries: `.` (the barrel — `COGeoParquetSource`,
 manifest decode, `planView`, `ObjectChangedError`), `./layers` (the deck.gl layer,
-`COGeoParquetLayer`), and the deprecated `./hyparquet` (`createHyparquetFetcher`) and `./plain`
-(`openPlainParquet`), which stay for one more release. The source reaches the last two
-for you; new code does not import them.
+`COGeoParquetLayer`), and the deprecated `./plain` (`openPlainParquet`), which stays for one
+more release. The source reaches it for you; new code does not import it.
 `COGeoParquetLayer` is **not in the barrel**, because importing it
 pulls in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolve under
 plain Node — so re-exporting it from the barrel would break
@@ -66,11 +62,10 @@ import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
 ```
 
 ::: warning Import-map note
-In a browser the source's dynamic `import()` resolves as `./hyparquet.js` (or `./plain.js`
-on the manifest-less path), a relative URL next to the compiled layer — so the page's import
-map must be able to resolve *that module's* own bare `hyparquet` /
-`hyparquet-compressors` / `@loaders.gl/tables/parquet` / `@loaders.gl/core` specifiers, not
-just the layer's. `viewer/index.html` is a worked example.
+In a browser the source's dynamic `import()` resolves as `./loaders-reader.js` (or
+`./plain.js` on the manifest-less path), a relative URL next to the compiled layer — so the
+page's import map must be able to resolve *that module's* own bare
+`@loaders.gl/tables/parquet` / `@loaders.gl/core` specifiers, not just the layer's. `viewer/index.html` is a worked example.
 :::
 
 ## The minimal layer
@@ -327,9 +322,9 @@ polygonProps: {
 `onSource` is how an app reaches what only the source knows:
 
 - **`getMetadata({ formatSpecificMetadata: true })`** — the artifact's bounding box (for
-  framing the camera), its byte length, the `ETag` reads are pinned to, and `source`:
-  `"manifest"` for a footer-free read, `"footer"` otherwise, `"plain"` for a manifest-less
-  read. On the manifest path the decoded `manifest` is there too.
+  framing the camera), its byte length, the `ETag` every response is checked against, and
+  `source`: `"manifest"` when the manifest's embedded footer was used and the file's own was
+  never read, `"footer"` when it was read, `"plain"` for a manifest-less read. On the manifest path the decoded `manifest` is there too.
 - **`getColumns()`** — the file's columns, for a column picker.
 - **`getTelemetry()`** — bytes and requests actually on the wire, cache occupancy,
   `coalescedSpans`, `footerBytes`, and `etagEnforcement`.

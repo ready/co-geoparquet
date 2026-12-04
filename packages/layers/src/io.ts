@@ -7,7 +7,7 @@
  * pipeline.
  */
 
-import type { FetchLike } from "./buffer.js";
+import type { FetchLike } from "./net.js";
 import { decodeManifest, type Manifest } from "./manifest.js";
 
 /** Fetch a URL and decode it as a GPQM3 manifest. The response body is

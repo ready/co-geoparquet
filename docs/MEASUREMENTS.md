@@ -8,6 +8,13 @@ Range — `https://data.example.com/cogp/` below stands in for wherever you host
 six were rebuilt that day with the current writer: **manifest layout 0.2**, the **byte-capped LOD ladder**
 (`level_bytes = 2 MiB`), and **no `lod_level` column**.
 
+**Reader note.** The reader measurements here (§3 onward) were taken with the package's
+former manifest reader, built on hyparquet, which skipped the Parquet footer by
+synthesizing metadata from layout 0.2's header keys. The package now reads every path
+through loaders.gl's `ParquetSource`, and skips the footer by passing the trimmed copy the
+manifest carries (FORMAT.md, "Supplied footer"). The numbers are kept as recorded; the
+harness description in "Re-running" names the old entry points.
+
 Read this page as "what these six objects, as published, actually cost". Every number here
 was measured against a real run rather than derived; where a figure is the evidence for a
 specific decision, it is quoted in the code comment that rests on it.
@@ -36,10 +43,10 @@ logs; row groups and footer bytes were measured against the published objects.
 
 "Parquet footer" is the thrift footer's own length, from the file's trailer — what a
 reader that reads the footer must download and parse before it can plan anything.
-hyparquet reads it as a 512 KB tail plus a second request for the remainder, so it
-transfers `max(footer, 524,288 B)`: 524.3 KB for the two small-footer artifacts, the
-footer size itself for the other four. Manifest layout 0.2 makes that read **zero
-bytes** — see §3.
+The former hyparquet reader read it as a 512 KB tail plus a second request for the
+remainder, so it transferred `max(footer, 524,288 B)`: 524.3 KB for the two small-footer artifacts, the
+footer size itself for the other four. A manifest that carries the footer makes that
+read **zero bytes** — see §3.
 
 ## 2. The LOD ladder
 
@@ -63,10 +70,10 @@ four artifacts' L0 was 98/159/26/22 row groups holding 20.2 MB (`ca-buildings`) 
 31.5 MB (`ca-segments`) of geometry, because "the largest n/256 features" says nothing
 about bytes.
 
-## 3. What a first paint costs (footer-free)
+## 3. What a first paint costs (no footer read)
 
 The whole of L0 for a statewide view, through the shipped
-`createHyparquetFetcher` — cold buffer, 8-way concurrency, geometry only, no
+`createHyparquetFetcher` (the former reader) — cold buffer, 8-way concurrency, geometry only, no
 `lod_level`, no attributes. Requests and bytes are exact and repeat run to run; times are
 the median of four cold runs from a laptop over the public internet and vary by roughly
 ±30%.
@@ -77,18 +84,21 @@ the median of four cold runs from a laptop over the public internet and vary by 
 | `ca-buildings` | 88 ms · 0 req · 0 B | 181 ms · 1 req · 218.3 KB | 321 ms · 8 req · 1.70 MB | 4,370 / 131,192 |
 | `ca-segments` | 104 ms · 0 req · 0 B | 173 ms · 1 req · 237.0 KB | 277 ms · 8 req · 1.87 MB | 5,250 / 131,087 |
 
-`0 req · 0 B` at `ready` is the point of layout 0.2: no footer, no metadata read at all.
-The only network the open does is a **one-byte range probe** for the object's length and
-`ETag` (`buffer.ts#probeObject`), which the request counters deliberately do not count as
-a payload read. A 0.1 artifact instead pays the footer in the table in §1 — 10.40 MB on
+`0 req · 0 B` at `ready` is the point: no footer, no metadata read at all. The only
+network the open did was a **one-byte range probe** for the object's length and `ETag`
+(the former `buffer.ts#probeObject`; today `ParquetSource` makes the same probe unless the
+caller supplies the `ETag`), which the request counters deliberately do not count as
+a payload read. An artifact whose manifest carries no footer instead pays the footer in the table in §1 — 10.40 MB on
 `ca-buildings` — before it can plan anything.
 
 ## 4. Manifest size, 0.1 vs 0.2
 
 Same artifacts, same Parquet, both manifests gzipped as shipped. 0.2 replaces the
 `byte_offset_x`/`byte_length_x`/`byte_offset_y`/`byte_length_y` quartet with one
-`byte_offset_geom`/`byte_length_geom` span plus `num_values`, and adds the footer-free
-header keys (`bbox`, `geometry_types`, `codec`, `parquet_schema`, ~300 B gzipped).
+`byte_offset_geom`/`byte_length_geom` span plus `num_values`, and adds the header keys the
+former reader used to skip the footer (`bbox`, `geometry_types`, `codec`, `parquet_schema`, ~300 B gzipped). These sizes
+predate the embedded `footer` key, which adds roughly a trimmed footer's worth of base64
+(about 40% of the full footer) to each manifest.
 
 | artifact | 0.1 | 0.2 | change |
 |---|---|---|---|
@@ -152,7 +162,7 @@ fetch per column chunk per row group, so that plan is 1,024 simultaneous range r
 
 ## 7. Decoded size (why the decode cache is 192 MiB)
 
-Same plans, fetched and decoded through `createHyparquetFetcher` with the cache budget
+Same plans, fetched and decoded through `createHyparquetFetcher` (the former reader) with the cache budget
 raised out of the way, reading `stats().cacheBytes`:
 
 | plan | row groups | fetched | decoded | features / vertices |
@@ -230,8 +240,11 @@ build record for §1 is the JSON in the rebuild logs (one object per artifact, `
 `seconds`, `rows`, `levels`, `parquet_bytes`, `manifest_bytes`, `level_bytes`, and a
 `layers` array of `{L, row_groups, rows, geom_MB}`).
 
-**Reader measurements** (§3–§8) run in Node against the published objects. Each harness
-imports `packages/layers/dist/src/{manifest,query,hyparquet,buffer}.js` and needs only
+**Reader measurements** (§3–§8) ran in Node against the published objects, with the
+former hyparquet reader; the harness below is recorded as it was run, and its
+`hyparquet.js`/`buffer.js` modules no longer exist in the package (today's equivalent is
+`COGeoParquetSource` and its `getTelemetry()`). Each harness imported
+`packages/layers/dist/src/{manifest,query,hyparquet,buffer}.js` and needed only
 `hyparquet` + `hyparquet-compressors` installed, plus the six `.gpqm` files beside the
 harness (they are 5–140 KB). Point `BASE` at wherever the artifacts are hosted:
 
@@ -245,7 +258,7 @@ harness (they are 5–140 KB). Point `BASE` at wherever the artifacts are hosted
   `fetchRowGroup` every L0 row group (`row_start`/`row_count` from
   `manifest.layers[0]`) behind an 8-way limiter, reading `fetcher.stats()` after each
   stage: `requests`, `bytes`, `footerBytes`, `cacheBytes`, and `ready.source`
-  (`"manifest"` = footer-free). Pass `columns: ["class", "height"]` for §5. For the
+  (`"manifest"` = no footer read). Pass `columns: ["class", "height"]` for §5. For the
   footer column of §1, hand `parquetMetadataAsync` (hyparquet) a buffer that counts its
   own range reads.
 - **§6 plan cost.** `planView(manifest, bbox, budget)`, then sum

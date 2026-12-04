@@ -48,16 +48,15 @@ The artifact was overwritten on the server mid-session, so ranges already read b
 the previous version and **retrying cannot help**. The app should say "artifact changed,
 reload".
 
-This is the failure [ETag pinning](/guide/cloud-storage#etag-pinning-and-why-if-match-matters)
-exists to convert: without the pin the same overwrite is a *torn read* that decodes to
-garbage rather than raising anything. Publishing under
-[versioned keys](/guide/cloud-storage#versioned-keys) is how you make it unreachable.
+This is the failure [ETag checking](/guide/cloud-storage#etag-checking) exists to convert:
+without it the same overwrite is a *torn read* that decodes to garbage rather than raising
+anything. Publishing under [versioned keys](/guide/cloud-storage#versioned-keys) is how you
+make it unreachable. A manifest whose embedded `footer` does not match the Parquet it names
+(the Parquet was rebuilt, the manifest was not) raises it too.
 
-::: warning Unreachable on the plain path
-The [plain GeoParquet path](/guide/plain-geoparquet) cannot raise this, because there is no
-pin to violate: loaders.gl's `ParquetSource` sends no `If-Match`, so `getTelemetry().etagEnforcement` is
-`"unpinned"` and the metadata's `etag` is `null`. A manifest-less file replaced mid-read is read as a
-mix of versions, silently. That is one more reason to build an artifact.
+::: info The plain path too
+The [plain GeoParquet path](/guide/plain-geoparquet) reads through the same `HttpFile`, so a
+manifest-less file replaced mid-read raises it as well, when the host exposes an `ETag`.
 :::
 
 ### `MissingManifestError`
@@ -110,7 +109,6 @@ leaf is WKB, whichever way the `encoding` key went missing.
 | `simplify` set on an artifact with no `vertex_err` column | Silent no-op |
 | `simplify` set on the [plain path](/guide/plain-geoparquet) | Silent no-op, pinned at `qMin: 0` — no manifest declares the column's quantisation, so it is not read at all ([FORMAT](/FORMAT#reader-recipe)) |
 | `columns` set on the plain path | Ignored — the table *is* the file, so every column comes along anyway |
-| A bucket that forbids `If-Match` in CORS (a bare `TypeError` from the refused preflight, or a `403`) | The reader retries that read once without the header, drops it for the session, and records `getTelemetry().etagEnforcement === "response-etag"`. A `412` is *not* this case: it is a real precondition failure, and it raises `ObjectChangedError` |
 | A row group selects zero rows after `lod_level` filtering | An empty batch, drawn as nothing |
 | `sublayer` returns `null` | Nothing is drawn, and the fetch/decode path keeps running — which is how you isolate a memory leak |
 

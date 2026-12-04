@@ -28,7 +28,7 @@ export type {
 export { readManifest } from "./io.js";
 
 // The loaders.gl v5 `DataSource`. `source.ts` imports no Parquet reader statically (the
-// manifest path reaches `hyparquet.ts`, the plain path `plain.ts`, both through dynamic
+// manifest path reaches `loaders-reader.ts`, the plain path `plain.ts`, both through dynamic
 // imports), so this is safe in the barrel.
 export {
   COGeoParquetSource,
@@ -36,63 +36,32 @@ export {
   DEFAULT_BUDGET,
   createCOGeoParquetSource,
 } from "./source.js";
-export type { COGeoParquetExplain, COGeoParquetReadOptions, COGeoParquetSourceOptions, ManifestReader } from "./source.js";
+export type { COGeoParquetExplain, COGeoParquetReadOptions, COGeoParquetSourceOptions } from "./source.js";
 
-// The range-fetch stack (`buffer.ts`), which imports nothing at all -- no Parquet reader,
-// no deck.gl, no Arrow -- so it is safe in this barrel and usable on its own by anything
-// that reads a cloud object over HTTP ranges. `ObjectChangedError` in particular belongs
-// here: an app that shows "the dataset changed, reload" has to be able to name the error,
-// and doing so must not cost it a hyparquet dependency.
+// The wire helpers (`net.ts`), which import nothing at all -- no Parquet reader, no
+// deck.gl, no Arrow -- so they are safe in this barrel. `ObjectChangedError` in particular
+// belongs here: an app that shows "the dataset changed, reload" has to be able to name the
+// error, and doing so must not cost it a Parquet reader.
 export {
   DEFAULT_CONCURRENCY,
-  DEFAULT_RUN_BYTES,
-  DEFAULT_WHOLE_FILE_BYTES,
   ObjectChangedError,
-  coalescedBuffer,
   createFetchStats,
-  evictingCache,
   isAbort,
   limiter,
-  planSpans,
-  planSpansFromRanges,
   probeExists,
-  probeObject,
-  rangeBuffer,
-  spanBuffer,
-} from "./buffer.js";
+} from "./net.js";
 export type {
-  AsyncBuffer,
-  Awaitable,
-  CoalescedBuffer,
-  ColumnChunk,
-  ColumnChunkMetaData,
   EtagEnforcement,
   FetchLike,
   FetchStats,
-  ForeignAbortOptions,
-  FooterMetadata,
-  IfMatchMode,
-  ObjectPin,
   ObjectPresence,
-  RangeBufferOptions,
-  RowGroupFooter,
-  SignalSource,
-  Span,
-} from "./buffer.js";
+} from "./net.js";
 
-// `hyparquet.ts` is deliberately NOT re-exported here (its subpath is deprecated): it is one of the two modules in
-// this package with a Parquet-reading dependency, and the whole point of its separate
-// `@ready.net/co-geoparquet-layers/hyparquet` export path is that importing anything from "@ready.net/co-geoparquet-layers"
-// must not require `hyparquet`/`hyparquet-compressors` to be installed (they are optional
-// peer dependencies). See that module's own docstring.
-//
-// `plain.ts` (`@ready.net/co-geoparquet-layers/plain`, also deprecated) is out for the same reason and the other Parquet
-// reader: it statically imports `@loaders.gl/tables`, an optional peer, and it exists
-// only for a manifest-LESS file -- so a consumer who only ever opens real artifacts must
-// not be made to install it. `layers.ts` reaches it through a dynamic import on the plain
-// path alone, exactly as it reaches `hyparquet.ts`. `UnsupportedGeoParquetError`, which is
-// the one thing from that path an app has to be able to NAME, lives in `layer-support.ts`
-// and IS exported below.
+// `loaders-reader.ts` and `plain.ts` (`@ready.net/co-geoparquet-layers/plain`, deprecated) are
+// deliberately NOT re-exported here: they statically import `@loaders.gl/tables`, and
+// `source.ts` reaches them through dynamic imports so that importing this barrel loads no
+// Parquet reader. `UnsupportedGeoParquetError`, the one thing from the plain path an app has
+// to be able to NAME, lives in `layer-support.ts` and IS exported below.
 
 export { coveredFraction, rowGroupsForRanges, planView, DEFAULT_MAX_DILATION } from "./query.js";
 

@@ -20,7 +20,7 @@
  *
  * Everything below the plan -- the companion-manifest probe, the manifest vs plain routing,
  * the byte probe, range coalescing, the byte cache, the concurrency gate, abortable reads,
- * the hyparquet decode / loaders.gl `ParquetSource` read and the per-row-group decode cache -- lives in
+ * the loaders.gl `ParquetSource` read and the per-row-group decode cache -- lives in
  * `source.ts`'s {@link COGeoParquetSource}, a loaders.gl v5 `DataSource`. The layer reads
  * through one, and only through its public surface: `getMetadata` once, then per view
  * `explain` (the plan and the thinning) and `readRowGroups` (the row groups, as they
@@ -32,9 +32,9 @@
  * either way, which is how an app frames the camera (`getMetadata`) and shows wire stats
  * (`getTelemetry`). `parquetUrl` is the deprecated spelling of a string `source`.
  *
- * The source reaches `hyparquet.ts` and `plain.ts` through **dynamic** `import()`s, so
- * `hyparquet` / `hyparquet-compressors` / `@loaders.gl/tables` stay OPTIONAL peer dependencies
- * (see package.json's `peerDependenciesMeta`). In a browser they resolve as relative URLs
+ * The source reaches `loaders-reader.ts` and `plain.ts` through **dynamic** `import()`s, so
+ * `@loaders.gl/tables` is loaded only once a layer actually opens a file, not by importing
+ * the package's main entry. In a browser they resolve as relative URLs
  * next to the compiled output, so the page's import map must be able to resolve THOSE
  * modules' own bare specifiers.
  *
@@ -99,7 +99,7 @@ import type { COGeoParquetLoadStats, MissingManifestMode } from "./layer-support
 import { DEFAULT_BUDGET, DEFAULT_MAX_RANGES, DEFAULT_SIMPLIFY, familyForRecordBatch, planKeys, removedLayerPropsNotice, resolveLayerSource, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
 import { createCOGeoParquetSource } from "./source.js";
 import type {
-  COGeoParquetExplain, COGeoParquetReadOptions, COGeoParquetSource, COGeoParquetSourceOptions, ManifestReader,
+  COGeoParquetExplain, COGeoParquetReadOptions, COGeoParquetSource, COGeoParquetSourceOptions,
 } from "./source.js";
 
 /** Info handed to `onPlan`, right after the source plans the current viewport (`explain`) and
@@ -161,10 +161,11 @@ type _COGeoParquetLayerProps = {
    *   - **no `vertex_err`, so `simplify` is a no-op** -- the column's quantisation is
    *     declared by a manifest header and nothing else, so a manifest-less file has nothing
    *     that would license thresholding one (see `simplify`). `onLodLoad`'s `qMin` is `0`
-   *     and `verticesDrawn === verticesDecoded`;
-   *   - **no ETag pin**: `ParquetSource` sends no `If-Match` (though every request does go through
-   *     the caller's `fetch`). `getTelemetry().etagEnforcement` is `"unpinned"`, and a file replaced
-   *     on the server mid-read would be read as a mix of versions, undetected.
+   *     and `verticesDrawn === verticesDecoded`.
+   *
+   *   Object identity is still checked, as on the manifest path: `ParquetSource` compares every
+   *   response with the length and `ETag` the file was opened at, and a file replaced mid-read
+   *   fails with `ObjectChangedError`.
    *
    * `"error"` (opt-in): fail with a `MissingManifestError` (routed through `onError`,
    * leaving the layer empty), naming the URL that was probed, the status the probe got, and
@@ -188,7 +189,7 @@ type _COGeoParquetLayerProps = {
    * artifact never carries.
    */
   missingManifest?: MissingManifestMode;
-  /** Range reads in flight at once, for the source the layer builds; `null` uses `buffer.ts`'s
+  /** Range reads in flight at once, for the source the layer builds; `null` uses `net.ts`'s
    *  default of 8, which is tuned for HTTP/1.1's ~6 connections per origin. Behind an
    *  HTTP/2 CDN this gate becomes the only limiter and 16-32 is the range to try. */
   concurrency?: number | null;
@@ -196,14 +197,9 @@ type _COGeoParquetLayerProps = {
    *  192 MiB. Bounded by bytes, not entries, because row-group sizes vary by two orders
    *  of magnitude. */
   cacheBytes?: number | null;
-  /** EXPERIMENTAL. The manifest path's row-group reader for the source the layer builds:
-   *  `"hyparquet"` (the default) or `"loaders.gl"` (`ParquetSource`). See
-   *  `COGeoParquetSourceOptions.cogeoparquet.reader`. Read when the source is built, like
-   *  `concurrency`. */
-  reader?: ManifestReader;
-  /** EXPERIMENTAL, `reader: "loaders.gl"` only: serialized Parquet footer bytes, or a URL to
-   *  fetch them from, for the source the layer builds; `null` reads the file's own. See
-   *  `COGeoParquetSourceOptions.cogeoparquet.footer`. */
+  /** Serialized Parquet footer bytes, or a URL to fetch them from, for the source the layer
+   *  builds; `null` uses the manifest's own footer, or reads the file's when it has none.
+   *  See `COGeoParquetSourceOptions.cogeoparquet.footer`. */
   footer?: ArrayBuffer | Uint8Array | string | null;
   /**
    * Passthrough ATTRIBUTE columns to carry through to every row group's Arrow batch, so a
@@ -326,8 +322,8 @@ type _COGeoParquetLayerProps = {
    * fetch or decode, an artifact these layers cannot render (`assertRenderableEncoding`),
    * an unresolvable companion Parquet, or a read failure mid-plan.
    *
-   * The case worth handling specially is `ObjectChangedError` (from
-   * `@ready.net/co-geoparquet-layers/hyparquet`'s buffer layer): the artifact was overwritten on the server
+   * The case worth handling specially is `ObjectChangedError` (the
+   * reader's `HttpFile` saw a different length or `ETag`): the artifact was overwritten on the server
    * while this session was reading it, so ranges already read are from the previous
    * version and no amount of retrying helps -- an app should tell the user to reload.
    * A superseded plan's cancelled reads are NOT reported here; they are expected.
@@ -399,7 +395,6 @@ const defaultProps: DefaultProps<COGeoParquetLayerProps> = {
   missingManifest: "plain",
   concurrency: { type: "object", value: null, optional: true },
   cacheBytes: { type: "object", value: null, optional: true },
-  reader: "hyparquet",
   footer: { type: "object", value: null, optional: true },
   columns: { type: "object", value: null, optional: true, compare: true },
   // `type: "object"` because the value is a number OR `false`, which deck.gl's `"number"`
@@ -750,7 +745,6 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
         ...(props.columns === null || props.columns.length === 0 ? {} : { columns: props.columns }),
         ...(props.concurrency === null ? {} : { concurrency: props.concurrency }),
         ...(props.cacheBytes === null ? {} : { cacheBytes: props.cacheBytes }),
-        reader: props.reader,
         ...(props.footer === null ? {} : { footer: props.footer }),
       },
     };
@@ -1020,7 +1014,7 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
       //
       // An `AbortError` arriving while our own signal is still live is emphatically NOT
       // that: it is a read that was shared with a plan that has since been superseded and
-      // that the buffer layer could not re-issue (see `buffer.ts`'s `ForeignAbortOptions`).
+      // that cancelled it (see `view-plan.ts`'s `ForeignAbortError`).
       // Treating it as cancellation would leave a plan half-drawn with nothing in flight
       // and no error shown -- so it goes to `onError` like any other failure, alongside
       // `ObjectChangedError`, which an app should turn into "the dataset changed, reload".

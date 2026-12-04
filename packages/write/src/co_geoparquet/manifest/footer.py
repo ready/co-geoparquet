@@ -1,8 +1,11 @@
 """A written Parquet file's schema elements, read through fastparquet.
 
-Manifest 0.2's `parquet_schema` header key exists so a reader can synthesize the
-Parquet column metadata `hyparquet` needs without fetching the footer at all (see
-docs/FORMAT.md). The spec is explicit that the value is *copied* from the written
+Manifest 0.2's `parquet_schema` header key describes the geometry column's schema
+subtree without the footer (see docs/FORMAT.md); it was introduced so a reader
+built on hyparquet could synthesize column metadata from it. The package's own
+reader now uses the embedded trimmed `footer` instead (`trimmed_footer` below),
+but `parquet_schema` is still written and still read for the geometry encoding.
+The spec is explicit that the value is *copied* from the written
 file's footer rather than reconstructed, so nullability - `repetition_type` - is
 exactly what pyarrow emitted, not what we believe it should have emitted.
 
@@ -21,13 +24,22 @@ What this module still owns is the TRANSLATION. fastparquet returns thrift-nativ
 values: enums as integers, `logicalType` as a union object with one variant set.
 Manifest 0.2 carries names, not numbers, and the mapping below is the wire format -
 field names and enum spellings match hyparquet's `parquetMetadata` output exactly
-(`src/metadata.js`, `src/constants.js`): `{name, repetition_type, type,
-num_children, converted_type, logical_type}`, absent keys omitted, so a reader can
-use the emitted list as a hyparquet `FileMetaData.schema` verbatim.
+(`src/metadata.js`, `src/constants.js`), which is the naming the format adopted:
+`{name, repetition_type, type, num_children, converted_type, logical_type}`,
+absent keys omitted, so a hyparquet-based reader can use the emitted list as a
+`FileMetaData.schema` verbatim.
 """
+import base64
+import gzip
+import json
+import os
+import struct
+
 import fastparquet
 from fastparquet import parquet_thrift
 import pyarrow.parquet as pq
+
+from .thrift import decode_struct, encode_struct
 
 #: int -> name for the three thrift enums a `SchemaElement` carries, taken from
 #: fastparquet's own definitions rather than restated here. Manifest 0.2 emits these
@@ -192,3 +204,170 @@ def geometry_leaf_paths(md, column="geometry"):
     return [md.schema.column(i).path for i in range(len(md.schema.names))
             if md.schema.column(i).path == column
             or md.schema.column(i).path.startswith(prefix)]
+
+
+# --- the supplied footer ------------------------------------------------------------------
+#
+# Thrift field ids from the Parquet spec (parquet.thrift). Only the ids this trim touches.
+
+#: FileMetaData
+_FMD_SCHEMA, _FMD_ROW_GROUPS, _FMD_KEY_VALUE, _FMD_COLUMN_ORDERS = 2, 4, 5, 7
+#: SchemaElement
+_SE_NAME, _SE_NUM_CHILDREN = 4, 5
+#: RowGroup: `sorting_columns` indexes the FULL file's leaves, so it cannot survive a trim.
+_RG_COLUMNS, _RG_SORTING_COLUMNS = 1, 4
+#: ColumnChunk: `meta_data`, and the page-index locations a trimmed footer clears (the
+#: index stays in the file; a reader that wants it reads the file's own footer).
+_CC_META = 3
+_CC_INDEX = (4, 5, 6, 7)
+#: ColumnMetaData: `path_in_schema`, and what a trimmed footer clears -- `statistics`,
+#: `encoding_stats`, the bloom filter location, `size_statistics` and
+#: `geospatial_statistics`. Statistics are most of a production footer's bytes, and a
+#: viewport reader never consults them: the manifest's Hilbert ranges do that job.
+_CMD_PATH = 3
+_CMD_STATS = (12, 13, 14, 15, 16, 17)
+#: KeyValue
+_KV_KEY = 1
+
+#: The only key-value metadata a trimmed footer keeps. `geo` is what a reader takes the
+#: geometry column, encoding and bbox from. `ARROW:schema` is dropped: it describes EVERY
+#: column of the file, so next to a trimmed schema it would name columns the footer no
+#: longer has.
+FOOTER_KEEP_METADATA = (b"geo",)
+
+
+def raw_footer(path):
+    """The bare thrift `FileMetaData` bytes at the end of the Parquet file `path`."""
+    with open(path, "rb") as fh:
+        fh.seek(-8, os.SEEK_END)
+        tail = fh.read(8)
+        if tail[4:] != b"PAR1":
+            raise ValueError(f"{path} does not end in PAR1 (encrypted or not Parquet)")
+        (n,) = struct.unpack("<I", tail[:4])
+        fh.seek(-8 - n, os.SEEK_END)
+        return fh.read(n)
+
+
+def _top_level_subtrees(schema):
+    """`(name, start, end)` per top-level column, `schema[start:end]` being its subtree."""
+    out = []
+    i = 1
+    for _ in range(schema[0].get(_SE_NUM_CHILDREN, 0)):
+        end = i + 1
+        remaining = schema[i].get(_SE_NUM_CHILDREN, 0)
+        while remaining:
+            remaining -= 1
+            remaining += schema[end].get(_SE_NUM_CHILDREN, 0)
+            end += 1
+        out.append((schema[i].get(_SE_NAME).decode(), i, end))
+        i = end
+    return out
+
+
+def trimmed_footer(path, keep):
+    """`path`'s footer trimmed to the top-level columns in `keep`, as a BARE thrift
+    `FileMetaData` (no length, no `PAR1`): manifest 0.2's `footer` key, decoded.
+
+    Kept, in file order: the root (its `num_children` rewritten) and the schema subtree of
+    each column in `keep`; per row group, the column chunks of those columns' leaves, with
+    statistics, bloom-filter and page-index locations cleared; `column_orders` for those
+    leaves; the `geo` key-value entry. Everything a reader needs to locate and decode the
+    kept columns' pages -- offsets, sizes, `num_values`, codec, encodings -- is copied
+    unchanged, as is each row group's own `num_rows`, so row-group order and row numbering
+    match the file exactly. Every other field, including ones newer than this code, is
+    copied through as-is; the bytes are a pure function of the file and `keep`.
+    """
+    keep = set(keep)
+    fmd = decode_struct(raw_footer(path))
+    schema = fmd.get(_FMD_SCHEMA).values
+    tops = _top_level_subtrees(schema)
+    missing = keep - {name for name, _, _ in tops}
+    if missing:
+        raise ValueError(f"{os.path.basename(path)} has no top-level column(s) {sorted(missing)}")
+
+    new_schema = [schema[0]]
+    kept_names = []
+    for name, start, end in tops:
+        if name in keep:
+            new_schema.extend(schema[start:end])
+            kept_names.append(name)
+    schema[0].set(_SE_NUM_CHILDREN, len(kept_names))
+    fmd.get(_FMD_SCHEMA).values = new_schema
+
+    kept_positions = None
+    for rg in fmd.get(_FMD_ROW_GROUPS).values:
+        rg.drop(_RG_SORTING_COLUMNS)
+        chunks = rg.get(_RG_COLUMNS)
+        positions = []
+        for i, cc in enumerate(chunks.values):
+            top = cc.get(_CC_META).get(_CMD_PATH).values[0].decode()
+            if top in keep:
+                positions.append(i)
+                cc.drop(*_CC_INDEX)
+                cc.get(_CC_META).drop(*_CMD_STATS)
+        if kept_positions is None:
+            kept_positions = positions
+        elif positions != kept_positions:
+            raise ValueError(f"{os.path.basename(path)}: row groups disagree on column layout")
+        chunks.values = [chunks.values[i] for i in positions]
+
+    orders = fmd.get(_FMD_COLUMN_ORDERS)
+    if orders is not None and kept_positions is not None:
+        orders.values = [orders.values[i] for i in kept_positions]
+
+    kv = fmd.get(_FMD_KEY_VALUE)
+    if kv is not None:
+        kv.values = [e for e in kv.values if e.get(_KV_KEY) in FOOTER_KEEP_METADATA]
+        if not kv.values:
+            fmd.drop(_FMD_KEY_VALUE)
+
+    return encode_struct(fmd)
+
+
+def footer_header(path, keep):
+    """Manifest 0.2's supplied-footer keys for the artifact at `path`: `parquet_bytes`, the
+    file's exact size, and `footer`, the standard padded base64 of `trimmed_footer(path,
+    keep)`. A reader passes both to a Parquet reader (loaders.gl's `ParquetSource` as
+    `parquet.footer` / `parquet.fileByteLength`) to open the file without reading its
+    footer."""
+    return {"parquet_bytes": os.path.getsize(path),
+            "footer": base64.b64encode(trimmed_footer(path, keep)).decode("ascii")}
+
+
+def manifest_footer_columns(header):
+    """The columns a supplied footer keeps for a manifest with this header -- the rule
+    `ArtifactSpans.footer_columns` applies at build time, read back off the header."""
+    return ["geometry", *(["vertex_err"] if header.get("vertex_err") else []),
+            *(a["name"] for a in header.get("attributes", []))]
+
+
+def embed_footer(parquet_path, manifest_path=None):
+    """Add (or replace) `parquet_bytes` and `footer` in an existing manifest, from the
+    Parquet beside it, without rebuilding the artifact. Returns the new header.
+
+    Only the JSON header changes: the magic and every layer's bytes are copied through
+    verbatim, and the result is gzipped the way `Manifest.write` does it (no MTIME, no
+    FNAME), so embedding twice is a no-op and nothing a reader already used moves.
+    """
+    from .format import Manifest  # format.py imports nothing from here; kept local anyway
+
+    parquet_path = str(parquet_path)
+    if manifest_path is None:
+        manifest_path = os.path.splitext(parquet_path)[0] + ".gpqm"
+    with gzip.open(manifest_path, "rb") as fh:
+        raw = fh.read()
+    if raw[:8] != Manifest.MAGIC:
+        raise ValueError(f"{os.path.basename(str(manifest_path))} is not a gpqm manifest")
+    (hdr_len,) = struct.unpack_from("<I", raw, 8)
+    header = json.loads(raw[12:12 + hdr_len])
+    rest = raw[12 + hdr_len:]
+    header.pop("parquet_bytes", None)
+    header.pop("footer", None)
+    header.update(footer_header(parquet_path, manifest_footer_columns(header)))
+    hdr = json.dumps(header, separators=(",", ":")).encode()
+    body = Manifest.MAGIC + struct.pack("<I", len(hdr)) + hdr + rest
+    with open(manifest_path, "wb") as out:
+        with gzip.GzipFile(filename="", fileobj=out, mode="wb", compresslevel=9,
+                           mtime=0) as fh:
+            fh.write(body)
+    return header

@@ -21,7 +21,7 @@
  *      level 0, so the row-group set arithmetic downstream (`planKeys`/`retainKeys`, one
  *      sublayer per row group) is the same code on both paths.
  *
- * The plain READ itself is not here: it does not go through hyparquet at all. A
+ * The plain READ itself is not here: it does not go through the manifest reader at all. A
  * manifest-less file is read on the standard GeoArrow route -- loaders.gl's `ParquetSource`
  * straight to Arrow record batches -- which is `src/plain.ts`, tested in `plain-mode.test.ts` (over a
  * real HTTP listener, so the requests the file makes are observable as a browser would
@@ -34,7 +34,8 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { openSync, readSync, statSync } from "node:fs";
+import { readFileSync } from "node:fs";
+import { gunzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
@@ -46,9 +47,11 @@ import {
   plainManifest,
   plainPlan,
 } from "../src/layer-support.js";
-import { createHyparquetFetcher, rowsToFeatureBatch } from "../src/hyparquet.js";
-import { requireField } from "../src/manifest.js";
-import type { FetchLike } from "../src/buffer.js";
+import { createLoadersFetcher, recordBatchToFeatureBatch } from "../src/loaders-reader.js";
+import { decodeManifest, requireField } from "../src/manifest.js";
+import type { FetchLike } from "../src/net.js";
+import { Field, Float64, RecordBatch, Struct, Utf8, vectorFromArray } from "apache-arrow";
+import { fileServer } from "./support/file-fetch.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const LINES = path.join(REPO_ROOT, "viewer/data/lines.parquet");
@@ -266,59 +269,31 @@ test("plainPlan: a file with no row groups plans nothing (level -1), like planVi
   assert.deepEqual(plan.picked, []);
 });
 
-// ---- rowsToFeatureBatch with a geometry column that is not called "geometry" -----------
+// ---- recordBatchToFeatureBatch with a geometry column that is not called "geometry" ----
 //
 // The manifest's `parquet_schema` names the geometry column, and co-geoparquet always calls it
 // `geometry` -- but the name is read from the artifact rather than assumed, and this is
 // the seam where a differently-named one would break.
 
-test("rowsToFeatureBatch: the geometry column name is configurable", () => {
-  const batch = rowsToFeatureBatch([[{ x: 1, y: 2 }, "res"]], 0, {
-    columns: ["geom", "class"], geometryColumn: "geom",
-  });
+test("recordBatchToFeatureBatch: the geometry column name is configurable", () => {
+  const xy = new Struct([new Field("x", new Float64(), false), new Field("y", new Float64(), false)]);
+  const batch = recordBatchToFeatureBatch(new RecordBatch({
+    geom: vectorFromArray([{ x: 1, y: 2 }], xy).data[0]!,
+    class: vectorFromArray(["res"], new Utf8()).data[0]!,
+  }), 0, { level: 0, geometryColumn: "geom", vertexErrColumn: null, attributes: ["class"] });
   assert.deepEqual([...batch.x], [1]);
   assert.deepEqual(Array.from(batch.attributes!.get("class")!), ["res"]);
 });
 
 // ---- stats().manifestUrl: which manifest a manifest-backed read actually used ---------
 
-/** The same file-backed `fetch` shim `footer-free.test.ts` uses: real Range semantics over
- *  a local file, so the whole buffer/coalescing/decode stack runs unmodified. */
-function fileServer(filePath: string) {
-  const fd = openSync(filePath, "r");
-  const size = statSync(filePath).size;
-  const impl: FetchLike = (_url, init = {}) => {
-    const headers = init.headers ?? {};
-    const respond = (status: number, hdrs: Record<string, string>, body?: Buffer) => Promise.resolve({
-      status, ok: status >= 200 && status < 300,
-      headers: {
-        get: (name: string) =>
-          Object.entries(hdrs).find(([k]) => k.toLowerCase() === name.toLowerCase())?.[1] ?? null,
-      },
-      arrayBuffer: (): Promise<ArrayBuffer> =>
-        Promise.resolve(body ? new Uint8Array(body).slice().buffer : new ArrayBuffer(0)),
-    });
-    if (init.method === "HEAD") return respond(200, { "Content-Length": String(size) });
-    const m = /^bytes=(\d+)-(\d+)$/.exec(headers["Range"] ?? "");
-    if (!m) return respond(200, { "Content-Length": String(size) });
-    const start = Number(m[1]);
-    const end = Math.min(size - 1, Number(m[2]));
-    const buf = Buffer.alloc(end - start + 1);
-    readSync(fd, buf, 0, buf.length, start);
-    return respond(206, {
-      "Content-Range": `bytes ${start}-${end}/${size}`,
-      ETag: '"plain-test"',
-    }, buf);
-  };
-  return { impl, size };
-}
-
 test("plain mode: stats().manifestUrl records the manifest a manifest-backed read used", async () => {
-  const { impl } = fileServer(LINES);
-  const fetcher = createHyparquetFetcher({
+  const bytes = gunzipSync(readFileSync(LINES.replace(/\.parquet$/, ".gpqm")));
+  const fetcher = createLoadersFetcher({
     parquetUrl: "https://host/lines.parquet",
+    manifest: decodeManifest(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)),
     manifestUrl: "https://host/lines.gpqm",
-    fetchImpl: impl,
+    fetchImpl: fileServer(LINES).impl,
   });
   try {
     await fetcher.ready;

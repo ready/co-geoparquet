@@ -67,11 +67,10 @@ two paths still share is the *shape* of what arrives — one drawable row group 
 arrival order — so the per-row-group sublayers, the `(level, group)` key arithmetic and the
 synthetic constant plan are the same code the planned path uses.
 
-::: info `@loaders.gl/tables` is an optional peer dependency
-It is reached through a dynamic `import()` on this path alone, exactly as `hyparquet` is on
-the planned one, so a consumer who only ever opens real artifacts never installs it and
-never loads it. `viewer/index.html` is a worked example of resolving it through an import
-map from a CDN.
+::: info Same reader as the planned path
+`@loaders.gl/tables`' `ParquetSource` reads the planned path too, so this mode needs no extra
+install. It is reached through a dynamic `import()`, and `viewer/index.html` is a worked
+example of resolving it through an import map.
 :::
 
 ## What the plain path guarantees
@@ -97,8 +96,8 @@ map from a CDN.
 
 ### And what it does not have
 
-Three things a manifest-backed read has are structurally absent, and each is worth knowing
-before you reach for this mode:
+Two things a manifest-backed read has are structurally absent, and one caveat applies, all
+worth knowing before you reach for this mode:
 
 - **No `vertex_err`, so [`simplify`](/guide/simplify) is a no-op.** What makes that column
   interpretable is the *manifest header* declaring its quantisation
@@ -107,11 +106,11 @@ before you reach for this mode:
   rather than thresholding bytes against a tolerance nobody stated. `onLodLoad` reports
   `qMin: 0` and `getTelemetry()` reports `verticesDrawn === verticesDecoded`, whatever `simplify`
   says. This is normative in [FORMAT](/FORMAT#reader-recipe).
-- **No ETag pin.** `ParquetSource` issues its own range requests and this package does not
-  claim a pin it does not enforce, so nothing sends `If-Match` or compares a response header:
-  `getTelemetry().etagEnforcement` is `"unpinned"` and the metadata's `etag` is `null`. A file replaced on
-  the server mid-read would be read as a mix of versions, undetected — which is
-  [`ObjectChangedError`](/guide/errors#objectchangederror)'s whole job on the planned path.
+- **Object identity is checked the same way as on the planned path.** `ParquetSource`'s
+  `HttpFile` compares every range response's length and `ETag` with the ones it opened the
+  file at, and a mismatch raises [`ObjectChangedError`](/guide/errors#objectchangederror).
+  `getTelemetry().etagEnforcement` is `"response-etag"`, or `"unpinned"` (and the metadata's
+  `etag` `null`) when the host exposes no `ETag`, leaving only the length checked.
 - **Batches from `readRowGroups()` / `rebuild()` are not type-conformed.** A row group whose
   attribute is entirely null is typed `Null`. Use `read()` / `query()`, which conform every
   batch to the announced schema, when you concatenate. See

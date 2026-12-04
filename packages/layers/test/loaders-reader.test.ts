@@ -1,11 +1,12 @@
 /**
- * `cogeoparquet.reader: "loaders.gl"` (`src/loaders-reader.ts`): the manifest path with row
- * groups read through loaders.gl's `ParquetSource` instead of hyparquet.
+ * The manifest path (`src/loaders-reader.ts`): row groups read through loaders.gl's
+ * `ParquetSource`, opened from the trimmed footer the manifest embeds.
  *
- * The bar is PARITY: for the same plan, the loaders.gl reader yields the same row groups, row
- * counts, vertex counts and coordinate values (and `vertex_err`, attributes, thinning) as the
- * hyparquet reader. Both readers run over the same real `node:http` range server, because
- * `ParquetSource` issues its own requests.
+ * The bar is PARITY: for the same plan, a source opened from the manifest's trimmed footer
+ * yields the same row groups, row counts, vertex counts and coordinate values (and
+ * `vertex_err`, attributes, thinning) as one opened from the file's own, complete footer
+ * (supplied by the caller, so the two differ only in the footer). Both run over the same real
+ * `node:http` range server, because `ParquetSource` issues its own requests.
  *
  * Fixtures are the gitignored `viewer/data` artifacts; a test whose fixture is missing is
  * skipped with the command that rebuilds it.
@@ -22,10 +23,11 @@ import { ParquetLoader } from "@loaders.gl/tables/parquet";
 import type { ParquetSource } from "@loaders.gl/tables/parquet";
 
 import { createCOGeoParquetSource } from "../src/source.js";
-import type { COGeoParquetSource, COGeoParquetSourceOptions, ManifestReader } from "../src/source.js";
+import type { COGeoParquetSource, COGeoParquetSourceOptions } from "../src/source.js";
 import { decodeManifest, requireField } from "../src/manifest.js";
 import { arrowAttributeSample } from "../src/loaders-reader.js";
 import { isPlanAborted } from "../src/view-plan.js";
+import { ObjectChangedError } from "../src/net.js";
 import type { DrawableRowGroup } from "../src/view-plan.js";
 import type { FeatureBatch } from "../src/geoarrow.js";
 import { Float64, Int32, Int64, TimestampMillisecond, Utf8 } from "apache-arrow";
@@ -42,10 +44,10 @@ function fixtureTest(files: readonly string[], name: string, fn: () => Promise<v
   else test(name, { skip: `needs viewer/data/{${missing.join(",")}}, which are gitignored -- build with \`${VIEWER_FIXTURES}\` (or the gen_*.py beside it)` }, fn);
 }
 
-function open(origin: string, name: string, reader: ManifestReader | undefined, extra: NonNullable<COGeoParquetSourceOptions["cogeoparquet"]> = {}, core: COGeoParquetSourceOptions["core"] = {}): COGeoParquetSource {
+function open(origin: string, name: string, extra: NonNullable<COGeoParquetSourceOptions["cogeoparquet"]> = {}, core: COGeoParquetSourceOptions["core"] = {}): COGeoParquetSource {
   return createCOGeoParquetSource(`${origin}/${name}.parquet`, {
     core: { onError: () => {}, ...core },
-    cogeoparquet: { ...(reader === undefined ? {} : { reader }), ...extra },
+    cogeoparquet: extra,
   });
 }
 
@@ -96,6 +98,22 @@ async function innerBox(source: COGeoParquetSource, fraction: number): Promise<[
   return [[cx - hx, cy - hy], [cx + hx, cy + hy]];
 }
 
+/** The Parquet footer of `file`: the thrift `FileMetaData` before the trailing length + magic. */
+function footerOf(file: string): Uint8Array {
+  const size = statSync(file).size;
+  const fd = openSync(file, "r");
+  try {
+    const tail = Buffer.alloc(8);
+    readSync(fd, tail, 0, 8, size - 8);
+    const length = tail.readUInt32LE(0);
+    const footer = Buffer.alloc(length);
+    readSync(fd, footer, 0, length, size - 8 - length);
+    return new Uint8Array(footer);
+  } finally {
+    closeSync(fd);
+  }
+}
+
 // ---- parity ----------------------------------------------------------------------------
 
 const PARITY: readonly { name: string; columns?: readonly string[]; box?: number; budget?: number }[] = [
@@ -113,24 +131,25 @@ const PARITY: readonly { name: string; columns?: readonly string[]; box?: number
 for (const { name, columns, box, budget } of PARITY) {
   for (const simplify of [true, false]) {
     fixtureTest([`${name}.parquet`, `${name}.gpqm`],
-      `${name}${columns ? ` [${columns.join(",")}]` : ""}, simplify ${simplify ? "on" : "off"}: loaders.gl reads what hyparquet reads`,
+      `${name}${columns ? ` [${columns.join(",")}]` : ""}, simplify ${simplify ? "on" : "off"}: the manifest's footer reads what the file's footer reads`,
       async () => {
         const server = await httpFileServer(DATA);
         const extra = columns === undefined ? {} : { columns };
-        const hyp = open(server.origin, name, "hyparquet", extra);
-        const ldr = open(server.origin, name, "loaders.gl", extra);
+        // `ref`: the reference, opened from the file's own complete footer.
+        const ref = open(server.origin, name, { ...extra, footer: footerOf(path.join(DATA, `${name}.parquet`)) });
+        const got = open(server.origin, name, extra);
         try {
           const options = {
-            ...(box === undefined ? {} : { boundingBox: await innerBox(hyp, box) }),
+            ...(box === undefined ? {} : { boundingBox: await innerBox(ref, box) }),
             ...(budget === undefined ? {} : { budget }),
             // A low zoom gives a large threshold, so thinning really drops vertices.
             ...(simplify ? { zoom: 3, simplify: 1 } : { simplify: false as const }),
           };
-          const explained = await hyp.explain(options);
-          assert.deepEqual((await ldr.explain(options)).viewPlan, explained.viewPlan, "the same plan");
+          const explained = await ref.explain(options);
+          assert.deepEqual((await got.explain(options)).viewPlan, explained.viewPlan, "the same plan");
           assert.ok(explained.viewPlan.picked.some((p) => p.groups.length > 0), "the plan reads something");
-          const a = await collect(hyp.readRowGroups(explained.viewPlan, { simplify: explained.simplify }));
-          const b = await collect(ldr.readRowGroups(explained.viewPlan, { simplify: explained.simplify }));
+          const a = await collect(ref.readRowGroups(explained.viewPlan, { simplify: explained.simplify }));
+          const b = await collect(got.readRowGroups(explained.viewPlan, { simplify: explained.simplify }));
           assert.deepEqual([...b.keys()].sort(), [...a.keys()].sort(), "the same row groups");
           for (const [key, item] of a) {
             const other = b.get(key)!;
@@ -145,17 +164,17 @@ for (const { name, columns, box, budget } of PARITY) {
             assert.deepEqual(drawn(other), drawn(item), `${key}: drawn geometry`);
           }
           assert.deepEqual(
-            (await ldr.getSchema()).fields.map((f) => `${f.name}:${f.type}`),
-            (await hyp.getSchema()).fields.map((f) => `${f.name}:${f.type}`), "the announced schema");
-          const telemetry = ldr.getTelemetry();
-          assert.equal(telemetry.source, "footer", "ParquetSource locates row groups from a footer");
-          assert.ok(telemetry.footerBytes > 0, "and opening read it, so footerBytes says so");
+            (await got.getSchema()).fields.map((f) => `${f.name}:${f.type}`),
+            (await ref.getSchema()).fields.map((f) => `${f.name}:${f.type}`), "the announced schema");
+          const telemetry = got.getTelemetry();
+          assert.equal(telemetry.source, "manifest", "row groups are located from the manifest's footer");
+          assert.equal(ref.getTelemetry().source, "footer");
           assert.equal(telemetry.inflight, 0);
           assert.equal(telemetry.failed, 0);
         } finally {
-          await quiesce(hyp, ldr);
-          await hyp.close();
-          await ldr.close();
+          await quiesce(ref, got);
+          await ref.close();
+          await got.close();
           await server.close();
         }
       });
@@ -164,7 +183,7 @@ for (const { name, columns, box, budget } of PARITY) {
 
 fixtureTest(["lines_verr.parquet", "lines_verr.gpqm"], "simplify really thins on the parity fixtures (lines_verr)", async () => {
   const server = await httpFileServer(DATA);
-  const source = open(server.origin, "lines_verr", "loaders.gl");
+  const source = open(server.origin, "lines_verr");
   try {
     const explained = await source.explain({ zoom: 3, simplify: 1 });
     assert.ok((explained.simplify.qMin ?? 0) > 0, "a positive threshold");
@@ -214,42 +233,47 @@ fixtureTest(["polygons_verr_lod.parquet", "polygons_verr_lod.gpqm"], "manifest r
 
 // ---- defaults and options ------------------------------------------------------------------
 
-fixtureTest(["lines.parquet", "lines.gpqm"], "the reader defaults to hyparquet (footer-free); loaders.gl reports its footer read", async () => {
+fixtureTest(["lines.parquet", "lines.gpqm"], "by default the source opens from the manifest's footer and reads no footer from the file", async () => {
   const server = await httpFileServer(DATA);
-  const byDefault = open(server.origin, "lines", undefined);
-  const ldr = open(server.origin, "lines", "loaders.gl");
+  const source = open(server.origin, "lines");
   try {
-    await byDefault.getMetadata();
-    await ldr.getMetadata();
-    assert.equal(byDefault.getTelemetry().source, "manifest");
-    assert.equal(byDefault.getTelemetry().footerBytes, 0);
-    const telemetry = ldr.getTelemetry();
-    assert.equal(telemetry.source, "footer");
-    assert.ok(telemetry.footerBytes > 0);
-    assert.equal(telemetry.etagEnforcement, "unpinned");
-    const metadata = await ldr.getMetadata({ formatSpecificMetadata: true });
-    assert.equal(metadata.formatSpecificMetadata?.["source"], "footer");
-    assert.match(String(metadata.formatSpecificMetadata?.["footerReason"]), /ParquetSource/);
-    assert.ok(metadata.formatSpecificMetadata?.["manifest"] !== undefined, "the manifest still rides along");
+    await source.getMetadata();
+    const telemetry = source.getTelemetry();
+    assert.equal(telemetry.source, "manifest");
+    assert.equal(telemetry.footerBytes, 0, "the one-byte identity probe is not a footer read");
+    assert.equal(telemetry.etagEnforcement, "response-etag", "the server's ETag pins the reads");
+    const metadata = await source.getMetadata({ formatSpecificMetadata: true });
+    assert.equal(metadata.formatSpecificMetadata?.["source"], "manifest");
+    assert.equal(metadata.formatSpecificMetadata?.["footerReason"] ?? null, null);
+    assert.ok(metadata.formatSpecificMetadata?.["manifest"] !== undefined, "the manifest rides along");
+    // No request beyond the probe's single byte reached the end of the file.
+    const parquet = server.seen.filter((r) => r.path.endsWith(".parquet"));
+    assert.ok(parquet.every((r) => r.range === "bytes=0-0"), JSON.stringify(parquet));
   } finally {
-    await byDefault.close();
-    await ldr.close();
+    await source.close();
     await server.close();
   }
 });
 
-test("an unknown reader is refused when the source opens", async () => {
-  const source = createCOGeoParquetSource("https://host/x.parquet", {
-    core: { onError: () => {}, fetch: (() => Promise.reject(new Error("no request expected"))) as unknown as typeof fetch },
-    cogeoparquet: { reader: "parquet-wasm" as ManifestReader },
-  });
-  await assert.rejects(() => source.getMetadata(), /unknown reader "parquet-wasm"/);
+fixtureTest(["lines.parquet", "lines.gpqm"], "the manifest's footer + an etag: opening sends no request for the Parquet object", async () => {
+  const server = await httpFileServer(DATA);
+  const source = open(server.origin, "lines", { etag: '"plain-test"' });
+  try {
+    await source.getMetadata();
+    assert.deepEqual(server.seen.filter((r) => r.path.endsWith(".parquet")), [],
+                     "the manifest supplies footer and length, the caller the version");
+    assert.equal(source.getTelemetry().source, "manifest");
+    assert.equal(source.getTelemetry().footerBytes, 0);
+  } finally {
+    await source.close();
+    await server.close();
+  }
 });
 
-fixtureTest(["attrs.parquet", "attrs.gpqm"], "columns narrow on the loaders.gl reader; an unknown attribute fails the read", async () => {
+fixtureTest(["attrs.parquet", "attrs.gpqm"], "columns narrow; a column the manifest does not address falls back to the file's footer and fails the read", async () => {
   const server = await httpFileServer(DATA);
-  const narrowed = open(server.origin, "attrs", "loaders.gl", { columns: ["height"] });
-  const unknown = open(server.origin, "attrs", "loaders.gl", { columns: ["nope"] });
+  const narrowed = open(server.origin, "attrs", { columns: ["height"] });
+  const unknown = open(server.origin, "attrs", { columns: ["nope"] });
   try {
     const batches = [];
     for await (const batch of narrowed.read({ simplify: false })) batches.push(batch);
@@ -257,8 +281,12 @@ fixtureTest(["attrs.parquet", "attrs.gpqm"], "columns narrow on the loaders.gl r
     for (const batch of batches) {
       assert.deepEqual(batch.schema.fields.map((f) => f.name), ["lod_level", "geometry", "height"]);
     }
+    assert.equal(narrowed.getTelemetry().source, "manifest", "an addressed column keeps the manifest's footer");
     const iterator = unknown.read({ simplify: false })[Symbol.asyncIterator]();
     await assert.rejects(() => iterator.next(), /"nope" not in/);
+    assert.equal(unknown.getTelemetry().source, "footer");
+    const reason = (await unknown.getMetadata({ formatSpecificMetadata: true })).formatSpecificMetadata?.["footerReason"];
+    assert.match(String(reason), /nope/, "the reason names the column");
   } finally {
     await quiesce(narrowed, unknown);
     await narrowed.close();
@@ -266,22 +294,6 @@ fixtureTest(["attrs.parquet", "attrs.gpqm"], "columns narrow on the loaders.gl r
     await server.close();
   }
 });
-
-/** The Parquet footer of `file`: the thrift `FileMetaData` before the trailing length + magic. */
-function footerOf(file: string): Uint8Array {
-  const size = statSync(file).size;
-  const fd = openSync(file, "r");
-  try {
-    const tail = Buffer.alloc(8);
-    readSync(fd, tail, 0, 8, size - 8);
-    const length = tail.readUInt32LE(0);
-    const footer = Buffer.alloc(length);
-    readSync(fd, footer, 0, length, size - 8 - length);
-    return new Uint8Array(footer);
-  } finally {
-    closeSync(fd);
-  }
-}
 
 fixtureTest(["polygons_verr.parquet", "polygons_verr.gpqm"], "footer: bytes and a URL are accepted; a URL is fetched once through the source's fetch", async () => {
   const server = await httpFileServer(DATA);
@@ -295,10 +307,10 @@ fixtureTest(["polygons_verr.parquet", "polygons_verr.gpqm"], "footer: bytes and 
     }
     return fetch(input, init);
   }) as typeof fetch;
-  const reference = open(server.origin, "polygons_verr", "hyparquet");
-  const fromBytes = open(server.origin, "polygons_verr", "loaders.gl", { footer });
-  const fromBuffer = open(server.origin, "polygons_verr", "loaders.gl", { footer: footer.slice().buffer });
-  const fromUrl = open(server.origin, "polygons_verr", "loaders.gl", { footer: "https://elsewhere/footer.bin" }, { fetch: routed });
+  const reference = open(server.origin, "polygons_verr");
+  const fromBytes = open(server.origin, "polygons_verr", { footer });
+  const fromBuffer = open(server.origin, "polygons_verr", { footer: footer.slice().buffer });
+  const fromUrl = open(server.origin, "polygons_verr", { footer: "https://elsewhere/footer.bin" }, { fetch: routed });
   try {
     const explained = await reference.explain({ simplify: false });
     const expected = await collect(reference.readRowGroups(explained.viewPlan, { simplify: explained.simplify }));
@@ -319,11 +331,49 @@ fixtureTest(["polygons_verr.parquet", "polygons_verr.gpqm"], "footer: bytes and 
   }
 });
 
+fixtureTest(["polygons_verr.parquet", "polygons_verr.gpqm"], "footer + fileByteLength + etag: opening sends no request for the Parquet object; a changed ETag is a stale footer", async () => {
+  const server = await httpFileServer(DATA);
+  const file = path.join(DATA, "polygons_verr.parquet");
+  const footer = footerOf(file);
+  const fileByteLength = statSync(file).size;
+  const parquetRequests: string[] = [];
+  const watched = ((input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith(".parquet")) parquetRequests.push(new Headers(init?.headers).get("Range") ?? "(whole)");
+    return fetch(input, init);
+  }) as typeof fetch;
+  const reference = open(server.origin, "polygons_verr");
+  const supplied = open(server.origin, "polygons_verr",
+    { footer, fileByteLength, etag: '"plain-test"' }, { fetch: watched });
+  const stale = open(server.origin, "polygons_verr",
+    { footer, fileByteLength, etag: '"replaced"' });
+  try {
+    await supplied.getMetadata();
+    assert.deepEqual(parquetRequests, [], "opening read neither the header, the footer nor a probe");
+    assert.equal(supplied.getTelemetry().footerBytes, 0);
+
+    const explained = await reference.explain({ simplify: false });
+    const expected = await collect(reference.readRowGroups(explained.viewPlan, { simplify: explained.simplify }));
+    const got = await collect(supplied.readRowGroups(explained.viewPlan, { simplify: explained.simplify }));
+    assert.deepEqual([...got.keys()].sort(), [...expected.keys()].sort());
+    for (const [key, item] of expected) assertSamePart(item.part!, got.get(key)!.part!, key);
+    assert.ok(parquetRequests.length > 0, "the reads themselves went to the object");
+
+    await assert.rejects(
+      () => collect(stale.readRowGroups(explained.viewPlan, { simplify: explained.simplify })),
+      (e: unknown) => e instanceof ObjectChangedError && /stale footer/.test(String((e as Error).cause)));
+  } finally {
+    await quiesce(reference, supplied, stale);
+    for (const source of [reference, supplied, stale]) await source.close();
+    await server.close();
+  }
+});
+
 // ---- cancellation ----------------------------------------------------------------------------
 
 fixtureTest(["tx.parquet", "tx.gpqm"], "abort mid-read: iteration ends as a plan abort and queued reads are never issued", async () => {
   const server = await httpFileServer(DATA);
-  const source = open(server.origin, "tx", "loaders.gl", { concurrency: 1 });
+  const source = open(server.origin, "tx", { concurrency: 1 });
   try {
     const explained = await source.explain({ simplify: false, budget: 400_000 });
     const planned = explained.viewPlan.picked.reduce((n, p) => n + p.groups.length, 0);
@@ -355,7 +405,7 @@ fixtureTest(["tx.parquet", "tx.gpqm"], "abort mid-read: iteration ends as a plan
 
 fixtureTest(["tx.parquet", "tx.gpqm"], "close mid-read: iteration ends with the closed error and no request starts after", async () => {
   const server = await httpFileServer(DATA);
-  const source = open(server.origin, "tx", "loaders.gl", { concurrency: 1 });
+  const source = open(server.origin, "tx", { concurrency: 1 });
   try {
     const explained = await source.explain({ simplify: false, budget: 400_000 });
     let error: unknown;
@@ -380,7 +430,7 @@ fixtureTest(["tx.parquet", "tx.gpqm"], "close mid-read: iteration ends with the 
 
 // ---- attribute typing ------------------------------------------------------------------------
 
-test("arrowAttributeSample: the value kinds hyparquet decodes to", () => {
+test("arrowAttributeSample: the plain value kind of each Arrow type", () => {
   assert.equal(arrowAttributeSample(new Int32()), 0);
   assert.equal(arrowAttributeSample(new Int64()), 0n);
   assert.equal(arrowAttributeSample(new Float64()), 0);
