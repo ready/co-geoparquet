@@ -7,7 +7,7 @@
  * Everything else in this package is Parquet-reader-agnostic on purpose: `view-plan.ts`
  * takes a `RowGroupFetcher`, `geoarrow.ts` takes a `FeatureBatch`, and neither has any
  * idea what produced the rows. That is the right design for the package -- a consumer with
- * parquet-wasm, DuckDB-WASM, or a server-side decoder should not be made to ship hyparquet
+ * loaders.gl's `ParquetSource`, DuckDB-WASM, or a server-side decoder should not be made to ship hyparquet
  * -- but taken literally it would leave `COGeoParquetLayer` unusable out of the box: the
  * source would push the byte-length probe, range coalescing, byte caching, the concurrency
  * gate, the abortable reads, the hyparquet decode and the per-row-group decode cache ALL

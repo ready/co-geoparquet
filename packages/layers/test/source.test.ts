@@ -4,8 +4,8 @@
  * `getTelemetry` and `close`.
  *
  * Manifest-path tests run over the in-process `fileServer` (every request observable, no
- * socket); plain-path tests need a real listener (`httpFileServer`), because parquet-wasm
- * does its own HTTP. Fixtures are gitignored; a test whose fixture is missing is skipped
+ * socket); plain-path tests need a real listener (`httpFileServer`), because ParquetSource
+ * makes its own range requests. Fixtures are gitignored; a test whose fixture is missing is skipped
  * with the command that rebuilds it.
  */
 import { test } from "node:test";
@@ -261,7 +261,7 @@ test("barrel imports under plain Node", async () => {
   // Walk the barrel's STATIC import closure (relative `./x.js` imports only; dynamic
   // `import()` is excluded) and check no reader, deck.gl or geoarrow module is reachable.
   const distSrc = path.join(path.dirname(fileURLToPath(import.meta.url)), "../src");
-  const forbidden = /(?:from|import)\s*["'](hyparquet[^"']*|parquet-wasm|@deck\.gl\/[^"']*|@geoarrow\/deck\.gl-geoarrow)["']/;
+  const forbidden = /(?:from|import)\s*["'](hyparquet[^"']*|@loaders\.gl\/tables[^"']*|@deck\.gl\/[^"']*|@geoarrow\/deck\.gl-geoarrow)["']/;
   const staticImport = /(?:from|import)\s*["'](\.\/[^"']+\.js)["']/g;
   const closure = new Set<string>();
   const queue = ["index.js"];

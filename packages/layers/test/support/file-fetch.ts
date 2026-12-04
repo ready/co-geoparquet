@@ -5,9 +5,9 @@
  *   - {@link fileServer}: an in-process `FetchLike` over one local file, answering the way S3
  *     does. No socket, so it is fast and every request is observable -- the manifest path's
  *     tests use it (hyparquet reads through an injected `fetchImpl`).
- *   - {@link httpFileServer}: a real `node:http` listener over a directory. Needed wherever
- *     parquet-wasm reads: it owns its fetches inside the wasm module, so nothing short of a
- *     real listener can serve it.
+ *   - {@link httpFileServer}: a real `node:http` listener over a directory. Used wherever
+ *     loaders.gl's `ParquetSource` reads (the plain path), so the requests it makes are real
+ *     socket requests.
  */
 import http from "node:http";
 import type { AddressInfo } from "node:net";

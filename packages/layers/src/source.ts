@@ -3,7 +3,7 @@
  *
  * One object, built from a Parquet URL, that owns everything needed to read it: the
  * companion-manifest probe, the manifest vs plain routing, and (behind them) hyparquet or
- * parquet-wasm. `createDataSource(url, [COGeoParquetSourceLoader])` from `@loaders.gl/core`
+ * loaders.gl's `ParquetSource`. `createDataSource(url, [COGeoParquetSourceLoader])` from `@loaders.gl/core`
  * builds one, as does {@link createCOGeoParquetSource}.
  *
  * This module must stay importable under plain Node and must not make an optional peer
@@ -15,14 +15,14 @@
  *
  * The constructor does no I/O. The first method that needs the artifact calls the private
  * `open()`, which is memoised: probe `<name>.gpqm` -> read and check the manifest and build
- * the hyparquet fetcher (manifest path), or open the file through parquet-wasm (plain path),
+ * the hyparquet fetcher (manifest path), or open the file through `ParquetSource` (plain path),
  * or reject with `MissingManifestError` (`missingManifest: "error"`). A failure is reported
  * once through `core.onError` and the rejected promise is kept, so every later call rejects
  * with the same error object.
  *
  * All HTTP on the manifest path goes through `DataSource.fetch` (the resolved `core.fetch`).
- * On the plain path parquet-wasm does its own HTTP inside the wasm module; only the companion
- * probe and the size probe go through `fetch` there.
+ * On the plain path `ParquetSource` issues its reads through that same fetch (plain.ts wraps it
+ * to count requests), so auth headers and a proxy apply there too.
  */
 import { DataSource, createScanQueryMetadata, explainTableQuery } from "@loaders.gl/core/loader-utils";
 import type {
@@ -62,7 +62,7 @@ import {
 import type { FeatureBatch } from "./geoarrow.js";
 import { EXTENSION_NAME_BY_DEPTH } from "./geometry-types.js";
 import type { GeometryDepth } from "./geometry-types.js";
-// Type-only: erased at compile time, so neither hyparquet nor parquet-wasm is loaded by
+// Type-only: erased at compile time, so neither hyparquet nor `@loaders.gl/tables` is loaded by
 // importing this module.
 import type { HyparquetFetcher, HyparquetReady } from "./hyparquet.js";
 import { readManifest } from "./io.js";
@@ -244,7 +244,7 @@ export class COGeoParquetSource
    *  `ARROW:extension:name`), known from the manifest, then the `columns` attributes typed
    *  from the Parquet schema opening already has (the manifest's own, or the footer when
    *  `columns` made opening read it); on the plain path it is the file's own schema, from
-   *  the metadata parquet-wasm read when opening. */
+   *  the metadata `ParquetSource` read when opening. */
   async getSchema(): Promise<Schema> {
     return convertArrowToSchema(await this.arrowSchema(await this.open()));
   }
@@ -351,7 +351,7 @@ export class COGeoParquetSource
           opened.manifest, plan, undefined, opened.fetcher.fetchRowGroup, signal, options.simplify ?? {});
       } else {
         yield* opened.plain.stream(signal);
-        // parquet-wasm's stream ENDS on abort rather than throwing; a caller of this method
+        // the plain stream ENDS on abort rather than throwing; a caller of this method
         // must be able to tell a cancelled read from a complete one, as on the manifest path.
         if (signal.aborted) throw new PlanAbortedError();
       }

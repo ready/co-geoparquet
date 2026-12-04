@@ -55,11 +55,11 @@ npm test          # node --test dist/test/*.test.js
 ```
 
 `npm run build` is not optional: `dist/` is gitignored, and the layer is imported from
-it. Peer dependencies are **`@deck.gl/core` 10.0.0-alpha.2**, **`@geoarrow/deck.gl-geoarrow`
+it. Peer dependencies are **`@deck.gl/core` 10.0.0-alpha.3**, **`@geoarrow/deck.gl-geoarrow`
 0.4.2** (which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`),
-**`@loaders.gl/core` 5.0.1** and **`apache-arrow` 21+**; `hyparquet` + `hyparquet-compressors`
-(the manifest path) and `parquet-wasm` (the plain path) are *optional* peers. An app on
-deck.gl 10 alpha needs two `overrides`; see [Installing](/guide/installing#node-ready-net-co-geoparquet-layers).
+**`@loaders.gl/core` 5.0.3+** and **`apache-arrow` 21+**; `hyparquet` + `hyparquet-compressors`
+(the manifest path) and `@loaders.gl/tables` (the plain path) are *optional* peers. An app on
+deck.gl 10 needs one `overrides` entry; see [Installing](/guide/installing#apps-on-deck-gl-10-one-override).
 
 ## Put it on screen
 

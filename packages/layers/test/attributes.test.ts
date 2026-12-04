@@ -196,7 +196,7 @@ test("buildRecordBatch: a column of the wrong length is refused rather than sile
 });
 
 test("buildRecordBatch: a typed-array attribute column keeps its own Arrow type", () => {
-  // A different Parquet reader (parquet-wasm, a server decoder) may hand back typed arrays;
+  // A different Parquet reader (loaders.gl, a server decoder) may hand back typed arrays;
   // Arrow's inference is exactly right for those, so they are passed through.
   const batch: FeatureBatch = {
     ...pointBatch([0, 0]),

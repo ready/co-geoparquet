@@ -22,10 +22,10 @@
  *      sublayer per row group) is the same code on both paths.
  *
  * The plain READ itself is not here: it does not go through hyparquet at all. A
- * manifest-less file is read on the standard GeoArrow route -- parquet-wasm straight to
- * Arrow record batches -- which is `src/plain.ts`, tested in `plain-mode.test.ts` (over a
- * real HTTP listener, because parquet-wasm owns its own fetches and there is no `fetchImpl`
- * seam to shim).
+ * manifest-less file is read on the standard GeoArrow route -- loaders.gl's `ParquetSource`
+ * straight to Arrow record batches -- which is `src/plain.ts`, tested in `plain-mode.test.ts` (over a
+ * real HTTP listener, so the requests the file makes are observable as a browser would
+ * make them).
  *
  * `layers.ts` itself is not imported here, for the reason its own docstring gives
  * (`@geoarrow/deck.gl-geoarrow`'s compiled ESM does not load under plain Node), which is

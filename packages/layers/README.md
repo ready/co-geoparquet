@@ -23,14 +23,13 @@ Required:
 
 | Package | Why |
 |---|---|
-| `@deck.gl/core` ^10.0.0-alpha.2 | The layer is a `CompositeLayer` |
+| `@deck.gl/core` ^10.0.0-alpha.3 | The layer is a `CompositeLayer` |
 | `@geoarrow/deck.gl-geoarrow` ^0.4.2 | Draws the GeoArrow columns; brings its own deck.gl layer packages |
-| `@loaders.gl/core` ^5.0.1 | `COGeoParquetSource` is a loaders.gl 5 `DataSource` |
+| `@loaders.gl/core` ^5.0.3 | `COGeoParquetSource` is a loaders.gl 5 `DataSource` |
 | `apache-arrow` >=21 | The record batches the source yields |
 
-On deck.gl 10.0.0-alpha.2 an app also needs two npm `overrides` (deck.gl alpha.2 pins
-`@loaders.gl/core` 5.0.0-rc.2, and `@geoarrow/deck.gl-geoarrow` 0.4.2 peers deck.gl ^9) — copy
-them from this package's `package.json`; see
+On deck.gl 10 an app also needs one npm `overrides` entry (`@geoarrow/deck.gl-geoarrow` 0.4.2
+peers deck.gl ^9) — copy it from this package's `package.json`; see
 [Installing](https://github.com/ready/co-geoparquet/blob/master/docs/guide/installing.md).
 
 Optional, each reached through a dynamic `import()` so you only install what you use:
@@ -38,7 +37,7 @@ Optional, each reached through a dynamic `import()` so you only install what you
 | Package | Needed for |
 |---|---|
 | `hyparquet`, `hyparquet-compressors` | Reading an artifact through its manifest |
-| `parquet-wasm` ^0.6 | Reading a plain `.parquet` with no manifest. Carries a 5.5 MB wasm binary |
+| `@loaders.gl/tables` ^5.0.4 | Reading a plain `.parquet` with no manifest |
 
 ## Usage
 

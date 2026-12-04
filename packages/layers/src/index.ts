@@ -87,7 +87,7 @@ export type {
 // peer dependencies). See that module's own docstring.
 //
 // `plain.ts` (`@ready.net/co-geoparquet-layers/plain`, also deprecated) is out for the same reason and the other Parquet
-// reader: it statically imports `parquet-wasm`, whose wasm binary is 5.5 MB, and it exists
+// reader: it statically imports `@loaders.gl/tables`, an optional peer, and it exists
 // only for a manifest-LESS file -- so a consumer who only ever opens real artifacts must
 // not be made to install it. `layers.ts` reaches it through a dynamic import on the plain
 // path alone, exactly as it reaches `hyparquet.ts`. `UnsupportedGeoParquetError`, which is

@@ -56,7 +56,7 @@
  *   `@luma.gl/engine`'s nested one) -- confirmed directly: even `import "@deck.gl/core"`
  *   ALONE from jsdelivr's `/+esm`, nothing else, throws `luma.gl - multiple versions
  *   detected` at construction time, across every deck.gl 9.3.x patch tried (the same CDN, pinned the same way, now serves
- *   10.0.0-alpha.2). esm.sh's `?deps=`
+ *   10.0.0-alpha.3). esm.sh's `?deps=`
  *   query param lets a caller pin shared/nested dependencies explicitly so the whole
  *   graph converges on one version each; `DEPS` below does that for every package shared
  *   across this import graph (`@deck.gl/*` and `apache-arrow`), confirmed empirically (a
@@ -87,9 +87,9 @@ import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
 // string literals (unlike dynamic `import()`), hence the query string is spelled out in
 // full on each line rather than built from a shared constant -- keep these in sync with
 // index.html's import map by hand if a version ever changes.
-import { Deck, WebMercatorViewport } from "https://esm.sh/@deck.gl/core@10.0.0-alpha.2?deps=@deck.gl/core@10.0.0-alpha.2,@deck.gl/layers@10.0.0-alpha.2,@deck.gl/geo-layers@10.0.0-alpha.2,@deck.gl/aggregation-layers@10.0.0-alpha.2,@deck.gl/extensions@10.0.0-alpha.2,@deck.gl/mesh-layers@10.0.0-alpha.2,@luma.gl/core@10.0.0-beta.3,@luma.gl/engine@10.0.0-beta.3,@luma.gl/graph@10.0.0-beta.3,@luma.gl/shaders@10.0.0-beta.3,@loaders.gl/core@5.0.1,apache-arrow@21.2.0";
-import { BitmapLayer, PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "https://esm.sh/@deck.gl/layers@10.0.0-alpha.2?deps=@deck.gl/core@10.0.0-alpha.2,@deck.gl/layers@10.0.0-alpha.2,@deck.gl/geo-layers@10.0.0-alpha.2,@deck.gl/aggregation-layers@10.0.0-alpha.2,@deck.gl/extensions@10.0.0-alpha.2,@deck.gl/mesh-layers@10.0.0-alpha.2,@luma.gl/core@10.0.0-beta.3,@luma.gl/engine@10.0.0-beta.3,@luma.gl/graph@10.0.0-beta.3,@luma.gl/shaders@10.0.0-beta.3,@loaders.gl/core@5.0.1,apache-arrow@21.2.0";
-import { TileLayer, MVTLayer } from "https://esm.sh/@deck.gl/geo-layers@10.0.0-alpha.2?deps=@deck.gl/core@10.0.0-alpha.2,@deck.gl/layers@10.0.0-alpha.2,@deck.gl/geo-layers@10.0.0-alpha.2,@deck.gl/aggregation-layers@10.0.0-alpha.2,@deck.gl/extensions@10.0.0-alpha.2,@deck.gl/mesh-layers@10.0.0-alpha.2,@luma.gl/core@10.0.0-beta.3,@luma.gl/engine@10.0.0-beta.3,@luma.gl/graph@10.0.0-beta.3,@luma.gl/shaders@10.0.0-beta.3,@loaders.gl/core@5.0.1,apache-arrow@21.2.0";
+import { Deck, WebMercatorViewport } from "https://esm.sh/@deck.gl/core@10.0.0-alpha.3?deps=@deck.gl/core@10.0.0-alpha.3,@deck.gl/layers@10.0.0-alpha.3,@deck.gl/geo-layers@10.0.0-alpha.3,@deck.gl/aggregation-layers@10.0.0-alpha.3,@deck.gl/extensions@10.0.0-alpha.3,@deck.gl/mesh-layers@10.0.0-alpha.3,@luma.gl/core@10.0.0,@luma.gl/engine@10.0.0,@luma.gl/graph@10.0.0,@luma.gl/shaders@10.0.0,@loaders.gl/core@5.0.4,apache-arrow@21.2.0";
+import { BitmapLayer, PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "https://esm.sh/@deck.gl/layers@10.0.0-alpha.3?deps=@deck.gl/core@10.0.0-alpha.3,@deck.gl/layers@10.0.0-alpha.3,@deck.gl/geo-layers@10.0.0-alpha.3,@deck.gl/aggregation-layers@10.0.0-alpha.3,@deck.gl/extensions@10.0.0-alpha.3,@deck.gl/mesh-layers@10.0.0-alpha.3,@luma.gl/core@10.0.0,@luma.gl/engine@10.0.0,@luma.gl/graph@10.0.0,@luma.gl/shaders@10.0.0,@loaders.gl/core@5.0.4,apache-arrow@21.2.0";
+import { TileLayer, MVTLayer } from "https://esm.sh/@deck.gl/geo-layers@10.0.0-alpha.3?deps=@deck.gl/core@10.0.0-alpha.3,@deck.gl/layers@10.0.0-alpha.3,@deck.gl/geo-layers@10.0.0-alpha.3,@deck.gl/aggregation-layers@10.0.0-alpha.3,@deck.gl/extensions@10.0.0-alpha.3,@deck.gl/mesh-layers@10.0.0-alpha.3,@luma.gl/core@10.0.0,@luma.gl/engine@10.0.0,@luma.gl/graph@10.0.0,@luma.gl/shaders@10.0.0,@loaders.gl/core@5.0.4,apache-arrow@21.2.0";
 import {
   GeoArrowScatterplotLayer,
   GeoArrowPathLayer,
@@ -98,7 +98,7 @@ import {
   GeoArrowHeatmapLayer,
   GeoArrowColumnLayer,
   GeoArrowPointCloudLayer,
-} from "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?deps=@deck.gl/core@10.0.0-alpha.2,@deck.gl/layers@10.0.0-alpha.2,@deck.gl/geo-layers@10.0.0-alpha.2,@deck.gl/aggregation-layers@10.0.0-alpha.2,@deck.gl/extensions@10.0.0-alpha.2,@deck.gl/mesh-layers@10.0.0-alpha.2,@luma.gl/core@10.0.0-beta.3,@luma.gl/engine@10.0.0-beta.3,@luma.gl/graph@10.0.0-beta.3,@luma.gl/shaders@10.0.0-beta.3,@loaders.gl/core@5.0.1,apache-arrow@21.2.0";
+} from "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?deps=@deck.gl/core@10.0.0-alpha.3,@deck.gl/layers@10.0.0-alpha.3,@deck.gl/geo-layers@10.0.0-alpha.3,@deck.gl/aggregation-layers@10.0.0-alpha.3,@deck.gl/extensions@10.0.0-alpha.3,@deck.gl/mesh-layers@10.0.0-alpha.3,@luma.gl/core@10.0.0,@luma.gl/engine@10.0.0,@luma.gl/graph@10.0.0,@luma.gl/shaders@10.0.0,@loaders.gl/core@5.0.4,apache-arrow@21.2.0";
 
 // Two more independently-deletable, decoupled panels, ported from the reference viewer's
 // `manifest-inspector.js` / `hilbert-overlay.js` (see those files' own docstrings for what
@@ -969,8 +969,8 @@ async function loadAttributeColumns() {
     if (state.dataSource !== dataSource) return;
     state.schemaColumns = columns;
     const wire = dataSource.getTelemetry();
-    // On a plain read there is no footer step to report: parquet-wasm has the whole table's
-    // schema in hand from the metadata it already read, so listing the columns costs no
+    // On a plain read there is no footer step to report: the plain source has the whole table's
+    // schema in hand from the footer ParquetSource already read, so listing the columns costs no
     // request at all -- which is the one thing this mode is better at than the manifest
     // path, and worth saying rather than showing a bare `0 B`.
     $("attrState").textContent = plain
@@ -1255,14 +1255,14 @@ function updateHud({ level, features }) {
   // pays before its first pixel (10.40 MB for the California buildings artifact).
   //
   // A plain read reports 0 for a different reason and must not be shown as the good one:
-  // parquet-wasm reads the file's metadata itself, inside the wasm module, so those bytes
-  // are not observable here. Neutral, and the title says so -- a green "0 B" would tell the
+  // loaders.gl's ParquetSource reads the file's metadata itself, so those bytes
+  // are not counted here. Neutral, and the title says so -- a green "0 B" would tell the
   // user their file is a footer-free artifact, which is the opposite of what it is.
   const plain = state.source === "plain";
   $("footerb").textContent = wire ? (plain ? "n/a" : fmtB(wire.footerBytes)) : "–";
   $("footerb").className = plain ? "v dim" : wire && wire.footerBytes === 0 ? "v hi" : "v warn";
   $("footerb").title = plain
-    ? "plain GeoParquet: parquet-wasm reads the file's metadata inside the wasm module, so " +
+    ? "plain GeoParquet: loaders.gl's ParquetSource reads the file's metadata itself, so " +
       "those bytes are not counted here"
     : "";
   $("levels").innerHTML = (state.manifest?.layers ?? [])

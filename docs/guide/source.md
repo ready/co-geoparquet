@@ -6,7 +6,7 @@ network: the companion-manifest probe, viewport planning, the range reads and th
 You can use it on its own, in Node or in a browser, with no deck.gl involved.
 
 It is exported from the main entry point, which pulls in no Parquet reader (`hyparquet` and
-`parquet-wasm` are reached through dynamic imports, only on the path that needs them):
+`@loaders.gl/tables` are reached through dynamic imports, only on the path that needs them):
 
 ```js
 import {
@@ -19,11 +19,11 @@ import {
 Installing for the source alone needs no deck.gl: `@deck.gl/core` and
 `@geoarrow/deck.gl-geoarrow` are optional peers that only the `./layers` entry point imports.
 Add `@loaders.gl/core` 5 and `apache-arrow`, plus the reader for each path you read --
-`hyparquet` + `hyparquet-compressors` for artifacts with a manifest, `parquet-wasm` for
+`hyparquet` + `hyparquet-compressors` for artifacts with a manifest, `@loaders.gl/tables` for
 [plain GeoParquet](/guide/plain-geoparquet):
 
 ```bash
-npm install @ready.net/co-geoparquet-layers @loaders.gl/core@5.0.1 apache-arrow hyparquet hyparquet-compressors
+npm install @ready.net/co-geoparquet-layers @loaders.gl/core@5.0.4 apache-arrow hyparquet hyparquet-compressors
 ```
 
 See [Installing](/guide/installing) for the full peer list.
@@ -170,10 +170,9 @@ change and keeps unchanged row groups on the GPU by id.
 
 ## Limits
 
-- **On the plain path, `core.fetch` covers only the companion probe** (and the size probe).
-  parquet-wasm does its own HTTP inside the wasm module, so a custom `fetch`, auth header or
-  retry policy does not reach the reads of a manifest-less file. The manifest path sends
-  every request through `core.fetch`.
+- **The plain path is unpinned.** It sends every request through `core.fetch` (auth headers
+  and a proxy work), but it sends no `If-Match`, so a file replaced mid-read is read as a mix
+  of versions. The manifest path pins every read to the object's ETag.
 - **The plain path re-downloads the whole file on every read.** Each `read()`, `query()` and
   `getFeatures()` call on a manifest-less file streams the entire file again; nothing is
   cached between calls. Collect once with `query()` and reuse the `Table` if you need it

@@ -132,7 +132,7 @@ export interface DrawableRowGroup {
    * {@link buildRowGroupBatch} is the function it rebuilds through.
    *
    * `null` on the PLAIN-GeoParquet path (`plain.ts`), and only there: that path's Arrow
-   * batch comes straight out of parquet-wasm rather than being built from decoded columns,
+   * batch comes straight out of loaders.gl's `ParquetSource` rather than being built from decoded columns,
    * and there is nothing to rebuild it AT -- a file with no manifest declares no
    * `vertex_err` quantisation, so thinning is off and the threshold is fixed at 0 (see
    * `COGeoParquetLayer`'s `simplify` prop). {@link RowGroupBatch} is the narrower type

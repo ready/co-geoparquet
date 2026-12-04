@@ -60,19 +60,18 @@ path; `"error"` mode is what surfaces it, and the error says which status it saw
 A manifest-less file has nothing to plan byte ranges from, so it is read on the route every
 other GeoArrow tool uses:
 
-    parquet-wasm → Arrow record batches → the same per-row-group GeoArrow sublayers
+    @loaders.gl/tables ParquetSource → Arrow record batches → the same per-row-group GeoArrow sublayers
 
 That is `packages/layers/src/plain.ts`, which `COGeoParquetSource` reaches for you (the `@ready.net/co-geoparquet-layers/plain` subpath and `openPlainParquet` are deprecated, kept for one more release). What the
 two paths still share is the *shape* of what arrives — one drawable row group at a time, in
 arrival order — so the per-row-group sublayers, the `(level, group)` key arithmetic and the
 synthetic constant plan are the same code the planned path uses.
 
-::: info `parquet-wasm` is an optional peer dependency
+::: info `@loaders.gl/tables` is an optional peer dependency
 It is reached through a dynamic `import()` on this path alone, exactly as `hyparquet` is on
 the planned one, so a consumer who only ever opens real artifacts never installs it and
-never pays for it. It is not small: **5.5 MB of wasm plus ~112 KB of JS glue**, fetched only
-when a manifest-less file is actually opened. `viewer/index.html` is a worked example of
-resolving it (and its own `.wasm`) through an import map from a CDN.
+never loads it. `viewer/index.html` is a worked example of resolving it through an import
+map from a CDN.
 :::
 
 ## What the plain path guarantees
@@ -82,10 +81,9 @@ resolving it (and its own `.wasm`) through an import map from a CDN.
   and the route it took; it carries no size or row-group figures, since this is the default
   path and not an incident. The size is `byteLength` in the source's `getMetadata({ formatSpecificMetadata: true })` if you
   want to show it.
-- **One read per row group, and the file is fetched exactly once end to end.** Each read is
-  `{offset: rowStart, limit: rowCount, batchSize: rowCount}` — the row group's own row
-  range — so it returns exactly that row group's bytes as exactly one Arrow record batch,
-  which is what a sublayer's `data` prop wants. Measured at 1.000× the file.
+- **One read per row group, and the file is fetched once end to end.** Each read is
+  `ParquetSource.read({rowGroups: [n], signal})`, which returns that row group as exactly one
+  Arrow record batch, which is what a sublayer's `data` prop wants.
 - **Every row group is drawn as it arrives**, as its own sublayer, through the same
   concurrency gate and abort handling as the planned path — so a plain read is progressive
   and cancellable.
@@ -109,56 +107,37 @@ before you reach for this mode:
   rather than thresholding bytes against a tolerance nobody stated. `onLodLoad` reports
   `qMin: 0` and `getTelemetry()` reports `verticesDrawn === verticesDecoded`, whatever `simplify`
   says. This is normative in [FORMAT](/FORMAT#reader-recipe).
-- **No ETag pin.** parquet-wasm owns its own fetches (inside the wasm module), so there is
-  no request for this package to attach `If-Match` to and no response header to compare:
+- **No ETag pin.** `ParquetSource` issues its own range requests and this package does not
+  claim a pin it does not enforce, so nothing sends `If-Match` or compares a response header:
   `getTelemetry().etagEnforcement` is `"unpinned"` and the metadata's `etag` is `null`. A file replaced on
   the server mid-read would be read as a mix of versions, undetected — which is
   [`ObjectChangedError`](/guide/errors#objectchangederror)'s whole job on the planned path.
-- **`core.fetch` covers only the companion probe.** parquet-wasm owns its HTTP, so a custom
-  `fetch` (auth headers, retries, a test double) set through `core.fetch` reaches the
-  `<name>.gpqm` probe and the size probe, and nothing else on this path.
 - **Batches from `readRowGroups()` / `rebuild()` are not type-conformed.** A row group whose
   attribute is entirely null is typed `Null`. Use `read()` / `query()`, which conform every
   batch to the announced schema, when you concatenate. See
   [Using the source without deck.gl](/guide/source).
 
-`getTelemetry()` is correspondingly thinner: `footerBytes` is `0` (parquet-wasm reads the file's
-metadata itself, inside the wasm module, so those bytes are not observable here — reported
+Every request on this path goes through your `fetch` (set through `core.fetch`), so auth
+headers, a proxy or a test double reach the reads as well as the `<name>.gpqm` probe, and an
+abort really aborts the request in flight.
+
+`getTelemetry()` is correspondingly thinner: `footerBytes` is `0` (`ParquetSource` reads the
+file's metadata itself, so those bytes are not observable here — reported
 as 0 rather than guessed at), and the decode-cache counters
 (`cachedRowGroups` / `cacheBytes` / `cacheEvicted`) are `0` because there is no decode cache
 on this path: the layer already holds every batch it drew, and a second copy of an
 already-resident file would buy nothing. `coalescedSpans` equals `requests` equals the row
 group count.
 
-::: warning Do not "fix" the reads to use `rowGroups`
-`parquet-wasm` 0.6.1's `ReaderOptions.rowGroups` selector is **silently ignored**:
-`read({rowGroups: [1]})` on a 101-row-group file returns all 2,000,000 rows and downloads
-all 19.1 MB (verified against a request-logging server; `row_groups` and `stream()` behave
-the same). Switching the per-row-group reads to it would download the whole file *once per
-row group* — 1.9 GB for a 19 MB file — with no error to show for it. `offset` / `limit`
-*are* honoured, and arrow-rs prunes the row groups outside the selection, which is why the
-reads are shaped the way they are.
-:::
+## What it costs
 
-## What it costs, measured
+Small files are milliseconds either way. The one trade-off is speed on a large file:
+loaders.gl's `ParquetSource` read a 47 MB, 5,000,000-point file in about 1.4 s, where the
+`parquet-wasm` reader this path used before took about 0.4 s. In return the path has no wasm
+binary to ship, sends every request through your `fetch`, and can be cancelled mid-read.
 
-On a local range-counting server, `viewer/data/plain_big.parquet` — **19.1 MB, 101 row
-groups, 2,000,000 points**:
-
-| | Node | Browser |
-|---|---|---|
-| whole file, every row group | **252 ms** | **798 ms** |
-| first row group on screen | 17 ms | 321 ms |
-| requests / bytes | 101 / 19,129,466 B (1.000× the file) | same |
-
-The browser figure is from the [demo viewer](/viewer) with the wasm warm in the HTTP cache,
-and the 321 ms to first pixels includes the `.gpqm` 404 probe, the dynamic import, wasm
-instantiation, the size probe and the metadata reads. The small fixture
-(`plain_demo.parquet`, 133 KB, 10 row groups) completes in 61 ms.
-
-For contrast, the same file on the previous implementation of this path — a synthesized
-manifest pushed through the planned read stack — took 1,684 ms and carried the geometry
-column only.
+For contrast, the first implementation of this path — a synthesized manifest pushed through
+the planned read stack — was slower still and carried the geometry column only.
 
 ## What it refuses
 
@@ -183,9 +162,9 @@ which also gets you a manifest, and with it the LOD ladder and the planned read.
 
 All **six** GeoArrow encodings are accepted, including `multipoint` and `multilinestring`,
 which a co-geoparquet artifact never carries. The file's own `geo` encoding string is what picks the
-`ARROW:extension:name` the sublayers match on: parquet-wasm 0.6 returns the geometry column
-correctly *shaped* but with empty field metadata, so untagged it would draw nothing,
-silently. The name comes from the encoding rather than the nesting depth because
+`ARROW:extension:name` the sublayers match on: loaders.gl 5.0.3+ already tags the column, but
+a reader that returns it correctly *shaped* with empty field metadata would draw nothing,
+silently, so the tag is always rewritten to match the file's `geo` encoding. The name comes from the encoding rather than the nesting depth because
 `multipoint` nests exactly as deeply as `linestring`, and a depth-keyed guess would draw a
 bag of points as a path.
 

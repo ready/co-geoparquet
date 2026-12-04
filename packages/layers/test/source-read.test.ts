@@ -3,9 +3,9 @@
  * `getFeatures` and `getQueryMetadata`.
  *
  * Manifest-path tests run over the in-process `fileServer` (every request observable);
- * plain-path tests need a real listener (`httpFileServer`), because parquet-wasm does its
- * own HTTP. Fixtures are gitignored; a test whose fixture is missing is skipped with the
- * command that rebuilds it.
+ * plain-path tests need a real listener (`httpFileServer`), because ParquetSource makes its own
+ * range requests. Fixtures are gitignored; a test whose fixture is missing is skipped with
+ * the command that rebuilds it.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -173,7 +173,7 @@ fixtureTest(["plain_demo.parquet"], PLAIN_FIXTURES, "plain path ignores the view
   } finally {
     console.warn = warn;
     await source.close();
-    // parquet-wasm reads already in flight finish inside the module; let them land before
+    // reads already in flight are aborted by close(); let them settle before
     // the listener goes away (as plain-mode.test.ts's `quiesce` does).
     for (let i = 0; i < 400 && source.getTelemetry().inflight > 0; i++) await sleep(25);
     await server.close();

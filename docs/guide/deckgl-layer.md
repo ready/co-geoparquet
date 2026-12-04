@@ -25,15 +25,15 @@ npm test          # node --test dist/test/*.test.js
 `dist/` is gitignored, so that build is not optional in a checkout: the layer is imported
 from it, and the docs site and the demo viewer both read it from there.
 
-Peer dependencies: **`@deck.gl/core` 10.0.0-alpha.2**, **`@geoarrow/deck.gl-geoarrow` 0.4.2**
+Peer dependencies: **`@deck.gl/core` 10.0.0-alpha.3**, **`@geoarrow/deck.gl-geoarrow` 0.4.2**
 (which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`),
-**`@loaders.gl/core` 5.0.1** and **`apache-arrow` 21+**. An app on deck.gl alpha.2 needs two
-npm `overrides`, given in [Installing](/guide/installing#apps-on-deck-gl-10-0-0-alpha-2-two-overrides).
+**`@loaders.gl/core` 5.0.3+** and **`apache-arrow` 21+**. An app on deck.gl 10 needs one npm
+`overrides` entry, given in [Installing](/guide/installing#apps-on-deck-gl-10-one-override).
 `hyparquet` and `hyparquet-compressors` are *optional* peers, reached through a dynamic
-`import()` on the manifest path only. **`parquet-wasm` 0.6** is optional for the same reason
+`import()` on the manifest path only. **`@loaders.gl/tables` 5.0.4+** is optional for the same reason
 and by the same mechanism: it is reached only on the manifest-less
-[plain path](/guide/plain-geoparquet), and it carries a 5.5 MB wasm binary nobody who only
-opens real artifacts should have to install. Check `peerDependenciesMeta` in
+[plain path](/guide/plain-geoparquet), which nobody who only opens real artifacts should
+have to install it for. Check `peerDependenciesMeta` in
 `packages/layers/package.json` for the current set, since only the paths you actually use
 need installing.
 
@@ -69,9 +69,8 @@ import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
 In a browser the source's dynamic `import()` resolves as `./hyparquet.js` (or `./plain.js`
 on the manifest-less path), a relative URL next to the compiled layer — so the page's import
 map must be able to resolve *that module's* own bare `hyparquet` /
-`hyparquet-compressors` / `parquet-wasm` specifiers, not just the layer's. `parquet-wasm`
-additionally fetches its own `.wasm` beside its ESM entry, so the mapped URL has to be one
-that resolves. `viewer/index.html` is a worked example of both.
+`hyparquet-compressors` / `@loaders.gl/tables/parquet` / `@loaders.gl/core` specifiers, not
+just the layer's. `viewer/index.html` is a worked example.
 :::
 
 ## The minimal layer

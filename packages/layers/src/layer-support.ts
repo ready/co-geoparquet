@@ -41,7 +41,7 @@ import type { COGeoParquetSource } from "./source.js";
  *
  * `fetchRowGroup` is not part of THIS interface because the two read paths do not share
  * one: a manifest-backed read goes through hyparquet's `RowGroupFetcher`
- * ({@link COGeoParquetFetcher} below), while a manifest-less one goes through parquet-wasm,
+ * ({@link COGeoParquetFetcher} below), while a manifest-less one goes through loaders.gl's `ParquetSource`,
  * which produces Arrow record batches directly and has no `FeatureBatch` stage to expose
  * (`@ready.net/co-geoparquet-layers/plain`). Everything common to both -- `ready`,
  * `schema()`, `stats()` -- is typed here.
@@ -89,7 +89,7 @@ export interface COGeoParquetFetcher extends ReaderHandle {
  *
  *  `"plain"` is the third case and not a variety of `"footer"`: there is no manifest at
  *  all, so there is no LOD ladder and no viewport planning either -- every row group of the
- *  file is read, and by a different reader entirely (`plain.ts`, parquet-wasm straight to
+ *  file is read, and by a different reader entirely (`plain.ts`, `ParquetSource` straight to
  *  Arrow; see `COGeoParquetLayer`'s `missingManifest` prop). A UI showing `"footer"` for it
  *  would be telling the user their artifact could be rebuilt into a footer-free one, when
  *  what they actually have is not an artifact. */

@@ -20,7 +20,7 @@
  *
  * Everything below the plan -- the companion-manifest probe, the manifest vs plain routing,
  * the byte probe, range coalescing, the byte cache, the concurrency gate, abortable reads,
- * the hyparquet / parquet-wasm decode and the per-row-group decode cache -- lives in
+ * the hyparquet decode / loaders.gl `ParquetSource` read and the per-row-group decode cache -- lives in
  * `source.ts`'s {@link COGeoParquetSource}, a loaders.gl v5 `DataSource`. The layer reads
  * through one, and only through its public surface: `getMetadata` once, then per view
  * `explain` (the plan and the thinning) and `readRowGroups` (the row groups, as they
@@ -33,7 +33,7 @@
  * (`getTelemetry`). `parquetUrl` is the deprecated spelling of a string `source`.
  *
  * The source reaches `hyparquet.ts` and `plain.ts` through **dynamic** `import()`s, so
- * `hyparquet` / `hyparquet-compressors` / `parquet-wasm` stay OPTIONAL peer dependencies
+ * `hyparquet` / `hyparquet-compressors` / `@loaders.gl/tables` stay OPTIONAL peer dependencies
  * (see package.json's `peerDependenciesMeta`). In a browser they resolve as relative URLs
  * next to the compiled output, so the page's import map must be able to resolve THOSE
  * modules' own bare specifiers.
@@ -142,11 +142,10 @@ type _COGeoParquetLayerProps = {
    * `"plain"`.
    *
    * `"plain"` (the default): read the file as ORDINARY GeoParquet -- the whole thing, on the standard
-   * GeoArrow route (**parquet-wasm** -> Arrow record batches -> these same per-row-group
-   * GeoArrow sublayers; see `plain.ts`, whose `parquet-wasm` peer dependency is optional and
-   * dynamically imported only here). One read per row group, `{offset, limit}`-selected so
-   * the file crosses the wire exactly once, each yielding one Arrow batch drawn as it
-   * arrives. The source's `getMetadata` reports `formatSpecificMetadata.source: "plain"`.
+   * GeoArrow route (**loaders.gl's `ParquetSource`** -> Arrow record batches -> these same
+   * per-row-group GeoArrow sublayers; see `plain.ts`, whose `@loaders.gl/tables` peer
+   * dependency is optional and dynamically imported only here). One `read({rowGroups: [n]})`
+   * per row group, each yielding one Arrow batch drawn as it arrives. The source's `getMetadata` reports `formatSpecificMetadata.source: "plain"`.
    *
    * What that mode gives, and what it structurally does not have -- each because there is no
    * manifest, not because it was skipped:
@@ -161,8 +160,8 @@ type _COGeoParquetLayerProps = {
    *     declared by a manifest header and nothing else, so a manifest-less file has nothing
    *     that would license thresholding one (see `simplify`). `onLodLoad`'s `qMin` is `0`
    *     and `verticesDrawn === verticesDecoded`;
-   *   - **no ETag pin**: parquet-wasm owns its own fetches, so there is no request to attach
-   *     `If-Match` to. `getTelemetry().etagEnforcement` is `"unpinned"`, and a file replaced
+   *   - **no ETag pin**: `ParquetSource` sends no `If-Match` (though every request does go through
+   *     the caller's `fetch`). `getTelemetry().etagEnforcement` is `"unpinned"`, and a file replaced
    *     on the server mid-read would be read as a mix of versions, undetected.
    *
    * `"error"` (opt-in): fail with a `MissingManifestError` (routed through `onError`,
@@ -973,7 +972,7 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     this._flush();
 
     // ONE consumer loop for both read paths -- the source yields the same per-row-group shape
-    // whether the bytes came through a manifest plan or straight out of parquet-wasm -- so
+    // whether the bytes came through a manifest plan or straight out of loaders.gl's `ParquetSource` -- so
     // the generation check, the insert-never-replace rule, the progress callback and the
     // frame-coalesced flush below are the same code either way.
     const arrivals = source.readRowGroups(plan, { simplify, signal: controller.signal });

@@ -14,7 +14,7 @@
 <div id="hud">
   <div class="masthead">
     <h1>co-geoparquet</h1>
-    <span data-tip="Row groups are read over HTTP Range with hyparquet, each request pinned to the object's ETag. A .parquet with no manifest beside it goes through parquet-wasm instead: the whole file, every column, no LOD ladder.">viewer</span>
+    <span data-tip="Row groups are read over HTTP Range with hyparquet, each request pinned to the object's ETag. A .parquet with no manifest beside it goes through loaders.gl's ParquetSource instead: the whole file, every column, no LOD ladder.">viewer</span>
   </div>
 
   <div class="row" id="datasets">
@@ -158,12 +158,10 @@
      byte range into its x and y leaves means parsing Parquet page headers, and hyparquet
      already ships a thrift-compact reader for exactly that.
 
-     `parquet-wasm` is loaded by plain.js -- the MANIFEST-LESS path, reached through its own
-     dynamic import() only when a pasted `.parquet` has no `.gpqm` beside it and
-     `missingManifest` is `plain`. It is the `esm` build specifically: that one instantiates
-     its 5.5 MB `parquet_wasm_bg.wasm` lazily via `new URL(..., import.meta.url)`, which
-     resolves against the CDN path below and so must sit beside the module, as it does on
-     jsdelivr. Nothing on the manifest path touches it.
+     `@loaders.gl/tables/parquet` and `@loaders.gl/core` (its main entry, for `createDataSource`)
+     are loaded by plain.js -- the MANIFEST-LESS path, reached through its own dynamic import()
+     only when a pasted `.parquet` has no `.gpqm` beside it and `missingManifest` is `plain`.
+     There is no wasm binary to resolve. Nothing on the manifest path touches them.
 
      LOAD-BEARING: the deck.gl / GeoArrow / arrow URLs are byte-identical to the ones app.js
      imports statically, `?deps=` and all. The browser treats two imports of the same resolved
@@ -175,15 +173,16 @@
 {
   "imports": {
     "apache-arrow": "https://esm.sh/apache-arrow@21.2.0",
-    "@deck.gl/core": "https://esm.sh/@deck.gl/core@10.0.0-alpha.2?deps=@deck.gl/core@10.0.0-alpha.2,@deck.gl/layers@10.0.0-alpha.2,@deck.gl/geo-layers@10.0.0-alpha.2,@deck.gl/aggregation-layers@10.0.0-alpha.2,@deck.gl/extensions@10.0.0-alpha.2,@deck.gl/mesh-layers@10.0.0-alpha.2,@luma.gl/core@10.0.0-beta.3,@luma.gl/engine@10.0.0-beta.3,@luma.gl/graph@10.0.0-beta.3,@luma.gl/shaders@10.0.0-beta.3,@loaders.gl/core@5.0.1,apache-arrow@21.2.0",
-    "@geoarrow/deck.gl-geoarrow": "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?deps=@deck.gl/core@10.0.0-alpha.2,@deck.gl/layers@10.0.0-alpha.2,@deck.gl/geo-layers@10.0.0-alpha.2,@deck.gl/aggregation-layers@10.0.0-alpha.2,@deck.gl/extensions@10.0.0-alpha.2,@deck.gl/mesh-layers@10.0.0-alpha.2,@luma.gl/core@10.0.0-beta.3,@luma.gl/engine@10.0.0-beta.3,@luma.gl/graph@10.0.0-beta.3,@luma.gl/shaders@10.0.0-beta.3,@loaders.gl/core@5.0.1,apache-arrow@21.2.0",
-    "@loaders.gl/core/geoarrow": "https://esm.sh/@loaders.gl/core@5.0.1/geoarrow?deps=apache-arrow@21.2.0",
-    "@loaders.gl/core/loader-utils": "https://esm.sh/@loaders.gl/core@5.0.1/loader-utils?deps=apache-arrow@21.2.0",
-    "@loaders.gl/core/schema-utils": "https://esm.sh/@loaders.gl/core@5.0.1/schema-utils?deps=apache-arrow@21.2.0",
+    "@deck.gl/core": "https://esm.sh/@deck.gl/core@10.0.0-alpha.3?deps=@deck.gl/core@10.0.0-alpha.3,@deck.gl/layers@10.0.0-alpha.3,@deck.gl/geo-layers@10.0.0-alpha.3,@deck.gl/aggregation-layers@10.0.0-alpha.3,@deck.gl/extensions@10.0.0-alpha.3,@deck.gl/mesh-layers@10.0.0-alpha.3,@luma.gl/core@10.0.0,@luma.gl/engine@10.0.0,@luma.gl/graph@10.0.0,@luma.gl/shaders@10.0.0,@loaders.gl/core@5.0.4,apache-arrow@21.2.0",
+    "@geoarrow/deck.gl-geoarrow": "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?deps=@deck.gl/core@10.0.0-alpha.3,@deck.gl/layers@10.0.0-alpha.3,@deck.gl/geo-layers@10.0.0-alpha.3,@deck.gl/aggregation-layers@10.0.0-alpha.3,@deck.gl/extensions@10.0.0-alpha.3,@deck.gl/mesh-layers@10.0.0-alpha.3,@luma.gl/core@10.0.0,@luma.gl/engine@10.0.0,@luma.gl/graph@10.0.0,@luma.gl/shaders@10.0.0,@loaders.gl/core@5.0.4,apache-arrow@21.2.0",
+    "@loaders.gl/core/geoarrow": "https://esm.sh/@loaders.gl/core@5.0.4/geoarrow?deps=apache-arrow@21.2.0",
+    "@loaders.gl/core/loader-utils": "https://esm.sh/@loaders.gl/core@5.0.4/loader-utils?deps=apache-arrow@21.2.0",
+    "@loaders.gl/core/schema-utils": "https://esm.sh/@loaders.gl/core@5.0.4/schema-utils?deps=apache-arrow@21.2.0",
     "hyparquet": "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/+esm",
     "hyparquet/src/thrift.js": "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/src/thrift.js",
     "hyparquet-compressors": "https://cdn.jsdelivr.net/npm/hyparquet-compressors@1.1.1/+esm",
-    "parquet-wasm": "https://cdn.jsdelivr.net/npm/parquet-wasm@0.6.1/esm/parquet_wasm.js"
+    "@loaders.gl/core": "https://esm.sh/@loaders.gl/core@5.0.4?deps=apache-arrow@21.2.0",
+    "@loaders.gl/tables/parquet": "https://esm.sh/@loaders.gl/tables@5.0.4/parquet?deps=@loaders.gl/core@5.0.4,apache-arrow@21.2.0"
   }
 }
 </script>

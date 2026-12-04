@@ -1,17 +1,14 @@
 /**
  * Plain GeoParquet -- a `.parquet` nobody built an artifact for -- read through
- * parquet-wasm on the standard GeoArrow route.
+ * loaders.gl's `ParquetSource` on the standard GeoArrow route.
  *
  * This is `src/plain.ts`'s test, and the reason it is a separate file from
  * `plain-geoparquet.test.ts` (which owns the companion-manifest PROBE and the synthetic
- * manifest/plan) is that everything here needs a real HTTP listener. parquet-wasm owns its
- * own fetches -- `ParquetFile.fromUrl` reaches object_store's HTTP backend inside the wasm
- * module -- so there is no `fetchImpl` seam to inject a file-backed shim through, the way
- * every hyparquet-side test does. A `node:http` server on port 0 is therefore not laziness
- * here but the only way to exercise the code at all, and it has a genuine payoff: the
- * requests it sees are the requests a browser would make (`HEAD`, two footer ranges, then
- * one range per row group), so the "reads exactly the file, once" claim below is measured
- * rather than asserted.
+ * manifest/plan) is that everything here needs a real HTTP listener. `ParquetSource`
+ * issues its own range requests, so the hyparquet-side `fetchImpl` shim does not apply
+ * here. A `node:http` server on port 0 gives the requests a browser would make (`HEAD`, the
+ * footer ranges, then the row groups), so the "reads exactly the file, once" claim below is
+ * measured rather than asserted.
  *
  * What is being pinned down, in order:
  *
@@ -21,8 +18,8 @@
  *      `multipoint` file would otherwise be silently drawn as a LineString.
  *   2. The read itself: one `RowGroupBatch`-shaped item per row group, level 0, every row
  *      -- and the geometry field carrying `ARROW:extension:name`, which parquet-wasm 0.6
- *      does NOT write (verified: it hands back `List<Struct<{x,y}>>` with empty field
- *      metadata) and which `@geoarrow/deck.gl-geoarrow`'s auto-inference needs.
+ *      (the previous reader) did NOT write -- it handed back `List<Struct<{x,y}>>` with
+ *      empty field metadata -- and which `@geoarrow/deck.gl-geoarrow`'s auto-inference needs.
  *   3. That the whole table comes along -- attribute columns included, with no separate
  *      footer step -- because in this mode the table IS the file.
  *   4. That `vertex_err`/`simplify` are absent rather than approximated:
@@ -67,13 +64,10 @@ const dataServer = () => httpFileServer(DATA);
 /**
  * Wait until no row-group read is in flight.
  *
- * Required before a test closes its server, and the reason is a real parquet-wasm hazard
- * worth naming: tearing the origin down while a read is pending makes object_store's error
- * path PANIC inside the wasm module ("RuntimeError: unreachable"), which surfaces as an
- * uncatchable async exception rather than a rejected promise. Reproduced directly, outside
- * this suite, and unrelated to `dispose()` (which already defers freeing the wasm file
- * handle until nothing is reading through it -- freeing it under a live read traps the same
- * way). Nothing in this package can catch it, so the tests simply do not create it.
+ * Kept before a test closes its server so no read is left pending against a dead listener.
+ * Historical note: under parquet-wasm that was a hard requirement (a vanished origin made the
+ * wasm module trap with "RuntimeError: unreachable", uncatchable); loaders.gl rejects the
+ * read instead, so this is now just tidiness.
  */
 async function quiesce(source: { stats(): { inflight: number } }): Promise<void> {
   for (let i = 0; i < 400 && source.stats().inflight > 0; i++) {
@@ -184,7 +178,7 @@ plainTest("plain mode: a real GeoParquet reads WHOLE -- every row group, every r
     assert.equal(stats.source, "plain");
     assert.equal(stats.manifestUrl, null, "there is no manifest to record");
     assert.equal(stats.coalescedSpans, 10, "one read per row group");
-    // parquet-wasm owns its fetches, so there is no `If-Match` to send.
+    // ParquetSource sends no `If-Match`, so the read is unpinned.
     assert.equal(stats.etagEnforcement, "unpinned");
     assert.equal(stats.etag, null);
   } finally {
@@ -195,8 +189,8 @@ plainTest("plain mode: a real GeoParquet reads WHOLE -- every row group, every r
 });
 
 plainTest("plain mode: the geometry field carries ARROW:extension:name, so a sublayer can be picked", async () => {
-  // parquet-wasm 0.6 does not apply GeoParquet `geo` -> GeoArrow extension types, so the
-  // batch it returns has EMPTY field metadata; without re-tagging it here,
+  // parquet-wasm 0.6 (the previous reader) did not apply GeoParquet `geo` -> GeoArrow
+  // extension types, so its batch had EMPTY field metadata; without re-tagging,
   // `@geoarrow/deck.gl-geoarrow`'s auto-inference finds no geometry column and every
   // sublayer draws nothing.
   const server = await dataServer();
@@ -269,9 +263,9 @@ plainTest("plain mode: the file is read ONCE -- one range per row group, no over
     assert.equal(groups, 101);
     assert.equal(rows, 101 * 400);
     // The whole file, once, and not a byte more: this is the assertion that proves the
-    // per-row-group selection actually selects. parquet-wasm's `rowGroups` option is
-    // silently ignored in 0.6.1 (see `plain.ts`'s docstring), so a read that used it would
-    // download the file once PER ROW GROUP and land this at 101x. A few bytes either side
+    // per-row-group selection actually selects. a per-row-group
+    // read that fetched the whole file each time would land this at 101x. (parquet-wasm's
+    // `rowGroups` option was silently ignored in 0.6.1, which is why this guard exists.) A few bytes either side
     // of 1.00x is the footer being re-read and the trailing magic not being, so the bound
     // is a ratio rather than an equality.
     const ratio = server.bytes / size;
@@ -341,14 +335,14 @@ plainTest("plain mode: a Parquet with no `geo` metadata fails with encoding null
 });
 
 /**
- * `tagGeometry` writes the file's declared GeoArrow encoding onto a column parquet-wasm
- * handed back untagged. Until it checked, it would write ANY name onto ANY shape -- so a
+ * `tagGeometry` writes the file's declared GeoArrow encoding onto a column a reader
+ * (parquet-wasm 0.6 did) handed back untagged. Until it checked, it would write ANY name onto ANY shape -- so a
  * third-party file whose `geo` metadata disagrees with its own Arrow schema was stamped
  * "correct" here and only failed later, inside `@geoarrow/deck.gl-geoarrow`, with a message
  * naming nothing the user could act on.
  *
  * These need no fixture and no server: the input is a RecordBatch built by hand in exactly
- * the state parquet-wasm produces (right shape, empty field metadata), so unlike the reads
+ * the state parquet-wasm 0.6 produced (right shape, empty field metadata), so unlike the reads
  * above they run on a fresh clone.
  */
 function untaggedPolygonBatch(): RecordBatch {

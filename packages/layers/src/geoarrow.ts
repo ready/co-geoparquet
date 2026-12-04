@@ -19,7 +19,7 @@
  *      not something any GeoArrow layer has an opinion about.
  *
  * Both operate on {@link FeatureBatch}, the shape any Parquet reader (hyparquet,
- * parquet-wasm, ...) would hand back after decoding a row range of the `geometry` +
+ * loaders.gl's `ParquetSource`, ...) would hand back after decoding a row range of the `geometry` +
  * `lod_level` columns -- deliberately NOT a hyparquet-specific type, so this package
  * does not need a Parquet-reading dependency of its own. See `view-plan.ts` for the
  * piece that stitches this together with `query.ts`'s `planView`.

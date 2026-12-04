@@ -55,7 +55,7 @@ garbage rather than raising anything. Publishing under
 
 ::: warning Unreachable on the plain path
 The [plain GeoParquet path](/guide/plain-geoparquet) cannot raise this, because there is no
-pin to violate: parquet-wasm owns its own fetches, so `getTelemetry().etagEnforcement` is
+pin to violate: loaders.gl's `ParquetSource` sends no `If-Match`, so `getTelemetry().etagEnforcement` is
 `"unpinned"` and the metadata's `etag` is `null`. A manifest-less file replaced mid-read is read as a
 mix of versions, silently. That is one more reason to build an artifact.
 :::
@@ -133,8 +133,8 @@ i.e. what a rebuild with the current writer would fix.
 
 On the plain path the same call answers with `source: "plain"`, `etag: null` (the read is
 unpinned), `footerReason` a sentence saying the file has no manifest and is being read
-whole, and `getTelemetry()` reports `footerBytes: 0` with no decode cache -- parquet-wasm
-reads the file's metadata inside the wasm module, where this package cannot count the bytes.
+whole, and `getTelemetry()` reports `footerBytes: 0` with no decode cache -- loaders.gl's
+`ParquetSource` reads the file's metadata itself, where this package cannot count the bytes.
 
 In the [demo viewer](/viewer), `__cogpDiag()` in the console dumps the same counters:
 plans issued, in-flight and peak in-flight reads, requests, `coalescedSpans`, and whether

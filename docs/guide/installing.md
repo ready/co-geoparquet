@@ -21,42 +21,34 @@ no registry configuration or token needed:
 npm install @ready.net/co-geoparquet-layers
 ```
 
-Peer dependencies are `@loaders.gl/core` (`^5.0.1`) and `apache-arrow` (`>=21`), both
+Peer dependencies are `@loaders.gl/core` (`^5.0.3`) and `apache-arrow` (`>=21`), both
 required. The rest are optional, so install only what you use:
 
-- `@deck.gl/core` (`^10.0.0-alpha.2`) and `@geoarrow/deck.gl-geoarrow` (`^0.4.2`): only the
+- `@deck.gl/core` (`^10.0.0-alpha.3`) and `@geoarrow/deck.gl-geoarrow` (`^0.4.2`): only the
   `./layers` entry point (`COGeoParquetLayer`) imports them. An app that uses only the
   [source](./source.md) can leave both out.
 - `hyparquet` + `hyparquet-compressors`: the manifest read path.
-- `parquet-wasm`: the [plain GeoParquet](./plain-geoparquet.md) path.
+- `@loaders.gl/tables` (`^5.0.4`): the [plain GeoParquet](./plain-geoparquet.md) path.
 
 The two Parquet readers are each reached through a dynamic `import()`, so a path you never
 take never loads its reader. A source-only install, with no deck.gl at all:
 
 ```bash
-npm install @ready.net/co-geoparquet-layers @loaders.gl/core@5.0.1 apache-arrow hyparquet hyparquet-compressors
+npm install @ready.net/co-geoparquet-layers @loaders.gl/core@5.0.4 apache-arrow hyparquet hyparquet-compressors
 ```
 
 See [deck.gl layer](./deckgl-layer.md) for what each one is for, and
 `peerDependenciesMeta` in `packages/layers/package.json` for the current set.
 
-### Apps on deck.gl 10.0.0-alpha.2: two `overrides`
+### Apps on deck.gl 10: one `override`
 
-The package targets deck.gl 10 and loaders.gl 5, and today two of their published
-manifests disagree with each other:
-
-- `@deck.gl/core` 10.0.0-alpha.2 pins `@loaders.gl/core` to exactly `5.0.0-rc.2`, but the
-  source needs `5.0.1`.
-- `@geoarrow/deck.gl-geoarrow` 0.4.2 declares peers on deck.gl `^9`, so npm refuses (or
-  duplicates) it next to deck.gl 10.
-
-Until a deck.gl alpha depends on `@loaders.gl/core` `^5.0.1`, your app's `package.json` needs
-the same two `overrides` this package uses for its own checkout:
+`@geoarrow/deck.gl-geoarrow` 0.4.2 declares peers on deck.gl `^9`, so npm refuses (or
+duplicates) it next to deck.gl 10. Until it publishes a release for deck.gl 10, your app's
+`package.json` needs the same `overrides` entry this package uses for its own checkout:
 
 ```json
 {
   "overrides": {
-    "@loaders.gl/core": "5.0.1",
     "@geoarrow/deck.gl-geoarrow": {
       "@deck.gl/core": "$@deck.gl/core",
       "@deck.gl/layers": "$@deck.gl/layers",
@@ -68,10 +60,12 @@ the same two `overrides` this package uses for its own checkout:
 ```
 
 The `$name` form points each of those at the version your app itself depends on, so they
-must be direct dependencies of the app. Without them npm will stop with an `ERESOLVE`
-error, or (with `--legacy-peer-deps`) install a second copy of `@loaders.gl/core`.
+must be direct dependencies of the app. Without it npm stops with an `ERESOLVE` error.
 
-A source-only app, with no deck.gl in its tree, needs neither override.
+deck.gl 10.0.0-alpha.2 pinned `@loaders.gl/core` to exactly `5.0.0-rc.2` and needed a second
+override; alpha.3 depends on `^5.0.3`, so upgrade deck.gl rather than adding it.
+
+A source-only app, with no deck.gl in its tree, needs no override.
 
 ## Python: `co-geoparquet`
 

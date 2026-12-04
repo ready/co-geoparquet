@@ -22,7 +22,7 @@ storage.
 
 ::: warning Status: the embedded viewer is currently broken on deck.gl 10
 The repo viewer (`viewer/index.html`, with its esm.sh import map) targets deck.gl
-10.0.0-alpha.2 and does not draw yet. Its modules resolve and the artifact loads (the HUD
+10.0.0-alpha.3 and does not draw yet. Its modules resolve and the artifact loads (the HUD
 fills in, row groups are fetched), but nothing appears on the map. The two errors the page
 logs:
 
@@ -175,7 +175,7 @@ from" row then reads `plain (whole file, <size>)`. On that path the **simplify**
 greyed out with a note saying it needs a co-geoparquet manifest (it is greyed the same way on an
 artifact built without `--vertex-err`, and the HUD's threshold row reads `n/a`), the
 "footer read" row reads `n/a`
-(parquet-wasm reads the file's metadata inside the wasm module), and the pin row reads
+(loaders.gl's `ParquetSource` reads the file's metadata itself, so those bytes are not counted), and the pin row reads
 `unpinned`. `?basemap=none|raster|vector` presets the basemap.
 
 ## Working on the viewer and the docs together
