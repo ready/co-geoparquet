@@ -20,6 +20,11 @@
  * once through `core.onError` and the rejected promise is kept, so every later call rejects
  * with the same error object.
  *
+ * `cogeoparquet.reader: "loaders.gl"` (experimental) swaps the manifest path's hyparquet
+ * fetcher for `loaders-reader.ts`, which implements the same fetcher contract over
+ * `ParquetSource` (also reached by dynamic `import()`); planning, streaming and re-thinning
+ * are unchanged.
+ *
  * All HTTP on the manifest path goes through `DataSource.fetch` (the resolved `core.fetch`).
  * On the plain path `ParquetSource` issues its reads through that same fetch (plain.ts wraps it
  * to count requests), so auth headers and a proxy apply there too.
@@ -64,7 +69,8 @@ import { EXTENSION_NAME_BY_DEPTH } from "./geometry-types.js";
 import type { GeometryDepth } from "./geometry-types.js";
 // Type-only: erased at compile time, so neither hyparquet nor `@loaders.gl/tables` is loaded by
 // importing this module.
-import type { HyparquetFetcher, HyparquetReady } from "./hyparquet.js";
+import type { HyparquetReady } from "./hyparquet.js";
+import type { LoadersReady } from "./loaders-reader.js";
 import { readManifest } from "./io.js";
 import {
   DEFAULT_BUDGET,
@@ -79,6 +85,7 @@ import {
 import type {
   COGeoParquetColumn,
   COGeoParquetFetchStats,
+  COGeoParquetFetcher,
   GeometrySource,
   MissingManifestMode,
 } from "./layer-support.js";
@@ -107,8 +114,22 @@ export type COGeoParquetSourceOptions = DataSourceOptions & {
     concurrency?: number;
     /** Decode-cache budget in bytes (manifest path). */
     cacheBytes?: number;
+    /** EXPERIMENTAL. Which library reads row groups on the manifest path: `"hyparquet"`
+     *  (the default; footer-free on a layout 0.2 manifest) or `"loaders.gl"`
+     *  (`@loaders.gl/tables`' `ParquetSource`, which reads the Parquet footer unless `footer`
+     *  supplies it). The plain path always uses `ParquetSource`. */
+    reader?: ManifestReader;
+    /** EXPERIMENTAL, `reader: "loaders.gl"` only: the file's serialized Parquet
+     *  `FileMetaData` (thrift bytes, possibly trimmed to the columns read), or a URL to fetch
+     *  them from through this source's `fetch`, forwarded to `ParquetSource` as
+     *  `parquet.footer` so it can skip reading the footer. A `@loaders.gl/tables` that does
+     *  not support the option ignores it. */
+    footer?: ArrayBuffer | Uint8Array | string;
   };
 };
+
+/** The row-group reader behind the manifest path; see `cogeoparquet.reader`. */
+export type ManifestReader = "hyparquet" | "loaders.gl";
 
 /** Options for {@link COGeoParquetSource.explain}, `read` and `query`. On the plain path
  *  (no manifest) `boundingBox`, `zoom`, `budget`, `maxRanges`, `maxDilation` and `simplify`
@@ -177,10 +198,12 @@ type Opened =
   | {
     readonly kind: "manifest";
     readonly manifest: Manifest;
-    readonly fetcher: HyparquetFetcher;
+    readonly fetcher: COGeoParquetFetcher;
     readonly parquetUrl: string;
-    readonly ready: HyparquetReady;
-  }
+  } & (
+    | { readonly reader: "hyparquet"; readonly ready: HyparquetReady }
+    | { readonly reader: "loaders.gl"; readonly ready: LoadersReady }
+  )
   | {
     readonly kind: "plain";
     readonly manifest: Manifest;
@@ -196,7 +219,7 @@ interface ReaderHandle {
 }
 
 const DEFAULT_OPTIONS = {
-  cogeoparquet: { missingManifest: "plain", columns: [] },
+  cogeoparquet: { missingManifest: "plain", columns: [], reader: "hyparquet" },
 } as const satisfies COGeoParquetSourceOptions;
 
 /** The name `read()` gives the geometry field on the manifest path (`geoarrow.ts`'s
@@ -452,7 +475,12 @@ export class COGeoParquetSource
   private async openOnce(): Promise<Opened> {
     const signal = this.lifetime.signal;
     const parquetUrl = this.url;
-    const { missingManifest = "plain", columns = [], concurrency, cacheBytes } = this.options.cogeoparquet ?? {};
+    const {
+      missingManifest = "plain", columns = [], concurrency, cacheBytes, reader = "hyparquet", footer,
+    } = this.options.cogeoparquet ?? {};
+    if (reader !== "hyparquet" && reader !== "loaders.gl") {
+      throw new Error(`COGeoParquetSource: unknown reader ${JSON.stringify(reader)}; expected "hyparquet" or "loaders.gl"`);
+    }
     const fetchImpl = this.fetchLike;
 
     const planned = await planParquetSource(parquetUrl, { missingManifest, fetchImpl, signal });
@@ -462,6 +490,26 @@ export class COGeoParquetSource
       const manifest = await readManifest(planned.manifestUrl, { fetch: fetchImpl, signal });
       this.throwIfClosed();
       assertRenderableEncoding(manifest.header);
+      if (reader === "loaders.gl") {
+        const { createLoadersFetcher } = await import("./loaders-reader.js");
+        this.throwIfClosed();
+        const fetcher = createLoadersFetcher({
+          parquetUrl,
+          manifestUrl: planned.manifestUrl,
+          manifest,
+          ...(columns.length === 0 ? {} : { columns }),
+          ...(concurrency === undefined ? {} : { concurrency }),
+          ...(cacheBytes === undefined ? {} : { cacheBytes }),
+          ...(footer === undefined ? {} : { footer }),
+          // As on the hyparquet reader: a no-op without the column.
+          vertexErr: true,
+          fetchImpl,
+        });
+        this.handle = fetcher;
+        const ready = await settle(fetcher.ready, fetcher);
+        this.throwIfClosed();
+        return { kind: "manifest", reader, manifest, fetcher, parquetUrl, ready };
+      }
       const { createHyparquetFetcher } = await import("./hyparquet.js");
       this.throwIfClosed();
       const fetcher = createHyparquetFetcher({
@@ -479,7 +527,7 @@ export class COGeoParquetSource
       this.handle = fetcher;
       const ready = await settle(fetcher.ready, fetcher);
       this.throwIfClosed();
-      return { kind: "manifest", manifest, fetcher, parquetUrl, ready };
+      return { kind: "manifest", reader, manifest, fetcher, parquetUrl, ready };
     }
 
     const { openPlainParquet } = await import("./plain.js");
@@ -510,11 +558,23 @@ export class COGeoParquetSource
    *  column to, so it cannot disagree with a batch. A column with no scalar decoding (a
    *  group, JSON, raw fixed-length bytes) is left out: a read of it throws anyway. */
   private attributeFields(opened: Extract<Opened, { kind: "manifest" }>): Field[] {
-    const elements = topLevelElements(opened.ready.metadata.schema);
+    // The loaders.gl reader answers from the Arrow schema it read; a sample it cannot give
+    // (no such column, or no scalar decoding) is left out, as below.
+    const sampleOf: (name: string) => unknown = opened.reader === "loaders.gl"
+      ? (name) => {
+        const sample = opened.ready.attributeSamples.get(name);
+        return sample === undefined ? NOT_SCALAR : sample;
+      }
+      : (() => {
+        const elements = topLevelElements(opened.ready.metadata.schema);
+        return (name: string) => {
+          const element = elements.find((e) => e.name === name);
+          return element === undefined ? NOT_SCALAR : decodedSample(element);
+        };
+      })();
     const fields: Field[] = [];
     for (const name of this.options.cogeoparquet?.columns ?? []) {
-      const element = elements.find((e) => e.name === name);
-      const sample = element === undefined ? NOT_SCALAR : decodedSample(element);
+      const sample = sampleOf(name);
       if (sample === NOT_SCALAR) continue;
       fields.push(Field.new({ name, type: attributeFieldType(name, sample), nullable: true }));
     }

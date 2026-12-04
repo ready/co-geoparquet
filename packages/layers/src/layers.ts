@@ -98,7 +98,9 @@ import type { DrawableRowGroup, SimplifyOptions } from "./view-plan.js";
 import type { COGeoParquetLoadStats, MissingManifestMode } from "./layer-support.js";
 import { DEFAULT_BUDGET, DEFAULT_MAX_RANGES, DEFAULT_SIMPLIFY, familyForRecordBatch, planKeys, removedLayerPropsNotice, resolveLayerSource, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
 import { createCOGeoParquetSource } from "./source.js";
-import type { COGeoParquetExplain, COGeoParquetReadOptions, COGeoParquetSource, COGeoParquetSourceOptions } from "./source.js";
+import type {
+  COGeoParquetExplain, COGeoParquetReadOptions, COGeoParquetSource, COGeoParquetSourceOptions, ManifestReader,
+} from "./source.js";
 
 /** Info handed to `onPlan`, right after the source plans the current viewport (`explain`) and
  *  before any fetch. */
@@ -194,6 +196,15 @@ type _COGeoParquetLayerProps = {
    *  192 MiB. Bounded by bytes, not entries, because row-group sizes vary by two orders
    *  of magnitude. */
   cacheBytes?: number | null;
+  /** EXPERIMENTAL. The manifest path's row-group reader for the source the layer builds:
+   *  `"hyparquet"` (the default) or `"loaders.gl"` (`ParquetSource`). See
+   *  `COGeoParquetSourceOptions.cogeoparquet.reader`. Read when the source is built, like
+   *  `concurrency`. */
+  reader?: ManifestReader;
+  /** EXPERIMENTAL, `reader: "loaders.gl"` only: serialized Parquet footer bytes, or a URL to
+   *  fetch them from, for the source the layer builds; `null` reads the file's own. See
+   *  `COGeoParquetSourceOptions.cogeoparquet.footer`. */
+  footer?: ArrayBuffer | Uint8Array | string | null;
   /**
    * Passthrough ATTRIBUTE columns to carry through to every row group's Arrow batch, so a
    * `sublayer` accessor can style by the data -- e.g. `["class", "height"]`. Geometry is
@@ -388,6 +399,8 @@ const defaultProps: DefaultProps<COGeoParquetLayerProps> = {
   missingManifest: "plain",
   concurrency: { type: "object", value: null, optional: true },
   cacheBytes: { type: "object", value: null, optional: true },
+  reader: "hyparquet",
+  footer: { type: "object", value: null, optional: true },
   columns: { type: "object", value: null, optional: true, compare: true },
   // `type: "object"` because the value is a number OR `false`, which deck.gl's `"number"`
   // prop type does not admit -- same reason the nullable numbers above are objects.
@@ -737,6 +750,8 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
         ...(props.columns === null || props.columns.length === 0 ? {} : { columns: props.columns }),
         ...(props.concurrency === null ? {} : { concurrency: props.concurrency }),
         ...(props.cacheBytes === null ? {} : { cacheBytes: props.cacheBytes }),
+        reader: props.reader,
+        ...(props.footer === null ? {} : { footer: props.footer }),
       },
     };
   }

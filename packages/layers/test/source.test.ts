@@ -274,7 +274,7 @@ test("barrel imports under plain Node", async () => {
     assert.ok(!forbidden.test(text), `${file} statically imports a reader, deck.gl or geoarrow`);
     for (const m of text.matchAll(staticImport)) queue.push(m[1]!.replace(/^\.\//, ""));
   }
-  for (const banned of ["hyparquet.js", "plain.js", "layers.js"]) {
+  for (const banned of ["hyparquet.js", "plain.js", "loaders-reader.js", "layers.js"]) {
     assert.ok(!closure.has(banned), `${banned} is not in the barrel's static closure`);
   }
 });

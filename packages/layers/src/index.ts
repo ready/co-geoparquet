@@ -36,7 +36,7 @@ export {
   DEFAULT_BUDGET,
   createCOGeoParquetSource,
 } from "./source.js";
-export type { COGeoParquetExplain, COGeoParquetReadOptions, COGeoParquetSourceOptions } from "./source.js";
+export type { COGeoParquetExplain, COGeoParquetReadOptions, COGeoParquetSourceOptions, ManifestReader } from "./source.js";
 
 // The range-fetch stack (`buffer.ts`), which imports nothing at all -- no Parquet reader,
 // no deck.gl, no Arrow -- so it is safe in this barrel and usable on its own by anything

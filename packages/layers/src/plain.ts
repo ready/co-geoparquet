@@ -231,8 +231,8 @@ function tagFields(schema: Schema, column: string, extensionName: string): Field
 /** One top-level column of the table, for a column picker. `type` is the ARROW type here
  *  (the Parquet physical type is not surfaced here), and `nested` is
  *  what `geoarrow.ts`'s `buildRecordBatch` would refuse to carry as an attribute -- a
- *  GeoArrow geometry, a struct, a list, a map. */
-function columnsOf(schema: Schema): COGeoParquetColumn[] {
+ *  GeoArrow geometry, a struct, a list, a map. Shared with `loaders-reader.ts`. */
+export function arrowColumns(schema: Schema): COGeoParquetColumn[] {
   return schema.fields.map((field) => {
     const nested = DataType.isList(field.type) || DataType.isFixedSizeList(field.type) ||
       DataType.isStruct(field.type) || DataType.isMap(field.type) ||
@@ -352,7 +352,9 @@ export function openPlainParquet(options: PlainSourceOptions): PlainSource {
     stats.peakInflight = Math.max(stats.peakInflight, stats.inflight);
     try {
       const batches: RecordBatch[] = [];
-      for await (const batch of open.source.read({ rowGroups: [group], signal })) {
+      // `concurrency` always: ParquetSource's own default of 1 sizes its decode-worker pool
+      // at one, which serialises the row groups this module reads in parallel.
+      for await (const batch of open.source.read({ rowGroups: [group], concurrency, signal })) {
         batches.push(batch as RecordBatch);
       }
       if (signal.aborted || disposed) {
@@ -426,7 +428,7 @@ export function openPlainParquet(options: PlainSourceOptions): PlainSource {
   return {
     ready: opened.then((o) => o.ready),
     stream,
-    schema: async () => columnsOf((await opened).schema),
+    schema: async () => arrowColumns((await opened).schema),
     arrowSchema: async () => {
       const open = await opened;
       return new Schema(

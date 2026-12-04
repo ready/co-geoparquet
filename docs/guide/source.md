@@ -69,10 +69,42 @@ The `cogeoparquet` options are fixed for the life of the source:
 | `columns` | `[]` | Passthrough attribute columns, as in [Attribute columns](/guide/attributes). `[]` is the footer-free read |
 | `concurrency` | `8` | Range reads in flight |
 | `cacheBytes` | 192 MiB | Decode-cache budget (manifest path) |
+| `reader` | `"hyparquet"` | Manifest path's row-group reader; `"loaders.gl"` is [experimental](#experimental-the-loaders-gl-reader) |
+| `footer` | none | With `reader: "loaders.gl"`: the Parquet footer as bytes or a URL ([below](#experimental-the-loaders-gl-reader)) |
 
 The URL names the **Parquet**. The manifest is always the companion `<name>.gpqm` beside
 it, and there is no way to hand the source a manifest URL or an inline manifest. A `.gpqm`
 anywhere else means copying or renaming it next to the Parquet.
+
+### Experimental: the loaders.gl reader
+
+`reader: "loaders.gl"` reads a manifest-backed artifact's row groups through
+`@loaders.gl/tables`' `ParquetSource` instead of hyparquet. The manifest still plans the view,
+and reads, thinning (`simplify`), `columns` and `rebuild` behave as with hyparquet. The
+reader yields the same rows and coordinates. `@loaders.gl/tables` must be installed (it is
+an optional peer dependency, loaded only when this reader is chosen).
+
+```js
+const source = createCOGeoParquetSource(url, {
+  cogeoparquet: { reader: "loaders.gl", concurrency: 8 },
+});
+```
+
+What changes:
+
+- **It reads the Parquet footer.** `ParquetSource` finds row groups from the footer, so
+  opening costs a footer read that the hyparquet reader skips on a layout 0.2 manifest.
+  `getTelemetry()` reports `source: "footer"` and the bytes in `footerBytes`.
+- **`footer`** passes the serialized footer (`FileMetaData` thrift bytes, possibly trimmed to
+  the columns you read) to `ParquetSource` as `parquet.footer`. Give it as an `ArrayBuffer`
+  or a `Uint8Array`, or as a URL that the source fetches through its own `fetch`. The
+  published `@loaders.gl/tables` 5.0.4 ignores it and still reads the footer; `footerBytes`
+  shows what was read either way.
+- **Reads are unpinned.** `ParquetSource` sends no `If-Match`, so `etagEnforcement` is
+  `"unpinned"`.
+- **`getColumns()`** reports Arrow types rather than Parquet physical types.
+
+`COGeoParquetLayer` takes the same `reader` and `footer` props for the source it builds.
 
 ## What is in it: `getMetadata`
 
