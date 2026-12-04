@@ -46,29 +46,21 @@
  *   makes tsc preserve the `src/` subfolder under `outDir: "dist"`) -- a pre-existing
  *   mismatch in that package's package.json, not something this viewer needed to fix since
  *   it never goes through package resolution at all.
- * - deck.gl (`@deck.gl/core`, `@deck.gl/layers`, `@deck.gl/geo-layers`,
- *   `@deck.gl/aggregation-layers`) and `@geoarrow/deck.gl-geoarrow` + its `apache-arrow` /
- *   `@geoarrow/geoarrow-js` peers: loaded from **esm.sh**, not jsdelivr's `/+esm`. Both
- *   bundle an npm package into a browser-ready ES module with no build step, but jsdelivr's
- *   `/+esm` resolves each package's dependencies INDEPENDENTLY, and for this exact package
- *   set that produces two different modules both named `@luma.gl/core` at slightly
- *   different versions (one via `@deck.gl/core`'s own direct dependency, another via
- *   `@luma.gl/engine`'s nested one) -- confirmed directly: even `import "@deck.gl/core"`
- *   ALONE from jsdelivr's `/+esm`, nothing else, throws `luma.gl - multiple versions
- *   detected` at construction time, across every deck.gl 9.3.x patch tried (the same CDN, pinned the same way, now serves
- *   10.0.0-alpha.3). esm.sh's `?deps=`
- *   query param lets a caller pin shared/nested dependencies explicitly so the whole
- *   graph converges on one version each; `DEPS` below does that for every package shared
- *   across this import graph (`@deck.gl/*` and `apache-arrow`), confirmed empirically (a
- *   `Deck` instance constructs and a `GeoArrowScatterplotLayer` renders real data with this
- *   exact set). This matters beyond just avoiding a thrown error: the browser's module
- *   cache treats two `import`s of the identical resolved URL as one singleton module, so
- *   `@ready.net/co-geoparquet-layers`'s own `apache-arrow`-built `RecordBatch` (via the import map in
- *   index.html) and `@geoarrow/geoarrow-js`'s internal `instanceof Struct`/`instanceof
- *   List` runtime type checks need to share the same class identities -- a version mismatch
- *   here would fail silently (no thrown error, just geometry nobody recognizes) rather than
- *   loudly. The import map maps the same specifiers to the same URLs, so the copies
- *   `layers.js` and this file each import are one module, not two.
+ * - deck.gl: ONE copy, from deck.gl's own prebuilt bundle (`deck.gl/dist.min.js`, loaded as a
+ *   classic script in index.html). The import map points every `@deck.gl/*` specifier at
+ *   `./deck-shim.js`, which re-exports `globalThis.deck`, so this file, the package's
+ *   compiled `dist/src/*.js` and `@geoarrow/deck.gl-geoarrow` all share the same classes
+ *   and the same luma.gl shader modules. Per-package CDN builds do not work for deck.gl 10:
+ *   jsdelivr's `/+esm` and esm.sh's `?deps=` both give each deck.gl package its own copy of
+ *   `@deck.gl/core` and luma.gl, and every layer then fails with "Shader module name
+ *   collision". Marking them `?external=` instead leaves a hundred-odd deep luma.gl imports
+ *   for the import map to resolve.
+ * - `@geoarrow/deck.gl-geoarrow` and `apache-arrow`: from **esm.sh**, with the deck.gl
+ *   packages and `apache-arrow` marked `?external=` so they resolve through the import map.
+ *   `apache-arrow` has one URL for the whole page: the package's `RecordBatch` and
+ *   `@geoarrow/geoarrow-js`'s `instanceof Struct`/`instanceof List` checks must share class
+ *   identities, and a second copy would fail SILENTLY (no error, just geometry nobody
+ *   recognizes).
  * - Parquet reading: `hyparquet` + `hyparquet-compressors` (co-geoparquet writes zstd-compressed
  *   Parquet), from jsdelivr's `/+esm`. This file no longer imports them -- the package's
  *   `dist/src/hyparquet.js` does, and `COGeoParquetSource` reaches that module through a
@@ -81,15 +73,11 @@
  */
 import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
 
-// Every package below that can appear more than once in the dependency graph (deck.gl's
-// own family, plus apache-arrow) is pinned to the SAME set via esm.sh's `?deps=` query
-// param -- see the docstring above for why. Static `import ... from` specifiers must be
-// string literals (unlike dynamic `import()`), hence the query string is spelled out in
-// full on each line rather than built from a shared constant -- keep these in sync with
-// index.html's import map by hand if a version ever changes.
-import { Deck, WebMercatorViewport } from "https://esm.sh/@deck.gl/core@10.0.0-alpha.3?deps=@deck.gl/core@10.0.0-alpha.3,@deck.gl/layers@10.0.0-alpha.3,@deck.gl/geo-layers@10.0.0-alpha.3,@deck.gl/aggregation-layers@10.0.0-alpha.3,@deck.gl/extensions@10.0.0-alpha.3,@deck.gl/mesh-layers@10.0.0-alpha.3,@luma.gl/core@10.0.0,@luma.gl/engine@10.0.0,@luma.gl/graph@10.0.0,@luma.gl/shaders@10.0.0,@loaders.gl/core@5.0.4,apache-arrow@21.2.0";
-import { BitmapLayer, PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "https://esm.sh/@deck.gl/layers@10.0.0-alpha.3?deps=@deck.gl/core@10.0.0-alpha.3,@deck.gl/layers@10.0.0-alpha.3,@deck.gl/geo-layers@10.0.0-alpha.3,@deck.gl/aggregation-layers@10.0.0-alpha.3,@deck.gl/extensions@10.0.0-alpha.3,@deck.gl/mesh-layers@10.0.0-alpha.3,@luma.gl/core@10.0.0,@luma.gl/engine@10.0.0,@luma.gl/graph@10.0.0,@luma.gl/shaders@10.0.0,@loaders.gl/core@5.0.4,apache-arrow@21.2.0";
-import { TileLayer, MVTLayer } from "https://esm.sh/@deck.gl/geo-layers@10.0.0-alpha.3?deps=@deck.gl/core@10.0.0-alpha.3,@deck.gl/layers@10.0.0-alpha.3,@deck.gl/geo-layers@10.0.0-alpha.3,@deck.gl/aggregation-layers@10.0.0-alpha.3,@deck.gl/extensions@10.0.0-alpha.3,@deck.gl/mesh-layers@10.0.0-alpha.3,@luma.gl/core@10.0.0,@luma.gl/engine@10.0.0,@luma.gl/graph@10.0.0,@luma.gl/shaders@10.0.0,@loaders.gl/core@5.0.4,apache-arrow@21.2.0";
+// Bare specifiers: index.html's import map sends `@deck.gl/*` to ./deck-shim.js (the one
+// deck.gl bundle) and GeoArrow to esm.sh with deck.gl and arrow external. See above.
+import { Deck, WebMercatorViewport } from "@deck.gl/core";
+import { BitmapLayer, PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "@deck.gl/layers";
+import { TileLayer, MVTLayer } from "@deck.gl/geo-layers";
 import {
   GeoArrowScatterplotLayer,
   GeoArrowPathLayer,
@@ -98,7 +86,7 @@ import {
   GeoArrowHeatmapLayer,
   GeoArrowColumnLayer,
   GeoArrowPointCloudLayer,
-} from "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?deps=@deck.gl/core@10.0.0-alpha.3,@deck.gl/layers@10.0.0-alpha.3,@deck.gl/geo-layers@10.0.0-alpha.3,@deck.gl/aggregation-layers@10.0.0-alpha.3,@deck.gl/extensions@10.0.0-alpha.3,@deck.gl/mesh-layers@10.0.0-alpha.3,@luma.gl/core@10.0.0,@luma.gl/engine@10.0.0,@luma.gl/graph@10.0.0,@luma.gl/shaders@10.0.0,@loaders.gl/core@5.0.4,apache-arrow@21.2.0";
+} from "@geoarrow/deck.gl-geoarrow";
 
 // Two more independently-deletable, decoupled panels, ported from the reference viewer's
 // `manifest-inspector.js` / `hilbert-overlay.js` (see those files' own docstrings for what
@@ -724,8 +712,13 @@ function buildSublayerFactory() {
     // deck.gl caches generated attributes per sublayer, so without this a row group drawn
     // before the domain widened would keep its old colours while its neighbours got new
     // ones. Colouring by `lod_level` has a constant key, so it costs nothing there.
+    // The chosen layer type goes into the id. deck.gl matches sublayers by id alone and hands
+    // a new layer the old one's state, so switching from outline to filled under the same
+    // `L{level}:{group}` id gave GeoArrowSolidPolygonLayer the outline layer's state: it was
+    // never initialized, never triangulated its data, and drew nothing.
     return chosen.build({
       ...props,
+      id: `${props.id}-${chosen.id}`,
       updateTriggers: { ...props.updateTriggers, getFillColor: state.domainKey, getColor: state.domainKey },
     });
   };

@@ -163,18 +163,28 @@
      only when a pasted `.parquet` has no `.gpqm` beside it and `missingManifest` is `plain`.
      There is no wasm binary to resolve. Nothing on the manifest path touches them.
 
-     LOAD-BEARING: the deck.gl / GeoArrow / arrow URLs are byte-identical to the ones app.js
-     imports statically, `?deps=` and all. The browser treats two imports of the same resolved
-     URL as ONE module, so layers.js's `CompositeLayer` and app.js's `Deck` come from the same
-     @deck.gl/core instance, and the `RecordBatch` the package builds is `instanceof` the
-     classes @geoarrow/geoarrow-js checks against. Different URLs here would load a second copy
-     of each and fail SILENTLY. -->
+     LOAD-BEARING: there is exactly one deck.gl on this page. deck.gl's prebuilt bundle is
+     loaded as a classic script just below, before any module runs, and every `@deck.gl/*`
+     specifier maps to ./deck-shim.js, which re-exports `globalThis.deck`. Per-package esm.sh
+     builds would each pull in their own @deck.gl/core and luma.gl, and every layer would fail
+     with "Shader module name collision". GeoArrow's layers are built with those packages
+     marked `?external=`, so they resolve through this map too.
+
+     The same goes for `apache-arrow`: one URL, so the `RecordBatch` the package builds is
+     `instanceof` the classes @geoarrow/geoarrow-js checks against. A second copy would fail
+     SILENTLY. -->
+<script src="https://cdn.jsdelivr.net/npm/deck.gl@10.0.0-alpha.3/dist.min.js"></script>
 <script type="importmap">
 {
   "imports": {
     "apache-arrow": "https://esm.sh/apache-arrow@21.2.0",
-    "@deck.gl/core": "https://esm.sh/@deck.gl/core@10.0.0-alpha.3?deps=@deck.gl/core@10.0.0-alpha.3,@deck.gl/layers@10.0.0-alpha.3,@deck.gl/geo-layers@10.0.0-alpha.3,@deck.gl/aggregation-layers@10.0.0-alpha.3,@deck.gl/extensions@10.0.0-alpha.3,@deck.gl/mesh-layers@10.0.0-alpha.3,@luma.gl/core@10.0.0,@luma.gl/engine@10.0.0,@luma.gl/graph@10.0.0,@luma.gl/shaders@10.0.0,@loaders.gl/core@5.0.4,apache-arrow@21.2.0",
-    "@geoarrow/deck.gl-geoarrow": "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?deps=@deck.gl/core@10.0.0-alpha.3,@deck.gl/layers@10.0.0-alpha.3,@deck.gl/geo-layers@10.0.0-alpha.3,@deck.gl/aggregation-layers@10.0.0-alpha.3,@deck.gl/extensions@10.0.0-alpha.3,@deck.gl/mesh-layers@10.0.0-alpha.3,@luma.gl/core@10.0.0,@luma.gl/engine@10.0.0,@luma.gl/graph@10.0.0,@luma.gl/shaders@10.0.0,@loaders.gl/core@5.0.4,apache-arrow@21.2.0",
+    "@deck.gl/core": "./deck-shim.js",
+    "@deck.gl/layers": "./deck-shim.js",
+    "@deck.gl/geo-layers": "./deck-shim.js",
+    "@deck.gl/aggregation-layers": "./deck-shim.js",
+    "@deck.gl/extensions": "./deck-shim.js",
+    "@deck.gl/mesh-layers": "./deck-shim.js",
+    "@geoarrow/deck.gl-geoarrow": "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?external=@deck.gl/core,@deck.gl/layers,@deck.gl/geo-layers,@deck.gl/aggregation-layers,apache-arrow",
     "@loaders.gl/core/geoarrow": "https://esm.sh/@loaders.gl/core@5.0.4/geoarrow?deps=apache-arrow@21.2.0",
     "@loaders.gl/core/loader-utils": "https://esm.sh/@loaders.gl/core@5.0.4/loader-utils?deps=apache-arrow@21.2.0",
     "@loaders.gl/core/schema-utils": "https://esm.sh/@loaders.gl/core@5.0.4/schema-utils?deps=apache-arrow@21.2.0",

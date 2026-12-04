@@ -20,20 +20,10 @@ It is a build-free page — plain ES modules, deck.gl and Arrow pulled from a CD
 import map — driving `COGeoParquetLayer` against artifacts read straight from object
 storage.
 
-::: warning Status: the embedded viewer is currently broken on deck.gl 10
-The repo viewer (`viewer/index.html`, with its esm.sh import map) targets deck.gl
-10.0.0-alpha.3 and does not draw yet. Its modules resolve and the artifact loads (the HUD
-fills in, row groups are fetched), but nothing appears on the map. The two errors the page
-logs:
-
-- `Shader module name collision: Multiple different module objects share the name
-  "geometry"`, on every `ScatterplotLayer` / `SolidPolygonLayer`: the CDN serves duplicate
-  copies of the shader modules.
-- `Tileset2D requires an adapter for non-viewport traversal`, from the `MVTLayer` basemap.
-
-This is a status note, not a fix; the package itself is covered by its tests, and the layer
-works in a bundled app (see [Installing](/guide/installing)).
-:::
+deck.gl itself comes from its prebuilt bundle (`deck.gl/dist.min.js`), loaded once, with
+`viewer/deck-shim.js` handing that single copy to every `@deck.gl/*` import. Per-package CDN
+builds load several copies of deck.gl and luma.gl, and every layer then fails with a shader
+module name collision.
 
 Pick an artifact from the row above the map, or paste a URL into the viewer's own **load
 by URL** box (give it a `.parquet`, or the `.gpqm` directly). Any host that serves
