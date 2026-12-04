@@ -1,6 +1,6 @@
 [project]
 name = "co-geoparquet"
-version = "0.2.0"
+version = "0.3.0"
 description = "Cloud-optimized GeoParquet: build LOD-pyramid artifacts with a Hilbert-indexed manifest"
 requires-python = ">=3.12"
 readme = "README.md"
