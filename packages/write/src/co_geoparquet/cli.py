@@ -41,12 +41,14 @@ and rejected by the dataclass itself with a TypeError — cli.py does not
 duplicate that check, only formats the message (see `main`).
 """
 import argparse
+import base64
 import gzip
 import sys
 import warnings
 from pathlib import Path
 
 from .lod import SELECTOR_NAMES
+from .manifest.footer import embed_footer
 from .manifest.format import Manifest
 from .pipeline import build as _build
 
@@ -182,7 +184,27 @@ def build_parser():
         "inspect", help="print a readable summary of a .gpqm manifest")
     _add_inspect_args(p_inspect)
 
+    p_embed = sub.add_parser(
+        "embed-footer",
+        help="add a trimmed Parquet footer to an existing artifact's .gpqm manifest")
+    p_embed.add_argument("parquet", type=Path, nargs="+",
+                         help="artifact .parquet file(s); each manifest is the .gpqm beside it")
+
     return parser
+
+
+def _cmd_embed_footer(args, out=None):
+    out = sys.stdout if out is None else out
+    for parquet in args.parquet:
+        manifest = parquet.with_suffix(".gpqm")
+        if not parquet.exists() or not manifest.exists():
+            raise FileNotFoundError(f"need both {parquet.name} and {manifest.name}")
+        before = manifest.stat().st_size
+        header = embed_footer(parquet, manifest)
+        footer_bytes = len(base64.b64decode(header["footer"]))
+        print(f"{manifest.name}: {before:,} -> {manifest.stat().st_size:,} B "
+              f"(footer {footer_bytes:,} B, parquet {header['parquet_bytes']:,} B)", file=out)
+    return 0
 
 
 def _build_kwargs(args):
@@ -287,6 +309,9 @@ def _cmd_inspect(args, out=None):
             leaves = ", ".join(f"{e.get('name')} {e.get('type')}"
                                for e in v if e.get("type"))
             v = f"{len(v)} elements, leaves: {leaves}"
+        # `footer` is kilobytes to megabytes of base64: its decoded size is the news.
+        if k == "footer" and isinstance(v, str):
+            v = f"{len(base64.b64decode(v)):,} B trimmed Parquet footer (base64)"
         print(f"  {k:<18} {v}", file=out)
     print(file=out)
 
@@ -350,6 +375,8 @@ def main(argv=None):
                 return _cmd_build(args)
             if args.command == "inspect":
                 return _cmd_inspect(args)
+            if args.command == "embed-footer":
+                return _cmd_embed_footer(args)
         except _EXPECTED_ERRORS as exc:
             print(f"co-geoparquet: error: {exc}", file=sys.stderr)
             return 1

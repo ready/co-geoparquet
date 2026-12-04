@@ -22,10 +22,6 @@
       "types": "./dist/src/layers.d.ts",
       "import": "./dist/src/layers.js"
     },
-    "./hyparquet": {
-      "types": "./dist/src/hyparquet.d.ts",
-      "import": "./dist/src/hyparquet.js"
-    },
     "./plain": {
       "types": "./dist/src/plain.d.ts",
       "import": "./dist/src/plain.js"
@@ -44,26 +40,15 @@
   "peerDependencies": {
     "@deck.gl/core": "^10.0.0-alpha.3",
     "@geoarrow/deck.gl-geoarrow": "^0.4.2",
-    "@loaders.gl/core": "^5.0.3",
-    "@loaders.gl/tables": "^5.0.4",
-    "apache-arrow": ">=21",
-    "hyparquet": "^1.29.2",
-    "hyparquet-compressors": "^1.1.1"
+    "@loaders.gl/core": "^5.0.5",
+    "@loaders.gl/tables": "^5.0.5",
+    "apache-arrow": ">=21"
   },
   "peerDependenciesMeta": {
     "@deck.gl/core": {
       "optional": true
     },
     "@geoarrow/deck.gl-geoarrow": {
-      "optional": true
-    },
-    "@loaders.gl/tables": {
-      "optional": true
-    },
-    "hyparquet": {
-      "optional": true
-    },
-    "hyparquet-compressors": {
       "optional": true
     }
   },
@@ -76,15 +61,13 @@
     "@deck.gl/mesh-layers": "10.0.0-alpha.3",
     "@geoarrow/deck.gl-geoarrow": "^0.4.2",
     "@geoarrow/geoarrow-js": "^0.3.3",
-    "@loaders.gl/core": "5.0.4",
-    "@loaders.gl/tables": "5.0.4",
+    "@loaders.gl/core": "5.0.5",
+    "@loaders.gl/tables": "5.0.5",
     "@luma.gl/core": "^10.0.0",
     "@luma.gl/engine": "^10.0.0",
     "@math.gl/polygon": "^4.1.0",
     "@types/node": "^22.0.0",
     "apache-arrow": "^21.0.0",
-    "hyparquet": "1.29.2",
-    "hyparquet-compressors": "1.1.1",
     "typescript": "^5.6.0"
   },
   "license": "MIT",

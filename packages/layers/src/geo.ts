@@ -1,8 +1,8 @@
 /**
  * GeoParquet `geo` metadata, as far as this reader consults it: which column is the
  * geometry, how it is encoded, and what bbox it covers. Both read paths ask the same three
- * questions of the same JSON block -- hyparquet hands it over as a footer key/value pair,
- * loaders.gl's `ParquetSource` as a key/value record -- so the answers live here once.
+ * questions of the same JSON block (loaders.gl's `ParquetSource` hands it over as a
+ * key/value record), so the answers live here once.
  */
 
 import type { Bbox } from "./query.js";

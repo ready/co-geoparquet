@@ -1,8 +1,6 @@
 /**
- * The byte-bounded, per-row-group decode cache both manifest-path readers share
- * (`hyparquet.ts` and `loaders-reader.ts`). Reader-neutral and dependency-free, so either
- * reader can use it without loading the other's Parquet library; `hyparquet.ts` re-exports
- * it unchanged for its deprecated subpath.
+ * The byte-bounded, per-row-group decode cache behind the manifest-path reader
+ * (`loaders-reader.ts`). Dependency-free, so it is unit tested without a Parquet reader.
  */
 import type { AttributeColumn, FeatureBatch } from "./geoarrow.js";
 
@@ -26,8 +24,8 @@ export const CACHE_BYTE_BUDGET = 192 * 1024 * 1024;
 /**
  * Rough retained size of a decoded batch, for bounding the cache by bytes not entries.
  *
- * Exact for the geometry arrays, an ESTIMATE for attribute columns: those arrive from
- * hyparquet as ordinary JS arrays of boxed values, whose real cost (a pointer slot plus a
+ * Exact for the geometry arrays, an ESTIMATE for attribute columns: those arrive as
+ * ordinary JS arrays of boxed values, whose real cost (a pointer slot plus a
  * heap object per element, plus UTF-16 characters for a string) is not something JS can
  * measure. 8 bytes per slot plus, for a string column, twice the first non-null value's
  * length per row is close enough for a cache budget -- the number that matters is that an

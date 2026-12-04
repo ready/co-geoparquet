@@ -24,7 +24,7 @@ import { buildRecordBatch } from "../src/geoarrow.js";
 import type { COGeoParquetReadOptions, COGeoParquetSource } from "../src/source.js";
 import { decodeManifest } from "../src/manifest.js";
 import { isPlanAborted } from "../src/view-plan.js";
-import type { FetchLike } from "../src/buffer.js";
+import type { FetchLike } from "../src/net.js";
 import { fileServer, httpFileServer, routedFetch } from "./support/file-fetch.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");

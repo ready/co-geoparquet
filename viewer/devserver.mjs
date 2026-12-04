@@ -90,16 +90,12 @@ const server = http.createServer((req, res) => {
     }
 
     const type = MIME[path.extname(filePath)] ?? "application/octet-stream";
-    // An ETag, and `If-Match` enforcement, so the local artifacts are read the way an S3
-    // one is -- including the version PIN. @ready.net/co-geoparquet-layers's `buffer.ts` pins every range read
-    // to the ETag its byte-length probe saw, and a host that sends none leaves the session
-    // UNPINNED: an artifact rebuilt under the same path mid-session would then be read as a
-    // mix of old cached ranges and new ones, silently. Without this the local viewer could
-    // never exercise the pinned path at all. (The demo bucket now allows `If-Match`
-    // cross-origin too -- its CORS answers a preflight with `Access-Control-Allow-Headers:
-    // range, if-match, if-none-match` -- but it allowed `range` alone for most of this
-    // project's life, and a host that does refuses the preflight and sends the reader down
-    // the response-ETag fallback; see `RangeBufferOptions.ifMatch`.)
+    // An ETag (and `If-Match` enforcement, for any client that sends it), so the local
+    // artifacts are read the way an S3 one is. loaders.gl's `HttpFile` checks every range
+    // response's ETag against the one it opened the file at, and a host that sends none
+    // leaves only the length checked: an artifact rebuilt under the same path mid-session
+    // could then be read as a mix of old and new ranges. Without this the local viewer
+    // could never exercise the ETag check at all.
     // mtime+size is the standard weak-but-adequate derivation: rebuilding a file changes it.
     const etag = `"${stat.mtimeMs.toString(36)}-${stat.size.toString(36)}"`;
     if (req.headers["if-match"] !== undefined && req.headers["if-match"] !== etag) {

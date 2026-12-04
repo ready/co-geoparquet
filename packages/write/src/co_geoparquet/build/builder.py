@@ -134,7 +134,10 @@ class ArtifactBuilder:
                   **({"lod_column": True} if cfg.lod_column else {}),
                   **middle,
                   **spans.attribute_header(),
-                  **spans.footer_free_header(run.bbox, [run.geometry_type], run.codec)}
+                  **spans.footer_free_header(run.bbox, [run.geometry_type], run.codec),
+                  # Last: by far the largest value, and the least interesting to a reader
+                  # of the JSON.
+                  **spans.supplied_footer_header()}
         manifest_bytes = Manifest(header=header, layers=layers).write(
             self.out_manifest,
             fields=FieldSet.for_artifact(extent=self.writes_extent,

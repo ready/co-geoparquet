@@ -14,7 +14,7 @@
 <div id="hud">
   <div class="masthead">
     <h1>co-geoparquet</h1>
-    <span data-tip="Row groups are read over HTTP Range with hyparquet, each request pinned to the object's ETag. A .parquet with no manifest beside it goes through loaders.gl's ParquetSource instead: the whole file, every column, no LOD ladder.">viewer</span>
+    <span data-tip="Row groups are read over HTTP Range through loaders.gl's ParquetSource, each response checked against the object's ETag. With a manifest, only the row groups the view needs are read, using the footer the manifest carries. A .parquet with no manifest beside it is read whole: every row group, every column, no LOD ladder.">viewer</span>
   </div>
 
   <div class="row" id="datasets">
@@ -63,12 +63,12 @@
   </table>
   <div id="levelBreakdown"></div>
 
-  <h2 data-tip="Where the byte offsets came from. manifest and a 0 B footer is layout 0.2 doing its job; footer names the manifest key a rebuild would add.">source</h2>
+  <h2 data-tip="Where the Parquet footer came from. manifest and a 0 B footer means the manifest carried a trimmed footer and the file's own was never read; footer says why it was (hover the value).">source</h2>
   <table>
     <tr><td class="k">offsets from</td><td class="v" id="src">–</td></tr>
     <tr><td class="k">footer read</td><td class="v" id="footerb">–</td></tr>
     <tr><td class="k"
-            data-tip="The object version every range read is pinned to, via If-Match plus a check of each response's own ETag. unpinned means the host exposes no ETag, so an artifact replaced mid-session would go undetected.">pinned to etag</td><td class="v" id="pin">–</td></tr>
+            data-tip="The object version every range read is checked against: each response's own ETag must match it. unpinned means the host exposes no ETag, so an artifact replaced mid-session would go undetected.">pinned to etag</td><td class="v" id="pin">–</td></tr>
     <tr><td class="k">whole parquet is</td><td class="v" id="filetotal">–</td></tr>
     <tr><td class="k">row-group cache</td><td class="v" id="cache">–</td></tr>
   </table>
@@ -150,18 +150,11 @@
      loads, so they are needed before anything is drawn -- unlike the readers below. Pinned to
      the same `apache-arrow` as everything else for the reason spelled out at the bottom.
 
-     `hyparquet`, `hyparquet/src/thrift.js` and `hyparquet-compressors` are reached through a
-     DYNAMIC import() from source.js, taken on the manifest path -- which is this page's
-     case for a `.gpqm` dataset. A dynamic import is still resolved by the import map, so these
-     entries are what make the manifest path work in a browser at all. `thrift.js`
-     is the footer-free path's one extra dependency: splitting a manifest's single geometry
-     byte range into its x and y leaves means parsing Parquet page headers, and hyparquet
-     already ships a thrift-compact reader for exactly that.
-
      `@loaders.gl/tables/parquet` and `@loaders.gl/core` (its main entry, for `createDataSource`)
-     are loaded by plain.js -- the MANIFEST-LESS path, reached through its own dynamic import()
-     only when a pasted `.parquet` has no `.gpqm` beside it and `missingManifest` is `plain`.
-     There is no wasm binary to resolve. Nothing on the manifest path touches them.
+     are loaded by both readers, each reached through a DYNAMIC import() from source.js:
+     loaders-reader.js on the manifest path (this page's case for a `.gpqm` dataset), plain.js
+     when a pasted `.parquet` has no `.gpqm` beside it. A dynamic import is still resolved by
+     the import map. There is no wasm binary to resolve.
 
      LOAD-BEARING: there is exactly one deck.gl on this page. deck.gl's prebuilt bundle is
      loaded as a classic script just below, before any module runs, and every `@deck.gl/*`
@@ -185,14 +178,11 @@
     "@deck.gl/extensions": "./deck-shim.js",
     "@deck.gl/mesh-layers": "./deck-shim.js",
     "@geoarrow/deck.gl-geoarrow": "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?external=@deck.gl/core,@deck.gl/layers,@deck.gl/geo-layers,@deck.gl/aggregation-layers,apache-arrow",
-    "@loaders.gl/core/geoarrow": "https://esm.sh/@loaders.gl/core@5.0.4/geoarrow?deps=apache-arrow@21.2.0",
-    "@loaders.gl/core/loader-utils": "https://esm.sh/@loaders.gl/core@5.0.4/loader-utils?deps=apache-arrow@21.2.0",
-    "@loaders.gl/core/schema-utils": "https://esm.sh/@loaders.gl/core@5.0.4/schema-utils?deps=apache-arrow@21.2.0",
-    "hyparquet": "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/+esm",
-    "hyparquet/src/thrift.js": "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/src/thrift.js",
-    "hyparquet-compressors": "https://cdn.jsdelivr.net/npm/hyparquet-compressors@1.1.1/+esm",
-    "@loaders.gl/core": "https://esm.sh/@loaders.gl/core@5.0.4?deps=apache-arrow@21.2.0",
-    "@loaders.gl/tables/parquet": "https://esm.sh/@loaders.gl/tables@5.0.4/parquet?deps=@loaders.gl/core@5.0.4,apache-arrow@21.2.0"
+    "@loaders.gl/core/geoarrow": "https://esm.sh/@loaders.gl/core@5.0.5/geoarrow?deps=apache-arrow@21.2.0",
+    "@loaders.gl/core/loader-utils": "https://esm.sh/@loaders.gl/core@5.0.5/loader-utils?deps=apache-arrow@21.2.0",
+    "@loaders.gl/core/schema-utils": "https://esm.sh/@loaders.gl/core@5.0.5/schema-utils?deps=apache-arrow@21.2.0",
+    "@loaders.gl/core": "https://esm.sh/@loaders.gl/core@5.0.5?deps=apache-arrow@21.2.0",
+    "@loaders.gl/tables/parquet": "https://esm.sh/@loaders.gl/tables@5.0.5/parquet?deps=@loaders.gl/core@5.0.5,apache-arrow@21.2.0"
   }
 }
 </script>

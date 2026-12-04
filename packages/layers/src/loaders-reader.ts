@@ -1,15 +1,13 @@
 /**
- * EXPERIMENTAL: the manifest path's row-group reader, backed by loaders.gl's `ParquetSource`
- * instead of hyparquet -- `COGeoParquetSource`'s `cogeoparquet.reader: "loaders.gl"`.
+ * The manifest path's row-group reader, backed by loaders.gl's `ParquetSource`.
  *
- * It implements the same contract `hyparquet.ts`'s fetcher does ({@link COGeoParquetFetcher}:
- * `ready`, `fetchRowGroup`, `schema()`, `stats()`, `dispose()`), so the manifest still plans
- * the view (`query.ts`'s `planView`) and `view-plan.ts`'s `streamViewPlan` still drives the
- * reads, builds the Arrow batches and keeps each row group's unsimplified `part` for
- * re-thinning. Only the bytes-to-columns step changes: one
- * `ParquetSource.read({rowGroups: [g], columns, concurrency, signal})` per row group, whose
- * Arrow `RecordBatch` is flattened into the {@link FeatureBatch} shape (x/y, offsets,
- * `lodLevel`, `vertexErr`, attributes) hyparquet's `rowsToFeatureBatch` produces.
+ * It implements the {@link COGeoParquetFetcher} contract (`ready`, `fetchRowGroup`,
+ * `schema()`, `stats()`, `dispose()`), so the manifest still plans the view (`query.ts`'s
+ * `planView`) and `view-plan.ts`'s `streamViewPlan` still drives the reads, builds the Arrow
+ * batches and keeps each row group's unsimplified `part` for re-thinning. Each row group is
+ * one `ParquetSource.read({rowGroups: [g], columns, concurrency, signal})`, whose Arrow
+ * `RecordBatch` is flattened into the {@link FeatureBatch} shape (x/y, offsets, `lodLevel`,
+ * `vertexErr`, attributes).
  *
  * ## Row-group addressing
  *
@@ -21,18 +19,28 @@
  *
  * ## The footer
  *
- * `ParquetSource` locates row groups from the Parquet footer, so unlike hyparquet's
- * footer-free manifest path this one reads it -- `stats().source` is `"footer"` and
- * `footerBytes` counts what opening read. A caller that has the serialized `FileMetaData`
- * already can pass it as `footer` (bytes, or a URL fetched through the same `fetch`); it is
- * forwarded as `parquet.footer` (with `fileByteLength`/`objectVersion.etag` only when the
- * caller supplied them too). A `@loaders.gl/tables` that does not know the option ignores it
- * and reads the footer anyway; `footerBytes` then shows that rather than claiming 0.
+ * `ParquetSource` locates column chunks from the Parquet footer. Where it gets one, in order:
  *
- * ## `@loaders.gl/tables` is an OPTIONAL peer dependency
+ *   1. `footer` passed by the caller (bytes, or a URL fetched through the same `fetch`).
+ *   2. The manifest's own: a manifest header with `footer` (a trimmed `FileMetaData`) and
+ *      `parquet_bytes` carries one, which covers the geometry, `vertex_err` and the
+ *      manifest's addressed attribute columns. It is used when every requested column is
+ *      among those, and then `stats().source` is `"manifest"`.
+ *   3. Otherwise `ParquetSource` reads the file's own footer: `source` is `"footer"` and
+ *      `footerReason` says why (no `footer` in the manifest, or the column it lacks).
  *
- * Reached only through a dynamic `import("./loaders-reader.js")` in `source.ts`, when a
- * source is created with `reader: "loaders.gl"`.
+ * A supplied footer goes to `ParquetSource` as `parquet.footer`, with
+ * `parquet.fileByteLength` (the caller's, else the manifest's `parquet_bytes`) and
+ * `parquet.objectVersion.etag` when the caller gave one. With all three opening sends no
+ * request for the Parquet object; without an ETag, `ParquetSource` makes one one-byte probe
+ * to learn it. `footerBytes` counts what opening read either way.
+ *
+ * ## Object changes
+ *
+ * loaders.gl's `HttpFile` checks every range response against the length and validators
+ * the object was opened at. A mismatch -- the object was replaced, or a supplied footer is
+ * stale -- is rethrown as {@link ObjectChangedError}, which an app turns into "the dataset
+ * changed, reload".
  */
 import { DataType } from "apache-arrow";
 import type { Data, RecordBatch, Struct, Vector } from "apache-arrow";
@@ -41,8 +49,8 @@ import { convertSchemaToArrow } from "@loaders.gl/core/schema-utils";
 import { ParquetLoader } from "@loaders.gl/tables/parquet";
 import type { ParquetSource, ParquetSourceMetadata } from "@loaders.gl/tables/parquet";
 
-import { DEFAULT_CONCURRENCY, abortError, createFetchStats, isAbort, limiter } from "./buffer.js";
-import type { FetchLike, FetchStats } from "./buffer.js";
+import { DEFAULT_CONCURRENCY, abortError, createFetchStats, isAbort, limiter, objectChanged } from "./net.js";
+import type { FetchLike, FetchStats } from "./net.js";
 import { CACHE_BYTE_BUDGET, createDecodeCache } from "./decode-cache.js";
 import { concatFeatureBatches } from "./geoarrow.js";
 import type { AttributeColumn, FeatureBatch, GeometryDepth } from "./geoarrow.js";
@@ -55,8 +63,7 @@ import { arrowColumns } from "./plain.js";
 import type { Bbox } from "./query.js";
 import type { RowGroupFetcher } from "./view-plan.js";
 
-/** The `vertex_err` column's name (`hyparquet.ts`'s `VERTEX_ERR_COLUMN`, restated so this
- *  module does not load hyparquet). */
+/** The `vertex_err` column's name. */
 const VERTEX_ERR_COLUMN = "vertex_err";
 
 /** Serialized Parquet `FileMetaData` thrift bytes, or a URL to fetch them from. */
@@ -68,20 +75,22 @@ export interface LoadersFetcherOptions {
    *  its header, and its row ranges are what `fetchRowGroup` is asked for. */
   readonly manifest: Manifest;
   readonly manifestUrl?: string;
-  /** Attribute columns to carry, as `HyparquetFetcherOptions.columns`. */
+  /** Passthrough attribute columns to carry with every row group. */
   readonly columns?: readonly string[];
   /** Row-group reads in flight at once, and the `concurrency` every `ParquetSource.read`
    *  is given (its own default of 1 is several times slower). Default 8. */
   readonly concurrency?: number;
-  /** Decode-cache budget in bytes; default 192 MiB, as on the hyparquet reader. */
+  /** Decode-cache budget in bytes; default 192 MiB. */
   readonly cacheBytes?: number;
   /** Also read `vertex_err` where the manifest declares a readable one. */
   readonly vertexErr?: boolean;
   /** Serialized `FileMetaData` (possibly trimmed to the columns read), or a URL to fetch it
-   *  from, forwarded to `ParquetSource` as `parquet.footer`. */
+   *  from, forwarded to `ParquetSource` as `parquet.footer`. Takes precedence over the
+   *  manifest's own `footer`. */
   readonly footer?: FooterInput;
-  /** The object's size and version, when the caller already knows them -- forwarded with
-   *  `footer` as `parquet.fileByteLength` / `parquet.objectVersion.etag`. */
+  /** The object's size and version, when the caller already knows them -- forwarded with a
+   *  supplied footer as `parquet.fileByteLength` / `parquet.objectVersion.etag`. The size
+   *  defaults to the manifest's `parquet_bytes`. */
   readonly fileByteLength?: number;
   readonly etag?: string;
   readonly fetchImpl?: FetchLike;
@@ -92,13 +101,15 @@ export interface LoadersReady {
   readonly depth: GeometryDepth;
   readonly bbox: Bbox | null;
   readonly byteLength: number;
-  /** Always `null`: `ParquetSource` sends no `If-Match`, so reads are UNPINNED. */
-  readonly etag: null;
+  /** The ETag every read is checked against, or `null` when the host exposed none. */
+  readonly etag: string | null;
   readonly rowGroupRows: readonly number[];
-  /** Always `"footer"`: row groups are located from a Parquet footer (read by
-   *  `ParquetSource`, or supplied as `footer`), never from the manifest's byte ranges. */
-  readonly source: "footer";
-  readonly footerReason: string;
+  /** `"manifest"` when the manifest's footer was used and the file's own was never read,
+   *  `"footer"` otherwise (read from the file, or passed by the caller). */
+  readonly source: "manifest" | "footer";
+  /** Why the file's footer was read, or how the footer was supplied. `null` when the
+   *  manifest's footer was used. */
+  readonly footerReason: string | null;
   readonly metadata: null;
   /** The file's geometry column. */
   readonly geometryColumn: string;
@@ -130,8 +141,11 @@ export function createLoadersFetcher(options: LoadersFetcherOptions): LoadersFet
   const own = new AbortController();
   let footerBytes = 0;
   let spanCount = 0;
-  /** True while the source is opening: what crosses the wire then is the probe and the
-   *  footer, and is counted as {@link footerBytes}. */
+  /** Where the footer came from; settles when opening does. */
+  let footerSource: "manifest" | "footer" = "footer";
+  /** True while the source is opening: what crosses the wire then is the size probe and
+   *  the footer. The footer reads are counted as {@link footerBytes}; the probe (a one-byte
+   *  `bytes=0-0` read that learns the object's length and `ETag`) is not a footer read. */
   let opening = true;
 
   const base = (fetchImpl ?? (globalThis.fetch as unknown as FetchLike)) as unknown as typeof fetch;
@@ -144,19 +158,23 @@ export function createLoadersFetcher(options: LoadersFetcherOptions): LoadersFet
       const length = Number(response.headers.get("content-length") ?? 0);
       if (Number.isFinite(length)) {
         stats.bytes += length;
-        if (duringOpen) footerBytes += length;
+        if (duringOpen && length > 1) footerBytes += length;
       }
     }
     return response;
   };
 
   const opened = (async () => {
-    const footerBuffer = footer === undefined ? undefined : await resolveFooter(footer, counted, own.signal);
+    const choice = chooseFooter(manifest, attributeColumns, footer !== undefined);
+    const footerBuffer = footer !== undefined
+      ? await resolveFooter(footer, counted, own.signal)
+      : choice.fromManifest ? decodeBase64(manifest.header.footer!) : undefined;
     if (footerBuffer !== undefined && typeof footer === "string") footerBytes += footerBuffer.byteLength;
     const parquet: Record<string, unknown> = {};
     if (footerBuffer !== undefined) {
       parquet["footer"] = footerBuffer;
-      if (fileByteLength !== undefined) parquet["fileByteLength"] = fileByteLength;
+      const length = fileByteLength ?? manifest.header.parquet_bytes;
+      if (length !== undefined) parquet["fileByteLength"] = length;
       if (etag !== undefined) parquet["objectVersion"] = { etag };
     }
     const sourceOptions = {
@@ -174,7 +192,7 @@ export function createLoadersFetcher(options: LoadersFetcherOptions): LoadersFet
       metadata = await source.getMetadata({ signal: own.signal });
     } catch (e) {
       await source.close();
-      throw e;
+      throw objectChanged(e, parquetUrl, etag ?? null);
     } finally {
       opening = false;
     }
@@ -194,8 +212,8 @@ export function createLoadersFetcher(options: LoadersFetcherOptions): LoadersFet
     const fileColumns = new Set(schema.fields.map((f) => f.name));
     const vertexErrColumn = wantVertexErr && readableVertexErr(manifest.header) && fileColumns.has(VERTEX_ERR_COLUMN)
       ? VERTEX_ERR_COLUMN : null;
-    // Deduplicated, and never the geometry, `lod_level` (filled from the level, as on the
-    // hyparquet reader) or `vertex_err` (a per-vertex column, not an attribute).
+    // Deduplicated, and never the geometry, `lod_level` (filled from the level: the layer
+    // index IS the level) or `vertex_err` (a per-vertex column, not an attribute).
     const attributes = [...new Set(attributeColumns)].filter(
       (name) => name !== geometryColumn && name !== "lod_level" && name !== vertexErrColumn);
     const unknown = attributes.filter((name) => !fileColumns.has(name));
@@ -207,19 +225,18 @@ export function createLoadersFetcher(options: LoadersFetcherOptions): LoadersFet
     const byRowOffset = new Map<number, { index: number; rowCount: number }>();
     for (const group of metadata.rowGroups) byRowOffset.set(group.rowOffset, { index: group.index, rowCount: group.rowCount });
     spanCount = metadata.rowGroups.length;
+    footerSource = choice.fromManifest ? "manifest" : "footer";
+    const pinned = metadata.objectVersion?.etag ?? null;
+    stats.etag = pinned;
+    stats.etagEnforcement = pinned === null ? "unpinned" : "response-etag";
     const ready: LoadersReady = {
       depth,
       bbox: bboxFrom(manifest.header.bbox) ?? geoBbox(geo, geometryColumn),
       byteLength: metadata.fileByteLength,
-      etag: null,
+      etag: pinned,
       rowGroupRows: metadata.rowGroups.map((g) => g.rowCount),
-      source: "footer",
-      footerReason: footerBuffer === undefined
-        ? "read through loaders.gl's ParquetSource (`reader: \"loaders.gl\"`), which locates row " +
-          "groups from the Parquet footer and reads it itself; pass `footer` to supply it"
-        : "read through loaders.gl's ParquetSource with a caller-supplied footer (`footer`); " +
-          "`footerBytes` counts what opening still read, which is 0 only where the installed " +
-          "@loaders.gl/tables honours `parquet.footer`",
+      source: choice.fromManifest ? "manifest" : "footer",
+      footerReason: choice.reason,
       metadata: null,
       geometryColumn,
       attributeSamples,
@@ -288,7 +305,7 @@ export function createLoadersFetcher(options: LoadersFetcherOptions): LoadersFet
             throw link.signal.aborted && !isAbort(e) ? abortError() : e;
           }
           stats.failed += 1;
-          throw e;
+          throw objectChanged(e, parquetUrl, open.ready.etag);
         } finally {
           stats.inflight -= 1;
         }
@@ -309,7 +326,7 @@ export function createLoadersFetcher(options: LoadersFetcherOptions): LoadersFet
       cacheEvicted: cache.evicted,
       // One read per row group, located from the footer.
       coalescedSpans: spanCount,
-      source: "footer",
+      source: footerSource,
       manifestUrl,
       footerBytes,
     }),
@@ -333,6 +350,52 @@ async function resolveFooter(footer: FooterInput, fetchImpl: typeof fetch, signa
   return response.arrayBuffer();
 }
 
+/** Which footer opening uses, and the `footerReason` that says so. */
+interface FooterChoice {
+  /** The manifest's own trimmed footer. */
+  readonly fromManifest: boolean;
+  readonly reason: string | null;
+}
+
+/**
+ * Whether the manifest's trimmed footer can serve this reader: it must be there, with the
+ * file's size, and describe every requested attribute column -- it carries only the
+ * geometry, `vertex_err` and the manifest's addressed attributes (docs/FORMAT.md,
+ * "Supplied footer"). A caller-supplied footer always wins.
+ */
+export function chooseFooter(manifest: Manifest, columns: readonly string[], callerFooter: boolean): FooterChoice {
+  if (callerFooter) {
+    return { fromManifest: false, reason: "a caller-supplied footer (`footer`); the file's own was not read" };
+  }
+  const { footer, parquet_bytes: bytes, attributes = [] } = manifest.header;
+  if (footer === undefined || bytes === undefined) {
+    return {
+      fromManifest: false,
+      reason: `the manifest carries no ${footer === undefined ? "`footer`" : "`parquet_bytes`"}, so the ` +
+        "file's own footer was read; `co-geoparquet embed-footer <file.parquet>` adds it",
+    };
+  }
+  const covered = new Set(attributes.map((a) => a.name));
+  const missing = [...new Set(columns)].filter(
+    (name) => name !== "geometry" && name !== "lod_level" && name !== VERTEX_ERR_COLUMN && !covered.has(name));
+  if (missing.length > 0) {
+    return {
+      fromManifest: false,
+      reason: `column${missing.length === 1 ? "" : "s"} ${missing.map((n) => JSON.stringify(n)).join(", ")} ` +
+        "not in the manifest's footer, so the file's own footer was read",
+    };
+  }
+  return { fromManifest: true, reason: null };
+}
+
+/** Standard base64 to bytes (`atob`: every browser and Node 16+). */
+function decodeBase64(text: string): ArrayBuffer {
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes.buffer;
+}
+
 /** List levels above the innermost coordinate struct -- the GeoArrow nesting depth. */
 function listDepth(type: DataType): GeometryDepth | undefined {
   let depth = 0;
@@ -354,11 +417,10 @@ export interface RecordBatchToFeatureBatchOptions {
 }
 
 /**
- * One `ParquetSource` Arrow batch as the {@link FeatureBatch} hyparquet's
- * `rowsToFeatureBatch` would have produced for the same rows: x/y and outermost-first
+ * One `ParquetSource` Arrow batch as a {@link FeatureBatch}: x/y and outermost-first
  * offsets, zero-based within the batch; `lodLevel` filled with `level`; `vertexErr`
- * flattened and checked against each row's vertex count; attributes as plain arrays of the
- * value kinds hyparquet decodes to.
+ * flattened and checked against each row's vertex count; attributes as plain arrays of
+ * numbers, bigints, strings, booleans and `Date`s.
  *
  * Indexes Arrow `Data` logically (arrow-js slices value and offset buffers with the data),
  * so a sliced batch converts the same as a fresh one.
@@ -456,7 +518,7 @@ export function recordBatchToFeatureBatch(
 
 const UTF8 = new TextDecoder();
 
-/** An attribute column as hyparquet would decode it: numbers, bigints (64-bit integers),
+/** An attribute column as plain values: numbers, bigints (64-bit integers),
  *  strings (UTF-8 and plain binary alike), booleans, `Date`s (dates and timestamps), or
  *  `null`. Anything else is passed through as Arrow gives it, for `geoarrow.ts` to
  *  accept or refuse. */

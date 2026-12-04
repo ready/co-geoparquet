@@ -1,6 +1,6 @@
 /**
  * Attribute columns: carrying a Parquet passthrough column (`class`, `height`, a name) all
- * the way from `parquetRead` to a deck.gl accessor, so a view can be styled by its data
+ * the way from a decoded Parquet row group to a deck.gl accessor, so a view can be styled by its data
  * rather than only by LOD level.
  *
  * Before this, `FeatureBatch` held geometry + `lod_level` and nothing else, which made
@@ -18,12 +18,15 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { openSync, readSync, statSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
 
-import { Utf8, Float64, Bool, Int64, Null } from "apache-arrow";
+import {
+  Bool, Field, Float64, Int64, List, Null, RecordBatch, Struct, Utf8, vectorFromArray,
+} from "apache-arrow";
+import type { Data, DataType } from "apache-arrow";
 
 import {
   buildRecordBatch,
@@ -31,10 +34,10 @@ import {
   selectLevel,
 } from "../src/geoarrow.js";
 import type { AttributeColumn, FeatureBatch } from "../src/geoarrow.js";
-import { createHyparquetFetcher, rowsToFeatureBatch } from "../src/hyparquet.js";
+import { createLoadersFetcher, recordBatchToFeatureBatch } from "../src/loaders-reader.js";
 import { decodeManifest } from "../src/manifest.js";
 import type { Manifest } from "../src/manifest.js";
-import type { FetchLike } from "../src/buffer.js";
+import { fileServer, withoutFooter } from "./support/file-fetch.js";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
 const DATA = path.join(REPO_ROOT, "viewer/data");
@@ -207,102 +210,90 @@ test("buildRecordBatch: a typed-array attribute column keeps its own Arrow type"
   assert.equal(record.getChild("height")!.get(1), 2.5);
 });
 
-// ---- rowsToFeatureBatch --------------------------------------------------------------
+// ---- recordBatchToFeatureBatch -------------------------------------------------------
 
-test("rowsToFeatureBatch: every requested column past geometry/lod_level becomes an attribute", () => {
-  const batch = rowsToFeatureBatch(
-    [
-      [{ x: 1, y: 2 }, 0, "res", 10],
-      [{ x: 3, y: 4 }, 1, "com", 20],
-    ],
-    0,
-    { columns: ["geometry", "lod_level", "class", "height"] },
-  );
+const XY = new Struct([new Field("x", new Float64(), false), new Field("y", new Float64(), false)]);
+
+/** One column's Arrow `Data`, from plain values. */
+function column(values: unknown[], type: DataType): Data {
+  return vectorFromArray(values, type).data[0]!;
+}
+
+/** A RecordBatch of `columns` in the given order. */
+function arrowBatch(columns: Record<string, Data>): RecordBatch {
+  return new RecordBatch(columns);
+}
+
+test("recordBatchToFeatureBatch: every requested attribute column becomes an attribute", () => {
+  const batch = recordBatchToFeatureBatch(arrowBatch({
+    geometry: column([{ x: 1, y: 2 }, { x: 3, y: 4 }], XY),
+    class: column(["res", "com"], new Utf8()),
+    height: column([10, 20], new Float64()),
+  }), 0, { level: 0, geometryColumn: "geometry", vertexErrColumn: null, attributes: ["class", "height"] });
   assert.deepEqual([...batch.x], [1, 3]);
-  assert.deepEqual([...batch.lodLevel], [0, 1]);
+  assert.deepEqual([...batch.y], [2, 4]);
   assert.deepEqual(Array.from(batch.attributes!.get("class")!), ["res", "com"]);
   assert.deepEqual(Array.from(batch.attributes!.get("height")!), [10, 20]);
 });
 
-test("rowsToFeatureBatch: a read without lod_level takes the level from the row group", () => {
-  // The footer-free path: `lod_level` is not addressable from a 0.2 manifest's geometry
-  // range and does not need to be, because a row group never straddles levels.
-  const batch = rowsToFeatureBatch([[{ x: 1, y: 2 }], [{ x: 3, y: 4 }]], 0, {
-    columns: ["geometry"], level: 2,
-  });
+test("recordBatchToFeatureBatch: the level comes from the row group, and no attributes means none", () => {
+  // A co-geoparquet row group never straddles levels, so `lod_level` is never read.
+  const batch = recordBatchToFeatureBatch(arrowBatch({
+    geometry: column([{ x: 1, y: 2 }, { x: 3, y: 4 }], XY),
+  }), 0, { level: 2, geometryColumn: "geometry", vertexErrColumn: null, attributes: [] });
   assert.deepEqual([...batch.lodLevel], [2, 2]);
   assert.equal(batch.attributes, undefined);
 });
 
-test("rowsToFeatureBatch: geometry can sit anywhere in the requested column order", () => {
-  const batch = rowsToFeatureBatch([["res", { x: 1, y: 2 }]], 0, { columns: ["class", "geometry"] });
+test("recordBatchToFeatureBatch: geometry can sit anywhere in the batch's column order", () => {
+  const batch = recordBatchToFeatureBatch(arrowBatch({
+    class: column(["res"], new Utf8()),
+    geometry: column([{ x: 1, y: 2 }], XY),
+  }), 0, { level: 0, geometryColumn: "geometry", vertexErrColumn: null, attributes: ["class"] });
   assert.deepEqual([...batch.x], [1]);
   assert.deepEqual(Array.from(batch.attributes!.get("class")!), ["res"]);
 });
 
-test("rowsToFeatureBatch: a read with no geometry column at all is a caller bug, and says so", () => {
-  assert.throws(() => rowsToFeatureBatch([["res"]], 0, { columns: ["class"] }), /"geometry"/);
+test("recordBatchToFeatureBatch: nested geometry keeps attributes one per feature, not per vertex", () => {
+  const line = new List(new Field("vertices", XY, false));
+  const batch = recordBatchToFeatureBatch(arrowBatch({
+    geometry: column([[{ x: 0, y: 0 }, { x: 1, y: 1 }], [{ x: 10, y: 10 }, { x: 11, y: 11 }, { x: 12, y: 12 }]], line),
+    class: column(["a", null], new Utf8()),
+  }), 1, { level: 0, geometryColumn: "geometry", vertexErrColumn: null, attributes: ["class"] });
+  assert.deepEqual([...batch.offsets[0]!], [0, 2, 5]);
+  assert.deepEqual([...batch.x], [0, 1, 10, 11, 12]);
+  assert.deepEqual(Array.from(batch.attributes!.get("class")!), ["a", null]);
+});
+
+test("recordBatchToFeatureBatch: a batch with no geometry column is a caller bug, and says so", () => {
+  assert.throws(() => recordBatchToFeatureBatch(arrowBatch({ class: column(["res"], new Utf8()) }), 0,
+    { level: 0, geometryColumn: "geometry", vertexErrColumn: null, attributes: ["class"] }), /"geometry"/);
 });
 
 // ---- end to end, over a real artifact ------------------------------------------------
-
-function fileServer(filePath: string) {
-  const fd = openSync(filePath, "r");
-  const size = statSync(filePath).size;
-  const ranges: [number, number][] = [];
-  const impl: FetchLike = (_url, init = {}) => {
-    const headers = init.headers ?? {};
-    const respond = (status: number, hdrs: Record<string, string>, body?: Buffer) => Promise.resolve({
-      status, ok: status >= 200 && status < 300,
-      headers: {
-        get: (name: string) =>
-          Object.entries(hdrs).find(([k]) => k.toLowerCase() === name.toLowerCase())?.[1] ?? null,
-      },
-      arrayBuffer: (): Promise<ArrayBuffer> =>
-        Promise.resolve(body ? new Uint8Array(body).slice().buffer : new ArrayBuffer(0)),
-    });
-    if (init.method === "HEAD") return respond(200, { "Content-Length": String(size) });
-    const m = /^bytes=(\d+)-(\d+)$/.exec(headers["Range"] ?? "");
-    if (!m) return respond(416, {});
-    const start = Number(m[1]);
-    const end = Math.min(Number(m[2]), size - 1);
-    ranges.push([start, end + 1]);
-    const buf = Buffer.allocUnsafe(end - start + 1);
-    readSync(fd, buf, 0, buf.length, start);
-    return respond(206, {
-      "Content-Range": `bytes ${start}-${end}/${size}`, "Content-Length": String(buf.length), ETag: '"v1"',
-    }, buf);
-  };
-  return { impl, ranges, size };
-}
 
 function readManifestFile(name: string): Manifest {
   const bytes = gunzipSync(readFileSync(path.join(DATA, `${name}.gpqm`)));
   return decodeManifest(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
 }
 
-test("createHyparquetFetcher: `columns` carries lod_level through as itself, not as an attribute", async () => {
+test("createLoadersFetcher: `columns` carries lod_level as the level, not as an attribute", async () => {
   // `lines.parquet` is an older build that still carries `lod_level` (the column is opt-in
-  // now -- `tx.parquet` no longer has one), so it is what "an extra column a caller asked
-  // for" looks like here. Asking for it must not produce a duplicate: `rowsToFeatureBatch`
-  // recognises it by name and fills `lodLevel` from it rather than making it an attribute.
+  // now -- `tx.parquet` no longer has one). Asking for it must not produce a duplicate: the
+  // level is the layer index, so `lodLevel` is filled from it and the column is never read.
   // The reverse case -- naming it on an artifact that has no such column -- is
-  // `test/lod-column-optional.test.ts`.
-  //
-  // `lod_level` is never an addressed attribute -- the layer index IS the level -- so asking
-  // for it is asking for a column the manifest does not address, and the read falls back to
-  // the footer with a reason naming it.
+  // `test/lod-column-optional.test.ts`. Being no attribute, it does not cost the manifest's
+  // footer either.
   const manifest = readManifestFile("lines");
-  const server = fileServer(path.join(DATA, "lines.parquet"));
-  const fetcher = createHyparquetFetcher({
+  const fetcher = createLoadersFetcher({
     parquetUrl: "https://host/lines.parquet", manifest, columns: ["lod_level"],
-    fetchImpl: server.impl,
+    fetchImpl: fileServer(path.join(DATA, "lines.parquet")).impl,
   });
   try {
     const ready = await fetcher.ready;
-    assert.equal(ready.source, "footer");
-    assert.match(ready.footerReason ?? "", /lod_level/);
-    const rows = Number(ready.metadata.row_groups[0]!.num_rows);
+    assert.equal(ready.source, "manifest");
+    assert.equal(ready.footerReason, null);
+    const rows = ready.rowGroupRows[0]!;
     const batch = await fetcher.fetchRowGroup({ level: 0, start: 0, end: rows });
     assert.equal(batch.lodLevel.length, rows);
     assert.deepEqual([...new Set(batch.lodLevel)], [0]);
@@ -312,46 +303,41 @@ test("createHyparquetFetcher: `columns` carries lod_level through as itself, not
   }
 });
 
-test("createHyparquetFetcher: schema() lists the file's own columns, reading the footer once", async () => {
+test("createLoadersFetcher: schema() lists the columns of the manifest's footer, reading nothing more", async () => {
   const manifest = readManifestFile("tx");
-  const server = fileServer(path.join(DATA, "tx.parquet"));
-  const fetcher = createHyparquetFetcher({
-    parquetUrl: "https://host/tx.parquet", manifest, fetchImpl: server.impl,
+  const fetcher = createLoadersFetcher({
+    parquetUrl: "https://host/tx.parquet", manifest,
+    fetchImpl: fileServer(path.join(DATA, "tx.parquet")).impl,
   });
   try {
-    // The footer-free path opened without reading the footer at all...
     await fetcher.ready;
-    assert.equal(fetcher.stats().footerBytes, 0);
-    // ...and only a column picker makes it worth reading. A default-built artifact has one
-    // column, the geometry group -- `lod_level` is opt-in and this one was built without it.
+    const before = fetcher.stats().requests;
+    // A default-built artifact has one column, the geometry group -- `lod_level` is opt-in
+    // and this one was built without it.
     const columns = await fetcher.schema();
     assert.deepEqual(columns.map((c) => c.name), ["geometry"]);
     assert.deepEqual(columns.map((c) => c.nested), [true]);
-    assert.equal(columns[0]!.type, undefined, "a group column has no physical type");
-    const cost = fetcher.stats().footerBytes;
-    assert.ok(cost > 0, "the footer read was not counted");
-    // Once, not per call.
-    await fetcher.schema();
-    assert.equal(fetcher.stats().footerBytes, cost);
-    // And the footer-free read path is unaffected by having looked.
+    assert.equal(fetcher.stats().requests, before, "the schema came from the footer already held");
     assert.equal(fetcher.stats().source, "manifest");
   } finally {
     fetcher.dispose();
   }
 });
 
-test("createHyparquetFetcher: schema() reports a leaf column's physical Parquet type", async () => {
+test("createLoadersFetcher: schema() reports a leaf column's type from the file's footer", async () => {
   // The other half of the test above: `tx.parquet` is geometry alone, so a LEAF column's
-  // reported type needs an artifact that has one. `lines.parquet` still carries `lod_level`.
-  const server = fileServer(path.join(DATA, "lines.parquet"));
-  const fetcher = createHyparquetFetcher({
-    parquetUrl: "https://host/lines.parquet", fetchImpl: server.impl,
+  // reported type needs an artifact that has one. `lines.parquet` still carries `lod_level`,
+  // which the manifest's trimmed footer leaves out -- so this opens on the file's own.
+  const fetcher = createLoadersFetcher({
+    parquetUrl: "https://host/lines.parquet", manifest: withoutFooter(readManifestFile("lines")),
+    fetchImpl: fileServer(path.join(DATA, "lines.parquet")).impl,
   });
   try {
     const columns = await fetcher.schema();
     assert.deepEqual(columns.map((c) => c.name), ["lod_level", "geometry"]);
     assert.deepEqual(columns.map((c) => c.nested), [false, true]);
-    assert.equal(columns[0]!.type, "INT32");
+    // Its Arrow type: an INT32 annotated as an unsigned 8-bit integer.
+    assert.match(String(columns[0]!.type), /^u?int(8|32)$/i);
   } finally {
     fetcher.dispose();
   }

@@ -10,7 +10,7 @@ import numpy as np
 import pyarrow as pa
 
 from ..columns import LOD_COLUMN, VERTEX_ERR_COLUMN
-from .footer import geometry_leaf_paths, geometry_schema_elements
+from .footer import footer_header, geometry_leaf_paths, geometry_schema_elements
 from .format import Layer
 
 #: One flat attribute column's Parquet schema subtree, in `parquet_schema`'s form. The same
@@ -254,11 +254,25 @@ class ArtifactSpans:
             {"name": n, "parquet_schema": attribute_schema(self.path, column=n)}
             for n in self.attr_names]}
 
+    def footer_columns(self):
+        """The top-level columns a supplied footer keeps: the geometry, `vertex_err` when
+        the artifact has it, and every addressed attribute column -- what a reader reads.
+        `lod_level` is not among them: the layer index IS the level."""
+        return ["geometry", *([VERTEX_ERR_COLUMN] if self.vertex_err else []),
+                *self.attr_names]
+
+    def supplied_footer_header(self):
+        """`parquet_bytes` and `footer` (`manifest/footer.py`'s `footer_header`) for this
+        artifact: what lets a reader open the Parquet without reading its footer."""
+        return footer_header(self.path, self.footer_columns())
+
     def footer_free_header(self, bbox, geometry_types, codec):
         """The manifest 0.2 header keys that let a reader decode geometry without
         ever fetching the Parquet footer.
 
-        `hyparquet` needs a `FileMetaData` to read a column: schema tree, plus per
+        Written for a hyparquet-based reader (the layers package's former one; it now
+        uses `supplied_footer_header` above instead). Such a reader needs a
+        `FileMetaData` to read a column: schema tree, plus per
         row group a `ColumnMetaData` with `data_page_offset`, `total_compressed_size`,
         `num_values`, `type`, `path_in_schema` and `codec`. The per-row-group half of
         that comes from the manifest's own span/`num_values` arrays; these four keys

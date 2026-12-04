@@ -18,10 +18,9 @@
  *   2. Selecting which features belong at a given `lod_level` -- co-geoparquet's own semantics,
  *      not something any GeoArrow layer has an opinion about.
  *
- * Both operate on {@link FeatureBatch}, the shape any Parquet reader (hyparquet,
- * loaders.gl's `ParquetSource`, ...) would hand back after decoding a row range of the `geometry` +
- * `lod_level` columns -- deliberately NOT a hyparquet-specific type, so this package
- * does not need a Parquet-reading dependency of its own. See `view-plan.ts` for the
+ * Both operate on {@link FeatureBatch}, the reader-neutral shape `loaders-reader.ts` builds
+ * from a decoded row range of the `geometry` column -- deliberately not a loaders.gl or
+ * Arrow type, so this module needs no Parquet reader of its own. See `view-plan.ts` for the
  * piece that stitches this together with `query.ts`'s `planView`.
  *
  * ## A type/runtime mismatch in `@geoarrow/geoarrow-js` worth flagging
@@ -77,8 +76,8 @@ export interface FeatureBatch {
   readonly y: Float64Array;
   readonly offsets: readonly Int32Array[];
   /**
-   * Passthrough ATTRIBUTE columns a caller asked to carry (`hyparquet.ts`'s
-   * `createHyparquetFetcher({ columns })`), one entry per column, each aligned with
+   * Passthrough ATTRIBUTE columns a caller asked to carry (`createLoadersFetcher({ columns })`
+   * in `loaders-reader.ts`), one entry per column, each aligned with
    * `lodLevel` -- i.e. one value per FEATURE, not per vertex. Absent (the default) is
    * geometry-only, which is what every read did before attributes existed.
    *
@@ -93,7 +92,7 @@ export interface FeatureBatch {
   /**
    * The OPTIONAL `vertex_err` column, one value per VERTEX and aligned index-for-index with
    * `x`/`y` -- present only on an artifact built with `vertex_err=True` / `--vertex-err`
-   * whose reader asked for it (`hyparquet.ts`'s `createHyparquetFetcher({ vertexErr })`).
+   * whose reader asked for it (`createLoadersFetcher({ vertexErr })` in `loaders-reader.ts`).
    *
    * Each value is that vertex's Douglas-Peucker deviation, quantised per docs/FORMAT.md's
    * "`vertex_err`" wire contract: `255` = {@link VERTEX_ERR_KEEP}, "never drop" (a ring's
@@ -115,10 +114,9 @@ export interface FeatureBatch {
  *  from a large one; see docs/FORMAT.md's "`vertex_err`". */
 export const VERTEX_ERR_KEEP = 255;
 
-/** One decoded attribute column: per-feature values in whatever container the Parquet
- *  reader produced. hyparquet yields ordinary JS arrays (of `number`, `string`, `boolean`,
- *  `bigint`, `Date`, or `null`); a different reader might yield a typed array, which
- *  {@link buildRecordBatch} handles too. */
+/** One decoded attribute column: per-feature values. `loaders-reader.ts` yields ordinary JS
+ *  arrays (of `number`, `string`, `boolean`, `bigint`, `Date`, or `null`); a typed array
+ *  works too, which {@link buildRecordBatch} handles. */
 export type AttributeColumn = ArrayLike<unknown>;
 
 /** Number of items {@link FeatureBatch} carries at nesting `level` (0 = outermost,
@@ -228,7 +226,7 @@ function gatherAttributes(
  * A batch every row of which is ALREADY at `level` is returned unchanged, which is not a
  * micro-optimization but the common case: a co-geoparquet row group never straddles LOD levels, so
  * for a well-formed artifact this filter is an identity that would otherwise copy every
- * coordinate to prove it. On the footer-free read path it is identity by construction --
+ * coordinate to prove it. On the manifest read path it is identity by construction --
  * `lod_level` is not read at all there, and each row's level IS the layer the row group was
  * found in -- so returning the same object is also what keeps that path from copying a
  * 10,000-row batch's `x`/`y` for nothing. (It also preserves object identity, which a
@@ -727,9 +725,8 @@ function buildGeometryData(depth: GeometryDepth, batch: FeatureBatch): Data {
 
 /**
  * Turn one decoded attribute column into Arrow `Data`, with the type INFERRED from the
- * values -- because nothing upstream knows it: `hyparquet.ts` hands over whatever
- * hyparquet's decoder produced for the column, and neither this package nor its caller is
- * told the Parquet physical type.
+ * values -- because nothing upstream carries it: `loaders-reader.ts` hands over plain
+ * values, and the Parquet physical type does not travel with them.
  *
  * The mapping is deliberately explicit rather than left to `vectorFromArray`'s own
  * inference for one case that matters: an array of strings infers

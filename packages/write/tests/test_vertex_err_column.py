@@ -365,7 +365,25 @@ class TestOffByDefault:
         built = (tmp_path / "polygon_geoarrow.gpqm").read_bytes()
         shipped = (root / "conformance" / "fixtures"
                    / "polygon_geoarrow.gpqm").read_bytes()
-        assert built == shipped
+        # The committed fixture predates the supplied-footer keys (`parquet_bytes`,
+        # `footer`), which a build now appends to the header. Everything else -- every
+        # other header key and the whole layer stream -- must still match byte for byte.
+        import gzip
+        import json
+        import struct
+
+        def split(gz):
+            raw = gzip.decompress(gz)
+            (n,) = struct.unpack_from("<I", raw, 8)
+            return json.loads(raw[12:12 + n]), raw[12 + n:]
+
+        built_header, built_layers = split(built)
+        shipped_header, shipped_layers = split(shipped)
+        for key in ("parquet_bytes", "footer"):
+            built_header.pop(key)
+            shipped_header.pop(key, None)
+        assert built_header == shipped_header
+        assert built_layers == shipped_layers
 
     def test_a_user_column_named_vertex_err_passes_through_when_off(self, tmp_path):
         values = (np.arange(400) % 7).astype(np.int64)
