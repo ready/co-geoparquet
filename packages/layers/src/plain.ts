@@ -4,9 +4,8 @@
  *
  * This is `COGeoParquetSource`'s `missingManifest: "plain"` path, and it is deliberately not
  * the manifest path with the manifest taken away. A co-geoparquet artifact is read by
- * planning byte ranges from its manifest and decoding the geometry column alone through
- * hyparquet (`hyparquet.ts`, and see its docstring for why the footer is never touched);
- * none of that applies here, because with no manifest there is nothing to plan FROM. What is
+ * planning row groups from its manifest and reading only those (`loaders-reader.ts`, which
+ * can take the footer from the manifest instead of the file); none of that applies here, because with no manifest there is nothing to plan FROM. What is
  * left is what every other deck.gl / loaders.gl app already does:
  *
  *     @loaders.gl/tables ParquetSource -> Arrow record batches -> @geoarrow/deck.gl-geoarrow
@@ -28,18 +27,20 @@
  * own concurrency gate), so the layer draws the first row group while the rest are still
  * downloading.
  *
- * Three things a manifest-backed read has are structurally absent here:
+ * Two things a manifest-backed read has are structurally absent here:
  *
  *   - **`vertex_err` and `simplify`.** The `vertex_err` column's meaning comes from the
  *     manifest header (`vertex_err: {encoding: "log2x8"}`). A file with no manifest declares
  *     no quantisation, so plain mode never thresholds it: `part` is `null`,
  *     `verticesDrawn === verticesDecoded`, and the layer pins its threshold at 0.
- *   - **ETag pinning.** `ParquetSource` does its own range requests. It records the object's
- *     validators, but this module does not claim a pin it does not enforce:
- *     `stats().etagEnforcement` is `"unpinned"` and `ready.etag` is `null`.
  *   - **`columns`.** The table IS the file, so every column comes along and the `columns`
  *     option is ignored. {@link PlainSource.schema} answers from the footer `ParquetSource`
  *     already read, with no further request.
+ *
+ * Object identity is NOT among them: `ParquetSource`'s `HttpFile` checks every range response
+ * against the length and `ETag` the file was opened at, exactly as on the manifest path. A
+ * change surfaces as `ObjectChangedError`, and `ready.etag` / `stats().etag` report the
+ * `ETag` it holds (`null` when the host exposed none).
  *
  * ## Requests
  *
@@ -60,9 +61,9 @@ import { convertSchemaToArrow } from "@loaders.gl/core/schema-utils";
 import { ParquetLoader } from "@loaders.gl/tables/parquet";
 import type { ParquetSource, ParquetSourceMetadata } from "@loaders.gl/tables/parquet";
 
-import { DEFAULT_CONCURRENCY, limiter } from "./buffer.js";
-import type { FetchLike, FetchStats } from "./buffer.js";
-import { createFetchStats } from "./buffer.js";
+import { DEFAULT_CONCURRENCY, limiter } from "./net.js";
+import type { FetchLike, FetchStats } from "./net.js";
+import { createFetchStats, objectChanged } from "./net.js";
 import { UnsupportedGeoParquetError, assertGeoArrowLayout } from "./layer-support.js";
 import type { COGeoParquetColumn, COGeoParquetFetchStats, ReaderHandle } from "./layer-support.js";
 import type { GeometryDepth, GeometryFamily } from "./geoarrow.js";
@@ -122,8 +123,9 @@ export interface PlainReady {
   readonly depth: GeometryDepth;
   readonly bbox: Bbox | null;
   readonly byteLength: number;
-  /** Always `null`: reads on this path are UNPINNED (see the module docstring). */
-  readonly etag: null;
+  /** The `ETag` reads are checked against, or `null` when the host exposed none (see the
+   *  module docstring). */
+  readonly etag: string | null;
   readonly rowGroupRows: readonly number[];
   readonly source: "plain";
   readonly footerReason: string;
@@ -163,7 +165,7 @@ export interface PlainSourceOptions {
   /** The Parquet file. Must serve HTTP Range requests; cross-origin it must also allow the
    *  `Range` header and expose `Content-Range` via CORS . */
   readonly parquetUrl: string;
-  /** Row-group reads in flight at once; defaults to `buffer.ts`'s
+  /** Row-group reads in flight at once; defaults to `net.ts`'s
    *  {@link DEFAULT_CONCURRENCY}. Each is one range request. */
   readonly concurrency?: number;
   /** Every request goes through it (`ParquetSource`'s `core.fetch`): inject it for auth
@@ -300,8 +302,11 @@ export function openPlainParquet(options: PlainSourceOptions): PlainSource {
       metadata = await source.getMetadata();
     } catch (e) {
       await source.close();
-      throw e;
+      throw objectChanged(e, parquetUrl, null);
     }
+    const etag = metadata.objectVersion?.etag ?? null;
+    stats.etag = etag;
+    stats.etagEnforcement = etag === null ? "unpinned" : "response-etag";
     // Absent, or present and unparseable, both parse to `null`: "this file does not say",
     // which `plainGeometry` turns into the no-`geo` refusal.
     const geo = parseGeo(metadata.keyValueMetadata["geo"]);
@@ -321,7 +326,7 @@ export function openPlainParquet(options: PlainSourceOptions): PlainSource {
         depth: geometry.depth,
         bbox: geoBbox(geo, geometry.column),
         byteLength: metadata.fileByteLength,
-        etag: null,
+        etag,
         rowGroupRows,
         source: "plain",
         footerReason:
@@ -390,7 +395,7 @@ export function openPlainParquet(options: PlainSourceOptions): PlainSource {
         return null;
       }
       stats.failed += 1;
-      throw e;
+      throw objectChanged(e, parquetUrl, open.ready.etag);
     } finally {
       stats.inflight -= 1;
     }

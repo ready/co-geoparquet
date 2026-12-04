@@ -18,7 +18,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, openSync, readFileSync, readSync, statSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
@@ -29,9 +29,8 @@ import { decodeManifest, featureCapGuard, levelCodes, readableVertexErr } from "
 import type { Manifest, ManifestFieldArray, ManifestHeader, ManifestLayer } from "../src/manifest.js";
 import { planView } from "../src/query.js";
 import { buildRowGroupBatch } from "../src/view-plan.js";
-import { createHyparquetFetcher } from "../src/hyparquet.js";
-import type { FetchLike } from "../src/buffer.js";
-import { parquetMetadataAsync } from "hyparquet";
+import { createLoadersFetcher } from "../src/loaders-reader.js";
+import { fileServer } from "./support/file-fetch.js";
 
 function offsetsOf(sizes: readonly number[]): Int32Array {
   const out = new Int32Array(sizes.length + 1);
@@ -271,34 +270,6 @@ function readManifestFile(name: string): Manifest {
   return decodeManifest(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
 }
 
-function fileServer(filePath: string): FetchLike {
-  const fd = openSync(filePath, "r");
-  const size = statSync(filePath).size;
-  return (_url, init = {}) => {
-    const respond = (status: number, hdrs: Record<string, string>, body?: Buffer) => Promise.resolve({
-      status, ok: status >= 200 && status < 300,
-      headers: {
-        get: (name: string) =>
-          Object.entries(hdrs).find(([k]) => k.toLowerCase() === name.toLowerCase())?.[1] ?? null,
-      },
-      arrayBuffer: (): Promise<ArrayBuffer> =>
-        Promise.resolve(body ? new Uint8Array(body).slice().buffer : new ArrayBuffer(0)),
-    });
-    if (init.method === "HEAD") return respond(200, { "Content-Length": String(size) });
-    const m = /^bytes=(\d+)-(\d+)$/.exec(init.headers?.["Range"] ?? "");
-    if (!m) return respond(416, {});
-    const start = Number(m[1]);
-    const end = Math.min(Number(m[2]), size - 1);
-    const buf = Buffer.allocUnsafe(end - start + 1);
-    readSync(fd, buf, 0, buf.length, start);
-    return respond(206, {
-      "Content-Range": `bytes ${start}-${end}/${size}`,
-      "Content-Length": String(buf.length),
-      ETag: '"v1"',
-    }, buf);
-  };
-}
-
 test("la-lines-stroke: the header decodes to a guard and a code plan; la-lines-length to neither", { skip }, () => {
   const stroke = readManifestFile(STROKE);
   const codes = levelCodes(stroke);
@@ -315,40 +286,16 @@ test("la-lines-stroke: the header decodes to a guard and a code plan; la-lines-l
   assert.deepEqual(planView(length, bbox, 1e9, { qMin: 200 }), planView(length, bbox, 1e9));
 });
 
-/** The `vertex_err` leaf's repetition in the file's own footer. The footer-free reader
- *  synthesizes it as REQUIRED (`hyparquet.ts`'s `synthesizeVertexErrSubtree`); a file that
- *  wrote it OPTIONAL decodes as garbage on that path, so that is a writer bug to report
- *  rather than something this test can assert through. */
-async function vertexErrLeafRepetition(file: string): Promise<string | undefined> {
-  const fd = openSync(file, "r");
-  const byteLength = statSync(file).size;
-  const metadata = await parquetMetadataAsync({
-    byteLength,
-    slice: (start: number, end = byteLength) => {
-      const buf = Buffer.allocUnsafe(end - start);
-      readSync(fd, buf, 0, buf.length, start);
-      return new Uint8Array(buf).buffer;
-    },
-  });
-  const i = metadata.schema.findIndex((e) => e.name === "vertex_err");
-  return i < 0 ? undefined : metadata.schema[i + 2]?.repetition_type;
-}
-
 test("la-lines-stroke: every feature's max code lies in its layer's level_codes range", { skip }, async (t) => {
-  const leaf = await vertexErrLeafRepetition(path.join(DATA, `${STROKE}.parquet`));
-  if (leaf !== "REQUIRED") {
-    t.skip(`${STROKE}.parquet writes vertex_err's element as ${leaf}, not REQUIRED -- ` +
-      "rebuild it with a writer whose capped column keeps the non-nullable element type");
-    return;
-  }
   const manifest = readManifestFile(STROKE);
   const codes = levelCodes(manifest)!;
-  const fetcher = createHyparquetFetcher({
+  const fetcher = createLoadersFetcher({
     parquetUrl: `https://host/${STROKE}.parquet`,
     manifest,
     vertexErr: true,
-    fetchImpl: fileServer(path.join(DATA, `${STROKE}.parquet`)),
+    fetchImpl: fileServer(path.join(DATA, `${STROKE}.parquet`)).impl,
   });
+  t.after(() => { fetcher.dispose(); });
   await fetcher.ready;
   for (const [L, layer] of manifest.layers.entries()) {
     const rowStart = layer.fields.get("row_start")!;

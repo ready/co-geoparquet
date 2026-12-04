@@ -165,20 +165,18 @@ the manifest's `byte_offset_geom`/`byte_length_geom` — and matches the Parquet
 chunks exactly: `L0rg0` is `(112, 172)` in the manifest, and `(112, 86)` + `(198, 86)`
 for the `x` and `y` leaves in the Parquet footer, which is the same 172 bytes.
 
-**The footer is never read** — and as of manifest layout 0.2 that is true of the
-TypeScript reader too, not just of this walkthrough's arithmetic. `hyparquet.ts`
-synthesizes the Parquet metadata its decoder needs from four header keys the manifest
-now carries (`parquet_schema`, `codec`, `geometry_types`, `bbox`) plus the per-row-group
-`num_values`, so opening an artifact costs one one-byte probe. On the California
-buildings artifact the footer it no longer fetches is 10.40 MB.
+**The file's footer is never read** — and that is true of the TypeScript reader too, not
+just of this walkthrough's arithmetic. The manifest carries a trimmed copy of the Parquet
+footer (header keys `footer` and `parquet_bytes`; see FORMAT.md, "Supplied footer"),
+which the reader hands to loaders.gl's `ParquetSource` in place of the file's own, so
+opening an artifact costs at most one one-byte probe. On the California buildings
+artifact the footer it does not fetch is 10.40 MB.
 
 One range per row group, whatever the encoding. A GeoArrow artifact keeps x and y in
 separate Parquet leaves and a WKB artifact has one, but co-geoparquet writes the GeoArrow pair
 adjacently, so the fetch was always their union — which is why 0.2 records the union
-and nothing else. (Splitting the two leaves back apart is the *reader's* problem, and it
-solves it without extra bytes: Parquet page headers are self-describing, so it walks
-`num_values` worth of pages from the start of the range to find where `x` ends. See
-`packages/layers/src/hyparquet.ts`'s `splitGeometrySpan`.)
+and nothing else. (`ParquetSource` locates each leaf from the supplied footer, so the
+reader never has to split the range itself.)
 
 ### SF close-up — same code, same file
 
@@ -263,20 +261,21 @@ points file selects 51 row groups at the 500,000-row budget §4 uses, so that is
 calls; 13 at the viewer's default 5,000, which stops at level 0. *Adjacent* groups are
 deliberately not merged into row runs here: a run's row bounds shift with the viewport,
 which makes them useless as a decode-cache key, and the requests are already coalesced a
-layer lower down — `packages/layers/src/buffer.ts` plans one byte range per row group,
-either from the ranges the manifest itself carries (`planSpansFromRanges`) or from the
-Parquet footer (`planSpans`, for a requested column the manifest does not address).
+layer lower down — loaders.gl's `ParquetSource` reads a row group's column chunks as range
+reads, located from the footer: the manifest's trimmed copy, or the file's own when the
+manifest has none (or a requested column is outside it).
 
-Which of those two it is shows up in `fetcher.stats().source` and in the demo viewer's
-"offsets from" row. Measured on the shipped Texas artifact (47.48 MB, 5M points, 501 row
-groups) — one file, one set of row groups, read both ways, served from a local file so
-the footer read is the only difference. The footer row is the same 0.2 manifest with its
-footer-free header keys removed, which is the read path every 0.1 artifact takes:
+Which footer it was shows up in `getTelemetry().source` (`"manifest"` or `"footer"`) and in
+the demo viewer's "source" row. Measured on the shipped Texas artifact (47.48 MB, 5M
+points, 501 row groups) — one file, one set of row groups, read both ways, served from a
+local file so the footer read is the only difference. These numbers were taken with the
+former hyparquet reader, which skipped the footer by synthesizing metadata from manifest
+layout 0.2's header keys; the embedded footer removes the same read:
 
 | | open (`ready`) | first row group drawn | whole statewide L0 (13 row groups) |
 |---|---|---|---|
 | footer path | 6 ms · 1 req · 524.3 KB | 12 ms · 2 req · 637.7 KB | 81 ms · 14 req · 1.95 MB |
-| 0.2, footer-free | 1 ms · 0 req · 0 B | 7 ms · 1 req · 113.4 KB | 78 ms · 13 req · 1.42 MB |
+| manifest, no footer read | 1 ms · 0 req · 0 B | 7 ms · 1 req · 113.4 KB | 78 ms · 13 req · 1.42 MB |
 
 The gap grows with the file, because a Parquet footer grows with the row-group count
 while a manifest header does not. Over S3 on the 2.14 GB California buildings artifact
@@ -290,22 +289,21 @@ while a manifest header does not. Over S3 on the 2.14 GB California buildings ar
 Geometry and the LOD level are what a view needs to *draw* — and it has both from the
 manifest alone, the level being the layer the row group came from (no `lod_level` column
 is read, or even required to exist). A view that wants to **style** by the data needs
-more. `createHyparquetFetcher({ columns: ["class", "height"] })`
+more. `COGeoParquetSource`'s `columns: ["class", "height"]`
 carries any top-level Parquet column through to each row group's Arrow batch, so a
 deck.gl accessor can read it (`data.data.getChild("height").get(index)`).
 
 Where those chunks are is the question, and the manifest usually answers it. A build
 addresses every eligible passthrough column by default (`--attribute-offsets`), recording
-each one's byte range per row group, so the fetcher plans an attribute span exactly the way
-it plans a geometry span — through `planSpansFromRanges`, coalesced with the geometry
-ranges it already asked for, and with no footer read at all. `stats().source` stays
-`"manifest"` and `stats().footerBytes` stays `0`.
+each one's byte range per row group, and the manifest's trimmed footer keeps those
+columns' chunk metadata, so an addressed attribute is read with no footer read at all.
+`getTelemetry().source` stays `"manifest"` and `footerBytes` stays `0`.
 
-The footer is the fallback, for a column the manifest does not address: one built with
-`--attribute-offsets none`, or a column narrowed out of the set. `planManifestGeometry`
-names the offending column in `ready.footerReason` rather than quietly dropping to the slow
-path. On the California buildings statewide L0 (8 row groups, 4,370 features, 131,192
-vertices), whose manifest addresses nothing:
+The file's footer is the fallback, for a column the manifest does not address: one built
+with `--attribute-offsets none`, or a column narrowed out of the set. The reader names the
+offending column in `footerReason` rather than quietly dropping to the slow path. On the
+California buildings statewide L0 (8 row groups, 4,370 features, 131,192 vertices), whose
+manifest addresses nothing (measured with the former hyparquet reader):
 
 | columns carried | offsets from | open | whole L0 | payload past the footer |
 |---|---|---|---|---|
@@ -327,4 +325,4 @@ manifest, which grows by about a fifth per addressed column
 - `docs/MEASUREMENTS.md` — every number quoted here, on the real artifacts, and how to
   re-run it.
 - `packages/layers/src/query.ts` — `planView`, `coveredFraction`, `rowGroupsForRanges`.
-- `packages/layers/src/hyparquet.ts` — `planManifestGeometry`, `splitGeometrySpan`.
+- `packages/layers/src/loaders-reader.ts` — `chooseFooter`, the manifest path's reader.

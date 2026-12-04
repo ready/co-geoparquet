@@ -7,7 +7,7 @@
  * containment comment in `index.ts` and the module docstring in `layers.ts`). Everything
  * in *this* module imports only `apache-arrow`, `@loaders.gl/core/geoarrow` (metadata and
  * layout inspection only -- no loaders, no workers, and it resolves cleanly under plain
- * Node ESM), and this package's own `buffer.ts` / `manifest.ts` / `geoarrow.ts` /
+ * Node ESM), and this package's own `net.ts` / `manifest.ts` / `geoarrow.ts` /
  * `view-plan.ts`, none of which has that problem (and the
  * last three only as types), so it is safe to unit test directly under `node --test` --
  * which is the whole point of splitting it out: `COGeoParquetLayer`
@@ -21,8 +21,8 @@
 import { Field, type RecordBatch } from "apache-arrow";
 import { getGeoArrowGeometryInfo } from "@loaders.gl/core/geoarrow";
 
-import { probeExists } from "./buffer.js";
-import type { FetchLike, FetchStats } from "./buffer.js";
+import { probeExists } from "./net.js";
+import type { FetchLike, FetchStats } from "./net.js";
 import type { Manifest, ManifestFieldArray, ManifestHeader } from "./manifest.js";
 import type { GeometryFamily } from "./geoarrow.js";
 import { geoArrowType } from "./geometry-types.js";
@@ -31,19 +31,17 @@ import type { RowGroupFetcher } from "./view-plan.js";
 import type { COGeoParquetSource } from "./source.js";
 
 /**
- * The internal reader handle behind a source: what `hyparquet.ts`'s fetcher and
+ * The internal reader handle behind a source: what `loaders-reader.ts`'s fetcher and
  * `plain.ts`'s `PlainSource` both provide, and what `source.ts` drives. Not exported from
  * the package barrel -- the public handle is the `COGeoParquetSource` class.
  *
- * Restated WITHOUT hyparquet's own types so that this module stays type-checkable for a
- * consumer who never installed hyparquet (an optional peer dependency); `metadata` is
- * therefore `unknown` here.
+ * Restated WITHOUT loaders.gl's own types so that this module stays importable without
+ * loading `@loaders.gl/tables`; `metadata` is therefore `unknown` here.
  *
  * `fetchRowGroup` is not part of THIS interface because the two read paths do not share
- * one: a manifest-backed read goes through hyparquet's `RowGroupFetcher`
- * ({@link COGeoParquetFetcher} below), while a manifest-less one goes through loaders.gl's `ParquetSource`,
- * which produces Arrow record batches directly and has no `FeatureBatch` stage to expose
- * (`@ready.net/co-geoparquet-layers/plain`). Everything common to both -- `ready`,
+ * one: a manifest-backed read goes through a `RowGroupFetcher` that yields `FeatureBatch`es
+ * for the manifest's plan ({@link COGeoParquetFetcher} below), while a manifest-less one
+ * streams Arrow record batches for the whole file (`@ready.net/co-geoparquet-layers/plain`). Everything common to both -- `ready`,
  * `schema()`, `stats()` -- is typed here.
  */
 export interface ReaderHandle {
@@ -76,22 +74,21 @@ export interface ReaderHandle {
 }
 
 /** A {@link ReaderHandle} that also turns row ranges into decoded columns -- what
- *  `@ready.net/co-geoparquet-layers/hyparquet`'s `createHyparquetFetcher` returns (deprecated
- *  subpath). */
+ *  `loaders-reader.ts`'s `createLoadersFetcher` returns. */
 export interface COGeoParquetFetcher extends ReaderHandle {
   readonly fetchRowGroup: RowGroupFetcher;
 }
 
-/** Where a fetcher's byte offsets came from: `"manifest"` when a manifest layout 0.2
- *  manifest supplied them and the Parquet footer was never read, `"footer"` when it was.
- *  Surfaced rather than internal because a footer can be many megabytes on a
- *  many-row-group file, and a UI claiming a footer-free read should be able to prove it.
+/** Where a fetcher's Parquet footer came from: `"manifest"` when the manifest carried a
+ *  trimmed one (header `footer`) and the file's own was never read, `"footer"` when the
+ *  file's was read. Surfaced rather than internal because a footer can be many megabytes on
+ *  a many-row-group file, and a UI claiming a footer-free open should be able to prove it.
  *
  *  `"plain"` is the third case and not a variety of `"footer"`: there is no manifest at
  *  all, so there is no LOD ladder and no viewport planning either -- every row group of the
  *  file is read, and by a different reader entirely (`plain.ts`, `ParquetSource` straight to
  *  Arrow; see `COGeoParquetLayer`'s `missingManifest` prop). A UI showing `"footer"` for it
- *  would be telling the user their artifact could be rebuilt into a footer-free one, when
+ *  would be telling the user their artifact could be given a footer-free open, when
  *  what they actually have is not an artifact. */
 export type GeometrySource = "manifest" | "footer" | "plain";
 
@@ -107,22 +104,19 @@ export interface COGeoParquetColumn {
   readonly nested: boolean;
 }
 
-/** Wire counters plus what the fetcher's two caches are doing -- the whole data source for
- *  a stats overlay. Named here rather than in `hyparquet.ts` so `source.ts` can type it
- *  without importing that module (see {@link COGeoParquetFetcher}); `hyparquet.ts`
- *  re-exports it as its own `HyparquetStats`. */
+/** Wire counters plus what the fetcher's decode cache is doing -- the whole data source for
+ *  a stats overlay. Named here rather than in `loaders-reader.ts` so `source.ts` can type
+ *  it without importing that module (see {@link COGeoParquetFetcher}). */
 export interface COGeoParquetFetchStats extends FetchStats {
   /** Row groups currently held decoded. */
   readonly cachedRowGroups: number;
   /** Bytes those decoded row groups retain. */
   readonly cacheBytes: number;
   readonly cacheEvicted: number;
-  /** Byte spans reads were planned into -- from the manifest's geometry ranges on the
-   *  footer-free path, from the Parquet footer otherwise. With the default `runBytes = 0`
-   *  this is the file's row-group count, and `requests` should stay near one per row group
-   *  READ. Drifting back towards three per row group means reads are missing their spans. */
+  /** Row groups reads can address: the file's row-group count, one `ParquetSource` read
+   *  each. `requests` should stay near one per column chunk of a row group READ. */
   readonly coalescedSpans: number;
-  /** Where those offsets came from. See {@link GeometrySource}. */
+  /** Where the footer came from. See {@link GeometrySource}. */
   readonly source: GeometrySource;
   /** The manifest URL this read is backed by, or `null` when there is none -- an inline
    *  manifest, or a plain GeoParquet read (`source: "plain"`). Recorded because with a
@@ -130,8 +124,8 @@ export interface COGeoParquetFetchStats extends FetchStats {
    *  so "which manifest am I actually reading?" is a question an app cannot otherwise
    *  answer. */
   readonly manifestUrl: string | null;
-  /** Bytes the Parquet footer read asked for -- 0 on the footer-free path. The one number
-   *  that shows manifest layout 0.2 doing its job. */
+  /** Bytes the Parquet footer read asked for -- 0 when the manifest's trimmed footer was
+   *  used. The one number that shows the manifest doing its job. */
   readonly footerBytes: number;
 }
 

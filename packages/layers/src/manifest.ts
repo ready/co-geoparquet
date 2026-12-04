@@ -96,8 +96,8 @@ interface FieldSpec {
 //
 // One geometry range serves both encodings (`byte_offset_geom`/`byte_length_geom`) plus
 // `num_values`, the Parquet `num_values` of each geometry leaf chunk — see
-// {@link geometrySpan}, and `hyparquet.ts`, which needs `num_values` to split the two
-// GeoArrow leaves inside one range without the footer.
+// {@link geometrySpan}. Readers that read through a Parquet footer (this package's do)
+// address row groups by index and need neither.
 const KNOWN_FIELDS: readonly FieldSpec[] = [
   { wire: "row_start", wireWidth: "int64", representation: "number" },
   { wire: "row_count", wireWidth: "int32", representation: "number" },
@@ -127,15 +127,15 @@ function fieldSpecFor(wire: string): FieldSpec {
 }
 
 /**
- * One element of a Parquet schema, in hyparquet's own field naming, as manifest layout
+ * One element of a Parquet schema, in Parquet thrift field naming, as manifest layout
  * 0.2's `header.parquet_schema` carries them: the geometry column's schema subtree in
  * depth-first order, copied verbatim out of the written file's footer (NOT reconstructed,
  * so nullability matches the writer's exactly). Absent keys are omitted.
  *
  * Every field is optional except `name` because this is JSON a producer wrote, not a value
- * this reader constructed: it is validated where it is USED (`hyparquet.ts`'s
- * `planManifestGeometry`, which is the only consumer and which falls back to the Parquet
- * footer rather than trusting a malformed subtree).
+ * this reader constructed: it is validated where it is USED (`layer-support.ts` reads the
+ * geometry column's encoding from it when the header has no `encoding` key, and refuses a
+ * subtree not shaped like a GeoArrow one).
  */
 export interface ParquetSchemaElement {
   readonly name: string;
@@ -155,11 +155,10 @@ export interface ParquetSchemaElement {
  * yet named in the spec, and the keys docs/FORMAT.md names explicitly as ignorable
  * (`layout`, `cell_order`) — hence the index signature rather than a closed set of keys.
  *
- * The keys named below are the ones this reader actually reads; the four added by manifest
- * layout 0.2 (`bbox`, `geometry_types`, `codec`, `parquet_schema`) are exactly what lets it
- * synthesize the Parquet column metadata hyparquet needs and skip the footer entirely (see
- * `hyparquet.ts`). They are declared, not required: a manifest carrying none of them still
- * decodes, and the fetcher falls back to the footer for it.
+ * The keys named below are the ones this reader actually reads. `footer` and
+ * `parquet_bytes` are what let it skip the Parquet file's own footer (see
+ * `loaders-reader.ts`); they are declared, not required: a manifest carrying neither still
+ * decodes, and the reader falls back to the file's footer for it.
  */
 export interface ManifestHeader {
   readonly fields: readonly string[];
@@ -186,14 +185,25 @@ export interface ManifestHeader {
   readonly codec?: string;
   /** The geometry column's Parquet schema subtree — see {@link ParquetSchemaElement}. */
   readonly parquet_schema?: readonly ParquetSchemaElement[];
+  /** The companion Parquet's exact size in bytes. With {@link ManifestHeader.footer}, what
+   *  lets a reader open the file without probing it. */
+  readonly parquet_bytes?: number;
+  /**
+   * Base64 of the companion Parquet's thrift `FileMetaData` (no length or `PAR1` trailer),
+   * trimmed to the geometry column, `vertex_err` and the {@link ManifestHeader.attributes}
+   * columns, with statistics and page-index offsets removed and only the `geo` key-value
+   * metadata kept. A reader hands it to its Parquet reader in place of the file's own footer
+   * (see docs/FORMAT.md, "Supplied footer").
+   */
+  readonly footer?: string;
   /**
    * Passthrough attribute columns this manifest addresses, in the order their
    * `byte_offset_attrN` / `byte_length_attrN` field pairs appear in `fields`. Absent when
    * none are addressed, which is every manifest written before the feature existed.
    *
    * Each entry's `parquet_schema` is that column's own subtree, in the same form as the
-   * geometry's. It is what makes an attribute read footer-free: without it a reader has the
-   * column's bytes but not its shape. See docs/FORMAT.md, "Attribute columns".
+   * geometry's. A trimmed `footer` describes exactly these columns (plus the geometry and
+   * `vertex_err`); a column outside them makes the reader read the file's own footer. See docs/FORMAT.md, "Attribute columns".
    */
   readonly attributes?: readonly {
     readonly name: string;

@@ -2,32 +2,31 @@
  * `COGeoParquetSource`: the reader as a loaders.gl v5 `DataSource`.
  *
  * One object, built from a Parquet URL, that owns everything needed to read it: the
- * companion-manifest probe, the manifest vs plain routing, and (behind them) hyparquet or
- * loaders.gl's `ParquetSource`. `createDataSource(url, [COGeoParquetSourceLoader])` from `@loaders.gl/core`
+ * companion-manifest probe, the manifest vs plain routing, and (behind both) loaders.gl's
+ * `ParquetSource`. `createDataSource(url, [COGeoParquetSourceLoader])` from `@loaders.gl/core`
  * builds one, as does {@link createCOGeoParquetSource}.
  *
- * This module must stay importable under plain Node and must not make an optional peer
- * mandatory: it imports `@loaders.gl/core` and `apache-arrow` and this package's own
- * dependency-free modules, and reaches `hyparquet.ts` / `plain.ts` only through dynamic
+ * This module must stay importable under plain Node: it imports `@loaders.gl/core` and
+ * `apache-arrow` and this package's own dependency-free modules, and reaches
+ * `loaders-reader.ts` / `plain.ts` (and so `@loaders.gl/tables`) only through dynamic
  * `import()` (type imports are erased).
  *
  * ## Opening
  *
  * The constructor does no I/O. The first method that needs the artifact calls the private
  * `open()`, which is memoised: probe `<name>.gpqm` -> read and check the manifest and build
- * the hyparquet fetcher (manifest path), or open the file through `ParquetSource` (plain path),
- * or reject with `MissingManifestError` (`missingManifest: "error"`). A failure is reported
+ * the row-group fetcher (`loaders-reader.ts`, manifest path), or open the whole file through
+ * `plain.ts` (plain path), or reject with `MissingManifestError` (`missingManifest: "error"`). A failure is reported
  * once through `core.onError` and the rejected promise is kept, so every later call rejects
  * with the same error object.
  *
- * `cogeoparquet.reader: "loaders.gl"` (experimental) swaps the manifest path's hyparquet
- * fetcher for `loaders-reader.ts`, which implements the same fetcher contract over
- * `ParquetSource` (also reached by dynamic `import()`); planning, streaming and re-thinning
- * are unchanged.
+ * On the manifest path the manifest plans the view and `ParquetSource` reads the planned row
+ * groups, located from the manifest's trimmed footer when it carries one (see
+ * `loaders-reader.ts`, "The footer").
  *
- * All HTTP on the manifest path goes through `DataSource.fetch` (the resolved `core.fetch`).
- * On the plain path `ParquetSource` issues its reads through that same fetch (plain.ts wraps it
- * to count requests), so auth headers and a proxy apply there too.
+ * All HTTP goes through `DataSource.fetch` (the resolved `core.fetch`): the manifest probe and
+ * read directly, and `ParquetSource`'s range reads through the same fetch (wrapped to count
+ * requests), so auth headers and a proxy apply everywhere.
  */
 import { DataSource, createScanQueryMetadata, explainTableQuery } from "@loaders.gl/core/loader-utils";
 import type {
@@ -52,11 +51,8 @@ import type { Schema } from "@loaders.gl/core/schema";
 import { convertArrowToSchema } from "@loaders.gl/core/schema-utils";
 import { DataType, Field, RecordBatch, Schema as ArrowSchema, Struct, Table, makeData, vectorFromArray } from "apache-arrow";
 import type { Data } from "apache-arrow";
-// Type-only: erased at compile time, so hyparquet is not loaded by importing this module.
-import type { SchemaElement } from "hyparquet";
-
-import { createFetchStats } from "./buffer.js";
-import type { FetchLike } from "./buffer.js";
+import { createFetchStats } from "./net.js";
+import type { FetchLike } from "./net.js";
 import {
   attributeFieldType,
   buildRecordBatch,
@@ -67,9 +63,8 @@ import {
 import type { FeatureBatch } from "./geoarrow.js";
 import { EXTENSION_NAME_BY_DEPTH } from "./geometry-types.js";
 import type { GeometryDepth } from "./geometry-types.js";
-// Type-only: erased at compile time, so neither hyparquet nor `@loaders.gl/tables` is loaded by
-// importing this module.
-import type { HyparquetReady } from "./hyparquet.js";
+// Type-only: erased at compile time, so `@loaders.gl/tables` is not loaded by importing this
+// module.
 import type { LoadersReady } from "./loaders-reader.js";
 import { readManifest } from "./io.js";
 import {
@@ -107,37 +102,30 @@ export type COGeoParquetSourceOptions = DataSourceOptions & {
     /** What to do when there is no `<name>.gpqm` beside the Parquet: read it as plain
      *  GeoParquet (`"plain"`, the default) or reject with `MissingManifestError`. */
     missingManifest?: MissingManifestMode;
-    /** Passthrough attribute columns, fixed for the life of the source. Default `[]`, which
-     *  is the footer-free read. */
+    /** Passthrough attribute columns, fixed for the life of the source. Default `[]`. A
+     *  column the manifest does not address costs a read of the file's own footer. */
     columns?: readonly string[];
     /** Range reads in flight at once. */
     concurrency?: number;
     /** Decode-cache budget in bytes (manifest path). */
     cacheBytes?: number;
-    /** EXPERIMENTAL. Which library reads row groups on the manifest path: `"hyparquet"`
-     *  (the default; footer-free on a layout 0.2 manifest) or `"loaders.gl"`
-     *  (`@loaders.gl/tables`' `ParquetSource`, which reads the Parquet footer unless `footer`
-     *  supplies it). The plain path always uses `ParquetSource`. */
-    reader?: ManifestReader;
-    /** EXPERIMENTAL, `reader: "loaders.gl"` only: the file's serialized Parquet
-     *  `FileMetaData` (thrift bytes, possibly trimmed to the columns read), or a URL to fetch
-     *  them from through this source's `fetch`, forwarded to `ParquetSource` as
-     *  `parquet.footer` so it never reads the header or footer. Needs a `@loaders.gl/tables`
-     *  with visgl/loaders.gl#4725 (after 5.0.4); an older one ignores it and reads the footer. */
+    /** The file's serialized Parquet `FileMetaData` (thrift bytes, possibly trimmed to the
+     *  columns read), or a URL to fetch them from through this source's `fetch`, forwarded
+     *  to `ParquetSource` as `parquet.footer` so it never reads the file's own footer. Not
+     *  needed for a manifest that carries its own (`footer` in the header). */
     footer?: ArrayBuffer | Uint8Array | string;
-    /** EXPERIMENTAL, with `footer`: the Parquet object's size in bytes, forwarded as
-     *  `parquet.fileByteLength`. With `etag` too, opening sends no request for the object;
-     *  without both, `ParquetSource` makes a one-byte probe to learn them. */
+    /** The Parquet object's size in bytes, forwarded with a supplied footer as
+     *  `parquet.fileByteLength`; defaults to the manifest's `parquet_bytes`. With `etag`
+     *  too, opening sends no request for the object; without, `ParquetSource` makes a
+     *  one-byte probe to learn the ETag. */
     fileByteLength?: number;
-    /** EXPERIMENTAL, with `footer`: the Parquet object's ETag, forwarded as
+    /** The Parquet object's ETag, forwarded with a supplied footer as
      *  `parquet.objectVersion.etag`. Every range response must carry it, so a replaced object
      *  fails with a stale-footer error instead of decoding against old offsets. */
     etag?: string;
   };
 };
 
-/** The row-group reader behind the manifest path; see `cogeoparquet.reader`. */
-export type ManifestReader = "hyparquet" | "loaders.gl";
 
 /** Options for {@link COGeoParquetSource.explain}, `read` and `query`. On the plain path
  *  (no manifest) `boundingBox`, `zoom`, `budget`, `maxRanges`, `maxDilation` and `simplify`
@@ -208,10 +196,8 @@ type Opened =
     readonly manifest: Manifest;
     readonly fetcher: COGeoParquetFetcher;
     readonly parquetUrl: string;
-  } & (
-    | { readonly reader: "hyparquet"; readonly ready: HyparquetReady }
-    | { readonly reader: "loaders.gl"; readonly ready: LoadersReady }
-  )
+    readonly ready: LoadersReady;
+  }
   | {
     readonly kind: "plain";
     readonly manifest: Manifest;
@@ -227,7 +213,7 @@ interface ReaderHandle {
 }
 
 const DEFAULT_OPTIONS = {
-  cogeoparquet: { missingManifest: "plain", columns: [], reader: "hyparquet" },
+  cogeoparquet: { missingManifest: "plain", columns: [] },
 } as const satisfies COGeoParquetSourceOptions;
 
 /** The name `read()` gives the geometry field on the manifest path (`geoarrow.ts`'s
@@ -371,7 +357,7 @@ export class COGeoParquetSource
     // `streamViewPlan` dispatches every read before its first yield. Reads that already
     // completed are unaffected, and late rejections after an abort are dropped. A read that
     // ran to completion has nothing left to cancel and is NOT aborted: every request carries
-    // its own read's signal (see `hyparquet.ts`'s "Cancellation"), so this affects no other
+    // its own read's signal (`loaders-reader.ts` links each read to its plan), so this affects no other
     // read on the source either way, but an abort here would still be counted and reported
     // as a cancellation that never happened.
     const { signal, unlink, abort } = linkSignals(options.signal, this.lifetime.signal);
@@ -484,12 +470,8 @@ export class COGeoParquetSource
     const signal = this.lifetime.signal;
     const parquetUrl = this.url;
     const {
-      missingManifest = "plain", columns = [], concurrency, cacheBytes, reader = "hyparquet", footer,
-      fileByteLength, etag,
+      missingManifest = "plain", columns = [], concurrency, cacheBytes, footer, fileByteLength, etag,
     } = this.options.cogeoparquet ?? {};
-    if (reader !== "hyparquet" && reader !== "loaders.gl") {
-      throw new Error(`COGeoParquetSource: unknown reader ${JSON.stringify(reader)}; expected "hyparquet" or "loaders.gl"`);
-    }
     const fetchImpl = this.fetchLike;
 
     const planned = await planParquetSource(parquetUrl, { missingManifest, fetchImpl, signal });
@@ -499,46 +481,27 @@ export class COGeoParquetSource
       const manifest = await readManifest(planned.manifestUrl, { fetch: fetchImpl, signal });
       this.throwIfClosed();
       assertRenderableEncoding(manifest.header);
-      if (reader === "loaders.gl") {
-        const { createLoadersFetcher } = await import("./loaders-reader.js");
-        this.throwIfClosed();
-        const fetcher = createLoadersFetcher({
-          parquetUrl,
-          manifestUrl: planned.manifestUrl,
-          manifest,
-          ...(columns.length === 0 ? {} : { columns }),
-          ...(concurrency === undefined ? {} : { concurrency }),
-          ...(cacheBytes === undefined ? {} : { cacheBytes }),
-          ...(footer === undefined ? {} : { footer }),
-          ...(fileByteLength === undefined ? {} : { fileByteLength }),
-          ...(etag === undefined ? {} : { etag }),
-          // As on the hyparquet reader: a no-op without the column.
-          vertexErr: true,
-          fetchImpl,
-        });
-        this.handle = fetcher;
-        const ready = await settle(fetcher.ready, fetcher);
-        this.throwIfClosed();
-        return { kind: "manifest", reader, manifest, fetcher, parquetUrl, ready };
-      }
-      const { createHyparquetFetcher } = await import("./hyparquet.js");
+      const { createLoadersFetcher } = await import("./loaders-reader.js");
       this.throwIfClosed();
-      const fetcher = createHyparquetFetcher({
+      const fetcher = createLoadersFetcher({
         parquetUrl,
         manifestUrl: planned.manifestUrl,
         manifest,
         ...(columns.length === 0 ? {} : { columns }),
         ...(concurrency === undefined ? {} : { concurrency }),
         ...(cacheBytes === undefined ? {} : { cacheBytes }),
+        ...(footer === undefined ? {} : { footer }),
+        ...(fileByteLength === undefined ? {} : { fileByteLength }),
+        ...(etag === undefined ? {} : { etag }),
         // Always: a no-op on an artifact without the column, and what lets `simplify` be
-        // toggled later without re-opening (see `HyparquetFetcherOptions.vertexErr`).
+        // toggled later without re-opening.
         vertexErr: true,
         fetchImpl,
       });
       this.handle = fetcher;
       const ready = await settle(fetcher.ready, fetcher);
       this.throwIfClosed();
-      return { kind: "manifest", reader, manifest, fetcher, parquetUrl, ready };
+      return { kind: "manifest", manifest, fetcher, parquetUrl, ready };
     }
 
     const { openPlainParquet } = await import("./plain.js");
@@ -562,31 +525,16 @@ export class COGeoParquetSource
     return new ArrowSchema([...base.fields, ...this.attributeFields(opened)]);
   }
 
-  /** The `columns` attributes as {@link buildRecordBatch} will type them, from the Parquet
-   *  schema opening already holds (`ready.metadata`: the manifest's addressed-attribute
-   *  schema on the footer-free path, the footer on the other). Each type comes from
-   *  `geoarrow.ts`'s own inference applied to a value of the kind hyparquet decodes that
-   *  column to, so it cannot disagree with a batch. A column with no scalar decoding (a
-   *  group, JSON, raw fixed-length bytes) is left out: a read of it throws anyway. */
+  /** The `columns` attributes as {@link buildRecordBatch} will type them, from the Arrow
+   *  schema opening already holds. Each type comes from `geoarrow.ts`'s own inference
+   *  applied to a value of the kind the reader decodes that column to, so it cannot disagree
+   *  with a batch. A column with no scalar decoding (a group, JSON, raw fixed-length bytes)
+   *  or not in the file is left out: a read of it throws anyway. */
   private attributeFields(opened: Extract<Opened, { kind: "manifest" }>): Field[] {
-    // The loaders.gl reader answers from the Arrow schema it read; a sample it cannot give
-    // (no such column, or no scalar decoding) is left out, as below.
-    const sampleOf: (name: string) => unknown = opened.reader === "loaders.gl"
-      ? (name) => {
-        const sample = opened.ready.attributeSamples.get(name);
-        return sample === undefined ? NOT_SCALAR : sample;
-      }
-      : (() => {
-        const elements = topLevelElements(opened.ready.metadata.schema);
-        return (name: string) => {
-          const element = elements.find((e) => e.name === name);
-          return element === undefined ? NOT_SCALAR : decodedSample(element);
-        };
-      })();
     const fields: Field[] = [];
     for (const name of this.options.cogeoparquet?.columns ?? []) {
-      const sample = sampleOf(name);
-      if (sample === NOT_SCALAR) continue;
+      const sample = opened.ready.attributeSamples.get(name);
+      if (sample === undefined) continue;
       fields.push(Field.new({ name, type: attributeFieldType(name, sample), nullable: true }));
     }
     return fields;
@@ -725,7 +673,7 @@ function emptyBatch(depth: GeometryDepth): FeatureBatch {
 }
 
 /** Telemetry before anything has been opened: every counter zero. `source` is what the
- *  hyparquet fetcher reports before its own open resolves. */
+ *  fetcher reports before its own open resolves. */
 function idleStats(): COGeoParquetFetchStats {
   return {
     ...createFetchStats(null),
@@ -869,46 +817,4 @@ function tagBatch(item: DrawableRowGroup, batch: RecordBatch, keep: ReadonlySet<
   });
   const data = makeData({ type: new Struct(fields), length: batch.numRows, nullCount: 0, children });
   return new RecordBatch(new ArrowSchema(fields, batch.schema.metadata), data, metadata);
-}
-
-/** Marks a Parquet column hyparquet does not decode to a scalar. */
-const NOT_SCALAR: unique symbol = Symbol("not scalar");
-
-/** The top-level elements of a depth-first Parquet schema (its root's children). */
-function topLevelElements(schema: readonly SchemaElement[]): SchemaElement[] {
-  const out: SchemaElement[] = [];
-  const skip = (at: number): number => {
-    let next = at + 1;
-    for (let k = 0; k < (schema[at]?.num_children ?? 0); k++) next = skip(next);
-    return next;
-  };
-  for (let at = 1; at < schema.length; at = skip(at)) out.push(schema[at]!);
-  return out;
-}
-
-/**
- * A value of the kind hyparquet 1.x decodes a flat column of `element`'s type to -- the
- * branches of its `convert.js`, in its order -- or {@link NOT_SCALAR}. Only the KIND
- * matters (`geoarrow.ts` types an attribute by its first non-null value's `typeof`).
- */
-function decodedSample(element: SchemaElement): unknown {
-  if ((element.num_children ?? 0) > 0) return NOT_SCALAR;
-  const { type, converted_type: ctype, logical_type: ltype } = element;
-  if (ctype === "DECIMAL") return 0;
-  if (ctype === undefined && type === "INT96") return new Date(0);
-  if (ctype === "DATE" || ctype === "TIMESTAMP_MILLIS" || ctype === "TIMESTAMP_MICROS") return new Date(0);
-  if (ctype === "JSON" || ctype === "BSON" || ctype === "INTERVAL") return NOT_SCALAR;
-  if (ltype?.type === "GEOMETRY" || ltype?.type === "GEOGRAPHY") return NOT_SCALAR;
-  if (ltype?.type === "UUID") return "";
-  if (ctype === "UTF8" || ltype?.type === "STRING" || type === "BYTE_ARRAY") return "";
-  if (ctype === "UINT_64" || (ltype?.type === "INTEGER" && ltype.bitWidth === 64 && !ltype.isSigned)) return 0n;
-  if (ctype === "UINT_32" || (ltype?.type === "INTEGER" && ltype.bitWidth === 32 && !ltype.isSigned)) return 0;
-  if (ltype?.type === "FLOAT16") return 0;
-  if (ltype?.type === "TIMESTAMP") return new Date(0);
-  switch (type) {
-    case "BOOLEAN": return false;
-    case "INT32": case "FLOAT": case "DOUBLE": return 0;
-    case "INT64": return 0n;
-    default: return NOT_SCALAR;
-  }
 }

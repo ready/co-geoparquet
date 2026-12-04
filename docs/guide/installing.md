@@ -21,21 +21,26 @@ no registry configuration or token needed:
 npm install @ready.net/co-geoparquet-layers
 ```
 
-Peer dependencies are `@loaders.gl/core` (`^5.0.3`) and `apache-arrow` (`>=21`), both
-required. The rest are optional, so install only what you use:
+Peer dependencies are `@loaders.gl/core` (`^5.0.3`), `@loaders.gl/tables` (`^5.0.4`) and
+`apache-arrow` (`>=21`), all required. The rest are optional, so install only what you use:
 
 - `@deck.gl/core` (`^10.0.0-alpha.3`) and `@geoarrow/deck.gl-geoarrow` (`^0.4.2`): only the
   `./layers` entry point (`COGeoParquetLayer`) imports them. An app that uses only the
   [source](./source.md) can leave both out.
-- `hyparquet` + `hyparquet-compressors`: the manifest read path.
-- `@loaders.gl/tables` (`^5.0.4`): the [plain GeoParquet](./plain-geoparquet.md) path.
 
-The two Parquet readers are each reached through a dynamic `import()`, so a path you never
-take never loads its reader. A source-only install, with no deck.gl at all:
+`@loaders.gl/tables`' `ParquetSource` reads both the manifest path and the
+[plain GeoParquet](./plain-geoparquet.md) path. It is reached through a dynamic `import()`,
+so importing the package's main entry does not load it. A source-only install, with no
+deck.gl at all:
 
 ```bash
-npm install @ready.net/co-geoparquet-layers @loaders.gl/core@5.0.4 apache-arrow hyparquet hyparquet-compressors
+npm install @ready.net/co-geoparquet-layers @loaders.gl/core@5.0.4 @loaders.gl/tables@5.0.4 apache-arrow
 ```
+
+Opening an artifact from the footer its manifest carries (no footer read) uses
+`ParquetSource`'s supplied-footer option, which is on loaders.gl master but not yet in a
+release. This repo vendors a master build until one ships (`scripts/vendor-loadersgl.sh`,
+`viewer/vendor/README.md`); on 5.0.4 the file's own footer is read instead.
 
 See [deck.gl layer](./deckgl-layer.md) for what each one is for, and
 `peerDependenciesMeta` in `packages/layers/package.json` for the current set.

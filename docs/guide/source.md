@@ -5,8 +5,8 @@
 network: the companion-manifest probe, viewport planning, the range reads and the decode.
 You can use it on its own, in Node or in a browser, with no deck.gl involved.
 
-It is exported from the main entry point, which pulls in no Parquet reader (`hyparquet` and
-`@loaders.gl/tables` are reached through dynamic imports, only on the path that needs them):
+It is exported from the main entry point, which pulls in no Parquet reader
+(`@loaders.gl/tables` is reached through a dynamic import, only once a file is opened):
 
 ```js
 import {
@@ -18,12 +18,11 @@ import {
 
 Installing for the source alone needs no deck.gl: `@deck.gl/core` and
 `@geoarrow/deck.gl-geoarrow` are optional peers that only the `./layers` entry point imports.
-Add `@loaders.gl/core` 5 and `apache-arrow`, plus the reader for each path you read --
-`hyparquet` + `hyparquet-compressors` for artifacts with a manifest, `@loaders.gl/tables` for
-[plain GeoParquet](/guide/plain-geoparquet):
+Add `@loaders.gl/core` 5, `@loaders.gl/tables` 5 (its `ParquetSource` reads artifacts with a
+manifest and [plain GeoParquet](/guide/plain-geoparquet) alike) and `apache-arrow`:
 
 ```bash
-npm install @ready.net/co-geoparquet-layers @loaders.gl/core@5.0.4 apache-arrow hyparquet hyparquet-compressors
+npm install @ready.net/co-geoparquet-layers @loaders.gl/core@5.0.4 @loaders.gl/tables@5.0.4 apache-arrow
 ```
 
 See [Installing](/guide/installing) for the full peer list.
@@ -41,7 +40,7 @@ const source = await createDataSource("https://data.example.com/cogp/ca-building
   [COGeoParquetSourceLoader], {
     core: {
       fetch: (url, init = {}) => {
-        // Keep the request's own headers (`Range`, `If-Match`): replacing them breaks every
+        // Keep the request's own headers (`Range`): replacing them breaks every
         // range read. `init.headers` may be a plain object or a `Headers` (loaders.gl merges
         // into one when it adds options of its own), and `new Headers()` takes either.
         const headers = new Headers(init.headers);
@@ -66,45 +65,44 @@ The `cogeoparquet` options are fixed for the life of the source:
 | Option | Default | Meaning |
 |---|---|---|
 | `missingManifest` | `"plain"` | With no `<name>.gpqm` beside the Parquet: read it as [plain GeoParquet](/guide/plain-geoparquet), or reject with `MissingManifestError` (`"error"`) |
-| `columns` | `[]` | Passthrough attribute columns, as in [Attribute columns](/guide/attributes). `[]` is the footer-free read |
+| `columns` | `[]` | Passthrough attribute columns, as in [Attribute columns](/guide/attributes). A column outside the manifest's `attributes` costs a read of the file's own footer |
 | `concurrency` | `8` | Range reads in flight |
 | `cacheBytes` | 192 MiB | Decode-cache budget (manifest path) |
-| `reader` | `"hyparquet"` | Manifest path's row-group reader; `"loaders.gl"` is [experimental](#experimental-the-loaders-gl-reader) |
-| `footer` | none | With `reader: "loaders.gl"`: the Parquet footer as bytes or a URL ([below](#experimental-the-loaders-gl-reader)) |
+| `footer` | the manifest's | The Parquet footer as bytes or a URL ([below](#the-parquet-footer)) |
+| `fileByteLength` | the manifest's `parquet_bytes` | The Parquet object's size, sent with the footer |
+| `etag` | none | The Parquet object's `ETag`, sent with the footer |
 
 The URL names the **Parquet**. The manifest is always the companion `<name>.gpqm` beside
 it, and there is no way to hand the source a manifest URL or an inline manifest. A `.gpqm`
 anywhere else means copying or renaming it next to the Parquet.
 
-### Experimental: the loaders.gl reader
+### The Parquet footer
 
-`reader: "loaders.gl"` reads a manifest-backed artifact's row groups through
-`@loaders.gl/tables`' `ParquetSource` instead of hyparquet. The manifest still plans the view,
-and reads, thinning (`simplify`), `columns` and `rebuild` behave as with hyparquet. The
-reader yields the same rows and coordinates. `@loaders.gl/tables` must be installed (it is
-an optional peer dependency, loaded only when this reader is chosen).
+Row groups are read through `@loaders.gl/tables`' `ParquetSource`, which locates them from a
+Parquet footer. A manifest written by a current `co-geoparquet` carries a trimmed copy of the
+file's footer and the file's size (header keys `footer` and `parquet_bytes`; see
+[FORMAT](/FORMAT#supplied-footer)), and the source passes both to `ParquetSource` as
+`parquet.footer` and `parquet.fileByteLength`, so the file's own footer is never read.
+`getTelemetry()` then reports `source: "manifest"` and `footerBytes: 0`.
 
-```js
-const source = createCOGeoParquetSource(url, {
-  cogeoparquet: { reader: "loaders.gl", concurrency: 8 },
-});
-```
+The file's own footer is read instead, with `source: "footer"` and its size in
+`footerBytes`, when the manifest has no `footer` key (an older artifact: run
+`co-geoparquet embed-footer <file.parquet>` to add one), or when `columns` names a column
+outside the manifest's `attributes`. `getMetadata`'s `footerReason` says which.
 
-What changes:
+The `footer` option overrides the manifest's: the serialized `FileMetaData` thrift bytes,
+possibly trimmed to the columns you read, as an `ArrayBuffer` or `Uint8Array`, or as a URL
+that the source fetches through its own `fetch`. `fileByteLength` and `etag` go with it.
+With both, opening sends no request for the Parquet at all; without `etag`, `ParquetSource`
+makes one one-byte request to learn it.
 
-- **It reads the Parquet footer.** `ParquetSource` finds row groups from the footer, so
-  opening costs a footer read that the hyparquet reader skips on a layout 0.2 manifest.
-  `getTelemetry()` reports `source: "footer"` and the bytes in `footerBytes`.
-- **`footer`** passes the serialized footer (`FileMetaData` thrift bytes, possibly trimmed to
-  the columns you read) to `ParquetSource` as `parquet.footer`. Give it as an `ArrayBuffer`
-  or a `Uint8Array`, or as a URL that the source fetches through its own `fetch`. The
-  published `@loaders.gl/tables` 5.0.4 ignores it and still reads the footer; `footerBytes`
-  shows what was read either way.
-- **Reads are unpinned.** `ParquetSource` sends no `If-Match`, so `etagEnforcement` is
-  `"unpinned"`.
-- **`getColumns()`** reports Arrow types rather than Parquet physical types.
+Using a supplied footer needs `ParquetSource`'s `footer` option, which is on loaders.gl
+master but not in a release yet; the published `@loaders.gl/tables` 5.0.4 ignores it and
+reads the file's footer, and `footerBytes` shows what was read either way.
 
-`COGeoParquetLayer` takes the same `reader` and `footer` props for the source it builds.
+`getColumns()` reports Arrow types rather than Parquet physical types.
+
+`COGeoParquetLayer` takes the same `footer` prop for the source it builds.
 
 ## What is in it: `getMetadata`
 
@@ -113,7 +111,7 @@ const meta = await source.getMetadata({ formatSpecificMetadata: true });
 meta.layers[0].boundingBox;                     // [[west, south], [east, north]], for framing a camera
 meta.formatSpecificMetadata.source;             // "manifest" | "footer" | "plain"
 meta.formatSpecificMetadata.byteLength;         // size of the Parquet
-meta.formatSpecificMetadata.etag;               // what reads are pinned to, or null
+meta.formatSpecificMetadata.etag;               // what responses are checked against, or null
 meta.formatSpecificMetadata.manifest;           // the decoded manifest (manifest path only)
 ```
 
@@ -202,14 +200,9 @@ change and keeps unchanged row groups on the GPU by id.
 
 ## Limits
 
-- **The plain path is unpinned.** It sends every request through `core.fetch` (auth headers
-  and a proxy work), but it sends no `If-Match`, so a file replaced mid-read is read as a mix
-  of versions. The manifest path pins every read to the object's ETag.
 - **The plain path re-downloads the whole file on every read.** Each `read()`, `query()` and
   `getFeatures()` call on a manifest-less file streams the entire file again; nothing is
   cached between calls. Collect once with `query()` and reuse the `Table` if you need it
   more than once.
-- **No ETag pin on the plain path**, for the same reason; see
-  [Plain GeoParquet](/guide/plain-geoparquet#and-what-it-does-not-have).
 - **Row-group batches are not type-conformed** (above).
 - **A manifest is always found at the companion `<name>.gpqm`.** There is no manifest URL input.

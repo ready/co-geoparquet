@@ -5,7 +5,7 @@
  * This is `src/plain.ts`'s test, and the reason it is a separate file from
  * `plain-geoparquet.test.ts` (which owns the companion-manifest PROBE and the synthetic
  * manifest/plan) is that everything here needs a real HTTP listener. `ParquetSource`
- * issues its own range requests, so the hyparquet-side `fetchImpl` shim does not apply
+ * issues its own range requests, so an in-process `fetchImpl` shim does not apply
  * here. A `node:http` server on port 0 gives the requests a browser would make (`HEAD`, the
  * footer ranges, then the row groups), so the "reads exactly the file, once" claim below is
  * measured rather than asserted.
@@ -178,9 +178,10 @@ plainTest("plain mode: a real GeoParquet reads WHOLE -- every row group, every r
     assert.equal(stats.source, "plain");
     assert.equal(stats.manifestUrl, null, "there is no manifest to record");
     assert.equal(stats.coalescedSpans, 10, "one read per row group");
-    // ParquetSource sends no `If-Match`, so the read is unpinned.
-    assert.equal(stats.etagEnforcement, "unpinned");
-    assert.equal(stats.etag, null);
+    // The server's `ETag` pins the reads: loaders.gl's `HttpFile` checks every range
+    // response against the one the object was opened at.
+    assert.equal(stats.etagEnforcement, "response-etag");
+    assert.equal(stats.etag, '"plain-test"');
   } finally {
     source.dispose();
     await quiesce(source);

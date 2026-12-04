@@ -84,7 +84,7 @@ designing around:
 
 `getTelemetry()` (reached through `onSource`) reports `footerBytes` so an app can show what
 it paid, and `getMetadata({ formatSpecificMetadata: true })`'s `source` reports `"manifest"`
-(footer-free) versus `"footer"`.
+(the manifest's footer was used) versus `"footer"`.
 
 ::: info Free on the plain path
 A [plain GeoParquet](/guide/plain-geoparquet) read carries **every** column and `columns` is

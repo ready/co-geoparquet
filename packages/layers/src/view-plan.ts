@@ -6,7 +6,7 @@
  * Fetching the actual row bytes is deliberately NOT this package's job: this package has
  * no Parquet-reading dependency (see the module docstring in `geoarrow.ts`). The caller
  * supplies {@link RowGroupFetcher}, typically backed by a Parquet reader such as
- * hyparquet, and reports back already-decoded columns as a {@link FeatureBatch}.
+ * loaders.gl's `ParquetSource`, and reports back already-decoded columns as a {@link FeatureBatch}.
  *
  * That fetcher is called ONCE PER ROW GROUP, concurrently, never per coalesced run of
  * adjacent row groups. Coalescing here would cut HTTP requests, but a run's `[start, end)`
@@ -15,9 +15,9 @@
  * re-runs it (nested-object assembly over every vertex in the run) even though the bytes
  * were already cached. Per-row-group bounds are stable, so the caller's decode cache hits
  * for every group the new view has in common with the old one. Cutting HTTP requests is the
- * buffer layer's job, below this one (`buffer.ts`'s `planSpans`/`coalescedBuffer` plan one
- * range read per row group from the Parquet footer), so coalescing here would buy nothing
- * on the wire and cost the cache its hit rate.
+ * reader's job, below this one (`ParquetSource`'s `HttpFile` coalesces a row group's column
+ * chunks into range reads), so coalescing here would buy nothing on the wire and cost the
+ * cache its hit rate.
  *
  * Two entry points sit on one fetch engine (`streamParts`): {@link streamViewPlan} yields
  * one Arrow batch PER ROW GROUP as each arrives, which is what lets a renderer draw the
@@ -31,7 +31,7 @@
  */
 import type { Manifest, ManifestLayer } from "./manifest.js";
 import { requireField } from "./manifest.js";
-import { isAbort } from "./buffer.js";
+import { isAbort } from "./net.js";
 import { arrivals } from "./arrivals.js";
 import type { ViewPlan } from "./query.js";
 import type { FeatureBatch, GeometryDepth, VertexListKind } from "./geoarrow.js";
@@ -71,9 +71,9 @@ export class PlanAbortedError extends Error {
  * Not an abort, deliberately, even though it arrived as one: this plan was not cancelled,
  * so dropping it silently (which is what a caller does with an abort, and what
  * {@link isPlanAborted} exists to license) means the view is left partly drawn with nothing
- * in flight and nothing said. It arises when the memo layers in `buffer.ts` hand a live
- * plan an in-flight read belonging to one that has just been superseded; they re-issue such
- * a read once, and this is what a caller sees if that did not happen or did not help.
+ * in flight and nothing said. It arises when a shared in-flight read (the decode cache
+ * hands the same pending decode to every plan that asks for that row group) is cancelled by
+ * the plan that started it, which has just been superseded.
  * `cause` carries the original `AbortError`.
  */
 export class ForeignAbortError extends Error {
@@ -81,9 +81,8 @@ export class ForeignAbortError extends Error {
   constructor(cause: unknown) {
     super(
       "a row group read was cancelled by something other than this view plan, whose own " +
-        "signal is still live, so this view cannot be completed. The range-fetch stack " +
-        "re-issues such a read once (see buffer.ts's `ForeignAbortOptions`); this one was " +
-        "not re-issued, or was cancelled again -- reload the page to try again.",
+        "signal is still live, so this view cannot be completed -- pan or zoom to plan " +
+        "the view again, or reload the page.",
       { cause },
     );
   }
@@ -272,8 +271,8 @@ function inferDepth(offsetsLength: number): GeometryDepth {
  *    -- a consumer that spends a frame drawing between items would, if fetches were issued
  *    per pull, serialise a wide plan (hundreds of row groups at a generous budget) behind
  *    its own render loop.
- *    Bounding concurrency stays the buffer layer's job (`buffer.ts`'s
- *    `limiter`/`rangeBuffer`, default 8), exactly as {@link loadViewPlan}'s docstring
+ *    Bounding concurrency stays the reader's job (`net.ts`'s `limiter`, default 8),
+ *    exactly as {@link loadViewPlan}'s docstring
  *    already argued.
  * 2. Levels are dispatched TOGETHER, not level by level. Awaiting each level's
  *    `Promise.all` in turn would queue L1's reads behind all of L0's; for progressive
@@ -379,8 +378,7 @@ export async function* streamViewPlan(
  * RecordBatch.
  *
  * The concurrency is not this module's to bound: whatever the fetcher reads over is
- * already gated by the buffer layer (`buffer.ts`'s `rangeBuffer`, 8 reads in flight by
- * default), while awaiting each group in turn would serialise a wide plan's row groups
+ * already gated by the reader (`net.ts`'s `limiter`, 8 reads in flight by default), while awaiting each group in turn would serialise a wide plan's row groups
  * behind each other for no gain -- hundreds of them, one round trip each. Concatenation
  * follows `plan.picked[..].groups` -- ascending file order -- not completion order, so the
  * result is the same whichever fetch resolves first.
