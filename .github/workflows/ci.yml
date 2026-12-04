@@ -49,7 +49,7 @@ jobs:
         run: npx --yes publint@0.3 --strict && npx --yes @arethetypeswrong/cli@0.18 --pack . --profile esm-only
         working-directory: packages/layers
 
-      # release-please stamps `package.json` and `src/index.ts` separately; they drift when a
+      # release-please stamps `package.json` and `src/version.ts` separately; they drift when a
       # release is cut by hand.
       - name: Check the version stamp
         run: node -e "import('./dist/src/index.js').then(m => { const v = require('./package.json').version; if (m.VERSION !== v) throw new Error('VERSION ' + m.VERSION + ' != package.json ' + v) })"

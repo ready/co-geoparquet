@@ -82,7 +82,16 @@ export type Awaitable<T> = T | Promise<T>;
  *  hyparquet `AsyncBuffer` is structurally identical, so no adapter is needed). */
 export interface AsyncBuffer {
   readonly byteLength: number;
-  slice(start: number, end?: number): Awaitable<ArrayBuffer>;
+  /**
+   * `signal`, an extension of hyparquet's contract (which never passes it), is the
+   * cancellation of the read that wants these bytes. When given it takes precedence over
+   * the accessor a layer was built with: {@link rangeBuffer} issues with it, and the
+   * memoising layers ask IT whether a shared read's abort was this caller's own (see
+   * {@link ForeignAbortOptions}). That is what lets several reads with independent
+   * lifetimes share one stack -- each request carries its own read's signal rather than
+   * consulting a single "current" one that some other read may have aborted.
+   */
+  slice(start: number, end?: number, signal?: AbortSignal): Awaitable<ArrayBuffer>;
 }
 
 /** One contiguous byte range to fetch as a single request, covering `groups` row groups'
@@ -312,7 +321,8 @@ export type SignalSource = () => AbortSignal | undefined;
  * foreign abort, so the entry is dropped and the waiter simply rejected.
  */
 export interface ForeignAbortOptions {
-  /** Read at REJECTION time, so it names the plan that is current then. */
+  /** Read at REJECTION time, so it names the plan that is current then. A per-call
+   *  `signal` passed to `slice` takes precedence: it names the waiter's own read. */
   readonly signal?: SignalSource | undefined;
   /** Mutated in place; only {@link FetchStats.retriedAfterForeignAbort} is touched. Share
    *  the object the rest of the stack counts into. */
@@ -334,9 +344,11 @@ export interface ForeignAbortOptions {
  */
 function retryForeignAbort<T>(
   attempt: () => Promise<T>,
-  { signal: getSignal, stats }: ForeignAbortOptions,
+  { signal: accessor, stats }: ForeignAbortOptions,
+  own?: AbortSignal,
 ): Promise<T> {
   const first = attempt();
+  const getSignal: SignalSource | undefined = own === undefined ? accessor : () => own;
   if (getSignal === undefined) return first;
   return first.catch((e: unknown) => {
     if (!isAbort(e) || getSignal()?.aborted === true) throw e;
@@ -422,13 +434,13 @@ export function spanBuffer(
     return found >= 0 && end <= spans[found]!.end ? found : -1;
   };
 
-  const fetchSpan = (i: number): Promise<ArrayBuffer> => {
+  const fetchSpan = (i: number, signal: AbortSignal | undefined): Promise<ArrayBuffer> => {
     let promise = inflight.get(i);
     if (!promise) {
       // `Promise.resolve`: an AsyncBuffer may legally return the buffer synchronously
       // (`evictingCache` does, for a small whole-file read), and `.then` below needs a
-      // promise either way.
-      promise = Promise.resolve(inner.slice(spans[i]!.start, spans[i]!.end));
+      // promise either way. Issued with the signal of the caller that created the entry.
+      promise = Promise.resolve(inner.slice(spans[i]!.start, spans[i]!.end, signal));
       inflight.set(i, promise);
       const forget = (): void => { if (inflight.get(i) === promise) inflight.delete(i); };
       promise.then(forget, forget);
@@ -439,13 +451,13 @@ export function spanBuffer(
   return {
     byteLength: inner.byteLength,
     spans,
-    slice(start: number, end?: number): Awaitable<ArrayBuffer> {
+    slice(start: number, end?: number, signal?: AbortSignal): Awaitable<ArrayBuffer> {
       const hi = end ?? inner.byteLength;
       const i = spanFor(start, hi);
-      if (i < 0) return inner.slice(start, end);
+      if (i < 0) return inner.slice(start, end, signal);
       // Through the retry, not straight to the memo: the promise this caller is about to
       // join may belong to a plan that is already dead (see {@link ForeignAbortOptions}).
-      const promise = retryForeignAbort(() => fetchSpan(i), options);
+      const promise = retryForeignAbort(() => fetchSpan(i, signal), options, signal);
       if (spans[i]!.start === start && spans[i]!.end === hi) return promise;
       const offset = spans[i]!.start;
       return promise.then((buf) => buf.slice(start - offset, hi - offset));
@@ -493,12 +505,15 @@ export function evictingCache(
   const byteLength = inner.byteLength;
   const cache = new Map<string, Promise<ArrayBuffer>>();
 
-  const read = (key: string, start: number, end?: number): Promise<ArrayBuffer> => {
+  const read = (
+    key: string, start: number, end: number | undefined, signal: AbortSignal | undefined,
+  ): Promise<ArrayBuffer> => {
     const hit = cache.get(key);
     if (hit) return hit;
     // `Promise.resolve`: an AsyncBuffer may legally answer synchronously, and the eviction
-    // hook below needs something with `.catch`.
-    const promise = Promise.resolve(inner.slice(start, end));
+    // hook below needs something with `.catch`. Issued with the signal of the caller that
+    // created the entry.
+    const promise = Promise.resolve(inner.slice(start, end, signal));
     cache.set(key, promise);
     // Only on rejection, and only if this exact promise is still the cached one -- a retry
     // that has already replaced it must not be evicted by its predecessor's failure.
@@ -512,18 +527,19 @@ export function evictingCache(
   if (byteLength < minSize) {
     return {
       byteLength,
-      slice(start: number, end?: number): Promise<ArrayBuffer> {
-        return retryForeignAbort(() => read("whole", 0, byteLength), options)
+      slice(start: number, end?: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+        return retryForeignAbort(() => read("whole", 0, byteLength, signal), options, signal)
           .then((buf) => buf.slice(start, end));
       },
     };
   }
   return {
     byteLength,
-    slice(start: number, end?: number): Promise<ArrayBuffer> {
+    slice(start: number, end?: number, signal?: AbortSignal): Promise<ArrayBuffer> {
       // `cacheKey` still throws SYNCHRONOUSLY for an invalid range, exactly as before: the
       // retry calls its `attempt` inline rather than from a promise callback.
-      return retryForeignAbort(() => read(cacheKey(start, end, byteLength), start, end), options);
+      return retryForeignAbort(
+        () => read(cacheKey(start, end, byteLength), start, end, signal), options, signal);
     },
   };
 }
@@ -883,6 +899,9 @@ export interface RangeBufferOptions {
    * a superseded plan's RESULTS via a generation check is not enough on its own: the
    * requests themselves would run to completion, holding connections and buffers, and a few
    * seconds of zooming would stack thousands of live fetches -- enough to bring a tab down.
+   *
+   * A `signal` passed to `slice` itself takes precedence over this accessor (see
+   * {@link AsyncBuffer.slice}).
    */
   readonly signal?: (() => AbortSignal | undefined) | undefined;
   /** Range reads in flight at once; see the module docstring for why the default is 8 and
@@ -943,7 +962,7 @@ export function rangeBuffer(options: RangeBufferOptions): AsyncBuffer {
   const looksLikeRefusedHeader = (e: unknown): boolean =>
     e instanceof TypeError || (e instanceof Error && / 403 /.test(e.message));
 
-  const read = async (start: number, hi: number): Promise<ArrayBuffer> => {
+  const read = async (start: number, hi: number, own: AbortSignal | undefined): Promise<ArrayBuffer> => {
     stats.requests++;
     stats.bytes += hi - start;
     stats.inflight++;
@@ -951,7 +970,8 @@ export function rangeBuffer(options: RangeBufferOptions): AsyncBuffer {
     try {
       // Checked HERE, not before queueing: a read can sit in the gate for seconds while
       // the plan that wanted it is superseded, and issuing it then is pure waste.
-      const signal = getSignal?.();
+      // The caller's own read's signal when it passed one, else the accessor's.
+      const signal = own ?? getSignal?.();
       if (signal?.aborted) throw abortError("aborted before issue");
       const range = `bytes=${start}-${hi - 1}`;
       const headers: Record<string, string> = { Range: range };
@@ -1012,8 +1032,8 @@ export function rangeBuffer(options: RangeBufferOptions): AsyncBuffer {
 
   return {
     byteLength,
-    slice(start: number, end?: number): Promise<ArrayBuffer> {
-      return gate(() => read(start, end ?? byteLength));
+    slice(start: number, end?: number, signal?: AbortSignal): Promise<ArrayBuffer> {
+      return gate(() => read(start, end ?? byteLength, signal));
     },
   };
 }

@@ -20,6 +20,11 @@ It is a build-free page — plain ES modules, deck.gl and Arrow pulled from a CD
 import map — driving `COGeoParquetLayer` against artifacts read straight from object
 storage.
 
+deck.gl itself comes from its prebuilt bundle (`deck.gl/dist.min.js`), loaded once, with
+`viewer/deck-shim.js` handing that single copy to every `@deck.gl/*` import. Per-package CDN
+builds load several copies of deck.gl and luma.gl, and every layer then fails with a shader
+module name collision.
+
 Pick an artifact from the row above the map, or paste a URL into the viewer's own **load
 by URL** box (give it a `.parquet`, or the `.gpqm` directly). Any host that serves
 Range requests with CORS will do — see [Cloud storage](/guide/cloud-storage). Everything else in the
@@ -149,7 +154,9 @@ pasting anything:
 ```
 
 Either form works: point it at the `.parquet` and the page finds the manifest beside it
-(same name, `.gpqm`), or name the `.gpqm` directly and skip that probe. A `.parquet` with no
+(same name, `.gpqm`), or name the `.gpqm` and the page reads its companion `.parquet`. The
+companion probe runs either way: the source always looks for the manifest beside the
+Parquet, so naming the `.gpqm` saves no request. A `.parquet` with no
 manifest beside it is governed by the page's **missing manifest** toggle under the URL box
 (`plain` by default, which downloads the file whole; `error` to refuse instead);
 [`?missingManifest=error`](/guide/plain-geoparquet) presets the strict mode, and on the plain
@@ -158,7 +165,7 @@ from" row then reads `plain (whole file, <size>)`. On that path the **simplify**
 greyed out with a note saying it needs a co-geoparquet manifest (it is greyed the same way on an
 artifact built without `--vertex-err`, and the HUD's threshold row reads `n/a`), the
 "footer read" row reads `n/a`
-(parquet-wasm reads the file's metadata inside the wasm module), and the pin row reads
+(loaders.gl's `ParquetSource` reads the file's metadata itself, so those bytes are not counted), and the pin row reads
 `unpinned`. `?basemap=none|raster|vector` presets the basemap.
 
 ## Working on the viewer and the docs together

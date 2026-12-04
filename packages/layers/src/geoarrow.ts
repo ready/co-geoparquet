@@ -19,7 +19,7 @@
  *      not something any GeoArrow layer has an opinion about.
  *
  * Both operate on {@link FeatureBatch}, the shape any Parquet reader (hyparquet,
- * parquet-wasm, ...) would hand back after decoding a row range of the `geometry` +
+ * loaders.gl's `ParquetSource`, ...) would hand back after decoding a row range of the `geometry` +
  * `lod_level` columns -- deliberately NOT a hyparquet-specific type, so this package
  * does not need a Parquet-reading dependency of its own. See `view-plan.ts` for the
  * piece that stitches this together with `query.ts`'s `planView`.
@@ -775,6 +775,17 @@ function attributeData(name: string, column: AttributeColumn): Data {
     default:
       throw new Error(`geoarrow: attribute column "${name}" holds ${kind} values, which Arrow cannot hold`);
   }
+}
+
+/**
+ * The Arrow type {@link buildRecordBatch} gives an attribute column whose non-null values
+ * look like `sample` -- by running `sample` through the very function a real column goes
+ * through, so a schema announced up front cannot disagree with the batches read later
+ * (`source.ts`'s `getSchema`). `null`/`undefined` answers `Null`, exactly as an all-null
+ * column does; a nested sample throws, as the column would.
+ */
+export function attributeFieldType(name: string, sample: unknown): DataType {
+  return attributeData(name, [sample]).type;
 }
 
 /**

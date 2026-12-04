@@ -60,7 +60,7 @@ Keys written by `co-geoparquet` 0.2:
 | `vertex_err` | Present only on an artifact whose companion Parquet carries the optional `vertex_err` column (`vertex_err=True` / `--vertex-err`); absent otherwise, never `false`. The value is an object describing the quantisation — `{"encoding": "log2x8", "units": "grid"}`, plus `"feature_cap": true` on a stroke build — so a reader can decode the column without knowing which co-geoparquet version wrote it. When present, `fields` also carries `byte_length_verr`. See "`vertex_err`" below | geometry only, `--vertex-err` only |
 | `level_codes` | `[[min, max], ...]`, one pair per layer in layer order: the range of feature importance codes in that layer. Written only with `vertex_err.feature_cap`. See "Feature-capped codes" below | geometry only, `--selector stroke --vertex-err` only |
 | `attributes` | Present only on an artifact whose manifest addresses passthrough attribute columns (`--attribute-offsets`, on by default). A JSON array, one entry per addressed column, in the order their `byte_offset_attrN`/`byte_length_attrN` field pairs appear in `fields`. Each entry is `{"name": <column name>, "parquet_schema": [...]}`, the subtree copied verbatim out of the written file's footer in the same form as the top-level `parquet_schema`. Absent when nothing is addressed. See "Attribute columns" below | both |
-| `alpha`, `targets` | LOD assignment parameters (the point pipeline's density quota; the geometry pipeline ranks by feature area or class and cuts at `level_bytes` instead) | points only |
+| `alpha`, `targets` | LOD assignment parameters (the point pipeline's density quota; the geometry pipeline ranks by feature area, class or stroke and cuts at `level_bytes` instead) | points only |
 | `renderable_rows` | Rows with valid geometry | points only |
 | `kind` | `"geometry"` on geometry artifacts; absent on point artifacts | geometry only |
 | `features` | Features written. One row per feature, so always equal to `rows`; kept as a distinct key so a consumer never has to assume that | geometry only |
@@ -74,8 +74,9 @@ What that ladder produces, measured on the published artifacts (`docs/MEASUREMEN
 artifact — 4,370 California buildings, 5,250 California road segments, 12,510 LA road
 segments — because the cut is by bytes, not by count. On a point artifact, where the
 ladder is `targets` and the unit is rows, L0 is the first `level_bytes / 16` rows —
-131,072 at the default budget, a point being two float64 — which is 1.16 MB for 10.1M
-California addresses and 0.67 MB for 125M Overture places. L0 is what a reader fetches for
+131,072 at the default budget, a point being two float64. The two published point
+artifacts were built at a 125,000-row rung, where L0 is 1.16 MB for 10.1M California
+addresses and 0.67 MB for 125M Overture places. L0 is what a reader fetches for
 any view of the whole extent, so it is the number that decides a first paint.
 
 Added in 0.2, so a reader can decode geometry without the Parquet footer at all:
@@ -135,7 +136,8 @@ implementation wrote.
 `parquet_schema` are what let a reader skip the Parquet footer; a manifest that omits any of
 them is not rejected, it just costs a footer read. The reader reports which key sent it
 there — `packages/layers/src/hyparquet.ts`'s `planManifestGeometry` returns the reason,
-surfaced as `ready.footerReason` and `stats().source`. Renders either way, never silently.
+surfaced by `COGeoParquetSource` as `getTelemetry().source` and as `footerReason` in
+`getMetadata({ formatSpecificMetadata: true })`. Renders either way, never silently.
 
 ## A missing `encoding` key is significant
 
@@ -342,7 +344,7 @@ A geometry layer's `hilbert_start` breakpoints index each feature by the **centr
 its quantized bounding box, not by the box itself, so the curve position of a large
 polygon says nothing about how far it reaches. `max_extent` is what closes that gap: one
 int64 per row group, in order-31 grid units, holding `max(bbox_width, bbox_height)` over
-every feature in that row group (`io/geometry.py`'s `GeoArrowGeometry.feature_stats`).
+every feature in that row group (the `ext` column of `lod.py`'s `features_sql`).
 Storing the
 per-row-group bounding box instead would cost +72% on the manifest against this field's
 +17% — the four-vs-one array trade recorded in `manifest/format.py` — and the cheaper half
@@ -380,7 +382,7 @@ two ways in the manifest: the header key `vertex_err`, and the extra per-row-gro
 The structure the column is a flattening of — van Oosterom's BLG-tree, why an
 ancestor-capped Douglas–Peucker deviation is the one number a reader can threshold, and what
 the alternatives (a per-zoom vertex pyramid, a stored simplified geometry per level) would
-have cost instead — is written up in [BLG_TREE.md](BLG_TREE.md); this section specifies the
+have cost instead — is written up in [BLG_TREE.md](https://github.com/ready/co-geoparquet/blob/master/docs/BLG_TREE.md); this section specifies the
 bytes.
 
 A point artifact never carries it: a point *is* its own geometry, so there is no chord it
@@ -494,8 +496,8 @@ also no read. Never a failure, in any of those cases — un-thinned geometry is 
 correct answer, and the column's absence is a documented no-op. This is why a **plain
 GeoParquet** file (one with no companion manifest at all) is read with no simplification
 whatever its columns are called; `packages/layers/src/plain.ts` is the reference
-implementation of that path, and the repository README documents what it means for the
-layer's `simplify` prop.
+implementation of that path, and `docs/guide/plain-geoparquet.md` documents what it means
+for the layer's `simplify` prop.
 
 To thin geometry to a tolerance of `t` grid units, keep every vertex whose code is at
 least the code for `t`:
@@ -605,14 +607,15 @@ themselves have no container fields and *are* compared byte-for-byte.
 **The two pipelines stream differently**, because their per-feature cost differs:
 
 - **Lines and polygons (`GeometryPipeline`, `build/geometry_builder.py`)** — a four-stage path:
-  1. **Sidecar** (`GeoParquetReader.sidecar()`)
+  1. **Per-feature table** (`lod.features_sql`, built by `build/stages.py`'s `scan_features`)
      — a single DuckDB scan producing one small row per feature (`feature_index`, `lod_input`,
-     quantized bbox center/extent, `renderable`), computed via `ST_Area`/`ST_XMin`/etc. inside
-     the scan, without decoding any feature's full geometry into Python. Roughly 32 bytes/feature.
-  2. **LOD + Hilbert assignment** (`assign_levels`) — runs entirely over that small sidecar
-     (numpy arrays, not geometry), assigning `lod_level` and a Hilbert index per feature.
+     quantized bbox center/extent, vertex count, `renderable`), computed via `ST_Area`/`ST_XMin`/etc. inside
+     the scan, without decoding any feature's full geometry into Python.
+  2. **LOD + Hilbert assignment** (`assign_levels` / `lod.assign`) — DuckDB SQL over that
+     table in the same connection (no per-feature array reaches Python), assigning
+     `lod_level` and a Hilbert index per feature.
   3. **Spilling sort** (`stream_sorted`) — joins the assignment back to the source on
-     `feature_index` and streams `ORDER BY (lod_level, hilbert)` out via DuckDB's spilling
+     `feature_index` and streams `ORDER BY (lod_level, hilbert, feature_index)` out via DuckDB's spilling
      external sort under `memory_limit`/`temp_directory`.
   4. **Streaming write** — row-grouped by `build/rowgroup.py`'s byte-bounded planner: a row
      group closes at whichever comes first, `row_group_size` rows or `target_bytes` of
@@ -625,13 +628,13 @@ themselves have no container fields and *are* compared byte-for-byte.
   of temp files under a 600 MB-1 GB `memory_limit` and completes.
 
 - **Points (`PointPipeline`, `build/point_builder.py`)** — simpler, because a point's cost is
-  fixed-width and small. The ingest step already quantizes lon/lat and computes each row's
-  Hilbert index eagerly (16 bytes/row: `x`, `y`, `hilbert`) as part of ingest, before batching
-  begins. `PointBuilder` then runs LOD assignment in numpy over just those
-  three small columns, and DuckDB performs the same spilling `ORDER BY` as above, streamed
+  fixed-width and small. DuckDB quantizes lon/lat and computes each row's Hilbert index as
+  it reads the source (`PointSource`), so no copy of the input is written.
+  `PointBuilder` then runs LOD assignment in SQL (`lod.density_levels`) on the same
+  connection, and DuckDB performs the same spilling `ORDER BY` as above, streamed
   out via `to_arrow_reader` and row-grouped by row count alone (`row_group_size`) — point
-  rows are fixed-width, so `build/rowgroup.py`'s byte-bounded planner is unneeded here and
-  is not used by this path.
+  rows are fixed-width, so `build/rowgroup.py`'s cutter runs with no byte budget on
+  this path.
 
 ## Command line
 
@@ -644,15 +647,17 @@ console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.s
 
 `co-geoparquet build --help`:
 
-    usage: co-geoparquet build [-h] [--manifest MANIFEST] [--encoding {geoarrow,wkb}]
-                      [--lod-column] [--vertex-err]
-                      [--row-group-size N] [--threads N] [--memory-limit SIZE]
-                      [--target-bytes N] [--selector {area,class,stroke}]
-                      [--class-order A,B,C] [--feature-levels N] [--level-bytes N]
-                      [--level-ratio N] [--attribute-offsets A,B|none]
-                      [--batch-size N] [--targets N,N,...]
-                      [--alpha F] [--batch-rows N] [--spill-dir DIR]
-                      input output
+    usage: co-geoparquet build [-h] [--manifest MANIFEST]
+                               [--encoding {geoarrow,wkb}] [--lod-column]
+                               [--vertex-err] [--row-group-size N] [--threads N]
+                               [--memory-limit SIZE] [--target-bytes N]
+                               [--selector {area,class,stroke}]
+                               [--class-order A,B,C] [--feature-levels N]
+                               [--level-bytes N] [--level-ratio N]
+                               [--attribute-offsets A,B|none] [--batch-size N]
+                               [--targets N,N,...] [--alpha F] [--batch-rows N]
+                               [--spill-dir DIR]
+                               input output
 
     positional arguments:
       input                 source GeoParquet file
@@ -666,8 +671,9 @@ console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.s
                             geometry encoding to write (default: geoarrow)
       --lod-column          also write the per-row lod_level column into the
                             output Parquet (default: off — the manifest's layer
-                            index is the level, so no co-geoparquet reader reads it; turn
-                            it on for LOD filtering in a plain GeoParquet reader)
+                            index is the level, so no co-geoparquet reader reads
+                            it; turn it on for LOD filtering in a plain GeoParquet
+                            reader)
       --vertex-err          [lines/polygons] also write the per-vertex vertex_err
                             column - each vertex's Douglas-Peucker importance as a
                             log-quantised byte, in order-31 grid units, aligned
@@ -683,11 +689,14 @@ console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.s
       --selector {area,class,stroke}
                             [lines/polygons] feature LOD selector (default: stroke
                             for lines, area for polygons)
-      --class-order A,B,C   [lines/polygons] comma-separated class names, coarsest
-                            first; required when --selector=class, otherwise
-                            unused
-      --feature-levels N    [lines/polygons] number of feature LOD levels
-                            (default: 4)
+      --class-order A,B,C   [lines/polygons] comma-separated values of the input's
+                            `class` column, coarsest first; required with
+                            --selector=class. With the stroke selector (lines'
+                            default) it ranks strokes by class before length and
+                            chains segments only within one class
+      --feature-levels N    [lines/polygons] number of budgeted LOD levels before
+                            the remainder level (default: as many as the data
+                            needs; 4 with --level-bytes none)
       --level-bytes N       [lines/polygons] cumulative geometry-byte budget for
                             LOD level 0, the first paint a reader always fetches;
                             each level above gets --level-ratio times more
@@ -701,17 +710,16 @@ console script (`packages/write/src/co_geoparquet/cli.py`, wired via `[project.s
                             the Parquet footer (default: every eligible column;
                             'none' disables). Each column grows the manifest by
                             about a fifth, so narrow this on a wide input
-      --batch-size N        [lines/polygons] rows per streamed batch
-                            (default: 100000)
+      --batch-size N        [lines/polygons] rows per streamed batch (default:
+                            100000)
       --targets N,N,...     [points] comma-separated cumulative row-count ladder
                             for LOD levels, e.g. 1000,5000,20000 (default: a
                             built-in ladder)
       --alpha F             [points] density/rank blend for LOD assignment, 0..1
                             (default: 0.6)
-      --batch-rows N        [points] rows per streamed batch
-                            (default: 200000)
-      --spill-dir DIR       [points] directory for spill files
-                            (default: system temp)
+      --batch-rows N        [points] rows per streamed batch (default: 200000)
+      --spill-dir DIR       directory DuckDB spills its sort to when it outgrows
+                            --memory-limit (default: its own temporary directory)
 
 `co-geoparquet inspect --help`:
 
@@ -969,9 +977,9 @@ Not adopted, for three reasons:
 **Memory is not an argument for it either.** The build never holds the input whole: it reads
 through `io/reader.py`'s `GeoParquetReader` in batches, decoding each with
 `io/geometry.py`'s `GeoArrowGeometry.from_wkb`, and the line/polygon path takes its
-LOD-assignment inputs from a small per-feature sidecar (`GeoParquetReader.sidecar()`)
-rather than from decoded geometry at all. Quantize and Hilbert run over one batch's
-coordinates, so the memory a faster encoder might save is already not being spent. A case
+LOD-assignment inputs from a small per-feature table (`lod.features_sql`) inside DuckDB
+rather than from decoded geometry at all. Quantize and Hilbert run in DuckDB SQL (A.2a),
+so the memory a faster encoder might save is already not being spent. A case
 for `lindel` would have to rest on speed, which (1) above rules out.
 
 ## A.2a What the writer does now: its own SQL macro

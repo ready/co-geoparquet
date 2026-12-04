@@ -1,10 +1,10 @@
 /**
- * @ready.net/co-geoparquet-layers — manifest decoder and viewport query planner for GPQM3.
+ * @ready.net/co-geoparquet-layers — manifest decoder, viewport query planner and loaders.gl `DataSource` for GPQM3.
  *
  * See docs/FORMAT.md for the normative GPQM3 spec.
  */
 
-export const VERSION = "0.2.0" as const; // x-release-please-version
+export { VERSION } from "./version.js";
 
 export { SCALE, MAX_LAT, ORDER, lonlatToXY, xyToLonLat } from "./mercator.js";
 export type { GridXY, LonLat } from "./mercator.js";
@@ -26,6 +26,17 @@ export type {
 } from "./manifest.js";
 
 export { readManifest } from "./io.js";
+
+// The loaders.gl v5 `DataSource`. `source.ts` imports no Parquet reader statically (the
+// manifest path reaches `hyparquet.ts`, the plain path `plain.ts`, both through dynamic
+// imports), so this is safe in the barrel.
+export {
+  COGeoParquetSource,
+  COGeoParquetSourceLoader,
+  DEFAULT_BUDGET,
+  createCOGeoParquetSource,
+} from "./source.js";
+export type { COGeoParquetExplain, COGeoParquetReadOptions, COGeoParquetSourceOptions, ManifestReader } from "./source.js";
 
 // The range-fetch stack (`buffer.ts`), which imports nothing at all -- no Parquet reader,
 // no deck.gl, no Arrow -- so it is safe in this barrel and usable on its own by anything
@@ -69,14 +80,14 @@ export type {
   Span,
 } from "./buffer.js";
 
-// `hyparquet.ts` is deliberately NOT re-exported here: it is one of the two modules in
+// `hyparquet.ts` is deliberately NOT re-exported here (its subpath is deprecated): it is one of the two modules in
 // this package with a Parquet-reading dependency, and the whole point of its separate
 // `@ready.net/co-geoparquet-layers/hyparquet` export path is that importing anything from "@ready.net/co-geoparquet-layers"
 // must not require `hyparquet`/`hyparquet-compressors` to be installed (they are optional
 // peer dependencies). See that module's own docstring.
 //
-// `plain.ts` (`@ready.net/co-geoparquet-layers/plain`) is out for the same reason and the other Parquet
-// reader: it statically imports `parquet-wasm`, whose wasm binary is 5.5 MB, and it exists
+// `plain.ts` (`@ready.net/co-geoparquet-layers/plain`, also deprecated) is out for the same reason and the other Parquet
+// reader: it statically imports `@loaders.gl/tables`, an optional peer, and it exists
 // only for a manifest-LESS file -- so a consumer who only ever opens real artifacts must
 // not be made to install it. `layers.ts` reaches it through a dynamic import on the plain
 // path alone, exactly as it reaches `hyparquet.ts`. `UnsupportedGeoParquetError`, which is
@@ -95,13 +106,12 @@ export type { Bbox, PlannedLevel, PlanViewOptions, ViewPlan } from "./query.js";
 // They carry this package's Arrow-building and viewport-plan-to-fetch plumbing, but that
 // plumbing is an implementation detail of `layers.ts`'s `COGeoParquetLayer` -- a deck.gl
 // consumer never needs to think in terms of "geometry nesting depth" or build a
-// `RecordBatch` by hand, only to pass `manifestUrl`/`manifest` + `fetchRowGroup` to the
+// `RecordBatch` by hand, only to pass a `source` to the
 // layer and let it pick the right sublayer from what the data actually contains. Their
 // tests import them directly (e.g. "../src/geoarrow.js"), as does `layers.ts`.
 // `qMinForZoom`/`simplifyBatch`/`VERTEX_ERR_KEEP` stay behind that line
 // too: a `COGeoParquetLayer` consumer says `simplify: 1` and reads the threshold back off
-// `onLodLoad`'s `qMin`, and the only caller that needs the functions themselves is one
-// driving `loadViewPlan` by hand -- which is already importing `view-plan.js` by path.
+// `onLodLoad`'s `qMin`.
 
 // `COGeoParquetLayer` (layers.ts) is deliberately NOT re-exported from this barrel either,
 // for a second, independent reason: importing it pulls in
@@ -130,11 +140,8 @@ export {
 export type {
   COGeoParquetColumn,
   COGeoParquetFetchStats,
-  COGeoParquetFetcher,
-  COGeoParquetSource,
   COGeoParquetLoadStats,
   GeometrySource,
-  ManifestSource,
   MissingManifestMode,
   ParquetSourcePlan,
 } from "./layer-support.js";

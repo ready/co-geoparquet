@@ -108,7 +108,7 @@ byte unchanged):
 - Manifest: the layer arrays gain `byte_length_verr` (the chunk's length; its offset is
   `byte_offset_geom − byte_length_verr`), and the header gains
   `vertex_err: {"encoding": "log2x8", "units": "grid"}`. `num_values` already equals the vertex
-  count. Full wire contract in [FORMAT.md](FORMAT.md).
+  count. Full wire contract in [FORMAT.md](https://github.com/ready/co-geoparquet/blob/master/docs/FORMAT.md).
 
 **Reader** (`@ready.net/co-geoparquet-layers`, `COGeoParquetLayer` prop `simplify: number | false`, default `1`):
 
@@ -122,14 +122,17 @@ byte unchanged):
 - **Thin vertices, never features.** The LOD ladder decides *which* features a zoom shows;
   `vertex_err` decides *how many vertices* each keeps. A ring whose surviving set would fall
   below four vertices keeps its three most important vertices plus closure instead (a line keeps
-  its endpoints, which are 255 anyway), so rings stay closed and nothing disappears. The floor
+  its endpoints, which are 255 on an ordinary build), so rings stay closed and nothing disappears. The floor
   preserves monotonicity: thinning at `q` and then at `q′ ≥ q` equals thinning at `q′` directly.
+  The one exception is a line artifact built with `--selector stroke` (the default for lines),
+  whose header sets `vertex_err.feature_cap` and `level_codes`: each line's codes are capped at
+  its stroke's importance, and a line whose every code falls below both `qMin` and layer 0's
+  lowest code is hidden (FORMAT.md, "Feature-capped codes").
 - Batches are rebuilt from the decode cache whenever the zoom changes `qMin` (about every ⅛ of a
   zoom level); no refetch. Without a manifest (plain GeoParquet mode) neither `vertex_err` nor
   `simplify` applies.
 
-Measured on the 2.96 M-feature LA buildings artifact rebuilt with `--vertex-err`
-(`docs/MEASUREMENTS.md` has the harness):
+Measured on the 2.96 M-feature LA buildings artifact rebuilt with `--vertex-err`:
 
 | view | qMin | vertices decoded → drawn | features |
 |---|---|---|---|
