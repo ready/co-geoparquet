@@ -1,0 +1,1 @@
+import{b as t,c as i}from"./chunk-LF76Q4D2.js";function c(r,f,a){let e=a?.expectedSize;if(e!==void 0&&(!Number.isSafeInteger(e)||e<0||e>2147483647))throw new i(t.InvalidArg,r,`${f} expectedSize must be an integer 0..2147483647 (output capacity)`)}export{c as a};

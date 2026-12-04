@@ -26,8 +26,11 @@
  * `footerBytes` counts what opening read. A caller that has the serialized `FileMetaData`
  * already can pass it as `footer` (bytes, or a URL fetched through the same `fetch`); it is
  * forwarded as `parquet.footer` (with `fileByteLength`/`objectVersion.etag` only when the
- * caller supplied them too). A `@loaders.gl/tables` that does not know the option ignores it
- * and reads the footer anyway; `footerBytes` then shows that rather than claiming 0.
+ * caller supplied them too). With all three, opening sends no request for the Parquet object;
+ * with the footer alone, `ParquetSource` makes one one-byte probe for the size and ETag.
+ * The option needs a `@loaders.gl/tables` with visgl/loaders.gl#4725 (after 5.0.4); an older
+ * one ignores it and reads the footer anyway, and `footerBytes` then shows that rather than
+ * claiming 0.
  *
  * ## `@loaders.gl/tables` is an OPTIONAL peer dependency
  *

@@ -1,0 +1,1 @@
+import{b as o}from"./chunk-ENSZQIQR.js";import"./chunk-LSZHIJRK.js";import"./chunk-YMQQU4TK.js";import"./chunk-52WEENT7.js";import"./chunk-EMBIDUMY.js";var s=class extends o{constructor(r={}){super({name:"bzip2",extensions:["bz2"],contentEncodings:["bzip2"]},()=>import("./decompress-5JFP5YLK.js"),r)}};var t=class extends s{};export{t as BZip2Decompressor};

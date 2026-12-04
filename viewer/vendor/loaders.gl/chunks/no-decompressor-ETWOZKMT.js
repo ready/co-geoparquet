@@ -1,0 +1,1 @@
+import{b as s}from"./chunk-LSZHIJRK.js";import"./chunk-YMQQU4TK.js";import"./chunk-52WEENT7.js";import"./chunk-EMBIDUMY.js";var n=class extends s{name="uncompressed";extensions=[];contentEncodings=[];isSupported=!0;constructor(e={}){super(e)}decompressSync(e){return e}};export{n as NoDecompressor};

@@ -1,0 +1,1 @@
+import{a as o}from"./chunk-ENSZQIQR.js";import"./chunk-LSZHIJRK.js";import"./chunk-YMQQU4TK.js";import"./chunk-52WEENT7.js";import"./chunk-EMBIDUMY.js";var s=class extends o{constructor(r={}){super({name:"xz",extensions:["xz","lzma"],contentEncodings:["xz"]},()=>import("./compress-SGWA2YL2.js"),r)}};var t=class extends s{};export{t as XZCompressor};

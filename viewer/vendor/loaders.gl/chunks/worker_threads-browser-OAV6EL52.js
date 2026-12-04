@@ -1,0 +1,1 @@
+import"./chunk-EMBIDUMY.js";var t=class{constructor(...e){let r=globalThis.process?.getBuiltinModule?.("node:worker_threads").Worker;if(r)return new r(...e)}terminate(){}},n=null;export{t as NodeWorker,n as parentPort};

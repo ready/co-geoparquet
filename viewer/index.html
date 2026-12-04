@@ -163,6 +163,12 @@
      only when a pasted `.parquet` has no `.gpqm` beside it and `missingManifest` is `plain`.
      There is no wasm binary to resolve. Nothing on the manifest path touches them.
 
+     The five `@loaders.gl/*` entries map to ./vendor/loaders.gl/, a local esbuild bundle of
+     unreleased loaders.gl master (for visgl/loaders.gl#4725, ParquetSource's supplied
+     footer), split so the five entries share one copy of every module. `apache-arrow` stays
+     external, so it resolves through this map like everything else. How to rebuild it, and
+     how to go back to esm.sh once a release has the change: viewer/vendor/README.md.
+
      LOAD-BEARING: there is exactly one deck.gl on this page. deck.gl's prebuilt bundle is
      loaded as a classic script just below, before any module runs, and every `@deck.gl/*`
      specifier maps to ./deck-shim.js, which re-exports `globalThis.deck`. Per-package esm.sh
@@ -185,14 +191,14 @@
     "@deck.gl/extensions": "./deck-shim.js",
     "@deck.gl/mesh-layers": "./deck-shim.js",
     "@geoarrow/deck.gl-geoarrow": "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?external=@deck.gl/core,@deck.gl/layers,@deck.gl/geo-layers,@deck.gl/aggregation-layers,apache-arrow",
-    "@loaders.gl/core/geoarrow": "https://esm.sh/@loaders.gl/core@5.0.4/geoarrow?deps=apache-arrow@21.2.0",
-    "@loaders.gl/core/loader-utils": "https://esm.sh/@loaders.gl/core@5.0.4/loader-utils?deps=apache-arrow@21.2.0",
-    "@loaders.gl/core/schema-utils": "https://esm.sh/@loaders.gl/core@5.0.4/schema-utils?deps=apache-arrow@21.2.0",
+    "@loaders.gl/core/geoarrow": "./vendor/loaders.gl/core-geoarrow.js",
+    "@loaders.gl/core/loader-utils": "./vendor/loaders.gl/core-loader-utils.js",
+    "@loaders.gl/core/schema-utils": "./vendor/loaders.gl/core-schema-utils.js",
     "hyparquet": "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/+esm",
     "hyparquet/src/thrift.js": "https://cdn.jsdelivr.net/npm/hyparquet@1.29.2/src/thrift.js",
     "hyparquet-compressors": "https://cdn.jsdelivr.net/npm/hyparquet-compressors@1.1.1/+esm",
-    "@loaders.gl/core": "https://esm.sh/@loaders.gl/core@5.0.4?deps=apache-arrow@21.2.0",
-    "@loaders.gl/tables/parquet": "https://esm.sh/@loaders.gl/tables@5.0.4/parquet?deps=@loaders.gl/core@5.0.4,apache-arrow@21.2.0"
+    "@loaders.gl/core": "./vendor/loaders.gl/core.js",
+    "@loaders.gl/tables/parquet": "./vendor/loaders.gl/tables-parquet.js"
   }
 }
 </script>

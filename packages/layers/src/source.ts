@@ -122,9 +122,17 @@ export type COGeoParquetSourceOptions = DataSourceOptions & {
     /** EXPERIMENTAL, `reader: "loaders.gl"` only: the file's serialized Parquet
      *  `FileMetaData` (thrift bytes, possibly trimmed to the columns read), or a URL to fetch
      *  them from through this source's `fetch`, forwarded to `ParquetSource` as
-     *  `parquet.footer` so it can skip reading the footer. A `@loaders.gl/tables` that does
-     *  not support the option ignores it. */
+     *  `parquet.footer` so it never reads the header or footer. Needs a `@loaders.gl/tables`
+     *  with visgl/loaders.gl#4725 (after 5.0.4); an older one ignores it and reads the footer. */
     footer?: ArrayBuffer | Uint8Array | string;
+    /** EXPERIMENTAL, with `footer`: the Parquet object's size in bytes, forwarded as
+     *  `parquet.fileByteLength`. With `etag` too, opening sends no request for the object;
+     *  without both, `ParquetSource` makes a one-byte probe to learn them. */
+    fileByteLength?: number;
+    /** EXPERIMENTAL, with `footer`: the Parquet object's ETag, forwarded as
+     *  `parquet.objectVersion.etag`. Every range response must carry it, so a replaced object
+     *  fails with a stale-footer error instead of decoding against old offsets. */
+    etag?: string;
   };
 };
 
@@ -477,6 +485,7 @@ export class COGeoParquetSource
     const parquetUrl = this.url;
     const {
       missingManifest = "plain", columns = [], concurrency, cacheBytes, reader = "hyparquet", footer,
+      fileByteLength, etag,
     } = this.options.cogeoparquet ?? {};
     if (reader !== "hyparquet" && reader !== "loaders.gl") {
       throw new Error(`COGeoParquetSource: unknown reader ${JSON.stringify(reader)}; expected "hyparquet" or "loaders.gl"`);
@@ -501,6 +510,8 @@ export class COGeoParquetSource
           ...(concurrency === undefined ? {} : { concurrency }),
           ...(cacheBytes === undefined ? {} : { cacheBytes }),
           ...(footer === undefined ? {} : { footer }),
+          ...(fileByteLength === undefined ? {} : { fileByteLength }),
+          ...(etag === undefined ? {} : { etag }),
           // As on the hyparquet reader: a no-op without the column.
           vertexErr: true,
           fetchImpl,

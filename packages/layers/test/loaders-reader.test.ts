@@ -319,6 +319,44 @@ fixtureTest(["polygons_verr.parquet", "polygons_verr.gpqm"], "footer: bytes and 
   }
 });
 
+fixtureTest(["polygons_verr.parquet", "polygons_verr.gpqm"], "footer + fileByteLength + etag: opening sends no request for the Parquet object; a changed ETag is a stale footer", async () => {
+  const server = await httpFileServer(DATA);
+  const file = path.join(DATA, "polygons_verr.parquet");
+  const footer = footerOf(file);
+  const fileByteLength = statSync(file).size;
+  const parquetRequests: string[] = [];
+  const watched = ((input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith(".parquet")) parquetRequests.push(new Headers(init?.headers).get("Range") ?? "(whole)");
+    return fetch(input, init);
+  }) as typeof fetch;
+  const reference = open(server.origin, "polygons_verr", "hyparquet");
+  const supplied = open(server.origin, "polygons_verr", "loaders.gl",
+    { footer, fileByteLength, etag: '"plain-test"' }, { fetch: watched });
+  const stale = open(server.origin, "polygons_verr", "loaders.gl",
+    { footer, fileByteLength, etag: '"replaced"' });
+  try {
+    await supplied.getMetadata();
+    assert.deepEqual(parquetRequests, [], "opening read neither the header, the footer nor a probe");
+    assert.equal(supplied.getTelemetry().footerBytes, 0);
+
+    const explained = await reference.explain({ simplify: false });
+    const expected = await collect(reference.readRowGroups(explained.viewPlan, { simplify: explained.simplify }));
+    const got = await collect(supplied.readRowGroups(explained.viewPlan, { simplify: explained.simplify }));
+    assert.deepEqual([...got.keys()].sort(), [...expected.keys()].sort());
+    for (const [key, item] of expected) assertSamePart(item.part!, got.get(key)!.part!, key);
+    assert.ok(parquetRequests.length > 0, "the reads themselves went to the object");
+
+    await assert.rejects(
+      () => collect(stale.readRowGroups(explained.viewPlan, { simplify: explained.simplify })),
+      /stale footer/);
+  } finally {
+    await quiesce(reference, supplied, stale);
+    for (const source of [reference, supplied, stale]) await source.close();
+    await server.close();
+  }
+});
+
 // ---- cancellation ----------------------------------------------------------------------------
 
 fixtureTest(["tx.parquet", "tx.gpqm"], "abort mid-read: iteration ends as a plan abort and queued reads are never issued", async () => {

@@ -1,0 +1,1 @@
+import{a as r}from"./chunk-ENSZQIQR.js";import"./chunk-LSZHIJRK.js";import"./chunk-YMQQU4TK.js";import"./chunk-52WEENT7.js";import"./chunk-EMBIDUMY.js";var s=class extends r{constructor(e={}){super({name:"snappy"},()=>import("./compress-FWPE6N63.js"),e)}};var o=class extends s{};export{o as SnappyCompressor};

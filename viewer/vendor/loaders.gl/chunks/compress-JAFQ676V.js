@@ -1,0 +1,1 @@
+import{a as r,c as e,d as s}from"./chunk-LF76Q4D2.js";import"./chunk-EMBIDUMY.js";var o=s(r.Lz4Raw,"lz4_raw",new URL("../../lz4/compress/lz4.wasm",import.meta.url)),t=o.compress,n=o.compressSync,c=o.preload,i=o.version;export{e as CompressError,t as compress,n as compressSync,c as preload,i as version};
