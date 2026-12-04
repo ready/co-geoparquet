@@ -1,5 +1,38 @@
 # Changelog
 
+## [0.3.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.2.0...co-geoparquet-layers-v0.3.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** the `./hyparquet` subpath export, `createHyparquetFetcher` and the `reader: "hyparquet" | "loaders.gl"` source option are removed, and `@loaders.gl/tables` is now a required peer dependency while `hyparquet` and `hyparquet-compressors` are no longer used. Use `COGeoParquetSource` or `COGeoParquetLayer`, drop the `reader` option, and install `@loaders.gl/tables`. feat(write): embed trimmed parquet footer in manifests feat(write): add embed-footer command for existing artifacts fix(layers): raise ObjectChangedError on plain path when file changes
+* **layers:** the optional peer dependency parquet-wasm is replaced by @loaders.gl/tables (^5.0.4). Apps that open manifest-less GeoParquet must install @loaders.gl/tables instead of parquet-wasm and map @loaders.gl/tables/parquet in their import map. Peer ranges rise to @deck.gl/core ^10.0.0-alpha.3 and @loaders.gl/core ^5.0.3. The @loaders.gl/core npm override is no longer needed; only the @geoarrow/deck.gl-geoarrow override remains.
+
+### Features
+
+* **layers:** open loaders.gl reader from a supplied parquet footer ([#39](https://github.com/ready/co-geoparquet/issues/39)) ([0b8de43](https://github.com/ready/co-geoparquet/commit/0b8de436b7c044a8f817e48f6b3fac026961e425))
+
+
+### Bug Fixes
+
+* **viewer:** keep filled polygons drawing after switching from outline ([5da0eb5](https://github.com/ready/co-geoparquet/commit/5da0eb57254226afc7b21a468084a28c55f77894))
+
+
+### Performance Improvements
+
+* **layers:** pass concurrency to ParquetSource reads on the plain path ([5da0eb5](https://github.com/ready/co-geoparquet/commit/5da0eb57254226afc7b21a468084a28c55f77894))
+* **layers:** send plain-path reads through core.fetch and abort in flight ([5da0eb5](https://github.com/ready/co-geoparquet/commit/5da0eb57254226afc7b21a468084a28c55f77894))
+
+
+### Build System
+
+* **deps:** vendor unreleased loaders.gl build for viewer and layers ([0b8de43](https://github.com/ready/co-geoparquet/commit/0b8de436b7c044a8f817e48f6b3fac026961e425))
+
+
+### Continuous Integration
+
+* **layers:** read the version stamp from src/version.ts ([5da0eb5](https://github.com/ready/co-geoparquet/commit/5da0eb57254226afc7b21a468084a28c55f77894))
+
 ## [0.2.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.1.4...co-geoparquet-layers-v0.2.0) (2026-11-17)
 
 

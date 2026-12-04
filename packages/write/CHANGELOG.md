@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.2.0...co-geoparquet-v0.3.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** the `./hyparquet` subpath export, `createHyparquetFetcher` and the `reader: "hyparquet" | "loaders.gl"` source option are removed, and `@loaders.gl/tables` is now a required peer dependency while `hyparquet` and `hyparquet-compressors` are no longer used. Use `COGeoParquetSource` or `COGeoParquetLayer`, drop the `reader` option, and install `@loaders.gl/tables`. feat(write): embed trimmed parquet footer in manifests feat(write): add embed-footer command for existing artifacts fix(layers): raise ObjectChangedError on plain path when file changes
+
+### Features
+
+* **layers:** open loaders.gl reader from a supplied parquet footer ([#39](https://github.com/ready/co-geoparquet/issues/39)) ([0b8de43](https://github.com/ready/co-geoparquet/commit/0b8de436b7c044a8f817e48f6b3fac026961e425))
+
+
+### Build System
+
+* **deps:** vendor unreleased loaders.gl build for viewer and layers ([0b8de43](https://github.com/ready/co-geoparquet/commit/0b8de436b7c044a8f817e48f6b3fac026961e425))
+
 ## [0.2.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.1.7...co-geoparquet-v0.2.0) (2026-11-17)
 
 
