@@ -25,16 +25,21 @@ deck.gl itself comes from its prebuilt bundle (`deck.gl/dist.min.js`), loaded on
 builds load several copies of deck.gl and luma.gl, and every layer then fails with a shader
 module name collision.
 
-Pick an artifact from the row above the map, or paste a URL into the viewer's own **load
-by URL** box (give it a `.parquet`, or the `.gpqm` directly). Any host that serves
-Range requests with CORS will do — see [Cloud storage](/guide/cloud-storage). Everything else in the
-HUD is live: the LOD level bars, the plan, the request and byte counters, the simplify
-control, and the column picker.
+Pick an artifact from the row above the map, or paste a URL into the viewer's own **Open a
+URL** box (give it a `.parquet`, or the `.gpqm` directly). Any host that serves Range
+requests with CORS will do; see [Cloud storage](/guide/cloud-storage).
 
-The panel leads with what the current view cost and what the manifest answered. The rest —
-attribute columns, the view controls (simplify, budget, basemap) and the Hilbert overlay —
-is collapsed until you open it, and the explanation of any label is on the label: hover or
-tab to one with a dotted underline and it says what the number means.
+The left panel leads with **This view**: the bytes the current view cost, the share of the
+file read so far, and the features and row groups drawn. Below it are the layer types the
+geometry supports, then **Display** (basemap, feature budget, simplify) and **Colour by
+column**, both collapsed. Labels with an explanation show a help cursor; hover or focus one
+to read it.
+
+**Show internals** opens a second panel for people working on the format: the plan (level
+of detail, Hilbert ranges, vertices), the source (where the footer came from, footer bytes,
+ETag, cache), the manifest queries behind each view, a row-group inspector, the Hilbert
+curve overlay, and the missing-manifest setting. `?internals=1` opens it from a link, and
+the choice is remembered per browser.
 
 ## What to look at
 
@@ -49,8 +54,8 @@ tab to one with a dotted underline and it says what the number means.
 - **Raising the budget changes everything.** Statewide CA buildings is 8 row groups /
   1.70 MB at a 5,000-row budget and 512 row groups / 103.90 MB at 500,000
   ([Measurements §6](/MEASUREMENTS)).
-- **Asking for a column costs the footer once — on these presets.** Use "list columns" and
-  then colour by one: the "offsets from" row in the HUD flips from `manifest` to `footer`,
+- **Asking for a column costs the footer once — on these presets.** Use "List columns" and
+  then colour by one: the "Footer from" row under Internals flips from `manifest` to `footer`,
   because none of the published artifacts addresses its attribute columns. Build with
   `--attribute-offsets` (the default) and the row stays on `manifest`
   ([Attribute columns](/guide/attributes#what-it-costs)).
@@ -131,8 +136,7 @@ node viewer/devserver.mjs [port] [logfile]
 # then open http://127.0.0.1:5199/viewer/index.html
 ```
 
-The standalone viewer ships with one dataset button, the bundled Texas artifact. To get a
-row of them, copy `viewer/datasets.local.example.js` to `viewer/datasets.local.js` and put
+The standalone viewer ships with one dataset, the bundled Texas artifact. To list more, copy `viewer/datasets.local.example.js` to `viewer/datasets.local.js` and put
 your own bucket in it:
 
 ```sh
@@ -157,16 +161,15 @@ Either form works: point it at the `.parquet` and the page finds the manifest be
 (same name, `.gpqm`), or name the `.gpqm` and the page reads its companion `.parquet`. The
 companion probe runs either way: the source always looks for the manifest beside the
 Parquet, so naming the `.gpqm` saves no request. A `.parquet` with no
-manifest beside it is governed by the page's **missing manifest** toggle under the URL box
-(`plain` by default, which downloads the file whole; `error` to refuse instead);
-[`?missingManifest=error`](/guide/plain-geoparquet) presets the strict mode, and on the plain
-path the HUD's "offsets
-from" row then reads `plain (whole file, <size>)`. On that path the **simplify** control is
-greyed out with a note saying it needs a co-geoparquet manifest (it is greyed the same way on an
-artifact built without `--vertex-err`, and the HUD's threshold row reads `n/a`), the
-"footer read" row reads `n/a`
-(loaders.gl's `ParquetSource` reads the file's metadata itself, so those bytes are not counted), and the pin row shows
-the file's `ETag` as on the manifest path (`unpinned` when the host exposes none). `?basemap=none|raster|vector` presets the basemap.
+manifest beside it is governed by **Internals > Missing manifest** (**Read whole** by
+default, which downloads the file whole; **Stop** to refuse instead);
+[`?missingManifest=error`](/guide/plain-geoparquet) presets the strict mode. On the plain
+path the "Footer from" row reads `none (whole file read)`, the **Simplify lines** control is
+greyed out with a note saying it needs a co-geoparquet artifact (it is greyed the same way on
+an artifact built without `--vertex-err`, and the threshold row reads `n/a`), "Footer bytes
+read" reads `n/a` (loaders.gl's `ParquetSource` reads the file's metadata itself, so those
+bytes are not counted), and the ETag row shows the file's `ETag` as on the manifest path
+(`not exposed` when the host hides it). `?basemap=none` turns the basemap off.
 
 ## Working on the viewer and the docs together
 
