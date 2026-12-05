@@ -90,9 +90,9 @@ export class ManifestInspector {
     const head = m
       ? `
       <div class="mi-head">
-        <b>${m.layers.length}</b> layers holding
-        <b>${fmt(m.layers.reduce((a, l) => a + rowCountOf(l).length, 0))}</b> row groups,
-        indexed at order <b>${m.header.order ?? "–"}</b>
+        <b>${m.layers.length}</b> levels, <b>${fmt(m.layers.reduce((a, l) => a + rowCountOf(l).length, 0))}</b>
+        row groups, Hilbert order <b>${m.header.order ?? "–"}</b>. Bars show the row groups
+        this view selected at each level.
       </div>`
       : "";
 
@@ -113,29 +113,26 @@ export class ManifestInspector {
     const last = this.log[0];
     const q = last
       ? `
-      <div class="mi-step"><span>1. bbox → grid</span>
+      <div class="mi-step"><span>1. Viewport to grid cells</span>
         <code>x ${fmt(last.box[0])}‥${fmt(last.box[2])}<br>y ${fmt(last.box[1])}‥${fmt(last.box[3])}</code></div>
-      <div class="mi-step"><span>2. grid → hilbert ranges (${last.ranges.length})</span>
+      <div class="mi-step"><span>2. Cells to ${last.ranges.length} Hilbert ranges</span>
         <code>${
           last.ranges
             .slice(0, 3)
             .map(([a, b]) => `[${short(a)}, ${short(b)})`)
-            .join("<br>") || "—"
+            .join("<br>") || "none"
         }${last.ranges.length > 3 ? `<br>+${last.ranges.length - 3} more` : ""}</code></div>
-      <div class="mi-step"><span>3. budget → level L${last.level}</span>
-        <code>fetched (row_count sum): ${fmt(last.plannedRows)} rows<br>
-          budget charged against (row_count × covered fraction): ${fmt(last.estimatedRows)} rows
-          <span class="mi-d">— planView gates the LOD climb on THIS number, not the fetched
-          total, since a row group's Hilbert span can reach well past the query's ranges</span><br>
-          ${last.perLevel.map((p) => `L${p.level}: ${fmt(p.n)} rg → ${fmt(p.rows)} rows fetched`).join("<br>")}
-        </code></div>`
+      <div class="mi-step"><span>3. Budget reaches level ${last.level}</span>
+        <code>${fmt(last.estimatedRows)} rows expected on screen, ${fmt(last.plannedRows)} fetched
+          <span class="mi-d">The budget counts rows expected on screen. Fetched rows are higher
+          because a row group can extend past the viewport.</span></code></div>`
       : "";
 
     const recent =
       this.log.length > 1
         ? `<div class="mi-log">${this.log
             .slice(1)
-            .map((e) => `<div>L${e.level} from ${e.ranges.length} ranges, ${fmt(e.perLevel.reduce((a, p) => a + p.n, 0))} rg</div>`)
+            .map((e) => `<div>Level ${e.level}, ${e.ranges.length} ranges, ${fmt(e.perLevel.reduce((a, p) => a + p.n, 0))} row groups</div>`)
             .join("")}</div>`
         : "";
 
@@ -144,7 +141,7 @@ export class ManifestInspector {
       layers +
       q +
       recent +
-      `<div class="mi-tot">${fmt(this.totals.plans)} plans, ${fmt(this.totals.ranges)} ranges, ${fmt(this.totals.rowGroups)} row-group hits</div>`;
+      `<div class="mi-tot">This session: ${fmt(this.totals.plans)} plans, ${fmt(this.totals.ranges)} ranges, ${fmt(this.totals.rowGroups)} row groups selected</div>`;
   }
 
   reset() {
@@ -208,30 +205,30 @@ export function rowGroupChain(manifest, level, rg) {
 
 export function rowGroupChainHTML(manifest, level, rg) {
   const c = rowGroupChain(manifest, level, rg);
-  if (!c) return '<div class="mi-empty">no such row group</div>';
+  if (!c) return '<div class="mi-empty">No row group with that number at this level.</div>';
   // hilbertStart is a BigInt and order-31 indices run past 2^53, so Number() would silently
   // round the very value this panel exists to show exactly.
   const n = (v) => (typeof v === "bigint" ? v.toLocaleString() : Number(v).toLocaleString());
   const rowEnd = c.rowStart + c.rowCount - 1;
   return `
   <div class="mi-chain">
-    <div class="mi-chain-h">rg ${c.rg} &rarr; rows</div>
+    <div class="mi-chain-h">Row group ${c.rg}</div>
     <ol>
-      <li><b>manifest entry</b><br>layers[${level}] index ${c.rg}
-          <span class="mi-d">(file-wide row group ${c.globalRg})</span></li>
-      <li><b>hilbert span</b><br>${n(c.hilbertStart)} &hellip; ${n(c.hilbertEnd)}
-          <span class="mi-d">every row here has an index in this range</span></li>
-      <li><b>rows</b><br>${n(c.rowStart)} &hellip; ${n(rowEnd)}
-          <span class="mi-d">${n(c.rowCount)} rows, level ${level}</span></li>
-      <li><b>bytes</b><br>${c.leaves.map((l) => `${l.name}: ${n(l.offset)} +${n(l.length)}`).join("<br>")}
+      <li><b>Manifest entry</b><br>layers[${level}] index ${c.rg}
+          <span class="mi-d">Row group ${c.globalRg} in the file</span></li>
+      <li><b>Hilbert span</b><br>${n(c.hilbertStart)} &hellip; ${n(c.hilbertEnd)}
+          <span class="mi-d">Every row here has an index in this range</span></li>
+      <li><b>Rows</b><br>${n(c.rowStart)} &hellip; ${n(rowEnd)}
+          <span class="mi-d">${n(c.rowCount)} rows at level ${level}</span></li>
+      <li><b>Bytes</b><br>${c.leaves.map((l) => `${l.name}: ${n(l.offset)} +${n(l.length)}`).join("<br>")}
           <span class="mi-d">${n(c.totalBytes)} B total${
             c.numValues === undefined ? "" : `, num_values ${n(c.numValues)} per leaf`}</span></li>
-      <li><b>the request</b><br>
+      <li><b>Request</b><br>
           <code>Range: bytes=${n(c.span.offset)}-${n(c.span.offset + c.span.length - 1)}</code>
-          <span class="mi-d">the only step that touches the network${
+          <span class="mi-d">The only step that uses the network${
             c.numValues === undefined
               ? ""
-              : " — and with num_values, the only metadata the reader needs: no Parquet footer"}</span></li>
+              : ". With num_values in the manifest, no Parquet footer is needed"}</span></li>
     </ol>
   </div>`;
 }

@@ -5,142 +5,175 @@
 <title>co-geoparquet viewer</title>
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet"
-      href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600&display=swap">
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' fill='%23e9e6de'/%3E%3Cpath d='M3 11V5h3v3h4V5h3v6' fill='none' stroke='%231f4470' stroke-width='1.6'/%3E%3C/svg%3E">
+      href="https://fonts.googleapis.com/css2?family=Overpass:wght@400;600;700&display=swap">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%2318212c'/%3E%3Cpath d='M3 12V4h3v4h4V4h3v8' fill='none' stroke='%238fd3c7' stroke-width='1.8'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="./viewer.css">
 
 <div id="map"><canvas id="deck-canvas" style="width:100%;height:100%;display:block"></canvas></div>
 
-<div id="hud">
-  <div class="masthead">
+<aside id="hud" aria-label="Viewer controls">
+  <header class="masthead">
     <h1>co-geoparquet</h1>
-    <span data-tip="Row groups are read over HTTP Range through loaders.gl's ParquetSource, each response checked against the object's ETag. With a manifest, only the row groups the view needs are read, using the footer the manifest carries. A .parquet with no manifest beside it is read whole: every row group, every column, no LOD ladder.">viewer</span>
-  </div>
+    <p>Cloud-optimized GeoParquet, read a row group at a time.</p>
+  </header>
 
-  <div class="row" id="datasets">
-    <span class="lbl" data-tip="Artifacts bundled with this page, or whichever one a ?url= parameter named.">dataset</span>
-  </div>
-
-  <div class="row" id="remoteRow">
-    <span class="lbl"
-          data-tip="Paste a .parquet URL — the manifest is looked for beside it, same name with .gpqm. A .gpqm works too, and skips that probe. The host must serve HTTP Range requests and allow the Range header via CORS.">load by URL</span>
-  </div>
-  <div class="row">
-    <input id="remoteUrl" type="url" spellcheck="false" aria-label="Artifact URL"
-           placeholder="https://host/path/data.parquet">
-    <button id="remoteGo">load</button>
-  </div>
-  <div class="row" id="missing">
-    <span class="lbl"
-          data-tip="Only consulted for a .parquet URL with no manifest beside it. error says so and stops. plain reads it as ordinary GeoParquet, which downloads the whole file — no LOD, no viewport planning.">missing manifest</span>
-    <button data-mm="error">error</button>
-    <button data-mm="plain">plain</button>
-  </div>
-
-  <div id="layerNote"></div>
-  <div class="row" id="layers"></div>
-
-  <h2 data-tip="Bytes fetched for the current view, against the size of the whole Parquet. This is the number the format exists to make small.">this view</h2>
-  <div class="transfer">
-    <span id="bytes">–</span>
-    <div class="transfer-sub">
-      over <b id="reqs">–</b> range requests, <b id="total">–</b> this session
+  <section class="group">
+    <div class="field" id="datasets">
+      <span class="lbl">Dataset</span>
     </div>
-  </div>
-  <div class="meter"><i id="dlfill"></i></div>
-  <div id="dlpct">–</div>
+    <div class="field" id="remoteRow">
+      <label class="lbl" for="remoteUrl"
+             data-tip="Paste a .parquet URL and the manifest is looked for beside it, with the same name and a .gpqm extension. A .gpqm URL works too. The host must serve HTTP Range requests and allow the Range header through CORS.">Open a URL</label>
+      <div class="inline">
+        <input id="remoteUrl" type="url" spellcheck="false"
+               placeholder="https://host/path/data.parquet">
+        <button id="remoteGo">Open</button>
+      </div>
+    </div>
+  </section>
 
-  <h2 data-tip="What the manifest alone answered: which LOD level the budget reached, and which row groups the viewport selected. No network is involved in any of it.">plan</h2>
-  <div class="bar" id="levels"></div>
-  <table>
-    <tr><td class="k">geometry family</td><td class="v hi" id="family">–</td></tr>
-    <tr><td class="k" data-tip="Level 0 is the coarsest view of this dataset. The plan climbs levels until the rows it expects on screen would exceed the budget.">LOD level</td><td class="v hi" id="lvl">–</td></tr>
-    <tr><td class="k">features drawn</td><td class="v" id="feats">–</td></tr>
-    <tr><td class="k">row groups fetched</td><td class="v" id="rgs">–</td></tr>
-    <tr><td class="k" data-tip="A 2-D viewport is not one interval on a 1-D curve, so the box is covered by several runs along it, capped at maxRanges.">hilbert ranges</td><td class="v" id="rng">–</td></tr>
-    <tr><td class="k" data-tip="Vertices uploaded to the GPU out of the vertices decoded. Equal on an artifact built without --vertex-err, which is the no-op case rather than a failure.">vertices drawn</td><td class="v" id="verts">–</td></tr>
-    <tr><td class="k" data-tip="The vertex_err threshold the current zoom and simplify tolerance imply. 0 means nothing is being dropped.">vertex_err ≥ qMin</td><td class="v" id="qmin">–</td></tr>
-  </table>
-  <div id="levelBreakdown"></div>
+  <section class="group readout" aria-live="polite">
+    <h2 data-tip="Bytes fetched to draw the current view. The format exists to keep this small.">This view</h2>
+    <p class="figure"><span id="bytes" class="idle">Waiting for data</span></p>
+    <p class="figure-sub"><span id="reqs">–</span> <i id="reqsUnit">range requests</i>, <span id="total">–</span> this session</p>
+    <div class="scale" aria-hidden="true">
+      <div class="scale-bar"><i id="dlfill"></i></div>
+    </div>
+    <p id="dlpct" class="note">–</p>
+    <dl class="stats">
+      <div><dt>Features drawn</dt><dd id="feats">–</dd></div>
+      <div><dt>Row groups</dt><dd id="rgs">–</dd></div>
+    </dl>
+  </section>
 
-  <h2 data-tip="Where the Parquet footer came from. manifest and a 0 B footer means the manifest carried a trimmed footer and the file's own was never read; footer says why it was (hover the value).">source</h2>
-  <table>
-    <tr><td class="k">offsets from</td><td class="v" id="src">–</td></tr>
-    <tr><td class="k">footer read</td><td class="v" id="footerb">–</td></tr>
-    <tr><td class="k"
-            data-tip="The object version every range read is checked against: each response's own ETag must match it. unpinned means the host exposes no ETag, so an artifact replaced mid-session would go undetected.">pinned to etag</td><td class="v" id="pin">–</td></tr>
-    <tr><td class="k">whole parquet is</td><td class="v" id="filetotal">–</td></tr>
-    <tr><td class="k">row-group cache</td><td class="v" id="cache">–</td></tr>
-  </table>
+  <section class="group">
+    <div class="field" id="layers"></div>
+    <div id="layerNote" class="note"></div>
+  </section>
 
-  <details id="attrs">
-    <summary data-tip="Colour by a passthrough Parquet column instead of by lod_level. Listing the columns reads the file's footer, and so does carrying one — unless the manifest addresses it. On a plain GeoParquet neither costs anything: the table is the file.">attribute columns</summary>
-    <div class="row"><button id="attrLoad">list columns</button><span id="attrState">–</span></div>
-    <div class="row" id="attrCols"></div>
+  <details id="view" class="group">
+    <summary>Display</summary>
+    <div class="field" id="basemaps">
+      <span class="lbl">Basemap</span>
+      <div class="seg">
+        <button data-m="vector">Streets</button>
+        <button data-m="none">Off</button>
+      </div>
+    </div>
+    <div class="field" id="budgets">
+      <span class="lbl"
+            data-tip="How many features the view aims to show. A higher budget loads finer levels of detail sooner.">Feature budget</span>
+      <div class="seg">
+        <button data-b="1500">1.5k</button>
+        <button data-b="5000">5k</button>
+        <button data-b="500000">No limit</button>
+      </div>
+    </div>
+    <div class="field" id="simplifies">
+      <span class="lbl"
+            data-tip="Drops vertices that move a line by less than this many screen pixels. It works from data already loaded, so changing it sends no request.">Simplify lines</span>
+      <div class="seg">
+        <button data-s="false">Off</button>
+        <button data-s="0.5">0.5 px</button>
+        <button data-s="1">1 px</button>
+        <button data-s="2">2 px</button>
+      </div>
+    </div>
+    <div id="simplifyNote" class="note"></div>
+  </details>
+
+  <details id="attrs" class="group">
+    <summary>Colour by column</summary>
+    <p class="note">Colours features by a column from the file instead of by level of detail.</p>
+    <div class="inline"><button id="attrLoad">List columns</button><span id="attrState" class="note">–</span></div>
+    <div class="field" id="attrCols"></div>
     <div id="attrLegend"></div>
   </details>
 
-  <details id="view">
-    <summary>view</summary>
-    <div class="row" id="simplifies">
-      <span class="lbl"
-            data-tip="Douglas–Peucker tolerance in screen pixels. Thinning is a threshold on a column already inside the geometry's byte range, so changing this rebuilds the batches from the decode cache with no new request. It only ever drops vertices — which features are drawn is the LOD ladder's job.">simplify</span>
-      <button data-s="false">off</button>
-      <button data-s="0.5">0.5 px</button>
-      <button data-s="1">1 px</button>
-      <button data-s="2">2 px</button>
-    </div>
-    <div id="simplifyNote"></div>
+  <div id="err" role="alert"></div>
 
-    <div class="row" id="budgets">
-      <span class="lbl"
-            data-tip="Rows expected on screen, not rows fetched, before the plan stops climbing to a finer LOD level.">budget</span>
-      <button data-b="1500">1.5k</button>
-      <button data-b="5000">5k</button>
-      <button data-b="500000">unlimited</button>
-    </div>
+  <footer class="hud-foot">
+    <button id="internalsBtn" aria-pressed="false" aria-controls="insp">Show internals</button>
+  </footer>
+</aside>
 
-    <div class="row" id="basemaps">
-      <span class="lbl">basemap</span>
-      <button data-m="vector">vector</button>
-      <button data-m="raster">raster</button>
-      <button data-m="none">none</button>
+<aside id="insp" aria-label="Internals">
+  <header class="masthead">
+    <div class="masthead-row">
+      <h1>Internals</h1>
+      <button id="inspClose" class="quiet">Close</button>
     </div>
-  </details>
+    <p>How the manifest planned this view.</p>
+  </header>
 
-  <details id="curve">
-    <summary data-tip="Draws the Hilbert curve itself over the map, and optionally the ranges the current viewport decomposes into.">hilbert curve</summary>
-    <div class="row" id="hilbert">
-      <span class="lbl">show</span>
-      <button data-h="off">off</button>
-      <button data-h="curve">curve</button>
-      <button data-h="both">curve+ranges</button>
-      <button data-h="rowgroups">row groups</button>
-    </div>
-    <div class="row">
-      <span class="lbl">labels</span>
-      <button id="hlabels" data-on="0">off</button>
-      <span id="hinfo">–</span>
-    </div>
-  </details>
+  <section class="group">
+    <h2 data-tip="Answered from the manifest alone, with no network: which level of detail the budget reached and which row groups the viewport selected.">Plan</h2>
+    <div class="bar" id="levels"></div>
+    <table>
+      <tr><td class="k">Geometry</td><td class="v hi" id="family">–</td></tr>
+      <tr><td class="k" data-tip="Level 0 is the coarsest. The plan climbs levels until the features it expects on screen would exceed the budget.">Level of detail</td><td class="v hi" id="lvl">–</td></tr>
+      <tr><td class="k" data-tip="A rectangle on the map is covered by several runs along the Hilbert curve.">Hilbert ranges</td><td class="v" id="rng">–</td></tr>
+      <tr><td class="k" data-tip="Vertices sent to the GPU out of those decoded. They are equal unless the artifact was built with --vertex-err and simplify is on.">Vertices drawn</td><td class="v" id="verts">–</td></tr>
+      <tr><td class="k" data-tip="The vertex_err threshold this zoom and simplify setting imply.">vertex_err threshold</td><td class="v" id="qmin">–</td></tr>
+    </table>
+    <div id="levelBreakdown"></div>
+  </section>
 
-  <div id="err"></div>
-</div>
+  <section class="group">
+    <h2>Source</h2>
+    <table>
+      <tr><td class="k" data-tip="Where the Parquet footer came from. manifest means the file's own footer was never read.">Footer from</td><td class="v" id="src">–</td></tr>
+      <tr><td class="k">Footer bytes read</td><td class="v" id="footerb">–</td></tr>
+      <tr><td class="k" data-tip="Every range response is checked against this ETag, so a file replaced mid-session is caught. unpinned means the host exposes no ETag.">ETag</td><td class="v" id="pin">–</td></tr>
+      <tr><td class="k">File size</td><td class="v" id="filetotal">–</td></tr>
+      <tr><td class="k">Cached</td><td class="v" id="cache">–</td></tr>
+    </table>
+  </section>
 
-<div id="insp">
-  <div class="masthead">
-    <h1>manifest queries</h1>
-  </div>
-  <div id="mi"></div>
-  <details id="rginspect">
-    <summary data-tip="Everything needed to turn a row-group number into a byte range is already in the manifest. This spells the derivation out step by step; no network call is involved except the last one.">row-group inspector</summary>
-    <div class="row">
-      <span class="lbl">inspect rg</span>
-      <input id="rgin" type="number" min="0" step="1" placeholder="row group #" aria-label="Row group number">
+  <section class="group">
+    <h2>Manifest queries</h2>
+    <div id="mi"></div>
+  </section>
+
+  <details id="rginspect" class="group">
+    <summary>Row-group inspector</summary>
+    <p class="note">Turns a row-group number into the byte range the reader requests, using only the manifest.</p>
+    <div class="field">
+      <label class="lbl" for="rgin">Row group</label>
+      <input id="rgin" type="number" min="0" step="1" placeholder="0">
     </div>
     <div id="chain"></div>
   </details>
-</div>
+
+  <details id="curve" class="group">
+    <summary>Hilbert curve overlay</summary>
+    <div class="field" id="hilbert">
+      <span class="lbl">Show</span>
+      <div class="seg">
+        <button data-h="off">Off</button>
+        <button data-h="curve">Curve</button>
+        <button data-h="both">Ranges</button>
+        <button data-h="rowgroups">Row groups</button>
+      </div>
+    </div>
+    <div class="field">
+      <span class="lbl">Labels</span>
+      <div class="inline"><button id="hlabels" data-on="0">Off</button><span id="hinfo" class="note">–</span></div>
+    </div>
+  </details>
+
+  <details id="loading" class="group">
+    <summary>Missing manifest</summary>
+    <div class="field" id="missing">
+      <span class="lbl"
+            data-tip="Applies to a .parquet URL with no manifest beside it. Stop shows an error. Read whole downloads the entire file as plain GeoParquet.">When a URL has none</span>
+      <div class="seg">
+        <button data-mm="error">Stop</button>
+        <button data-mm="plain">Read whole</button>
+      </div>
+    </div>
+  </details>
+</aside>
 
 <!-- The bare specifiers @ready.net/co-geoparquet-layers's compiled `dist/src/*.js` carries at
      runtime, and nothing else.
