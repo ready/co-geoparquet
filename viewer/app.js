@@ -1,78 +1,38 @@
 /**
- * Demo viewer for @ready.net/co-geoparquet-layers: loads a cloud-optimized GeoParquet artifact (manifest +
- * companion Parquet) and draws it with `COGeoParquetLayer` -- switching between deck.gl
- * layer types that make sense for whatever geometry family the loaded artifact actually
- * turns out to be (derived from the data, not hardcoded per dataset).
+ * Demo viewer for @ready.net/co-geoparquet-layers. It loads a cloud-optimized GeoParquet
+ * artifact (manifest + Parquet) and draws it with `COGeoParquetLayer`, offering the deck.gl
+ * layer types that suit the geometry family the data turns out to have.
  *
- * ## This file is a CONSUMER of the layer now, not a second implementation of it
+ * Everything that turns a URL into pixels lives in the package. This file is what a consumer
+ * writes: the layer's props, its callbacks, and the panels.
  *
- * It used to be both. Everything that turns a manifest URL into pixels -- the byte-length
- * probe, the range coalescing planned from the Parquet footer, the evicting byte cache,
- * the concurrency gate, the abortable range reads and their wire counters, the Parquet
- * decode into `FeatureBatch`, the byte-bounded per-row-group decode cache, and the
- * plan/prune/stream/repaint loop over `streamViewPlan` -- lived HERE, ~500 lines of it,
- * because the layer then left all of it to its caller (a `fetchRowGroup` prop, since
- * removed) to stay Parquet-reader-agnostic. That made this demo a poor demo: it showed how to rebuild the
- * package rather than how to use it, and any real consumer would have had to copy it.
+ *   - `sublayer` lets the "Draw as" buttons pick between several layers per family. See
+ *     `buildSublayerFactory` for why a new function object per change is the mechanism.
+ *   - `onPlan` feeds the manifest inspector and the Hilbert overlay.
+ *   - `onRowGroup` feeds the row-group progress count, and is where the geometry family
+ *     becomes known, which decides the "Draw as" buttons.
+ *   - `onLodLoad` feeds the whole-view numbers.
+ *   - `onSource` hands over the layer's `COGeoParquetSource`: bbox, byte length, and the
+ *     wire counters behind "This view" and `__cogpDiag`.
+ *   - `onError` shows failures in the panel, including `ObjectChangedError` (the artifact
+ *     was replaced mid-session; only a reload fixes it).
  *
- * All of it now lives in the package (`net.ts` for the wire helpers, `loaders-reader.ts`
- * for the reader over loaders.gl's `ParquetSource`, `source.ts` for the `COGeoParquetSource`, `layers.ts` for the loop), and what remains here is what a demo should
- * be: the props, the callbacks, and the HUD.
- *
- *   - `sublayer` is the whole reason this used to run its own render loop. The layer's
- *     built-in family -> class table has one choice per family; this HUD offers several
- *     (Scatterplot / Heatmap / Column / Point cloud for points, Polygon outline / Solid
- *     for polygons), which the factory prop now expresses directly. See
- *     `buildSublayerFactory` for why a NEW function object per layer-type change is the
- *     mechanism, not a workaround.
- *   - `onPlan` feeds the manifest inspector and the Hilbert overlay (`state.lastPlan`).
- *   - `onRowGroup` feeds the arrived/planned progress figure, and is where the geometry
- *     FAMILY becomes known (from the data, on the first arrival) -- which is what decides
- *     which layer buttons are offered.
- *   - `onLodLoad` feeds the whole-view HUD numbers.
- *   - `onSource` hands over the `COGeoParquetSource` the layer built for itself, which is
- *     the only place the artifact's bbox (for `fitToArtifact`), its true byte length, and
- *     the wire/cache counters behind the "downloaded" table and `__cogpDiag` come from.
- *   - `onError` shows a failure in the HUD instead of the console -- including
- *     `ObjectChangedError`, i.e. "this artifact was replaced on the server mid-session,
- *     reload", which is the one failure a retry cannot fix.
- *
- * ## Where things come from
- *
- * - `@ready.net/co-geoparquet-layers` itself: consumed by RELATIVE PATH from its compiled output
- *   (`../packages/layers/dist/src/*.js`), no npm publish, per this demo's brief. Note the
- *   actual build output lives at `dist/src/*.js`, not `dist/*.js` as package.json's
- *   `main`/`types` claim (tsconfig.json's `rootDir: "."` + `include: ["src/**", "test/**"]`
- *   makes tsc preserve the `src/` subfolder under `outDir: "dist"`) -- a pre-existing
- *   mismatch in that package's package.json, not something this viewer needed to fix since
- *   it never goes through package resolution at all.
- * - deck.gl: ONE copy, from deck.gl's own prebuilt bundle (`deck.gl/dist.min.js`, loaded as a
- *   classic script in index.html). The import map points every `@deck.gl/*` specifier at
- *   `./deck-shim.js`, which re-exports `globalThis.deck`, so this file, the package's
- *   compiled `dist/src/*.js` and `@geoarrow/deck.gl-geoarrow` all share the same classes
- *   and the same luma.gl shader modules. Per-package CDN builds do not work for deck.gl 10:
- *   jsdelivr's `/+esm` and esm.sh's `?deps=` both give each deck.gl package its own copy of
- *   `@deck.gl/core` and luma.gl, and every layer then fails with "Shader module name
- *   collision". Marking them `?external=` instead leaves a hundred-odd deep luma.gl imports
- *   for the import map to resolve.
- * - `@geoarrow/deck.gl-geoarrow` and `apache-arrow`: from **esm.sh**, with the deck.gl
- *   packages and `apache-arrow` marked `?external=` so they resolve through the import map.
- *   `apache-arrow` has one URL for the whole page: the package's `RecordBatch` and
- *   `@geoarrow/geoarrow-js`'s `instanceof Struct`/`instanceof List` checks must share class
- *   identities, and a second copy would fail SILENTLY (no error, just geometry nobody
- *   recognizes).
- * - Parquet reading: loaders.gl's `ParquetSource` (`@loaders.gl/tables/parquet`), which this
- *   file never imports -- `COGeoParquetSource` reaches it through dynamic imports of
- *   `loaders-reader.js` (manifest path) and `plain.js` (no manifest). index.html's import map
- *   sends the `@loaders.gl/*` specifiers to esm.sh, built against the same `apache-arrow`.
+ * Where things come from (see the import map in index.html):
+ *   - the package, by relative path from its compiled `../packages/layers/dist/src/`;
+ *   - deck.gl, as ONE prebuilt bundle re-exported by `./deck-shim.js`. Per-package CDN
+ *     builds each bring their own @deck.gl/core and luma.gl and fail with "Shader module
+ *     name collision";
+ *   - `@geoarrow/deck.gl-geoarrow`, `apache-arrow` and `@loaders.gl/*` from esm.sh, all on
+ *     one `apache-arrow` URL so GeoArrow's `instanceof` checks see the same classes. A
+ *     second copy fails silently.
  */
 import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
 
 // Bare specifiers: index.html's import map sends `@deck.gl/*` to ./deck-shim.js (the one
 // deck.gl bundle) and GeoArrow to esm.sh with deck.gl and arrow external. See above.
 import { Deck, WebMercatorViewport } from "@deck.gl/core";
-import { BitmapLayer, PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "@deck.gl/layers";
-import { TileLayer, MVTLayer } from "@deck.gl/geo-layers";
+import { PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "@deck.gl/layers";
+import { MVTLayer } from "@deck.gl/geo-layers";
 import {
   GeoArrowScatterplotLayer,
   GeoArrowPathLayer,
@@ -96,7 +56,10 @@ import { hilbertLayers } from "./hilbert-overlay.js";
 import { initTooltips } from "./tooltip.js";
 
 const $ = (id) => document.getElementById(id);
-const fmtB = (b) => (b > 1e6 ? (b / 1e6).toFixed(2) + " MB" : (b / 1e3).toFixed(1) + " KB");
+const fmtB = (b) =>
+  b >= 1e6 ? (b / 1e6).toFixed(2) + " MB" : b >= 1e3 ? (b / 1e3).toFixed(1) + " KB" : `${b} B`;
+/** A share of the file, with as many decimals as it takes to not round a real read to 0. */
+const fmtPct = (p) => (p >= 10 ? p.toFixed(0) : p >= 1 ? p.toFixed(1) : p > 0 ? p.toPrecision(2) : "0") + "%";
 
 // ---- Datasets ---------------------------------------------------------------------
 //
@@ -116,7 +79,7 @@ const fmtB = (b) => (b > 1e6 ? (b / 1e6).toFixed(2) + " MB" : (b / 1e3).toFixed(
 // always the former: they are artifacts, and their manifests ship with them.
 const DATASETS = {
   tx: {
-    label: "Texas — 5M points (47.5 MB)",
+    label: "Texas, 5M points (47.5 MB)",
     manifest: "./data/tx.gpqm",
   },
 };
@@ -317,9 +280,9 @@ function buildLayerRegistry() {
       {
         id: "scatterplot", label: "Scatterplot",
         build: (props) => new GeoArrowScatterplotLayer({
-          ...props, pickable: true, opacity: 0.85,
-          getFillColor: lodColor, radiusUnits: "pixels", getRadius: 3,
-          radiusMinPixels: 1.5, radiusMaxPixels: 6,
+          ...props, pickable: true, opacity: 0.7,
+          getFillColor: lodColor, radiusUnits: "pixels", getRadius: 2,
+          radiusMinPixels: 1, radiusMaxPixels: 5,
         }),
       },
       {
@@ -335,7 +298,7 @@ function buildLayerRegistry() {
         }),
       },
       {
-        id: "column", label: "Column (extruded)",
+        id: "column", label: "Columns",
         build: (props) => new GeoArrowColumnLayer({
           ...props, pickable: true,
           diskResolution: 6, radius: 18, extruded: true,
@@ -351,7 +314,7 @@ function buildLayerRegistry() {
     ],
     LineString: [
       {
-        id: "path", label: "Path",
+        id: "path", label: "Lines",
         build: (props) => new GeoArrowPathLayer({
           ...props, pickable: true,
           getColor: lodColor, getWidth: 2, widthUnits: "pixels", widthMinPixels: 1,
@@ -360,14 +323,14 @@ function buildLayerRegistry() {
     ],
     Polygon: [
       {
-        id: "polygon", label: "Polygon (outline)",
+        id: "polygon", label: "Outline",
         build: (props) => new GeoArrowPolygonLayer({
           ...props, pickable: true, stroked: true, filled: false,
           getLineColor: lodColor, getLineWidth: 1, lineWidthUnits: "pixels", lineWidthMinPixels: 1,
         }),
       },
       {
-        id: "solid", label: "Solid polygon (filled)",
+        id: "solid", label: "Filled",
         build: (props) => new GeoArrowSolidPolygonLayer({
           ...props, pickable: true, filled: true, getFillColor: lodColor,
         }),
@@ -398,17 +361,27 @@ function fitToArtifact(bbox) {
   if (!bbox) return;
   const [w, s, e, n] = bbox;
 
-  const spanLon = Math.max(1e-6, e - w);
-  const spanLat = Math.max(1e-6, n - s);
-  // Mercator latitude spans stretch, so compare against a widened latitude span rather
-  // than degrees directly; the 0.4 backs the zoom off enough to leave a margin.
-  const zoom = Math.max(0, Math.min(14,
-    Math.log2(360 / Math.max(spanLon, spanLat * 1.6)) - 0.4));
+  // Frame the data in the part of the map the panels leave uncovered: beside the side
+  // panels on a wide screen, above the bottom sheet on a phone.
+  const pad = { top: 40, bottom: 40, left: 40, right: 40 };
+  const hud = $("hud").getBoundingClientRect();
+  const insp = $("insp").getBoundingClientRect();
+  if (hud.width < innerWidth) pad.left += hud.width;
+  else pad.bottom += hud.height;
+  if (insp.width > 0 && insp.width < innerWidth / 2) pad.right += insp.width;
+  let fit;
+  try {
+    fit = new WebMercatorViewport({ width: innerWidth, height: innerHeight })
+      .fitBounds([[w, s], [e, n]], { padding: pad, maxZoom: 14 });
+  } catch {
+    // The padding left no room (a very small window): centre on the data instead.
+    fit = { longitude: (w + e) / 2, latitude: (s + n) / 2, zoom: currentViewState.zoom };
+  }
   currentViewState = {
     ...currentViewState,
-    longitude: (w + e) / 2,
-    latitude: (s + n) / 2,
-    zoom,
+    longitude: fit.longitude,
+    latitude: fit.latitude,
+    zoom: Math.max(0, fit.zoom),
   };
   deckInstance.setProps({ initialViewState: currentViewState });
   repaint();
@@ -435,14 +408,10 @@ const state = {
   family: null,
   layerId: null,
   budget: 5000,
-  // Vector is the default basemap, not raster: the reference viewer's own comment on its
-  // raster strategy explains why ("flashes on a big zoom jump because the TileLayer has no
-  // tiles cached for the destination zoom; the other three never do") -- vector is the
-  // better default behavior, not just a preference.
-  // `?basemap=none|raster|vector` so a leak can be bisected without clicking: the basemap
-  // is a deck.gl TileLayer whose cache this app does not own, and a crash log showing heap
-  // growth with `none` selected would rule it out.
-  basemap: new URLSearchParams(location.search).get("basemap") || "vector",
+  // `?basemap=none` so a leak can be bisected without clicking: the basemap is a deck.gl
+  // tile layer whose cache this app does not own, and heap growth with `none` selected
+  // would rule it out. Anything else is the vector basemap.
+  basemap: new URLSearchParams(location.search).get("basemap") === "none" ? "none" : "vector",
   /**
    * What to do when a pasted `.parquet` URL has no manifest beside it -- the layer's
    * `missingManifest` prop. This demo defaults to `"plain"` (the layer itself defaults to
@@ -526,6 +495,29 @@ const NO_RENDER = new URLSearchParams(location.search).has("norender");
 
 const inspector = new ManifestInspector("mi");
 
+// The Internals panel (plan, source, manifest queries, Hilbert overlay) is for people
+// working on the format, so it starts hidden. `?internals=1` opens it, and the choice is
+// remembered per browser.
+function setInternals(on) {
+  document.body.classList.toggle("internals", on);
+  const btn = $("internalsBtn");
+  btn.setAttribute("aria-pressed", String(on));
+  btn.textContent = on ? "Hide internals" : "Show internals";
+  try { localStorage.setItem("cogp.internals", on ? "1" : "0"); } catch {}
+}
+{
+  const q = new URLSearchParams(location.search).get("internals");
+  let saved = null;
+  try { saved = localStorage.getItem("cogp.internals"); } catch {}
+  setInternals(q !== null ? q === "1" : saved === "1");
+  $("internalsBtn").onclick = () => setInternals(!document.body.classList.contains("internals"));
+  $("inspClose").onclick = () => { setInternals(false); $("internalsBtn").focus(); };
+}
+
+// `__cogpDiag` counts basemap tiles from resource timing, and the browser keeps only 250
+// entries by default -- the esm.sh module graph alone fills that before a tile arrives.
+performance.setResourceTimingBufferSize?.(20000);
+
 /** Resolvers waiting for the next `onLodLoad` -- how `__cogpZoom` awaits a load it no
  *  longer drives itself, since there is no update loop in this file to await. */
 let loadWaiters = [];
@@ -571,28 +563,7 @@ const STREET_WIDTH = {
 function basemapLayers() {
   if (state.basemap === "none") return [];
 
-  if (state.basemap === "raster") {
-    // Kept as an option, but NOT the default: it flashes on a big zoom jump because the
-    // TileLayer has no tiles cached for the destination zoom; vector never does.
-    return [
-      new TileLayer({
-        id: "raster-base",
-        minZoom: 0,
-        maxZoom: 19,
-        tileSize: 256,
-        data: "https://tile.openstreetmap.org/{z}/{x}/{y}.png",
-        renderSubLayers: (props) =>
-          new BitmapLayer(props, {
-            data: null,
-            image: props.data,
-            opacity: 0.35,
-            bounds: [props.tile.boundingBox[0][0], props.tile.boundingBox[0][1], props.tile.boundingBox[1][0], props.tile.boundingBox[1][1]],
-          }),
-      }),
-    ];
-  }
-
-  // vector (default): shortbread ships no land polygon below ~z6, so a background paint
+  // Shortbread ships no land polygon below ~z6, so a background paint
   // layer goes underneath -- every real vector style does this.
   const background = new SolidPolygonLayer({
     id: "base-vector-bg",
@@ -907,17 +878,15 @@ function onSource(dataSource) {
     // Shown because it is the thing that makes a mid-session artifact replacement
     // detectable rather than silent (loaders.gl's `HttpFile` checks every response's ETag):
     // "unpinned" here means the host exposes no `ETag` and only the length is checked.
-    $("pin").textContent = etag ? etag.replace(/^"|"$/g, "").slice(0, 18) : "unpinned";
+    $("pin").textContent = etag ? etag.replace(/^"|"$/g, "").slice(0, 18) : "not exposed";
     $("pin").className = etag ? "v hi" : "v warn";
     // The headline number: `manifest` means the file's own Parquet footer was never fetched
     // (the manifest carried a trimmed one), and `footerReason` says why it was otherwise. `plain` is a
     // different statement entirely -- there is no manifest, so the whole file is being read
     // -- and it says so rather than showing a bare word that looks like a third layout.
-    $("src").textContent = source === "plain"
-      ? `plain (whole file, ${fmtB(byteLength)})`
-      : source;
+    $("src").textContent = source === "plain" ? "none (whole file read)" : source;
     $("src").className = source === "manifest" ? "v hi" : "v warn";
-    $("src").title = footerReason ?? "the Parquet footer came from the manifest";
+    $("src").title = footerReason ?? "The Parquet footer came from the manifest";
     // Only now is it known that there was no manifest, so only now can the dataset button
     // say so (see `loadRemote`).
     const ds = DATASETS[state.datasetId];
@@ -950,7 +919,7 @@ async function loadAttributeColumns() {
   const dataSource = state.dataSource;
   if (!dataSource) return;
   const plain = state.source === "plain";
-  $("attrState").textContent = plain ? "reading table schema…" : "reading footer…";
+  $("attrState").textContent = plain ? "Reading table schema…" : "Reading footer…";
   $("attrLoad").disabled = true;
   try {
     const columns = await dataSource.getColumns();
@@ -962,11 +931,11 @@ async function loadAttributeColumns() {
     // request at all -- which is the one thing this mode is better at than the manifest
     // path, and worth saying rather than showing a bare `0 B`.
     $("attrState").textContent = plain
-      ? `${columns.length} columns, read from the table with no footer`
-      : `${columns.length} columns, ${fmtB(wire.footerBytes)} of footer`;
+      ? `${columns.length} columns`
+      : `${columns.length} columns, ${fmtB(wire.footerBytes)} of footer read`;
   } catch (e) {
     showError(e);
-    $("attrState").textContent = "failed";
+    $("attrState").textContent = "Could not list columns";
   } finally {
     $("attrLoad").disabled = false;
     renderAttrButtons();
@@ -987,13 +956,13 @@ function renderAttrButtons() {
   }
   const offered = state.schemaColumns.filter((c) => c.name !== "lod_level");
   el.innerHTML =
-    `<span class="lbl" data-tip="A column arrives as an extra field on each row group's batch. Nested columns cannot be carried, so they are offered greyed out.">colour by</span>` +
-    `<button data-c="" class="${state.colorColumn ? "" : "sel"}">lod_level</button>` +
+    `<span class="lbl" data-tip="Nested columns (geometry, structs, lists) cannot be used and are greyed out.">Column</span>` +
+    `<button data-c="" class="${state.colorColumn ? "" : "sel"}">Level of detail</button>` +
     offered
       .map((c) => {
         const cls = [c.nested ? "dim" : "", state.colorColumn === c.name ? "sel" : ""].filter(Boolean).join(" ");
         const title = c.nested
-          ? "nested column (geometry, struct or list) — cannot be carried as an attribute"
+          ? "Nested column (geometry, struct or list), which cannot be used for colour"
           : `type ${c.type ?? "?"}`;
         return `<button data-c="${c.name}" class="${cls}" title="${title}">${c.name}</button>`;
       })
@@ -1041,13 +1010,14 @@ function renderAttrLegend() {
     el.innerHTML =
       `<span>${lo.toLocaleString()}</span>` +
       `<span><u style="background:linear-gradient(90deg,${stops})"></u></span>` +
-      `<span>${hi.toLocaleString()} max, ${state.colorColumn} (observed range)</span>`;
+      `<span>${hi.toLocaleString()}</span>` +
+      `<span>${state.colorColumn}, range seen so far</span>`;
     return;
   }
   el.innerHTML =
-    `<span>${state.colorColumn}: hashed palette</span>` +
+    `<span>${state.colorColumn}, one colour per value</span>` +
     CATEGORY_COLORS.map((c) => `<span><i style="background:rgb(${c[0]},${c[1]},${c[2]})"></i></span>`).join("") +
-    `<span><i style="background:rgb(${NO_VALUE_COLOR.join(",")})"></i> null</span>`;
+    `<span><i style="background:rgb(${NO_VALUE_COLOR.join(",")})"></i> No value</span>`;
 }
 
 /** The layer's `onError`, plus the one failure worth rewording: `MissingManifestError`
@@ -1058,8 +1028,8 @@ function renderAttrLegend() {
 function showError(e) {
   const missing = e && e.name === "MissingManifestError";
   $("err").textContent = missing
-    ? "no manifest beside this file — build one with `co-geoparquet build`, or switch to plain mode " +
-      "to download the whole file"
+    ? "This file has no manifest beside it. Build one with co-geoparquet build, or set " +
+      "Internals > Missing manifest to Read whole to download the entire file."
     : String((e && e.message) || e);
   console.error(e);
   finishRemoteUi();
@@ -1098,8 +1068,8 @@ function overlayLayers() {
     },
   );
   $("hinfo").textContent = r.truncated
-    ? `o${r.order} too busy`
-    : `order ${r.order}, ${r.cells.toLocaleString()} cells` +
+    ? `Order ${r.order} is too dense to draw`
+    : `Order ${r.order}, ${r.cells.toLocaleString()} cells` +
       (state.hilbert === "both" ? `, ${r.hits} lit` : "") +
       (state.hilbert === "rowgroups" ? `, L${level} in ${r.groups} row groups` : "");
   return r.layers;
@@ -1195,29 +1165,23 @@ function renderSimplifyNote() {
   if (!el) return;
   if (state.source === "plain") {
     el.innerHTML =
-      "Simplify <b>needs a co-geoparquet manifest</b>. This file has none, so nothing declares a " +
-      "<code>vertex_err</code> quantisation for the reader to threshold against — every " +
-      "decoded vertex is drawn, whatever this is set to. Build an artifact with " +
-      "<code>co-geoparquet build &lt;input&gt; &lt;output&gt; --vertex-err</code> to thin geometry " +
-      "by zoom.";
+      "Simplify needs a co-geoparquet artifact. This file is plain GeoParquet, so every vertex " +
+      "is drawn. Build one with <code>co-geoparquet build --vertex-err</code> to thin lines by zoom.";
     return;
   }
   const has = hasVertexErr();
   if (has === false) {
     el.innerHTML =
-      "This artifact carries no <code>vertex_err</code> column, so simplify is a no-op — " +
-      "every decoded vertex is drawn. Rebuild it with <code>co-geoparquet build --vertex-err</code> " +
-      "to thin geometry by zoom.";
+      "This artifact was built without <code>--vertex-err</code>, so every vertex is drawn. " +
+      "Rebuild it with that flag to thin lines by zoom.";
     return;
   }
   if (has === null) {
     el.textContent = "";
     return;
   }
-  el.innerHTML =
-    "Drops each vertex whose stored Douglas–Peucker deviation is under the tolerance at " +
-    "this zoom. The column is fetched inside the geometry's own byte range, so changing " +
-    "this rebuilds the Arrow batches from cache — <b>no new request</b>.";
+  el.textContent =
+    "Changing this redraws from data already loaded. No new request is sent.";
 }
 
 /** The whole-view numbers, once a plan has fully loaded (`onLodLoad`). The one figure that
@@ -1234,9 +1198,11 @@ function updateHud({ level, features }) {
   // `.idle` quiets the placeholder: this number is set at 30px, which is right for a byte
   // count and wrong for the dash that stands in for one before an artifact opens.
   const haveBytes = Boolean(wire && state.wire0);
-  $("bytes").textContent = haveBytes ? fmtB(wire.bytes - state.wire0.bytes) : "not loaded yet";
+  $("bytes").textContent = haveBytes ? fmtB(wire.bytes - state.wire0.bytes) : "Waiting for data";
   $("bytes").classList.toggle("idle", !haveBytes);
-  $("reqs").textContent = wire && state.wire0 ? wire.requests - state.wire0.requests : "–";
+  const reqs = wire && state.wire0 ? wire.requests - state.wire0.requests : null;
+  $("reqs").textContent = reqs ?? "–";
+  $("reqsUnit").textContent = reqs === 1 ? "range request" : "range requests";
   $("total").textContent = wire ? fmtB(wire.bytes) : "–";
   $("cache").textContent = wire ? `${wire.cachedRowGroups} row groups` : "–";
   // 0 B here is the whole point of the manifest's embedded footer -- and the number an
@@ -1251,8 +1217,8 @@ function updateHud({ level, features }) {
   $("footerb").textContent = wire ? (plain ? "n/a" : fmtB(wire.footerBytes)) : "–";
   $("footerb").className = plain ? "v dim" : wire && wire.footerBytes === 0 ? "v hi" : "v warn";
   $("footerb").title = plain
-    ? "plain GeoParquet: loaders.gl's ParquetSource reads the file's metadata itself, so " +
-      "those bytes are not counted here"
+    ? "Plain GeoParquet: loaders.gl reads the file's footer itself, so those bytes are not " +
+      "counted here"
     : "";
   $("levels").innerHTML = (state.manifest?.layers ?? [])
     .map((_, i) => {
@@ -1293,7 +1259,7 @@ function updateHud({ level, features }) {
   const pct = state.fileBytes ? (100 * fetched) / state.fileBytes : 0;
   $("dlfill").style.width = Math.min(100, pct).toFixed(2) + "%";
   $("dlpct").textContent = state.fileBytes
-    ? `${pct.toFixed(3)}% of the ${fmtB(state.fileBytes)} file fetched so far (${fmtB(fetched)})`
+    ? `${fmtPct(pct)} of the ${fmtB(state.fileBytes)} file read so far`
     : "–";
 }
 
@@ -1388,8 +1354,8 @@ function renderDatasetButtons() {
   const escape = (t) => String(t).replace(/[&<>"]/g, (c) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   el.innerHTML =
-    `<span class="lbl" data-tip="Artifacts bundled with this page, plus any listed in viewer/datasets.local.js, plus whichever one a ?url= parameter named.">dataset</span>` +
-    `<select id="datasetSel" aria-label="Dataset">` +
+    `<label class="lbl" for="datasetSel">Dataset</label>` +
+    `<select id="datasetSel">` +
     Object.entries(DATASETS)
       .map(([id, ds]) => `<option value="${escape(id)}">${escape(ds.label)}</option>`)
       .join("") +
@@ -1406,7 +1372,7 @@ function renderDatasetButtons() {
 function finishRemoteUi() {
   const go = $("remoteGo");
   if (!go.disabled) return;
-  go.textContent = "load";
+  go.textContent = "Open";
   go.disabled = false;
 }
 
@@ -1444,12 +1410,12 @@ function loadRemote(rawUrl) {
   $("err").textContent = "";
   if (!url) return;
   if (!/^https?:\/\//i.test(url)) {
-    $("err").textContent = "enter an http(s) URL to a .parquet file (or its .gpqm manifest)";
+    $("err").textContent = "Enter an http(s) URL to a .parquet file or its .gpqm manifest.";
     return;
   }
 
   const go = $("remoteGo");
-  go.textContent = "loading…";
+  go.textContent = "Opening…";
   go.disabled = true;
 
   // Labelled with the basename of what was actually pasted. Labelling a manifest load with
@@ -1468,12 +1434,13 @@ function renderLayerButtons() {
   const defs = state.family ? LAYER_REGISTRY[state.family] ?? [] : [];
   $("layerNote").textContent = "";
   const layerTip = state.family
-    ? `Which deck.gl layers can draw ${state.family} geometry. Read off the data's own `
-      + "ARROW:extension:name, not from a per-dataset table."
+    ? `The deck.gl layers that can draw this file's ${state.family} geometry.`
     : "";
-  el.innerHTML =
-    (defs.length ? `<span class="lbl" data-tip="${layerTip}">layer</span>` : "") +
-    defs.map((d) => `<button data-l="${d.id}" class="${d.id === state.layerId ? "sel" : ""}">${d.label}</button>`).join("");
+  el.innerHTML = defs.length
+    ? `<span class="lbl" data-tip="${layerTip}">Draw as</span><div class="seg">` +
+      defs.map((d) => `<button data-l="${d.id}" class="${d.id === state.layerId ? "sel" : ""}">${d.label}</button>`).join("") +
+      "</div>"
+    : "";
   initTooltips(el);
   for (const b of el.querySelectorAll("button")) {
     b.onclick = () => {
@@ -1530,7 +1497,7 @@ function renderSimplifies() {
     b.classList.toggle("sel", !off && simplifyOf(b.dataset.s) === state.simplify);
     b.classList.toggle("dim", off);
     b.disabled = off;
-    b.title = off ? "needs a co-geoparquet manifest with vertex_err — see the note below" : "";
+    b.title = off ? "Needs an artifact built with --vertex-err" : "";
   }
 }
 /** Kept as the old name for the boot sequence and the click handler, which only ever want
@@ -1620,7 +1587,7 @@ for (const b of document.querySelectorAll("#hilbert button")) {
 $("hlabels").onclick = (e) => {
   state.hilbertLabels = !state.hilbertLabels;
   e.target.dataset.on = state.hilbertLabels ? "1" : "0";
-  e.target.textContent = state.hilbertLabels ? "on" : "off";
+  e.target.textContent = state.hilbertLabels ? "On" : "Off";
   e.target.classList.toggle("sel", state.hilbertLabels);
   repaint();
 };
