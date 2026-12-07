@@ -1,7 +1,7 @@
 # Getting started
 
 Two halves: a Python package that builds artifacts, and a TypeScript package that renders
-them. You can start at either end — the six [public artifacts](/viewer) mean you can put
+them. You can start at either end — the five [public artifacts](/viewer) mean you can put
 one on screen without building anything.
 
 ## Install the writer
@@ -86,7 +86,7 @@ the import-map form for a build-free page, are in
 Every artifact the measurements are taken against is public and CORS-enabled, so the
 fastest path to a picture is the demo viewer:
 
-- In the docs: **[Live viewer](/viewer)**, with all six as presets.
+- In the docs: **[Live viewer](/viewer)**, with all five as presets.
 - From a checkout, with the range-capable dev server the local artifact needs. The
   viewer imports the compiled layer from `packages/layers/dist/`, so run the build above
   first:

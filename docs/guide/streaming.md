@@ -27,7 +27,6 @@ Every artifact this repo publishes is built this way, from 682k to 125M rows, in
 | `la-segments` | LineString | 682,066 | 68.40 MB | 5.6 KB | 4.4 s |
 | `la-buildings` | MultiPolygon | 2,957,071 | 475.43 MB | 33.8 KB | 17.0 s |
 | `ca-segments` | LineString | 5,219,738 | 785.86 MB | 59.6 KB | 29.7 s |
-| `ca-fabric` | points | 10,064,611 | 85.25 MB | 10.9 KB | 24.7 s |
 | `ca-buildings` | MultiPolygon | 16,145,036 | 2,137.94 MB | 139.7 KB | 87.6 s |
 | `overture-us` | points | 125,449,230 | 2,926.53 MB | 128.4 KB | 664.9 s |
 

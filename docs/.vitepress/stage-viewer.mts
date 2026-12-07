@@ -40,7 +40,7 @@ export const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..");
  *  measurements"). A gzipped Parquet makes every byte offset in the manifest point at the
  *  wrong bytes, so the bundled Texas preset cannot work on Pages however many megabytes
  *  we upload. It DOES work behind a host that leaves the bytes alone, so the staging is
- *  opt-in (`DOCS_VIEWER_DATA=1`) rather than removed. The six S3 presets need none of
+ *  opt-in (`DOCS_VIEWER_DATA=1`) rather than removed. The S3 presets need none of
  *  this — they are read cross-origin straight from the bucket. */
 import { ARTIFACTS } from "./artifacts.js";
 import { artifactBase } from "./artifact-base.mts";

@@ -1,6 +1,6 @@
 ---
 title: Live viewer
-description: The co-geoparquet demo viewer, embedded — six public artifacts read straight from S3 over HTTP Range requests.
+description: The co-geoparquet demo viewer, embedded — five public artifacts read straight from S3 over HTTP Range requests.
 sidebar: false
 aside: false
 outline: false
@@ -78,14 +78,13 @@ serving the files below restores the rest:
 cd docs && COGP_ARTIFACT_BASE=https://data.example.com/cogp npm run docs:build
 ```
 
-The eight remote entries are the artifacts every number in [Measurements](/MEASUREMENTS) is
+The seven remote entries are the artifacts every number in [Measurements](/MEASUREMENTS) is
 taken against, by filename (`<base>/ca-buildings.gpqm` and so on):
 
 | preset | kind | rows | Parquet | manifest |
 |---|---|---|---|---|
 | CA buildings | MultiPolygon | 16,145,036 | 2,137.94 MB | 139.7 KB |
 | CA road segments | LineString | 5,219,738 | 785.86 MB | 59.6 KB |
-| CA fabric | points | 10,064,611 | 85.25 MB | 10.9 KB |
 | LA buildings | MultiPolygon | 2,957,071 | 475.43 MB | 33.8 KB |
 | LA road segments | LineString | 682,066 | 68.40 MB | 5.6 KB |
 | Overture US places | points | 125,449,230 | 2,926.53 MB | 128.4 KB |
@@ -94,7 +93,7 @@ Two more are the same data rebuilt with `co-geoparquet build --vertex-err`
 (`la-buildings-verr.gpqm`, `la-segments-verr.gpqm`): **LA buildings + vertex_err**
 (2,957,071 MultiPolygons, 515.01 MB Parquet, 37.2 KB manifest, 5 levels) and **LA road
 segments + vertex_err** (682,066 lines, 73.27 MB Parquet, 6.0 KB manifest). They are the two
-presets where the **simplify** control does anything: the other six carry no `vertex_err`
+presets where the **simplify** control does anything: the other five carry no `vertex_err`
 column, so the control is greyed out on them. Neither is part of the Measurements numbers.
 
 **Texas (bundled)** is different: 5M Overture points that ship *with the repo*, in
@@ -124,6 +123,11 @@ cd docs && npm run docs:dev
 # or a docs build that includes the 47 MB artifact:
 cd docs && DOCS_VIEWER_DATA=1 npm run docs:build && npm run docs:preview
 ```
+
+Every preset is built from [Overture Maps](https://overturemaps.org) data: places under
+CDLA-Permissive-2.0, buildings and road segments under ODbL. © OpenStreetMap contributors,
+Overture Maps Foundation. The basemap is OpenStreetMap's vector tiles, © OpenStreetMap
+contributors.
 
 ## Running it from a checkout
 

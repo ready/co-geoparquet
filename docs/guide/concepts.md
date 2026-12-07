@@ -61,7 +61,6 @@ was ([Measurements §2](/MEASUREMENTS)):
 |---|---|---|---|---|---|
 | `ca-buildings` | 8 rg · 4,370 · 1.70 MB | 24 · 13,876 · 5.04 | 96 · 69,792 · 19.79 | 384 · 378,012 · 77.37 | 8,337 · 15,678,986 · 1,540.61 |
 | `ca-segments` | 8 rg · 5,250 · 1.87 MB | 24 · 35,468 · 5.17 | 96 · 173,373 · 19.93 | 384 · 623,703 · 79.20 | 2,646 · 4,381,944 · 525.96 |
-| `ca-fabric` | 13 rg · 125,000 · 1.16 MB | 38 · 375,000 · 3.35 | 150 · 1,500,000 · 12.78 | 600 · 6,000,000 · 49.57 | 207 · 2,064,611 · 17.11 |
 
 Read each cell as *row groups · rows · MB of geometry*. The final level is the remainder:
 everything the budgeted levels did not take, which is where the bulk of a large input
@@ -94,7 +93,7 @@ range request for the manifest and a one-byte probe against the Parquet (for its
 length and its `ETag`), and **no footer read at all**. On the California buildings artifact
 that footer is 10.40 MB.
 
-Manifests for the six published artifacts run **5.6 KB to 139.7 KB**, 10.9% to 30.0%
+Manifests for the five published artifacts run **5.6 KB to 139.7 KB**, 10.9% to 30.0%
 smaller than the same content in layout 0.1 ([Measurements §4](/MEASUREMENTS)). The gzip
 container is written with `MTIME = 0` and no `FNAME`, so a manifest's bytes are a pure
 function of its content — two builds of the same input produce the same manifest, byte for

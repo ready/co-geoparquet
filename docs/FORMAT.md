@@ -11,7 +11,7 @@ rather than from a version number, and a later layout can add a field without ch
 magic.
 
 Numbers quoted below — manifest sizes, footer sizes, what a level holds — are measured on
-the six published artifacts and recorded, with the commands that produce them, in
+the five published artifacts and recorded, with the commands that produce them, in
 `docs/MEASUREMENTS.md`.
 
 ## File structure
