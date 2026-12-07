@@ -39,16 +39,24 @@
   },
   "peerDependencies": {
     "@deck.gl/core": "^10.0.0-alpha.3",
+    "@deck.gl/layers": "^10.0.0-alpha.3",
     "@geoarrow/deck.gl-geoarrow": "^0.4.2",
     "@loaders.gl/core": "^5.0.5",
     "@loaders.gl/tables": "^5.0.5",
+    "@math.gl/geometry": "^5.0.5",
     "apache-arrow": ">=21"
   },
   "peerDependenciesMeta": {
     "@deck.gl/core": {
       "optional": true
     },
+    "@deck.gl/layers": {
+      "optional": true
+    },
     "@geoarrow/deck.gl-geoarrow": {
+      "optional": true
+    },
+    "@math.gl/geometry": {
       "optional": true
     }
   },
@@ -65,6 +73,7 @@
     "@loaders.gl/tables": "5.0.5",
     "@luma.gl/core": "^10.0.0",
     "@luma.gl/engine": "^10.0.0",
+    "@math.gl/geometry": "^5.0.5",
     "@math.gl/polygon": "^4.1.0",
     "@types/node": "^22.0.0",
     "apache-arrow": "^21.0.0",

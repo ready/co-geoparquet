@@ -163,6 +163,26 @@
     </div>
   </details>
 
+  <details id="renderer" class="group">
+    <summary>Renderer</summary>
+    <div class="field">
+      <span class="lbl"
+            data-tip="Experimental. deck.gl native draws lines and polygons with deck.gl's own PathLayer and SolidPolygonLayer instead of @geoarrow/deck.gl-geoarrow. Points, heatmap and columns always use GeoArrow.">Lines and polygons</span>
+      <div class="seg">
+        <button data-rd="geoarrow">GeoArrow</button>
+        <button data-rd="native">deck.gl native</button>
+      </div>
+    </div>
+    <div class="field">
+      <span class="lbl"
+            data-tip="Keep the previous level drawn until the new level has loaded, instead of clearing it as soon as the new plan is known.">Between levels</span>
+      <div class="seg">
+        <button data-keep="1">Keep previous</button>
+        <button data-keep="0">Clear</button>
+      </div>
+    </div>
+  </details>
+
   <details id="loading" class="group">
     <summary>Missing manifest</summary>
     <div class="field" id="missing">
@@ -190,6 +210,10 @@
      when a pasted `.parquet` has no `.gpqm` beside it. A dynamic import is still resolved by
      the import map. There is no wasm binary to resolve.
 
+     `@math.gl/geometry/polygon` (earcut, from native-geometry.js) is a static import too. Only
+     the experimental `renderer: "native"` path calls it, but layers.js loads that module either
+     way. It is pure JS with no deck.gl or luma.gl import, so its own esm.sh build is safe.
+
      LOAD-BEARING: there is exactly one deck.gl on this page. deck.gl's prebuilt bundle is
      loaded as a classic script just below, before any module runs, and every `@deck.gl/*`
      specifier maps to ./deck-shim.js, which re-exports `globalThis.deck`. Per-package esm.sh
@@ -205,6 +229,7 @@
 {
   "imports": {
     "apache-arrow": "https://esm.sh/apache-arrow@21.2.0",
+    "@math.gl/geometry/polygon": "https://esm.sh/@math.gl/geometry@5.0.6/polygon",
     "@deck.gl/core": "./deck-shim.js",
     "@deck.gl/layers": "./deck-shim.js",
     "@deck.gl/geo-layers": "./deck-shim.js",

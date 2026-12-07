@@ -305,6 +305,30 @@ polygonProps: {
 }
 ```
 
+#### Experimental: deck.gl's own path and polygon layers
+
+Both props below are opt-in and may change.
+
+| Prop | Default | Notes |
+|---|---|---|
+| `renderer` | `"geoarrow"` | `"native"` draws LineString / MultiLineString and Polygon / MultiPolygon with deck.gl's own `PathLayer` / `SolidPolygonLayer`, fed the row group's coordinates as binary attributes. Points stay on `GeoArrowScatterplotLayer` |
+| `keepPreviousView` | `false` | On a zoom, the last completed view's row groups stay drawn under the new ones until the new plan has fully drawn, so the map never goes blank between levels |
+
+How `renderer: "native"` differs from the GeoArrow layers:
+
+- `lineProps` / `polygonProps` keep the same names, including the `{ index, data }`
+  accessor form (`index` is the batch row). Arrow-column accessors (a `Vector` passed as
+  `getFillColor`) are not supported.
+- Polygons are triangulated with earcut on the main thread, using `@math.gl/geometry`
+  (an optional peer dependency, needed only for `"native"`). There is no worker and nothing
+  loads from a CDN. A per-frame vertex budget (`nativeAdmission.vertexBudget`, 250k by
+  default) spreads a burst of row groups over several frames.
+- An outline (`filled: false`) is pickable, and no invisible fill is triangulated for it.
+- Extrusion is untested.
+- `sublayer` still wins over `renderer`. A factory can use the exported
+  `NativePathLayer`, `NativePolygonLayer` and `NativeSolidPolygonLayer` directly. They take
+  the same props the GeoArrow classes get.
+
 ### Callbacks
 
 | Prop | Payload | Notes |

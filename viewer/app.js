@@ -26,7 +26,9 @@
  *     one `apache-arrow` URL so GeoArrow's `instanceof` checks see the same classes. A
  *     second copy fails silently.
  */
-import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
+import {
+  COGeoParquetLayer, NativePathLayer, NativePolygonLayer, NativeSolidPolygonLayer,
+} from "../packages/layers/dist/src/layers.js";
 
 // Bare specifiers: index.html's import map sends `@deck.gl/*` to ./deck-shim.js (the one
 // deck.gl bundle) and GeoArrow to esm.sh with deck.gl and arrow external. See above.
@@ -319,7 +321,9 @@ function buildLayerRegistry() {
     LineString: [
       {
         id: "path", label: "Lines",
-        build: (props) => new GeoArrowPathLayer({
+        // `native`: the EXPERIMENTAL deck.gl-native classes (see "Renderer" in Internals).
+        // Same props; only the class changes. Points always stay on GeoArrow.
+        build: (props) => new (state.renderer === "native" ? NativePathLayer : GeoArrowPathLayer)({
           ...props, pickable: true,
           getColor: lodColor, getWidth: 2, widthUnits: "pixels", widthMinPixels: 1,
         }),
@@ -328,14 +332,14 @@ function buildLayerRegistry() {
     Polygon: [
       {
         id: "polygon", label: "Outline",
-        build: (props) => new GeoArrowPolygonLayer({
+        build: (props) => new (state.renderer === "native" ? NativePolygonLayer : GeoArrowPolygonLayer)({
           ...props, pickable: true, stroked: true, filled: false,
           getLineColor: lodColor, getLineWidth: 1, lineWidthUnits: "pixels", lineWidthMinPixels: 1,
         }),
       },
       {
         id: "solid", label: "Filled",
-        build: (props) => new GeoArrowSolidPolygonLayer({
+        build: (props) => new (state.renderer === "native" ? NativeSolidPolygonLayer : GeoArrowSolidPolygonLayer)({
           ...props, pickable: true, filled: true, getFillColor: lodColor,
         }),
       },
@@ -412,6 +416,12 @@ const state = {
   family: null,
   layerId: null,
   budget: 5000,
+  /** `"geoarrow"` or the EXPERIMENTAL `"native"` (deck.gl's own Path/SolidPolygon layers) for
+   *  lines and polygons. `?renderer=native` presets it; Internals > Renderer switches it. */
+  renderer: new URLSearchParams(location.search).get("renderer") === "native" ? "native" : "geoarrow",
+  /** The layer's `keepPreviousView`: keep the previous level drawn until the new one has
+   *  loaded. `?keep=0` presets it off. */
+  keepPrevious: new URLSearchParams(location.search).get("keep") !== "0",
   // `?basemap=none` so a leak can be bisected without clicking: the basemap is a deck.gl
   // tile layer whose cache this app does not own, and heap growth with `none` selected
   // would rule it out. Anything else is the vector basemap.
@@ -686,9 +696,11 @@ function buildSublayerFactory() {
     // a new layer the old one's state, so switching from outline to filled under the same
     // `L{level}:{group}` id gave GeoArrowSolidPolygonLayer the outline layer's state: it was
     // never initialized, never triangulated its data, and drew nothing.
+    // The renderer joins the id for the same reason, for the families it applies to.
+    const native = state.renderer === "native" && family !== "Point";
     return chosen.build({
       ...props,
-      id: `${props.id}-${chosen.id}`,
+      id: `${props.id}-${chosen.id}${native ? "-native" : ""}`,
       updateTriggers: { ...props.updateTriggers, getFillColor: state.domainKey, getColor: state.domainKey },
     });
   };
@@ -792,6 +804,10 @@ function cogpLayer() {
       // devserver.mjs was tuned against.
       debounceMs: 180,
       sublayer: sublayerFactory,
+      // Only consulted by the layer's built-in table, which `sublayer` replaces here -- passed
+      // anyway so the layer's props say what is drawn.
+      renderer: state.renderer,
+      keepPreviousView: state.keepPrevious,
       onPlan: onPlan,
       onRowGroup: onRowGroup,
       onLodLoad: onLodLoad,
@@ -1542,6 +1558,46 @@ for (const b of document.querySelectorAll("#basemaps button")) {
     repaint();
   };
 }
+
+/** Internals > Renderer: which classes draw lines and polygons, and whether the previous
+ *  level stays drawn while the next loads. Both re-render what is held; neither refetches.
+ *  The URL is updated so a reload (or a shared link) keeps the choice. */
+function markRendererButtons() {
+  for (const b of document.querySelectorAll("#renderer button[data-rd]")) {
+    b.classList.toggle("sel", b.dataset.rd === state.renderer);
+  }
+  for (const b of document.querySelectorAll("#renderer button[data-keep]")) {
+    b.classList.toggle("sel", (b.dataset.keep === "1") === state.keepPrevious);
+  }
+}
+function setUrlParam(name, value) {
+  const url = new URL(location.href);
+  if (value === null) url.searchParams.delete(name);
+  else url.searchParams.set(name, value);
+  history.replaceState(null, "", url);
+}
+for (const b of document.querySelectorAll("#renderer button[data-rd]")) {
+  b.onclick = () => {
+    if (b.dataset.rd === state.renderer) return;
+    state.renderer = b.dataset.rd;
+    setUrlParam("renderer", state.renderer === "native" ? "native" : null);
+    markRendererButtons();
+    // A new factory object is what makes the layer rebuild its sublayers (see above).
+    sublayerFactory = buildSublayerFactory();
+    repaint();
+  };
+}
+for (const b of document.querySelectorAll("#renderer button[data-keep]")) {
+  b.onclick = () => {
+    const keep = b.dataset.keep === "1";
+    if (keep === state.keepPrevious) return;
+    state.keepPrevious = keep;
+    setUrlParam("keep", keep ? null : "0");
+    markRendererButtons();
+    repaint();
+  };
+}
+markRendererButtons();
 
 /** The `missing manifest` toggle. Only consulted for a `.parquet` dataset, and changing it
  *  re-opens the layer (its id carries the mode -- see `cogpLayer`), which is the whole point:

@@ -98,6 +98,10 @@ import type { DrawableRowGroup, SimplifyOptions } from "./view-plan.js";
 import type { COGeoParquetLoadStats, MissingManifestMode } from "./layer-support.js";
 import { DEFAULT_BUDGET, DEFAULT_MAX_RANGES, DEFAULT_SIMPLIFY, familyForRecordBatch, planKeys, removedLayerPropsNotice, resolveLayerSource, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
 import { createCOGeoParquetSource } from "./source.js";
+import { NativePathLayer, NativePolygonLayer } from "./deck-native.js";
+
+// EXPERIMENTAL native line/polygon classes, for a `sublayer` factory that wants them.
+export { NativePathLayer, NativePolygonLayer, NativeSolidPolygonLayer, nativeAdmission } from "./deck-native.js";
 import type {
   COGeoParquetExplain, COGeoParquetReadOptions, COGeoParquetSource, COGeoParquetSourceOptions,
 } from "./source.js";
@@ -306,6 +310,24 @@ type _COGeoParquetLayerProps = {
    * layer types per family for an artifact whose shape it does not know in advance.
    */
   sublayer?: COGeoParquetSublayerFactory | null;
+  /**
+   * EXPERIMENTAL. Which classes the BUILT-IN family table uses for lines and polygons
+   * (ignored when `sublayer` is set -- a factory picks its own classes, and can use
+   * `NativePathLayer` / `NativePolygonLayer` / `NativeSolidPolygonLayer` from this module).
+   *
+   * - `"geoarrow"` (default): `@geoarrow/deck.gl-geoarrow`'s layers.
+   * - `"native"`: deck.gl's own PathLayer / SolidPolygonLayer fed flat binary attributes
+   *   (`deck-native.ts`). Points stay on GeoArrow either way. `lineProps`/`polygonProps`
+   *   carry over, except Arrow-column accessors, which the native classes do not support.
+   */
+  renderer?: "geoarrow" | "native";
+  /**
+   * Keep the previous view's row groups drawn, underneath, until the new plan's row groups
+   * have all arrived, instead of dropping them as soon as the new plan is known. Removes the
+   * blank or half-drawn frames between LOD levels on a zoom, at the cost of drawing both
+   * levels for as long as the new one loads. Default `false`.
+   */
+  keepPreviousView?: boolean;
   /** Called with the current view's plan, right after the source plans it and before any
    *  fetch. */
   onPlan?: ((info: COGeoParquetPlanInfo) => void) | null;
@@ -418,6 +440,8 @@ const defaultProps: DefaultProps<COGeoParquetLayerProps> = {
   // it a new factory would never be called until something else -- a pan, a load --
   // happened to force an update, which on a completed PLAIN read is nothing at all.
   sublayer: { type: "function", value: null, optional: true, compare: true },
+  renderer: "geoarrow",
+  keepPreviousView: false,
   onPlan: { type: "function", value: null, optional: true },
   onRowGroup: { type: "function", value: null, optional: true },
   onLodLoad: { type: "function", value: null, optional: true },
@@ -502,6 +526,17 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
      * `retainKeys`).
      */
     rowGroups: Map<string, DrawableRowGroup>;
+    /**
+     * With `keepPreviousView`: the last COMPLETED view's row groups the current plan does not
+     * select, drawn underneath `rowGroups` until the current plan completes. Never more than
+     * one previous view: a plan superseded before it completed never becomes "previous".
+     */
+    outgoing: Map<string, DrawableRowGroup>;
+    /** The `qMin` the `outgoing` entries were built at, so one the next plan selects again
+     *  can be revived at the right threshold. */
+    outgoingQMin: number;
+    /** Whether the last plan ran to completion (see `outgoing`). */
+    viewComplete: boolean;
     /** Row groups the current plan selected, for `onRowGroup`'s `planned`. */
     plannedGroups: number;
     /** LOD level of the most recent completed plan, so a re-thin -- which happens without a
@@ -548,7 +583,7 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     // Opening happens in the first `updateState`, which sees `source` change from nothing.
     this.state = {
       source: null, owned: false, opened: false, kind: null, manifest: null,
-      rowGroups: new Map(), plannedGroups: 0, lastLevel: -1, plainLoaded: false,
+      rowGroups: new Map(), outgoing: new Map(), outgoingQMin: 0, viewComplete: true, plannedGroups: 0, lastLevel: -1, plainLoaded: false,
       generation: 0, abort: null, qMin: 0, simplify: null, thinSeq: 0, thinApplied: 0,
       timer: undefined, rethinTimer: undefined, cancelFlush: undefined,
     };
@@ -669,8 +704,10 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     this.state.plainLoaded = false;
     this.state.qMin = 0;
     this.state.simplify = null;
-    if (this.state.rowGroups.size > 0) {
+    this.state.viewComplete = true;
+    if (this.state.rowGroups.size > 0 || this.state.outgoing.size > 0) {
       this.state.rowGroups.clear();
+      this.state.outgoing.clear();
       this._flush();
     }
     void this._open(had);
@@ -966,6 +1003,7 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     const rowGroups = this.state.rowGroups;
     if (plan.level < 0) {
       rowGroups.clear();
+      this.state.outgoing.clear();
       this.state.plannedGroups = 0;
       this._flush();
       return;
@@ -977,7 +1015,10 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     // one for as long as a read takes. What the two views share keeps its entry untouched.
     const keys = planKeys(plan);
     this.state.plannedGroups = keys.size;
+    if (props.keepPreviousView) this._keepPrevious(keys, simplify);
+    else this.state.outgoing.clear();
     retainKeys(rowGroups, keys);
+    this.state.viewComplete = false;
     this._flush();
 
     // ONE consumer loop for both read paths -- the source yields the same per-row-group shape
@@ -1024,7 +1065,10 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     }
     if (generation !== this.state.generation) return; // superseded by a newer view change
     // Draw the final frame's arrivals now rather than one frame later, so `onLodLoad` never
-    // reports a view as loaded while part of it is still waiting on a scheduled flush.
+    // reports a view as loaded while part of it is still waiting on a scheduled flush. The
+    // previous view (`keepPreviousView`) goes in the same flush the last arrival does.
+    this.state.outgoing.clear();
+    this.state.viewComplete = true;
     this._flush();
     // Set only on COMPLETION, so a plain read cancelled or failed part-way is still retried
     // by the next view change rather than left permanently half-drawn.
@@ -1032,6 +1076,29 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
 
     this.state.lastLevel = plan.level;
     this._reportLoaded(plan.level);
+  }
+
+  /**
+   * `keepPreviousView`, at the prune: move what the new plan drops into `outgoing` (if the
+   * view it belongs to completed), and revive into `rowGroups` anything `outgoing` holds
+   * that the new plan selects again -- no refetch, and at the current threshold.
+   */
+  private _keepPrevious(keys: ReadonlySet<string>, simplify: SimplifyOptions): void {
+    const { rowGroups, outgoing, source } = this.state;
+    for (const key of keys) {
+      const held = outgoing.get(key);
+      if (held === undefined) continue;
+      outgoing.delete(key);
+      if (rowGroups.has(key)) continue;
+      const stale = this.state.outgoingQMin !== this.state.qMin && source !== null;
+      rowGroups.set(key, stale ? source.rebuild(held, simplify) : held);
+    }
+    // A plan superseded before it completed never becomes the "previous view": its partial
+    // extras are simply dropped, so at most one older view is ever kept.
+    if (!this.state.viewComplete) return;
+    outgoing.clear();
+    for (const [key, held] of rowGroups) if (!keys.has(key)) outgoing.set(key, held);
+    this.state.outgoingQMin = this.state.qMin;
   }
 
   /**
@@ -1080,15 +1147,18 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
   }
 
   renderLayers(): Layer | null | LayersList {
-    const rowGroups = this.state.rowGroups;
-    if (rowGroups.size === 0) return null;
+    const { rowGroups, outgoing } = this.state;
+    if (rowGroups.size === 0 && outgoing.size === 0) return null;
     const sublayer = this.props.sublayer;
+    const native = this.props.renderer === "native";
     // One sublayer per ROW GROUP, id'd by its stable `L{level}:{group}` key: that is what
     // lets deck.gl diff the list across plans (unchanged ids keep their sublayer and its
     // GPU buffers, ids that went away are finalized, new ones are added) instead of
     // rebuilding one big per-level layer every time a read lands.
     const layers: Layer[] = [];
-    for (const [id, { batch }] of rowGroups.entries()) {
+    // The previous view (`keepPreviousView`) first, so the new one draws over it. The two
+    // maps never share a key (`_keepPrevious`), so neither do their sublayer ids.
+    for (const [id, { batch }] of [...outgoing.entries(), ...rowGroups.entries()]) {
       // From the DATA, not from a prop: `familyForRecordBatch` reads the batch's
       // `ARROW:extension:name`, which `geoarrow.ts` wrote from the depth inferred from
       // what the source returned -- so neither this layer nor its caller is ever told a
@@ -1101,6 +1171,10 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
         // needs.
         const built = sublayer(family, props);
         if (built) layers.push(built);
+        continue;
+      }
+      if (native && family !== "Point") {
+        layers.push(family === "LineString" ? new NativePathLayer(props) : new NativePolygonLayer(props));
         continue;
       }
       switch (family) {

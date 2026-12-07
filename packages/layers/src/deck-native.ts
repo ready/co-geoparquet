@@ -1,0 +1,267 @@
+/**
+ * EXPERIMENTAL: lines and polygons drawn with deck.gl's own PathLayer / SolidPolygonLayer
+ * from flat binary attributes, instead of `@geoarrow/deck.gl-geoarrow`. Selected with
+ * `COGeoParquetLayer`'s `renderer: "native"`; points always stay on GeoArrow.
+ *
+ * Drop-in for the GeoArrow classes as far as this package and its viewer use them: same
+ * `data` (one row group's `RecordBatch`), same prop names (`getColor`/`getWidth`,
+ * `getFillColor`/`getLineColor`/`getLineWidth`, `filled`/`stroked`, `lineWidth*`), and the
+ * same accessor contract -- a function accessor is called with ONE argument,
+ * `{ index: row, data: { data: batch }, target }`, with a multi-geometry's parts mapped back
+ * to their row; picking reports the row index and `object` = `batch.get(row)`.
+ *
+ * Differences from GeoArrow:
+ * - accessors must be functions or constants; Arrow-column accessors are not supported;
+ * - earcut runs on the main thread (no worker, nothing fetched from a CDN), spread across
+ *   frames by the admission budget below;
+ * - a polygon layer that is not `filled` never triangulates (GeoArrow's PolygonLayer
+ *   triangulates and uploads an invisible fill, and its outline is not pickable);
+ * - extrusion/wireframe are passed through to SolidPolygonLayer but are untested.
+ *
+ * The flattening and earcut are in `native-geometry.ts`, which has no deck.gl import.
+ */
+import { CompositeLayer } from "@deck.gl/core";
+import type { Layer, PickingInfo, UpdateParameters } from "@deck.gl/core";
+import { PathLayer, SolidPolygonLayer } from "@deck.gl/layers";
+import type { RecordBatch } from "apache-arrow";
+import { flatten, trianglesFor, vertexCount } from "./native-geometry.js";
+import type { FlatGeometry } from "./native-geometry.js";
+
+type AnyProps = Record<string, unknown>;
+
+// ---------------------------------------------------------------- per-frame admission
+
+/**
+ * Zooming OUT re-selects row groups the source already caches, so dozens to hundreds of them
+ * land in one frame, and deck.gl would flatten, triangulate and upload all of them inside
+ * that single frame (measured on a 3M-building artifact: 0.4-1.1 s frames). Fills are
+ * admitted up to {@link nativeAdmission}`.vertexBudget` vertices per animation frame (earcut
+ * counted at 3x) and the rest wait for later frames.
+ *
+ * Outlines and lines are admitted at once (cost 0 / their vertex count): for a big outline
+ * view each frame is dominated by drawing what is already on screen, and spreading its
+ * uploads over more frames measured slower overall, with more long tasks.
+ *
+ * Set `vertexBudget` to 0 to admit everything immediately.
+ */
+export const nativeAdmission = { vertexBudget: 250_000 };
+
+let usedThisFrame = 0;
+let resetPending = false;
+const admitQueue: { cost: number; run: () => void }[] = [];
+
+function nextFrame(fn: () => void): void {
+  if (typeof requestAnimationFrame === "function") requestAnimationFrame(fn);
+  else setTimeout(fn, 16);
+}
+
+function scheduleReset(): void {
+  if (resetPending) return;
+  resetPending = true;
+  nextFrame(() => {
+    resetPending = false;
+    usedThisFrame = 0;
+    const budget = nativeAdmission.vertexBudget;
+    while (admitQueue.length > 0 && (usedThisFrame === 0 || usedThisFrame + admitQueue[0]!.cost <= budget)) {
+      const job = admitQueue.shift()!;
+      usedThisFrame += job.cost;
+      job.run();
+    }
+    if (admitQueue.length > 0 || usedThisFrame > 0) scheduleReset();
+  });
+}
+
+/** `true`: do the work now. `false`: `run` is called on a later frame. */
+function admit(cost: number, run: () => void): boolean {
+  const budget = nativeAdmission.vertexBudget;
+  if (budget <= 0 || cost === 0) return true;
+  if (admitQueue.length === 0 && (usedThisFrame === 0 || usedThisFrame + cost <= budget)) {
+    usedThisFrame += cost;
+    scheduleReset();
+    return true;
+  }
+  admitQueue.push({ cost, run });
+  scheduleReset();
+  return false;
+}
+
+// ---------------------------------------------------------------- accessors
+
+/** GeoArrow's accessor contract: `fn({ index: row, data: { data: batch }, target })`. */
+function wrapAccessor(fn: (info: unknown) => unknown, batch: RecordBatch, toRow: Uint32Array | undefined) {
+  const info = { index: 0, data: { data: batch }, target: null as unknown };
+  return (_object: unknown, objectInfo: { index: number; target: unknown }) => {
+    info.index = toRow === undefined ? objectInfo.index : toRow[objectInfo.index]!;
+    info.target = objectInfo.target;
+    return fn(info);
+  };
+}
+
+/** Own props split into per-object accessors (`get*`) and everything else. */
+function splitProps(props: AnyProps, exclude: readonly string[]): [AnyProps, AnyProps] {
+  const accessors: AnyProps = {};
+  const rest: AnyProps = {};
+  for (const [key, value] of Object.entries(props)) {
+    if (key === "id" || key === "data" || exclude.includes(key)) continue;
+    // `getPolygonOffset` is a layer-level callback, not a per-object accessor.
+    if (key.startsWith("get") && key !== "getPolygonOffset") accessors[key] = value;
+    else rest[key] = value;
+  }
+  return [accessors, rest];
+}
+
+function applyAccessors(target: AnyProps, accessors: AnyProps, batch: RecordBatch, toRow: Uint32Array | undefined): void {
+  for (const [key, value] of Object.entries(accessors)) {
+    target[key] = typeof value === "function" ? wrapAccessor(value as (info: unknown) => unknown, batch, toRow) : value;
+  }
+}
+
+function pickRow(info: PickingInfo, flat: FlatGeometry, toRow: Uint32Array | undefined): PickingInfo {
+  if (info.index < 0) return info;
+  const row = toRow === undefined ? info.index : toRow[info.index]!;
+  return { ...info, index: row, object: flat.batch.get(row) };
+}
+
+// ---------------------------------------------------------------- layers
+
+type GatedState = { ready: boolean; batch: RecordBatch | null; flat: FlatGeometry | null; triangles: Uint32Array | null };
+
+/** Renders nothing until its batch has been admitted (see {@link admit}). */
+abstract class NativeGatedLayer extends CompositeLayer<AnyProps> {
+  declare state: GatedState;
+
+  override initializeState(): void {
+    this.state = { ready: false, batch: null, flat: null, triangles: null };
+  }
+
+  /** Admission cost per vertex; 0 admits immediately. */
+  protected costPerVertex(): number {
+    return 1;
+  }
+
+  protected prepare(batch: RecordBatch): void {
+    this.setState({ flat: flatten(batch), ready: true });
+  }
+
+  protected needsPrepare(params: UpdateParameters<this>): boolean {
+    return Boolean(params.changeFlags.dataChanged) || this.state.batch !== params.props.data;
+  }
+
+  override updateState(params: UpdateParameters<this>): void {
+    if (!this.needsPrepare(params)) return;
+    const batch = params.props.data as RecordBatch;
+    this.state.batch = batch;
+    const run = (): void => {
+      if (this.internalState === null || this.state.batch !== batch) return; // finalized or superseded
+      this.prepare(batch);
+    };
+    if (admit(vertexCount(batch) * this.costPerVertex(), run)) this.prepare(batch);
+    else this.setState({ ready: false });
+  }
+}
+
+/** LineString / MultiLineString as deck.gl's PathLayer (GeoArrowPathLayer's props). */
+export class NativePathLayer extends NativeGatedLayer {
+  static override layerName = "NativePathLayer";
+
+  override getPickingInfo({ info }: { info: PickingInfo }): PickingInfo {
+    const flat = this.state.flat;
+    return flat === null ? info : pickRow(info, flat, flat.toRow);
+  }
+
+  override renderLayers(): Layer | null {
+    const flat = this.state.flat;
+    if (!this.state.ready || flat === null) return null;
+    const bin = (flat.bin["paths"] ??= {
+      data: flat.batch, length: flat.length, startIndices: flat.startIndices,
+      attributes: { getPath: { value: flat.positions, size: 2 } },
+    });
+    const [accessors, rest] = splitProps(this.props as AnyProps, ["getPath"]);
+    const props: AnyProps = { _pathType: "open", ...rest, id: "paths", data: bin };
+    applyAccessors(props, accessors, flat.batch, flat.toRow);
+    return new PathLayer(this.getSubLayerProps(props));
+  }
+}
+
+/**
+ * Polygon / MultiPolygon, filled and/or stroked (GeoArrowPolygonLayer's props). Fill:
+ * SolidPolygonLayer with precomputed earcut `indices` and `_normalize: false`. Stroke:
+ * PathLayer over every ring, holes included.
+ */
+export class NativePolygonLayer extends NativeGatedLayer {
+  static override layerName = "NativePolygonLayer";
+  // deck.gl's PolygonLayer (and so GeoArrowPolygonLayer) draws both by default.
+  static override defaultProps = { filled: true, stroked: true } as never;
+
+  protected override costPerVertex(): number {
+    // earcut on the main thread costs about twice the upload again; an outline only uploads.
+    return this.props["filled"] ? 3 : 0;
+  }
+
+  protected override needsPrepare(params: UpdateParameters<this>): boolean {
+    return super.needsPrepare(params) || (Boolean(params.props["filled"]) && !params.oldProps["filled"]);
+  }
+
+  protected override prepare(batch: RecordBatch): void {
+    const flat = flatten(batch);
+    this.setState({ flat, ready: true, triangles: this.props["filled"] ? trianglesFor(flat) : null });
+  }
+
+  override getPickingInfo({ info, sourceLayer }: { info: PickingInfo; sourceLayer?: Layer | null }): PickingInfo {
+    const flat = this.state.flat;
+    if (flat === null || flat.poly === undefined) return info;
+    const stroke = sourceLayer?.id.endsWith("-stroke") ?? false;
+    return pickRow(info, flat, stroke ? flat.poly.ringToRow : flat.poly.polyToRow);
+  }
+
+  override renderLayers(): Layer[] | null {
+    const flat = this.state.flat;
+    if (!this.state.ready || flat === null || flat.poly === undefined) return null;
+    const p = flat.poly;
+    const [accessors, rest] = splitProps(this.props as AnyProps, ["getPolygon"]);
+    const {
+      filled, stroked, lineWidthUnits, lineWidthScale, lineWidthMinPixels, lineWidthMaxPixels,
+      lineJointRounded, lineMiterLimit, ...base
+    } = rest;
+    const layers: Layer[] = [];
+    if (filled && this.state.triangles !== null) {
+      const bin = (flat.bin["fill"] ??= {
+        data: flat.batch, length: p.nPoly, startIndices: p.polyStarts,
+        attributes: {
+          getPolygon: { value: flat.positions, size: 2 },
+          indices: { value: this.state.triangles, size: 1 },
+        },
+      });
+      const props: AnyProps = { _normalize: false, _windingOrder: "CCW", ...base, id: "fill", data: bin };
+      const { getLineColor: _lineColor, getLineWidth: _lineWidth, ...fillAccessors } = accessors;
+      applyAccessors(props, fillAccessors, flat.batch, p.polyToRow);
+      layers.push(new SolidPolygonLayer(this.getSubLayerProps(props)));
+    }
+    if (stroked && !base["extruded"]) {
+      const bin = (flat.bin["stroke"] ??= {
+        data: flat.batch, length: p.ringOffsets.length - 1, startIndices: p.ringOffsets,
+        attributes: { getPath: { value: flat.positions, size: 2 } },
+      });
+      // Rings are already closed (last vertex == first), so they are drawn as open paths:
+      // with a binary buffer deck.gl ignores `_pathType: "loop"` anyway.
+      const props: AnyProps = {
+        ...base, id: "stroke", data: bin, _pathType: "open",
+        widthUnits: lineWidthUnits ?? "meters", widthScale: lineWidthScale ?? 1,
+        widthMinPixels: lineWidthMinPixels ?? 0, widthMaxPixels: lineWidthMaxPixels ?? Number.MAX_SAFE_INTEGER,
+        jointRounded: lineJointRounded ?? false, miterLimit: lineMiterLimit ?? 4,
+      };
+      const strokeAccessors: AnyProps = {};
+      if (accessors["getLineColor"] !== undefined) strokeAccessors["getColor"] = accessors["getLineColor"];
+      if (accessors["getLineWidth"] !== undefined) strokeAccessors["getWidth"] = accessors["getLineWidth"];
+      applyAccessors(props, strokeAccessors, flat.batch, p.ringToRow);
+      layers.push(new PathLayer(this.getSubLayerProps(props)));
+    }
+    return layers;
+  }
+}
+
+/** Fill-only (GeoArrowSolidPolygonLayer's shape). */
+export class NativeSolidPolygonLayer extends NativePolygonLayer {
+  static override layerName = "NativeSolidPolygonLayer";
+  static override defaultProps = { filled: true, stroked: false } as never;
+}
