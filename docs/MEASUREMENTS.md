@@ -2,10 +2,10 @@
 
 Every number quoted in this repo's prose and code comments comes from a run recorded
 here, or is marked in place as an older measurement kept for its reasoning. Dated
-**2026-09-03**, against six artifacts built from public source data (Overture places,
+**2026-09-03**, against five artifacts built from public source data (Overture places,
 California and Los Angeles buildings and road segments) and served from a bucket over HTTP
 Range — `https://data.example.com/cogp/` below stands in for wherever you host yours. All
-six were rebuilt that day with the current writer: **manifest layout 0.2**, the **byte-capped LOD ladder**
+five were rebuilt that day with the current writer: **manifest layout 0.2**, the **byte-capped LOD ladder**
 (`level_bytes = 2 MiB`), and **no `lod_level` column**.
 
 **Reader note.** The reader measurements here (§3 onward) were taken with the package's
@@ -15,7 +15,7 @@ through loaders.gl's `ParquetSource`, and skips the footer by passing the trimme
 manifest carries (FORMAT.md, "Supplied footer"). The numbers are kept as recorded; the
 harness description in "Re-running" names the old entry points.
 
-Read this page as "what these six objects, as published, actually cost". Every number here
+Read this page as "what these five objects, as published, actually cost". Every number here
 was measured against a real run rather than derived; where a figure is the evidence for a
 specific decision, it is quoted in the code comment that rests on it.
 
@@ -24,7 +24,7 @@ One figure the current writer would not reproduce: the point pipeline's first ru
 a 125,000-row rung. Only the point rows in §2 and §3 move with it, by about 5%; the
 geometry artifacts, every byte figure, and everything the reader does are unaffected.
 
-## 1. The six artifacts
+## 1. The five artifacts
 
 Built with `co-geoparquet build` and otherwise stock defaults (`row_group_size` 10000;
 for the geometry pipeline `target_bytes` 262144, `level_bytes` 2097152, `level_ratio` 4;
@@ -34,7 +34,6 @@ logs; row groups and footer bytes were measured against the published objects.
 
 | artifact | kind | rows | levels | Parquet | row groups | manifest | Parquet footer | build |
 |---|---|---|---|---|---|---|---|---|
-| `ca-fabric` | points | 10,064,611 | 5 | 85.25 MB | 1,008 | 10.9 KB | 403.2 KB | 24.7 s |
 | `ca-buildings` | MultiPolygon | 16,145,036 | 5 | 2,137.94 MB | 8,849 | 139.7 KB | 10.40 MB | 87.6 s |
 | `ca-segments` | LineString | 5,219,738 | 5 | 785.86 MB | 3,158 | 59.6 KB | 3.42 MB | 29.7 s |
 | `la-buildings` | MultiPolygon | 2,957,071 | 5 | 475.43 MB | 2,086 | 33.8 KB | 2.45 MB | 17.0 s |
@@ -57,7 +56,6 @@ remainder: everything the budgeted levels did not take.
 
 | artifact | L0 | L1 | L2 | L3 | L4 | L5 | L6 |
 |---|---|---|---|---|---|---|---|
-| `ca-fabric` | 13 rg · 125,000 · 1.16 MB | 38 · 375,000 · 3.35 | 150 · 1,500,000 · 12.78 | 600 · 6,000,000 · 49.57 | 207 · 2,064,611 · 17.11 | — | — |
 | `ca-buildings` | 8 rg · 4,370 · 1.70 MB | 24 · 13,876 · 5.04 | 96 · 69,792 · 19.79 | 384 · 378,012 · 77.37 | 8,337 · 15,678,986 · 1,540.61 | — | — |
 | `ca-segments` | 8 rg · 5,250 · 1.87 MB | 24 · 35,468 · 5.17 | 96 · 173,373 · 19.93 | 384 · 623,703 · 79.20 | 2,646 · 4,381,944 · 525.96 | — | — |
 | `la-buildings` | 8 rg · 3,254 · 1.62 MB | 24 · 11,669 · 4.78 | 96 · 69,560 · 18.42 | 384 · 384,742 · 74.46 | 1,574 · 2,487,846 · 285.81 | — | — |
@@ -80,7 +78,6 @@ the median of four cold runs from a laptop over the public internet and vary by 
 
 | artifact | open (`ready`) | first row group | whole L0 | features / vertices in L0 |
 |---|---|---|---|---|
-| `ca-fabric` | 179 ms · 0 req · 0 B | 378 ms · 1 req · 97.1 KB | 756 ms · 13 req · 1.16 MB | 125,000 / 125,000 |
 | `ca-buildings` | 88 ms · 0 req · 0 B | 181 ms · 1 req · 218.3 KB | 321 ms · 8 req · 1.70 MB | 4,370 / 131,192 |
 | `ca-segments` | 104 ms · 0 req · 0 B | 173 ms · 1 req · 237.0 KB | 277 ms · 8 req · 1.87 MB | 5,250 / 131,087 |
 
@@ -102,18 +99,17 @@ predate the embedded `footer` key, which adds roughly a trimmed footer's worth o
 
 | artifact | 0.1 | 0.2 | change |
 |---|---|---|---|
-| `ca-fabric` | 14.7 KB | 10.9 KB | −25.6% |
 | `ca-buildings` | 174.1 KB | 139.7 KB | −19.7% |
 | `ca-segments` | 70.4 KB | 59.6 KB | −15.5% |
 | `la-buildings` | 41.2 KB | 33.8 KB | −18.0% |
 | `la-segments` | 6.3 KB | 5.6 KB | −10.9% |
 | `overture-us` | 183.3 KB | 128.4 KB | −30.0% |
 
-The 0.1 manifests measured here are the pre-rebuild ones for the same six datasets; the
+The 0.1 manifests measured here are the pre-rebuild ones for the same five datasets; the
 0.2 files are what the bucket serves now. Note that the geometry artifacts' 0.2 manifests
 also describe a different ladder (§2), so their comparison mixes both changes; the point
-artifacts' ladders are identical either way, so `ca-fabric` and `overture-us` isolate the
-layout change: **−26% and −30% for strictly more information.**
+artifact's ladder is identical either way, so `overture-us` isolates the layout change:
+**−30% for strictly more information.**
 
 ## 5. Attribute columns
 
@@ -140,9 +136,6 @@ unlimited = 500,000 rows).
 
 | artifact | view | budget 1,500 | budget 5,000 | budget 500,000 |
 |---|---|---|---|---|
-| `ca-fabric` | California | 13 rg · 1.16 MB | 13 rg · 1.16 MB | 51 rg · 4.51 MB |
-| | LA metro | 7 rg · 0.64 MB | 7 rg · 0.64 MB | 54 rg · 4.63 MB |
-| | downtown LA | 1 rg · 0.09 MB | 2 rg · 0.18 MB | 21 rg · 1.75 MB |
 | `ca-buildings` | California | 8 rg · 1.70 MB | 8 rg · 1.70 MB | **512 rg · 103.90 MB** |
 | | LA metro | 5 rg · 1.06 MB | 17 rg · 3.53 MB | 197 rg · 38.88 MB |
 | | downtown LA | 6 rg · 1.25 MB | 14 rg · 2.84 MB | 148 rg · 27.09 MB |
@@ -184,10 +177,6 @@ byte-identically — the harness asserts equal row/vertex/depth counts across al
 
 | dataset | setting | statewide L0 reqs | bytes | wall | zoom reqs | bytes | wall |
 |---|---|---|---|---|---|---|---|
-| `ca-fabric` | baseline (per column chunk) | 26 | 1.16 MB | 0.4 s | 4 | 0.18 MB | 0.1 s |
-| | `runBytes 0` | 13 | 1.16 MB | 0.2 s | 2 | 0.18 MB | 0.1 s |
-| | 1 MB runs | 2 | 1.96 MB | 0.2 s | 2 | 1.96 MB | 0.2 s |
-| | 2 MB runs | 1 | 2.05 MB | 0.3 s | 2 | 4.13 MB | 0.3 s |
 | `ca-buildings` | baseline | 16 | 1.70 MB | 0.2 s | 28 | 2.84 MB | 0.7 s |
 | | `runBytes 0` | 8 | 1.70 MB | 0.1 s | 14 | 2.84 MB | 0.5 s |
 | | 1 MB runs | 2 | 1.82 MB | 0.2 s | 8 | 7.38 MB | 0.7 s |
@@ -200,13 +189,13 @@ byte-identically — the harness asserts equal row/vertex/depth counts across al
 `runBytes = 0` halves requests for byte-identical transfers (two GeoArrow leaves become
 one span; three chunks became one when artifacts still carried `lod_level`). Merging
 further keeps cutting requests but never beat `runBytes = 0` on wall clock, and the bytes
-it adds land exactly where a viewer spends its time: `ca-fabric`'s city view pays 11x the
-bytes at 1 MB and 23x at 2 MB **for no reduction in requests at all** (2 either way).
+it adds land exactly where a viewer spends its time: `ca-buildings`' city view pays 2.6x the
+bytes at 1 MB and 3.5x at 2 MB to save 6 and 9 of its 14 requests.
 
 ## Older measurements
 
 Figures from earlier runs that the prose and the code comments still rest on. They are not
-re-measured against the six artifacts above, which is why they are collected here rather
+re-measured against the five artifacts above, which is why they are collected here rather
 than quoted as current.
 
 **Marginal build memory, streaming `GeometryPipeline`.** 1,461 → 870 → 638 bytes/feature at
@@ -235,7 +224,7 @@ code, not a copy of it).
     .venv/bin/co-geoparquet build INPUT.parquet OUTPUT.parquet
     .venv/bin/co-geoparquet inspect OUTPUT.gpqm          # header keys, per-level row groups/rows
 
-`co-geoparquet build` prints rows, levels, Parquet bytes, manifest bytes and seconds; the six-row
+`co-geoparquet build` prints rows, levels, Parquet bytes, manifest bytes and seconds; the five-row
 build record for §1 is the JSON in the rebuild logs (one object per artifact, `label`,
 `seconds`, `rows`, `levels`, `parquet_bytes`, `manifest_bytes`, `level_bytes`, and a
 `layers` array of `{L, row_groups, rows, geom_MB}`).
@@ -245,11 +234,11 @@ former hyparquet reader; the harness below is recorded as it was run, and its
 `hyparquet.js`/`buffer.js` modules no longer exist in the package (today's equivalent is
 `COGeoParquetSource` and its `getTelemetry()`). Each harness imported
 `packages/layers/dist/src/{manifest,query,hyparquet,buffer}.js` and needed only
-`hyparquet` + `hyparquet-compressors` installed, plus the six `.gpqm` files beside the
+`hyparquet` + `hyparquet-compressors` installed, plus the five `.gpqm` files beside the
 harness (they are 5–140 KB). Point `BASE` at wherever the artifacts are hosted:
 
     BASE=https://data.example.com/cogp
-    for n in ca-fabric ca-buildings ca-segments la-buildings la-segments overture-us; do
+    for n in ca-buildings ca-segments la-buildings la-segments overture-us; do
       curl -sO "$BASE/$n.gpqm"
     done
 

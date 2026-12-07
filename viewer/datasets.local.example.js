@@ -13,7 +13,6 @@ const BASE = "https://data.example.com/cogp";
 export default [
   { id: "ca-buildings", label: "CA buildings, 16.1M polygons", manifest: `${BASE}/ca-buildings.gpqm` },
   { id: "ca-segments", label: "CA segments, 5.2M lines", manifest: `${BASE}/ca-segments.gpqm` },
-  { id: "ca-fabric", label: "CA fabric, 10.1M points", manifest: `${BASE}/ca-fabric.gpqm` },
   { id: "la-buildings", label: "LA buildings, 3.0M polygons", manifest: `${BASE}/la-buildings.gpqm` },
   { id: "la-buildings-verr", label: "LA buildings +vertex_err", manifest: `${BASE}/la-buildings-verr.gpqm` },
   { id: "la-segments", label: "LA segments, 682k lines", manifest: `${BASE}/la-segments.gpqm` },

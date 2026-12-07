@@ -23,12 +23,11 @@ export interface ArtifactPreset {
   readonly file: string;
 }
 
-/** The six artifacts every number in `docs/MEASUREMENTS.md` is taken against, plus the two
+/** The five artifacts every number in `docs/MEASUREMENTS.md` is taken against, plus the two
  *  rebuilt with `--vertex-err` (the only ones where the simplify control does anything). */
 export const ARTIFACTS: readonly ArtifactPreset[] = [
   { id: "ca-buildings", label: "CA buildings", detail: "16.1M MultiPolygon", file: "ca-buildings.gpqm" },
   { id: "ca-segments", label: "CA road segments", detail: "5.2M LineString", file: "ca-segments.gpqm" },
-  { id: "ca-fabric", label: "CA fabric", detail: "10.1M points", file: "ca-fabric.gpqm" },
   { id: "la-buildings", label: "LA buildings", detail: "3.0M MultiPolygon", file: "la-buildings.gpqm" },
   { id: "la-buildings-verr", label: "LA buildings + vertex_err", detail: "3.0M MultiPolygon, simplify", file: "la-buildings-verr.gpqm" },
   { id: "la-segments", label: "LA road segments", detail: "682k LineString", file: "la-segments.gpqm" },

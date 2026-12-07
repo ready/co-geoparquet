@@ -133,4 +133,17 @@ cd docs && npm install && npm run docs:dev
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+The code is MIT — see [LICENSE](LICENSE).
+
+The sample data is not covered by that licence. It keeps the licence of its source:
+
+- **[Overture Maps Foundation](https://overturemaps.org)**. The bundled Texas demo
+  (`viewer/data/tx.parquet`), the hosted demo artifacts in the docs, and the test fixture
+  `packages/write/tests/data/buildings_la_sample.parquet` are built from Overture data.
+  Places are under [CDLA-Permissive-2.0](https://cdla.dev/permissive-2-0/); buildings and
+  road segments include OpenStreetMap data and are under
+  [ODbL](https://opendatacommons.org/licenses/odbl/). See
+  [Overture's attribution guidance](https://docs.overturemaps.org/attribution/).
+  © OpenStreetMap contributors, Overture Maps Foundation.
+- **Basemap.** The viewer draws OpenStreetMap's vector tiles,
+  © [OpenStreetMap contributors](https://www.openstreetmap.org/copyright), under ODbL.

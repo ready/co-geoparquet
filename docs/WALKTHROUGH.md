@@ -236,7 +236,7 @@ groups (6 vs 5), which a zoom→LOD table could not express.
 
 These numbers survived the 0.2 rebuild unchanged, and verifiably so: the point pipeline
 cuts its ladder by cumulative ROW COUNT (`targets`), which `level_bytes` does not touch,
-and the rebuilt `ca-fabric` manifest's `hilbert_start`, `row_start` and `row_count`
+and a rebuilt point manifest's `hilbert_start`, `row_start` and `row_count`
 arrays compare equal to the 0.1 manifest's, layer for layer and value for value. The
 geometry pipeline is the one the byte-capped ladder reshapes — statewide L0 there went
 from 98 row groups to 8 (`docs/MEASUREMENTS.md` §2).

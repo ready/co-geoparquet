@@ -60,6 +60,10 @@ const fmtB = (b) =>
   b >= 1e6 ? (b / 1e6).toFixed(2) + " MB" : b >= 1e3 ? (b / 1e3).toFixed(1) + " KB" : `${b} B`;
 /** A share of the file, with as many decimals as it takes to not round a real read to 0. */
 const fmtPct = (p) => (p >= 10 ? p.toFixed(0) : p >= 1 ? p.toFixed(1) : p > 0 ? p.toPrecision(2) : "0") + "%";
+/** Escapes text for HTML markup and attribute values. Column names and types come from the
+ *  file, and `?url=` lets a link open any file, so they must never reach innerHTML raw. */
+const escapeHtml = (t) =>
+  String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
 // ---- Datasets ---------------------------------------------------------------------
 //
@@ -964,7 +968,7 @@ function renderAttrButtons() {
         const title = c.nested
           ? "Nested column (geometry, struct or list), which cannot be used for colour"
           : `type ${c.type ?? "?"}`;
-        return `<button data-c="${c.name}" class="${cls}" title="${title}">${c.name}</button>`;
+        return `<button data-c="${escapeHtml(c.name)}" class="${cls}" title="${escapeHtml(title)}">${escapeHtml(c.name)}</button>`;
       })
       .join("");
   initTooltips(el);
@@ -1011,11 +1015,11 @@ function renderAttrLegend() {
       `<span>${lo.toLocaleString()}</span>` +
       `<span><u style="background:linear-gradient(90deg,${stops})"></u></span>` +
       `<span>${hi.toLocaleString()}</span>` +
-      `<span>${state.colorColumn}, range seen so far</span>`;
+      `<span>${escapeHtml(state.colorColumn)}, range seen so far</span>`;
     return;
   }
   el.innerHTML =
-    `<span>${state.colorColumn}, one colour per value</span>` +
+    `<span>${escapeHtml(state.colorColumn)}, one colour per value</span>` +
     CATEGORY_COLORS.map((c) => `<span><i style="background:rgb(${c[0]},${c[1]},${c[2]})"></i></span>`).join("") +
     `<span><i style="background:rgb(${NO_VALUE_COLOR.join(",")})"></i> No value</span>`;
 }
@@ -1351,13 +1355,11 @@ function markDatasetButtons() {
  */
 function renderDatasetButtons() {
   const el = $("datasets");
-  const escape = (t) => String(t).replace(/[&<>"]/g, (c) =>
-    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
   el.innerHTML =
     `<label class="lbl" for="datasetSel">Dataset</label>` +
     `<select id="datasetSel">` +
     Object.entries(DATASETS)
-      .map(([id, ds]) => `<option value="${escape(id)}">${escape(ds.label)}</option>`)
+      .map(([id, ds]) => `<option value="${escapeHtml(id)}">${escapeHtml(ds.label)}</option>`)
       .join("") +
     `</select>`;
   el.querySelector("#datasetSel").onchange = (e) => loadDataset(e.target.value);
@@ -1521,6 +1523,7 @@ function markBasemapButtons() {
   for (const b of document.querySelectorAll("#basemaps button")) {
     b.classList.toggle("sel", b.dataset.m === state.basemap);
   }
+  $("credit").hidden = state.basemap === "none";
 }
 
 for (const b of document.querySelectorAll("#budgets button")) {
