@@ -207,6 +207,105 @@ async function oneByteGet(
   }
 }
 
+// ---- over-long range responses --------------------------------------------------------
+
+/** `bytes=a-b` from a request's headers, or `null`. */
+function requestedRange(init: { headers?: unknown } | undefined): [number, number] | null {
+  const headers = init?.headers;
+  let value: string | null | undefined;
+  if (headers instanceof Headers) value = headers.get("range");
+  else if (Array.isArray(headers)) value = (headers.find(([k]) => String(k).toLowerCase() === "range") ?? [])[1];
+  else if (headers && typeof headers === "object") {
+    for (const [k, v] of Object.entries(headers)) if (k.toLowerCase() === "range") value = String(v);
+  }
+  const m = /^bytes=(\d+)-(\d+)$/.exec(value ?? "");
+  return m ? [Number(m[1]), Number(m[2])] : null;
+}
+
+/**
+ * A fetch that trims a `206` which starts at the requested byte but runs past the requested
+ * end. Vite's dev server answers `Range: bytes=0-0` -- the one-byte probe loaders.gl sends to
+ * learn an object's size and ETag -- with the whole file under a `206`, which loaders.gl
+ * rejects. Only the requested bytes are read; the rest of the body is cancelled.
+ *
+ * A `200` (a server that ignores `Range`) is passed through untouched and still fails:
+ * accepting it would make every row-group read a whole-file download.
+ */
+export function trimOverlongRanges(base: typeof fetch): typeof fetch {
+  return async (input, init) => {
+    const response = await base(input, init);
+    const want = requestedRange(init);
+    if (want === null || response.status !== 206 || response.body === null) return response;
+    const m = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(response.headers.get("content-range") ?? "");
+    if (m === null) return response;
+    const [start, end] = want;
+    if (Number(m[1]) !== start || Number(m[2]) <= end) return response;
+    const length = end - start + 1;
+    const out = new Uint8Array(length);
+    let filled = 0;
+    const reader = response.body.getReader();
+    while (filled < length) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const take = Math.min(value.byteLength, length - filled);
+      out.set(value.subarray(0, take), filled);
+      filled += take;
+    }
+    await reader.cancel().catch(() => undefined);
+    if (filled < length) return new Response(null, { status: 502, statusText: "short range body" });
+    const headers = new Headers(response.headers);
+    headers.set("content-range", `bytes ${start}-${end}/${m[3]}`);
+    headers.set("content-length", String(length));
+    return new Response(out, { status: 206, statusText: response.statusText, headers });
+  };
+}
+
+// ---- loaders.gl worker options --------------------------------------------------------
+
+/**
+ * The loaders.gl options that decide where `ParquetSource` decodes: `core.worker: false`
+ * decodes on the main thread, and `parquet.workerUrl` points at a worker script the app
+ * serves itself. loaders.gl locates its worker with `new URL(..., import.meta.url)`, which
+ * bundlers do not always copy into the build, so an app whose build has no worker file
+ * needs one of the two.
+ */
+export interface LoaderWorkerOptions {
+  readonly core?: {
+    readonly worker?: boolean | "auto";
+    readonly reuseWorkers?: boolean;
+    readonly maxConcurrency?: number;
+    readonly maxMobileConcurrency?: number;
+    readonly _workerType?: string;
+  };
+  readonly parquet?: { readonly workerUrl?: string };
+}
+
+const WORKER_CORE_KEYS = ["worker", "reuseWorkers", "maxConcurrency", "maxMobileConcurrency", "_workerType"] as const;
+
+/** The {@link LoaderWorkerOptions} in a set of loaders.gl options; everything else is dropped. */
+export function pickWorkerOptions(options: { readonly core?: object; readonly parquet?: unknown } | undefined): LoaderWorkerOptions {
+  const core: Record<string, unknown> = {};
+  const given = (options?.core ?? {}) as Record<string, unknown>;
+  for (const key of WORKER_CORE_KEYS) if (given[key] !== undefined) core[key] = given[key];
+  const workerUrl = (options?.parquet as { workerUrl?: unknown } | undefined)?.workerUrl;
+  return {
+    ...(Object.keys(core).length === 0 ? {} : { core }),
+    ...(typeof workerUrl === "string" ? { parquet: { workerUrl } } : {}),
+  };
+}
+
+/** `createDataSource` options for `ParquetSource`: `fetch`, the worker options, and any
+ *  other `parquet` options (a supplied footer). */
+export function parquetSourceOptions(
+  fetch: unknown, workers: LoaderWorkerOptions | undefined, parquet: Record<string, unknown> = {},
+): Record<string, unknown> {
+  const merged = { ...workers?.parquet, ...parquet };
+  return {
+    core: { ...workers?.core, fetch },
+    ...(Object.keys(merged).length === 0 ? {} : { parquet: merged }),
+  };
+}
+
 // ---- errors -------------------------------------------------------------------------
 
 /**

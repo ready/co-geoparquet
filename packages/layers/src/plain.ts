@@ -60,8 +60,8 @@ import { convertSchemaToArrow } from "@loaders.gl/core/schema-utils";
 import { ParquetLoader } from "@loaders.gl/tables/parquet";
 import type { ParquetSource, ParquetSourceMetadata } from "@loaders.gl/tables/parquet";
 
-import { DEFAULT_CONCURRENCY, limiter } from "./net.js";
-import type { FetchLike, FetchStats } from "./net.js";
+import { DEFAULT_CONCURRENCY, limiter, parquetSourceOptions, trimOverlongRanges } from "./net.js";
+import type { FetchLike, FetchStats, LoaderWorkerOptions } from "./net.js";
 import { createFetchStats, objectChanged } from "./net.js";
 import { UnsupportedGeoParquetError, assertGeoArrowLayout } from "./layer-support.js";
 import type { COGeoParquetColumn, COGeoParquetFetchStats, ReaderHandle } from "./layer-support.js";
@@ -170,6 +170,8 @@ export interface PlainSourceOptions {
   /** Every request goes through it (`ParquetSource`'s `core.fetch`): inject it for auth
    *  headers or a proxy. Defaults to the global `fetch`. */
   readonly fetchImpl?: FetchLike;
+  /** Where `ParquetSource` decodes: `core.worker`, `parquet.workerUrl` (see `net.ts`). */
+  readonly workers?: LoaderWorkerOptions;
 }
 
 /** Number of COORDINATES a geometry column holds, by descending its list levels to the
@@ -263,7 +265,7 @@ function isAbort(e: unknown, signal: AbortSignal | undefined): boolean {
  * `"plain"`. This subpath stays for one more release.
  */
 export function openPlainParquet(options: PlainSourceOptions): PlainSource {
-  const { parquetUrl, concurrency = DEFAULT_CONCURRENCY, fetchImpl } = options;
+  const { parquetUrl, concurrency = DEFAULT_CONCURRENCY, fetchImpl, workers } = options;
 
   const stats: FetchStats = createFetchStats(null);
   const gate = limiter(concurrency);
@@ -273,7 +275,7 @@ export function openPlainParquet(options: PlainSourceOptions): PlainSource {
   const closing = new AbortController();
 
   // Every request ParquetSource makes, counted on its way through.
-  const base = (fetchImpl ?? (globalThis.fetch as unknown as FetchLike)) as unknown as typeof fetch;
+  const base = trimOverlongRanges((fetchImpl ?? (globalThis.fetch as unknown as FetchLike)) as unknown as typeof fetch);
   const counted: typeof fetch = async (input, init) => {
     stats.requests += 1;
     const response = await base(input, init);
@@ -288,9 +290,8 @@ export function openPlainParquet(options: PlainSourceOptions): PlainSource {
     geometry: PlainGeometry;
     schema: Schema;
   }> => {
-    const source = await createDataSource(parquetUrl, [ParquetLoader], {
-      core: { fetch: counted },
-    }) as unknown as ParquetSource;
+    const source = await createDataSource(
+      parquetUrl, [ParquetLoader], parquetSourceOptions(counted, workers) as never) as unknown as ParquetSource;
     if (disposed) {
       await source.close();
       throw new Error("plain: the source was disposed before it finished opening");

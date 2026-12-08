@@ -403,6 +403,33 @@ fixtureTest(["tx.parquet", "tx.gpqm"], "abort mid-read: iteration ends as a plan
   }
 });
 
+fixtureTest(["tx.parquet", "tx.gpqm"], "a superseded plan's in-flight reads are joined by the next plan, not fetched twice", async () => {
+  const server = await httpFileServer(DATA);
+  const source = open(server.origin, "tx");
+  try {
+    const explained = await source.explain({ simplify: false, budget: 400_000 });
+    const planned = explained.viewPlan.picked.reduce((n, p) => n + p.groups.length, 0);
+    assert.ok(planned > 3, `a plan of several row groups (${planned})`);
+    const before = server.seen.length;
+    // What the layer does when the camera moves during a load: abort the old plan, then
+    // start the new one (here the same view) a few microtasks later.
+    const first = new AbortController();
+    const firstRun = collect(source.readRowGroups(explained.viewPlan, { signal: first.signal })).catch((e: unknown) => e);
+    await new Promise<void>((resolve) => { setTimeout(resolve, 5); });
+    first.abort();
+    assert.ok(isPlanAborted(await firstRun), "the first plan ends as an abort");
+    const second = await collect(source.readRowGroups(explained.viewPlan));
+    assert.equal(second.size, planned, "the second plan draws every row group");
+    const ranges = server.seen.slice(before).filter((r) => r.path === "tx.parquet" && r.range !== null).map((r) => r.range);
+    const repeated = ranges.filter((r, i) => ranges.indexOf(r) !== i);
+    assert.deepEqual(repeated, [], `no byte range read twice (${ranges.length} reads)`);
+  } finally {
+    await quiesce(source);
+    await source.close();
+    await server.close();
+  }
+});
+
 fixtureTest(["tx.parquet", "tx.gpqm"], "close mid-read: iteration ends with the closed error and no request starts after", async () => {
   const server = await httpFileServer(DATA);
   const source = open(server.origin, "tx", { concurrency: 1 });

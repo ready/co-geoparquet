@@ -53,7 +53,7 @@ too. The [plain path](/guide/plain-geoparquet) raises it as well when the host e
 A `.parquet` URL with no `.gpqm` beside it, under `missingManifest: "error"`. Not raised by
 default.
 
-It carries `parquetUrl`, the probed `manifestUrl` and the probe's HTTP `status` (`403` gets
+It carries `parquetUrl`, the `manifestUrl` it asked for and the HTTP `status` it got (`403` gets
 its own wording, since it usually means a permissions or CORS problem). The fixes: use
 `missingManifest: "plain"` to [render the file whole](/guide/plain-geoparquet), or
 [build an artifact](/guide/creating-artifacts).

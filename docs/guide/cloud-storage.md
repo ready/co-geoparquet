@@ -13,6 +13,10 @@ to the manifest URL.
 reader opens with a one-byte range GET to learn the object's length and `ETag`. A host that
 answers `200` with the whole body returns the wrong bytes for every read.
 
+For local samples, Vite's `public/` folder works: its dev server answers the one-byte GET
+with the whole file under a `206`, and the reader keeps only the byte it asked for. Files
+Vite serves from anywhere else come back `200`, without range support.
+
 ### 2. Serve the bytes uncompressed
 
 If a host gzips `application/octet-stream` in transit, it reports a compressed
@@ -77,7 +81,7 @@ different version fails the read. `getTelemetry().etagEnforcement` is `"response
 that check is in force and `"unpinned"` when the host exposed no `ETag`; then only a change
 of length is caught.
 
-The manifest fetch and the `.gpqm` existence probe use `cache: "no-cache"`, so the reader
+The manifest request uses `cache: "no-cache"`, so the reader
 never takes an object's version from the browser cache, even for an object served as
 `immutable`. A page loaded after an overwrite reads the new version. A page that was open
 during the overwrite gets [`ObjectChangedError`](/guide/errors#objectchangederror):

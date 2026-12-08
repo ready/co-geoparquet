@@ -115,8 +115,28 @@ polygonProps: {
 ## What happens on load
 
 With a current manifest, opening reads no Parquet footer: the manifest carries the bbox,
-geometry types, codec, Parquet schema and byte offsets. The only request is a one-byte range
-probe for the object's length and `ETag`.
+geometry types, codec, Parquet schema and byte offsets. Opening is two requests: the
+manifest, and a one-byte range GET of the Parquet for its length and `ETag`. If the footer is
+read anyway, `getTelemetry().source` is `"footer"`; the usual cause is a manifest built
+before footers were embedded (`co-geoparquet embed-footer <file.parquet>` adds one) or a
+`columns` entry the manifest does not describe.
+
+### The decode worker
+
+loaders.gl decodes Parquet on a worker, which it finds with `new URL(…, import.meta.url)`.
+Some bundlers leave that file out of the build, and every read then fails. Pass deck.gl's
+standard `loadOptions` prop to decode on the main thread, or to load the worker from a URL
+you serve:
+
+```js
+new COGeoParquetLayer({ source, loadOptions: { core: { worker: false } } });
+new COGeoParquetLayer({ source, loadOptions: { parquet: { workerUrl: "/parquet-source-worker.js" } } });
+```
+
+For the second, copy `node_modules/@loaders.gl/tables/dist/parquet-source-worker.js` into
+your static assets. The options are read when the layer opens its source. On a
+`COGeoParquetSource` you create yourself, pass the same `core` and `parquet` keys in its
+options.
 
 Each viewport change is debounced, planned once, and fetched progressively: one sublayer
 per row group, with the stable id `L{level}:{group}`, drawn as it arrives. deck.gl matches

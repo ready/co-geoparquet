@@ -15,7 +15,8 @@ new COGeoParquetLayer({
 ```
 
 Given a `.parquet` URL (`.parq` and `.pq` also work, case-insensitively; a query string is
-kept), the source probes `<same>.gpqm` beside it with a one-byte range GET.
+kept), the source asks for `<same>.gpqm` beside it with one GET, which returns the manifest
+when there is one.
 
 - **If the manifest is there**, the read is the normal LOD-planned one. The manifest's own
   `parquet` field is ignored in favour of the URL you gave, so a mirrored or signed Parquet
@@ -27,18 +28,19 @@ kept), the source probes `<same>.gpqm` beside it with a one-byte range GET.
 | Value | Behaviour |
 |---|---|
 | `"plain"` *(default)* | The file is read as ordinary GeoParquet, whole. The layer prints one notice saying so |
-| `"error"` | A [`MissingManifestError`](/guide/errors#missingmanifesterror) is reported through `onError` and the layer stays empty. The error carries `parquetUrl`, the probed `manifestUrl` and the probe's HTTP `status`, and its message names the `co-geoparquet build` command that creates a manifest |
+| `"error"` | A [`MissingManifestError`](/guide/errors#missingmanifesterror) is reported through `onError` and the layer stays empty. The error carries `parquetUrl`, the `manifestUrl` it asked for and the HTTP `status` it got, and its message names the `co-geoparquet build` command that creates a manifest |
 
 Use `"error"` in pipelines where every Parquet should have been built into an artifact, so a
 missing manifest is reported instead of triggering a whole-file download. The file's size is
 `byteLength` in `source.getMetadata({ formatSpecificMetadata: true })`, with the source from
 `onSource`.
 
-Only a 404 or 410 from the probe means "no manifest". A 403 is ambiguous (a permissions or
+A 404 or 410 for the manifest means "no manifest". A 403 is ambiguous (a permissions or
 CORS problem on most hosts, but S3 without public ListBucket returns 403 for a missing
 object), so it is treated as absent. Under the default, a manifest that exists but cannot be
 read therefore falls back to the whole-file path; `"error"` mode surfaces it, with the
-status.
+status. Any other answer (a 5xx, a refused request) is not taken as an answer: the source
+asks again with a one-byte range GET and then HEAD before deciding.
 
 ## How it reads
 
@@ -69,7 +71,7 @@ per-row-group sublayers as the planned path.
   `query()` to concatenate. See [Using the source without deck.gl](/guide/source).
 - **`getMetadata({ formatSpecificMetadata: true }).source` is `"plain"`.**
 
-Every request goes through your `fetch` (`core.fetch`), including the `<name>.gpqm` probe,
+Every request goes through your `fetch` (`core.fetch`), including the `<name>.gpqm` request,
 and an abort cancels the request in flight.
 
 `getTelemetry()` is thinner here: `footerBytes` is `0` (`ParquetSource` reads the metadata
@@ -106,7 +108,7 @@ not from the nesting depth, since `multipoint` nests as deeply as `linestring`.
 | A file you control, of any size | [Build an artifact](/guide/creating-artifacts). Two files, one command |
 | Someone else's small file | Pass its `.parquet` URL as `source`; it is read whole |
 | Someone else's large file | Build an artifact from it. The plain path works but downloads everything |
-| A `.parquet` URL that *might* have a manifest | Pass it as `source`. The probe costs one range request |
+| A `.parquet` URL that *might* have a manifest | Pass it as `source`. Finding out costs one request, which returns the manifest when there is one |
 
 ## Next
 

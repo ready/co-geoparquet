@@ -87,6 +87,7 @@ import type { DrawableRowGroup, SimplifyOptions } from "./view-plan.js";
 import type { COGeoParquetLoadStats, MissingManifestMode } from "./layer-support.js";
 import { DEFAULT_BUDGET, DEFAULT_MAX_RANGES, DEFAULT_SIMPLIFY, familyForRecordBatch, planKeys, removedLayerPropsNotice, resolveLayerSource, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
 import { createCOGeoParquetSource } from "./source.js";
+import { pickWorkerOptions } from "./net.js";
 import { NativePathLayer, NativePointLayer, NativePolygonLayer } from "./deck-native.js";
 import type { PointLayerClass } from "./deck-native.js";
 
@@ -780,8 +781,12 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
    *  (`onError`), so the source's own report would only print the same error twice. */
   private _sourceOptions(): COGeoParquetSourceOptions {
     const props = this._live.props;
+    // deck.gl's standard `loadOptions` prop: its worker options (`core.worker`,
+    // `parquet.workerUrl`, ...) reach loaders.gl's ParquetSource. Read when the source opens.
+    const workers = pickWorkerOptions(props.loadOptions as { core?: object; parquet?: unknown } | undefined);
     return {
-      core: { onError: () => {} },
+      core: { ...workers.core, onError: () => {} },
+      ...(workers.parquet === undefined ? {} : { parquet: workers.parquet }),
       cogeoparquet: {
         missingManifest: props.missingManifest,
         ...(props.columns === null || props.columns.length === 0 ? {} : { columns: props.columns }),
