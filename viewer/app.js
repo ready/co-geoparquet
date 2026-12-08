@@ -28,12 +28,15 @@
 import {
   COGeoParquetLayer, NativePathLayer, NativePointLayer, NativePolygonLayer, NativeSolidPolygonLayer,
 } from "../packages/layers/dist/src/layers.js";
+// The package's own geometry flattening (not part of its public entry), reused by the Trips
+// layer below, which needs per-vertex timestamps the native path layer does not build.
+import { flatten } from "../packages/layers/dist/src/native-geometry.js";
 
 // Bare specifiers: index.html's import map sends `@deck.gl/*` to ./deck-shim.js (the one
 // deck.gl bundle). See above.
 import { Deck, WebMercatorViewport } from "@deck.gl/core";
 import { PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "@deck.gl/layers";
-import { MVTLayer } from "@deck.gl/geo-layers";
+import { MVTLayer, TripsLayer } from "@deck.gl/geo-layers";
 import { ColumnLayer, PointCloudLayer } from "@deck.gl/layers";
 import { HeatmapLayer } from "@deck.gl/aggregation-layers";
 
@@ -137,12 +140,10 @@ const REMOTE_ID = "remote";
 // -- exactly the axis the task asks not to hardcode (no polygon layer offered for point
 // data, etc).
 //
-// Arc / Trips / Geohash are deliberately
-// NOT offered for any family here: Arc needs source+target position columns, Trips needs
-// per-vertex timestamps, and Geohash needs a geohash-string column -- none of which
-// co-geoparquet's manifest/Parquet schema produces (docs/FORMAT.md "Output encoding": `geometry` +
-// `lod_level` only). Offering them would mean fabricating data to feed them, not
-// "deriving what's sensible from the data actually loaded".
+// Arc and Geohash are not offered: Arc needs source+target position columns and Geohash a
+// geohash-string column, neither of which these artifacts carry. Trips is offered for
+// lines with timestamps made up from distance along each line (see `tripsLayer`), as a
+// demo of an animated layer over the same LOD plan.
 //
 // Ordinal, coarsest first, and monotonic in lightness so the levels read in order rather
 // than as six unrelated hues: pale sand for L0 (the level every view fetches, so the one
@@ -295,6 +296,84 @@ function lodElevation({ index, data }) {
 // re-upload of geometry already on the GPU. (This file used to mint those ids itself, via
 // an `rgLayerId(kind, level, group)` helper; the kind was never needed for identity, only
 // the row group was.)
+/** Text label for a point: the colour column's value when one is chosen, else its LOD level. */
+function labelText({ index, data }) {
+  if (state.colorColumn) {
+    const value = data.data.getChild(state.colorColumn)?.get(index);
+    return value === null || value === undefined ? "" : String(value);
+  }
+  return `L${lodOf({ index, data })}`;
+}
+
+/** Trips clock: every line runs from its start to its end over `TRIP_PERIOD` units. */
+const TRIP_PERIOD = 100;
+const TRIP_TRAIL = 25;
+let tripsTime = 0;
+let tripsTicking = false;
+
+/** Per-vertex timestamps (0..TRIP_PERIOD by distance along each line), cached per batch. */
+const tripTimestamps = new WeakMap();
+function timestampsFor(flat) {
+  let ts = tripTimestamps.get(flat.batch);
+  if (ts) return ts;
+  const pos = flat.positions;
+  const starts = flat.startIndices;
+  ts = new Float32Array(pos.length / 2);
+  for (let p = 0; p < flat.length; p++) {
+    const a = starts[p];
+    const b = starts[p + 1];
+    let total = 0;
+    for (let v = a + 1; v < b; v++) total += Math.hypot(pos[2 * v] - pos[2 * v - 2], pos[2 * v + 1] - pos[2 * v - 1]);
+    let run = 0;
+    ts[a] = 0;
+    for (let v = a + 1; v < b; v++) {
+      run += Math.hypot(pos[2 * v] - pos[2 * v - 2], pos[2 * v + 1] - pos[2 * v - 1]);
+      ts[v] = total > 0 ? (TRIP_PERIOD * run) / total : 0;
+    }
+  }
+  tripTimestamps.set(flat.batch, ts);
+  return ts;
+}
+
+/**
+ * deck.gl's TripsLayer over one row group of lines. Not a native layer: TripsLayer needs a
+ * timestamp per vertex, which these artifacts do not carry, so each line is timed by
+ * distance along it. The clock advances in `tickTrips`, which rebuilds the sublayers each
+ * frame -- the costly part of this layer.
+ */
+function tripsLayer(props) {
+  const flat = flatten(props.data);
+  const toRow = flat.toRow;
+  const batch = props.data;
+  return new TripsLayer({
+    id: props.id, updateTriggers: props.updateTriggers,
+    data: {
+      length: flat.length, startIndices: flat.startIndices,
+      attributes: { getPath: { value: flat.positions, size: 2 }, getTimestamps: { value: timestampsFor(flat), size: 1 } },
+    },
+    _pathType: "open",
+    currentTime: tripsTime, trailLength: TRIP_TRAIL, fadeTrail: true,
+    getColor: (_, { index }) => lodColor({ index: toRow ? toRow[index] : index, data: { data: batch } }),
+    getWidth: 3, widthUnits: "pixels", widthMinPixels: 2, capRounded: true, jointRounded: true,
+  });
+}
+
+/** Advance the Trips clock while Trips is the chosen layer; stops on its own otherwise. */
+function tickTrips() {
+  if (tripsTicking) return;
+  tripsTicking = true;
+  let last = performance.now();
+  const frame = (now) => {
+    if (state.layerId !== "trips" || state.family !== "LineString") { tripsTicking = false; return; }
+    tripsTime = (tripsTime + ((now - last) / 1000) * 20) % (TRIP_PERIOD + TRIP_TRAIL);
+    last = now;
+    sublayerFactory = buildSublayerFactory();
+    repaint();
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+
 function buildLayerRegistry() {
   const registry = {
     Point: [
@@ -332,6 +411,15 @@ function buildLayerRegistry() {
           ...props, layer: PointCloudLayer, pickable: true, pointSize: 3, getColor: lodColor,
         }),
       },
+      {
+        id: "text", label: "Text",
+        build: (props) => new NativePointLayer({
+          ...props, layer: TextLayer, pickable: true,
+          getText: labelText, getColor: lodColor, getSize: 11, sizeUnits: "pixels",
+          fontFamily: "system-ui, sans-serif", outlineWidth: 2, outlineColor: [17, 20, 26, 255],
+          fontSettings: { sdf: true },
+        }),
+      },
     ],
     LineString: [
       {
@@ -341,6 +429,7 @@ function buildLayerRegistry() {
           getColor: lodColor, getWidth: 2, widthUnits: "pixels", widthMinPixels: 1,
         }),
       },
+      { id: "trips", label: "Trips", build: tripsLayer },
     ],
     Polygon: [
       {
@@ -703,6 +792,7 @@ function buildSublayerFactory() {
     const defs = LAYER_REGISTRY[family] ?? [];
     const chosen = defs.find((d) => d.id === state.layerId) ?? defs[0];
     if (!chosen) return null;
+    if (chosen.id === "trips") tickTrips();
     noteDomain(props.id, props.data);
     // `updateTriggers` on the colour accessor, keyed by the column AND the numeric domain:
     // deck.gl caches generated attributes per sublayer, so without this a row group drawn
