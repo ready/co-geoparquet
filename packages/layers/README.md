@@ -3,13 +3,13 @@
 [![npm](https://img.shields.io/npm/v/@ready.net/co-geoparquet-layers?style=flat-square)](https://www.npmjs.com/package/@ready.net/co-geoparquet-layers)
 
 Read a cloud-optimized GeoParquet artifact straight from object storage and draw it with
-deck.gl — decoding the manifest, planning a viewport into HTTP range requests, and
-rendering each row group as it arrives.
+deck.gl: decode the manifest, plan a viewport into HTTP range requests, and render each row
+group as it arrives.
 
 Part of [co-geoparquet](https://github.com/ready/co-geoparquet). The companion Python
 package, `co-geoparquet`, builds the artifacts this one reads.
 
-> **Developed with AI.** Most of this project's code, tests and documentation were written by AI coding assistants (Anthropic's Claude, through Claude Code), directed and reviewed by a human maintainer. It has a test suite and its performance numbers are measured, not estimated, but AI-written code can be wrong in ways that look right. Check its output against your own data, review it before you depend on it in production, and report anything that looks off.
+> **Developed with AI.** Most of this project's code, tests and documentation were written by AI coding assistants (Anthropic's Claude, through Claude Code), directed and reviewed by a human maintainer. It has a test suite, but AI-written code can be wrong in ways that look right. Check its output against your own data, review it before you depend on it in production, and report anything that looks off.
 
 ## Install
 
@@ -18,8 +18,6 @@ npm install @ready.net/co-geoparquet-layers
 ```
 
 ### Peer dependencies
-
-Required:
 
 | Package | Why |
 |---|---|
@@ -30,8 +28,7 @@ Required:
 | `@loaders.gl/tables` ^5.0.5 | Its `ParquetSource` reads the row groups, with or without a manifest |
 | `apache-arrow` >=21 | The record batches the source yields |
 
-The deck.gl and math.gl packages are needed only for the `./layers` entry point; an app that
-uses only the source can leave them out. See
+The deck.gl and math.gl packages are optional: only the `./layers` entry point needs them. See
 [Installing](https://github.com/ready/co-geoparquet/blob/master/docs/guide/installing.md).
 
 ## Usage
@@ -42,21 +39,19 @@ import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 new COGeoParquetLayer({ id: "buildings", source: "https://…/buildings.parquet" });
 ```
 
-The layer probes for `buildings.gpqm` beside the file with a one-byte range GET. Found, it
-plans the current view into byte ranges, fetches the row groups it needs, and picks its
-deck.gl sublayer (Scatterplot / Path / Polygon) from the geometry it actually finds — you
-never pass a geometry type. Not found, the file is read as **plain GeoParquet** —
-whole, every row group, no viewport planning — which is what makes a `.parquet` link
-someone sent you render at all. Pass `missingManifest: "error"` if you would rather hear
-about a missing manifest than work around it.
+The layer looks for `buildings.gpqm` beside the file. Found, it plans the current view into
+byte ranges, fetches the row groups it needs, and picks its deck.gl sublayer (Scatterplot /
+Path / Polygon) from the geometry it finds. Not found, it reads the file whole as **plain
+GeoParquet**, with no viewport planning. Pass `missingManifest: "error"` to get an error
+instead.
 
 ## Entry points
 
 | Import | Contains |
 |---|---|
 | `@ready.net/co-geoparquet-layers` | `COGeoParquetSource` (a loaders.gl 5 `DataSource`), manifest decoding, view planning, the byte-range stack, error types. No Parquet reader, no deck.gl |
-| `@ready.net/co-geoparquet-layers/layers` | `COGeoParquetLayer` and the native layers it draws with. Separate because it pulls in deck.gl, which a source-only app does not need |
-| `@ready.net/co-geoparquet-layers/plain` | **Deprecated**, kept for one release: `openPlainParquet`. Use the source |
+| `@ready.net/co-geoparquet-layers/layers` | `COGeoParquetLayer` and the deck.gl layers it draws with |
+| `@ready.net/co-geoparquet-layers/plain` | **Deprecated**: `openPlainParquet`. Use the source |
 
 ## Documentation
 
@@ -70,8 +65,7 @@ about a missing manifest than work around it.
 
 ## Development
 
-`dist/` is gitignored and the docs site and demo viewer both import from it, so the build
-is not optional in a checkout:
+`dist/` is gitignored, and the docs site and demo viewer import from it, so build first:
 
 ```sh
 npm install && npm run build && npm test

@@ -276,11 +276,9 @@ class ArtifactSpans:
         row group a `ColumnMetaData` with `data_page_offset`, `total_compressed_size`,
         `num_values`, `type`, `path_in_schema` and `codec`. The per-row-group half of
         that comes from the manifest's own span/`num_values` arrays; these four keys
-        supply the rest, which is otherwise footer-only. Measured motivation: the
-        footer is 10.40 MB for the ca-buildings artifact and 3.42 MB for ca-segments,
-        read and thrift-parsed before the first pixel - for offsets the manifest
-        already had. Over S3 on the same bytes read both ways that is first pixels at
-        699 ms / 10.61 MB against 137 ms / 218 KB (docs/MEASUREMENTS.md).
+        supply the rest, which is otherwise footer-only. A large artifact's footer runs
+        to megabytes (10.40 MB for ca-buildings), read and parsed before the first pixel
+        for offsets the manifest already has.
 
         `bbox` is the whole artifact's lon/lat extent, previously only in the
         Parquet's `geo` metadata (so also footer-only, so also unavailable for the

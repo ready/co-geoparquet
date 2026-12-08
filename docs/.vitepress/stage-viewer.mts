@@ -34,10 +34,7 @@ export const REPO_ROOT = path.resolve(import.meta.dirname, "..", "..");
 
 /** Whether to stage `viewer/data/tx.*` (47 MB) alongside the viewer.
  *
- *  Off by default, and the reason is measured, not aesthetic: GitHub Pages gzips
- *  `application/octet-stream`, which was observed on this very artifact — 47,558,256 B
- *  served as a 46,661,322 B `Content-Length` (docs/MEASUREMENTS.md, "Older
- *  measurements"). A gzipped Parquet makes every byte offset in the manifest point at the
+ *  Off by default: GitHub Pages gzips `application/octet-stream`, and a gzipped Parquet makes every byte offset in the manifest point at the
  *  wrong bytes, so the bundled Texas preset cannot work on Pages however many megabytes
  *  we upload. It DOES work behind a host that leaves the bytes alone, so the staging is
  *  opt-in (`DOCS_VIEWER_DATA=1`) rather than removed. The S3 presets need none of

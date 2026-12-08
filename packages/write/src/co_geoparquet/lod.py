@@ -47,7 +47,7 @@ SCALE = 2**31 - 1
 MERCATOR_WORLD_M = 40075016.685578488
 
 #: Level 0's cumulative geometry-byte budget. 2 MiB raw lands at 1.6-1.9 MB fetched
-#: across the published geometry artifacts (docs/MEASUREMENTS.md section 2).
+#: across the published geometry artifacts.
 LEVEL_BYTES = 2 * 2**20
 #: The factor between consecutive levels' budgets: one zoom step quadruples area.
 LEVEL_RATIO = 4

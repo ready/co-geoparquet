@@ -161,9 +161,7 @@ class GeometryConfig(BuildConfig):
     accumulated raw geometry (16 B/vertex), and `n_feature_levels` of them are
     budgeted before one remainder level - by default (`None`) as many as it takes
     for the last budget to hold the whole input. This is what bounds first paint, since
-    the reader always fetches all of level 0 - see `lod.py` and
-    docs/MEASUREMENTS.md section 2, which records what the ladder produces on the
-    published artifacts.
+    the reader always fetches all of level 0 - see `lod.py`.
     `level_bytes=None` restores the count-based ladder (a fraction of the feature
     count by area, or whole classes), which is what anyone who needs unpunctured
     road classes wants.

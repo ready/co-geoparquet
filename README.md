@@ -6,48 +6,21 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
 > [!WARNING]
-> **Developed with AI.** Most of this project's code, tests and documentation were written by AI coding assistants (Anthropic's Claude, through Claude Code), directed and reviewed by a human maintainer. It has a test suite and its performance numbers are measured, not estimated, but AI-written code can be wrong in ways that look right. Check its output against your own data, review it before you depend on it in production, and report anything that looks off.
+> **Developed with AI.** Most of this project's code, tests and documentation were written by AI coding assistants (Anthropic's Claude, through Claude Code), directed and reviewed by a human maintainer. It has a test suite, but AI-written code can be wrong in ways that look right. Check its output against your own data, review it before you depend on it in production, and report anything that looks off.
 
 A co-geoparquet artifact is two files: a **GeoParquet file** whose rows are sorted along a
 Hilbert curve and grouped into LOD levels, and a small gzipped **manifest** (`.gpqm`) that
 records, per row group, the Hilbert range its rows cover and the byte range that holds
-their geometry. Because the manifest carries the byte offsets, a browser can turn a
-viewport into HTTP range requests and download only the row groups it needs — straight
-from S3, GCS or any static host, with no tile server, no request-time work, and no Parquet
-footer read. The Parquet file stays an ordinary GeoParquet file that DuckDB, GDAL and
-geopandas open unchanged; the manifest is the only thing that is new.
+their geometry. A browser turns a viewport into HTTP range requests and downloads only the
+row groups it needs, straight from S3, GCS or any static host: no tile server, no
+request-time work, no Parquet footer read. The Parquet file stays ordinary GeoParquet that
+DuckDB, GDAL and geopandas open unchanged.
 
-**This is an opinionated format, and not the only attempt at the problem.** Sorting rows
-along a Hilbert curve, baking an LOD ladder into row groups, and putting the byte offsets
-in a sidecar rather than reading them from the Parquet footer are choices, not the only way
-to do this. Serving large vector data from static storage and fetching only what a viewport
-needs is being worked on from several directions in parallel — GeoParquet 1.1's own bbox
-`covering` metadata, which lets a reader prune row groups with no sidecar at all;
-[FlatGeobuf](https://flatgeobuf.org/), which packs a Hilbert R-tree into the file itself;
-[PMTiles](https://protomaps.com/docs/pmtiles), which reaches the same static-hosting story
-through tiles; and ordinary vector tiles, still the default answer.
-
-Closest of all is
+This is one opinionated design among several (GeoParquet bbox `covering`, FlatGeobuf,
+PMTiles, vector tiles). The closest is
 [Kanahiro/cloud-optimized-geoparquet](https://github.com/Kanahiro/cloud-optimized-geoparquet),
-which arrives at the same place from the other side: a COGP file is a valid GeoParquet 1.1
-file whose row groups are *physically ordered* coarse-to-fine, with the level boundaries
-written into the Parquet footer as `geo.lod` metadata. Each feature appears once and its
-geometry is untouched, exactly as here, and a COGP-aware reader range-fetches the leading
-row groups its target resolution needs while a plain reader just reads the file in order.
-Within a level it packs by Sort-Tile-Recursive rather than along a Hilbert curve, and it
-ships reference readers in Rust and TypeScript.
-
-The difference worth knowing is where the index lives and what the reader asks. COGP keeps
-it in the footer, so there is one file and nothing to keep in sync — at the price of reading
-that footer, which grows with row-group count. co-geoparquet puts it in a sidecar, which is
-a second file to publish, and in exchange opens with no footer read at all and answers a
-*viewport* rather than a resolution: a deep zoom into one city selects that city's row
-groups instead of every row group down to that level.
-
-If a single self-describing file matters more to you than a footer-free open, read theirs
-first.
-
-Two packages ship from this repository:
+which keeps its index in the Parquet footer instead of a sidecar. See
+[how it relates to other approaches](docs/guide/what-is-co-geoparquet.md#how-it-relates-to-other-approaches).
 
 | Package | What it does |
 |---|---|
@@ -55,8 +28,6 @@ Two packages ship from this repository:
 | `@ready.net/co-geoparquet-layers` (TypeScript, `packages/layers`) | Decodes the manifest, plans a viewport into byte ranges, fetches and decodes row groups, and renders them as `COGeoParquetLayer` for deck.gl |
 
 ## Getting started
-
-Build an artifact from any GeoParquet file:
 
 ```sh
 pip install co-geoparquet                         # Python 3.12+
@@ -72,28 +43,18 @@ import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 new COGeoParquetLayer({ id: "mine", source: "https://…/out.parquet" });
 ```
 
-The layer looks for `out.gpqm` beside the Parquet, plans the view, fetches the
-row groups, and picks its own deck.gl sublayer from the geometry it finds. The reading is
-done by `COGeoParquetSource`, a loaders.gl 5 `DataSource` you can also
-[use without deck.gl](docs/guide/source.md).
+The layer finds `out.gpqm` beside the Parquet, plans the view, fetches the row groups, and
+picks its deck.gl sublayer from the geometry. The reading is done by `COGeoParquetSource`,
+a loaders.gl 5 `DataSource` you can also [use without deck.gl](docs/guide/source.md).
 
-A `.parquet` with no manifest beside it works too — the layer reads it as ordinary GeoParquet:
+A `.parquet` with no manifest beside it is read whole, as
+[plain GeoParquet](docs/guide/plain-geoparquet.md), with no viewport planning.
 
-```js
-new COGeoParquetLayer({ id: "theirs", source: "https://…/buildings.parquet" });
-```
-
-That second path reads the file whole, with no viewport planning, so it is a way to open
-someone else's `.parquet` rather than a substitute for building an artifact. See
-[Plain GeoParquet](docs/guide/plain-geoparquet.md).
-
-To see it work before writing any code, open the demo viewer with a preset: the
-[viewer guide](docs/viewer.md) explains how.
+To try it without writing code, see the [viewer guide](docs/viewer.md).
 
 ## Documentation
 
-The full documentation lives in [`docs/`](docs/) and is published as a VitePress site by
-the `docs` workflow.
+The documentation in [`docs/`](docs/) is published as a VitePress site.
 
 - **Start here:** [What is co-geoparquet?](docs/guide/what-is-co-geoparquet.md) ·
   [Getting started](docs/guide/getting-started.md) ·
@@ -111,7 +72,6 @@ the `docs` workflow.
   [Using the source without deck.gl](docs/guide/source.md) ·
   [Errors](docs/guide/errors.md)
 - **Reference:** [Format specification](docs/FORMAT.md) ·
-  [Measurements](docs/MEASUREMENTS.md) ·
   [Conformance fixtures](docs/reference/conformance.md)
 
 ## Development
@@ -129,13 +89,11 @@ cd packages/layers && npm install && npm run build && npm test
 cd docs && npm install && npm run docs:dev
 ```
 
-
-
 ## License
 
 The code is MIT — see [LICENSE](LICENSE).
 
-The sample data is not covered by that licence. It keeps the licence of its source:
+The sample data keeps the licence of its source:
 
 - **[Overture Maps Foundation](https://overturemaps.org)**. The bundled Texas demo
   (`viewer/data/tx.parquet`), the hosted demo artifacts in the docs, and the test fixture

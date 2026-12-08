@@ -73,7 +73,7 @@ export default defineConfig({
   themeConfig: {
     // Nav mirrors docs.protomaps.com's: the guide, the thing you can click, the source.
     nav: [
-      { text: "Guide", link: "/guide/what-is-co-geoparquet", activeMatch: "^/(guide|FORMAT|MEASUREMENTS|WALKTHROUGH|BLG_TREE|reference)" },
+      { text: "Guide", link: "/guide/what-is-co-geoparquet", activeMatch: "^/(guide|FORMAT|WALKTHROUGH|BLG_TREE|reference)" },
       { text: "Viewer", link: "/viewer" },
       { text: "GitHub", link: "https://github.com/ready/co-geoparquet" },
     ],
@@ -82,7 +82,7 @@ export default defineConfig({
     // arriving on FORMAT.html from a search result should see where it sits.
     //
     // Pages that ARE the repo's own markdown files are linked at their real paths
-    // (`/WALKTHROUGH`, `/BLG_TREE`, `/FORMAT`, `/MEASUREMENTS`) rather than
+    // (`/WALKTHROUGH`, `/BLG_TREE`, `/FORMAT`) rather than
     // copied into `guide/` — the sidebar label is where the friendlier name lives.
     sidebar: [
       {
@@ -119,7 +119,6 @@ export default defineConfig({
         text: "Reference",
         items: [
           { text: "Format specification", link: "/FORMAT" },
-          { text: "Measurements", link: "/MEASUREMENTS" },
           { text: "Conformance fixtures", link: "/reference/conformance" },
         ],
       },

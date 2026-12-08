@@ -2,18 +2,22 @@
 
 `@ready.net/co-geoparquet-layers` is a TypeScript package: a manifest decoder, a
 viewport-to-byte-range query planner, a loaders.gl 5 `DataSource` ([`COGeoParquetSource`](/guide/source))
-and a deck.gl layer on top of it (strict mode).
+and a deck.gl layer on top of it.
 
 ## Install and import
-
-It is published to npmjs.com; [Installing](/guide/installing#node-ready-net-co-geoparquet-layers)
-covers the peer dependencies:
 
 ```sh
 npm install @ready.net/co-geoparquet-layers
 ```
 
-To work on the package itself, from a checkout of this repository:
+Peer dependencies: `@deck.gl/core` and `@deck.gl/layers` 10.0.0-alpha.3, `@math.gl/geometry`
+5.0.5+ (earcut, for polygon fills), `@loaders.gl/core` 5.0.5+, `@loaders.gl/tables` 5.0.5+ and
+`apache-arrow` 21+. [Installing](/guide/installing#node-ready-net-co-geoparquet-layers) has
+the details. `@loaders.gl/tables` is loaded through a dynamic `import()`, so the main entry
+does not pull it in.
+
+To work on the package from a checkout (the docs site and demo viewer import from `dist/`,
+so build it first):
 
 ```sh
 cd packages/layers
@@ -22,48 +26,28 @@ npm run build     # tsc -p tsconfig.json -> dist/
 npm test          # node --test dist/test/*.test.js
 ```
 
-`dist/` is gitignored, so that build is not optional in a checkout: the layer is imported
-from it, and the docs site and the demo viewer both read it from there.
-
-Peer dependencies: **`@deck.gl/core`** and **`@deck.gl/layers` 10.0.0-alpha.3**,
-**`@math.gl/geometry` 5.0.5+** (earcut, for polygon fills), **`@loaders.gl/core` 5.0.5+**,
-**`@loaders.gl/tables` 5.0.5+** and **`apache-arrow` 21+**. `@loaders.gl/tables`'
-`ParquetSource` reads every row group, on the manifest path and the manifest-less
-[plain path](/guide/plain-geoparquet) alike; it is reached through a dynamic `import()`, so
-the main entry does not load it. Check `packages/layers/package.json` for the current set.
-
 ### Why the layer has its own subpath
 
-`package.json`'s `exports` map publishes three entries: `.` (the barrel — `COGeoParquetSource`,
-manifest decode, `planView`, `ObjectChangedError`), `./layers` (the deck.gl layer,
-`COGeoParquetLayer`), and the deprecated `./plain` (`openPlainParquet`), which stays for one
-more release. The source reaches it for you; new code does not import it.
-`COGeoParquetLayer` is **not in the barrel**, because importing it
-pulls in deck.gl, an optional peer dependency — so re-exporting it from the barrel would make
-`import { decodeManifest } from "@ready.net/co-geoparquet-layers"` require deck.gl for
-consumers who never construct a layer.
+The package exports three entries:
 
-It has a subpath of its own instead, `./layers`, so a consumer that draws imports from there
-and one that only decodes manifests never loads deck.gl:
+- `.`: `COGeoParquetSource`, manifest decoding, `planView`, the error classes.
+- `./layers`: `COGeoParquetLayer`. It imports deck.gl, which is an optional peer, so it is
+  kept out of `.`. An app that only decodes manifests never loads deck.gl.
+- `./plain`: `openPlainParquet`. Deprecated; the source uses it for you.
 
 ```js
 import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
 ```
 
-A deep path such as `@ready.net/co-geoparquet-layers/dist/src/layers.js` will not resolve —
-the `exports` map refuses undeclared subpaths (`ERR_PACKAGE_PATH_NOT_EXPORTED`) — so use
-the subpath. The [demo viewer](/viewer) is served from the repository without an install, so it reaches
-the same module by relative path:
+Deep paths such as `.../dist/src/layers.js` do not resolve (`ERR_PACKAGE_PATH_NOT_EXPORTED`).
+The [demo viewer](/viewer) runs from the repository without an install, so it imports
+`../packages/layers/dist/src/layers.js` by relative path.
 
-```js
-import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
-```
-
-::: warning Import-map note
-In a browser the source's dynamic `import()` resolves as `./loaders-reader.js` (or
-`./plain.js` on the manifest-less path), a relative URL next to the compiled layer — so the
-page's import map must be able to resolve *that module's* own bare
-`@loaders.gl/tables/parquet` / `@loaders.gl/core` specifiers, not just the layer's. `viewer/index.html` is a worked example.
+::: warning Import maps
+In a browser, the source's dynamic `import()` loads `./loaders-reader.js` (or `./plain.js`
+for a file with no manifest) next to the compiled layer. The page's import map must resolve
+that module's bare `@loaders.gl/tables/parquet` and `@loaders.gl/core` specifiers too.
+`viewer/index.html` is a worked example.
 :::
 
 ## The minimal layer
@@ -72,31 +56,24 @@ page's import map must be able to resolve *that module's* own bare
 new COGeoParquetLayer({ id: "buildings", source: "https://…/ca-buildings.parquet" })
 ```
 
-That is the whole minimal case: given the Parquet URL the layer builds a
-[`COGeoParquetSource`](/guide/source), which finds the companion `ca-buildings.gpqm` beside
-it, plans the viewport, and streams the selected row groups — byte probe,
-range coalescing, byte cache, concurrency gate, abortable reads, per-row-group decode cache
-all live in the source — and the layer picks its own sublayer (Scatterplot / Path / Polygon) from the geometry family the
-data turns out to contain, read off the batch's `ARROW:extension:name`.
+The layer builds a [`COGeoParquetSource`](/guide/source) for the URL. The source finds the
+companion `ca-buildings.gpqm`, plans the viewport and streams the selected row groups (range
+coalescing, byte cache, concurrency gate, abortable reads and the decode cache all live in
+the source). The layer picks a point, path or polygon sublayer from the geometry type in
+the batch's `ARROW:extension:name`.
 
 ## Coming from a regular deck.gl layer
 
-It *is* an ordinary `CompositeLayer`, so everything on `CompositeLayerProps` behaves
-normally: `id`, `visible`, `opacity`, `pickable`, `autoHighlight`, `coordinateSystem`,
-`updateTriggers`, the lifecycle, the prop diffing. The nearest thing in deck.gl proper is
-`TileLayer` / `MVTLayer` — self-fetching, composite, with a `renderSubLayers`-shaped escape
-hatch.
+It is an ordinary `CompositeLayer`: `id`, `visible`, `opacity`, `pickable`,
+`autoHighlight`, `coordinateSystem`, `updateTriggers` and the lifecycle behave as usual. The
+closest deck.gl analogue is `TileLayer` / `MVTLayer`. Four things differ.
 
-Three things are genuinely different.
+**There is no `data` prop.** `source` (a Parquet URL, or a `COGeoParquetSource`) names the
+artifact and the layer does the fetching. To feed your own deck.gl layer, use the
+[source on its own](/guide/source).
 
-**There is no `data` prop.** `source` (a Parquet URL, or a `COGeoParquetSource` you built)
-names the artifact and the layer owns the fetching; nothing hands it rows. To feed a
-deck.gl layer batches yourself, use the [source on its own](/guide/source).
-
-**Accessors are nested per geometry family, not top-level.** A regular layer takes
-`getFillColor` directly. Here the family is discovered from the data — it is read off the
-batch's `ARROW:extension:name`, never declared — so accessors go in the bucket that matches
-the geometry the artifact turns out to hold, and the other buckets are ignored:
+**Accessors are nested per geometry family.** The family comes from the data, so accessors
+go in the bucket that matches it, and the other buckets are ignored:
 
 ```js
 new COGeoParquetLayer({
@@ -108,17 +85,16 @@ new COGeoParquetLayer({
 })
 ```
 
-`id` and `data` are `Omit`ted from all three — the layer owns them, because the id is what
-makes a pan cheap and the data is one row group's batch.
+`id` and `data` are omitted from all three; the layer sets them.
 
-**Accessor functions take `{ index, data }`, not `(d)`.** This is the one that bites. The
-batch is columnar, so there is no per-row object to hand you:
+**Accessor functions take `{ index, data }`, not `(d)`.** The batch is columnar, so there is
+no per-row object:
 
 ```js
-// ✗ the reflex from every other deck.gl layer — `d` is undefined
+// wrong: `d` is undefined
 polygonProps: { getFillColor: (d) => palette[d.properties.class] }
 
-// ✓ index into the batch yourself
+// right: index into the batch
 polygonProps: {
   getFillColor: ({ index, data }) => {
     const column = data.data.getChild("class");
@@ -128,40 +104,24 @@ polygonProps: {
 }
 ```
 
-`data.data` is the row group's Arrow `RecordBatch`. Any column you asked for through
-[`columns`](/guide/attributes) is a field on it, and `lod_level` is always there.
+`data.data` is the row group's Arrow `RecordBatch`. Every column requested through
+[`columns`](/guide/attributes) is on it, and `lod_level` always is.
 
-A third form exists that has no deck.gl analogue: these accessors also accept an **Arrow
-column directly** (`FloatAccessor` is `arrow.Data<arrow.Float> | …`, `ColorAccessor` is
-`arrow.Data<FixedSizeList<Uint8>> | …`), which is uploaded to the GPU without a per-row
-callback. It needs the batch in hand, so it is reachable from the
-[`sublayer` factory](#drawing) — where `props.data` is that batch — and not from the static
-`pointProps` / `lineProps` / `polygonProps` objects.
-
-**And two prop groups have no deck.gl equivalent at all:** read planning (`budget`,
-`maxRanges`, `simplify`, `maxDilation`, `concurrency`, `cacheBytes`, `columns`,
-`debounceMs`, `missingManifest`) and streaming callbacks (`onPlan`, `onRowGroup`,
-`onLodLoad`, `onSource`).
+**Some props have no deck.gl equivalent:** read planning (`budget`, `maxRanges`,
+`simplify`, `maxDilation`, `concurrency`, `cacheBytes`, `columns`, `debounceMs`,
+`missingManifest`, `footer`) and streaming callbacks (`onPlan`, `onRowGroup`, `onLodLoad`,
+`onSource`).
 
 ## What happens on load
 
-On a manifest 0.2 artifact the source's open reads **no Parquet footer at all**: the manifest's
-header carries the bbox, geometry types, codec and Parquet schema, and its layers carry
-the geometry byte offsets, so the only network the open does is a one-byte range probe for
-the object's length and `ETag`.
+With a current manifest, opening reads no Parquet footer: the manifest carries the bbox,
+geometry types, codec, Parquet schema and byte offsets. The only request is a one-byte range
+probe for the object's length and `ETag`.
 
-Then each viewport change is debounced, planned once, and fetched **progressively**: one
-sublayer per row group under the stable id `L{level}:{group}`, drawn as it arrives.
-
-That id is also what makes a pan cheap. deck.gl matches sublayers by id, so the row groups
-the new view still selects keep their sublayers *and* their `data` prop object and are not
-re-uploaded to the GPU, while the ones it dropped are finalized and the ones it gained are
-added.
-
-Progressive matters most where plans are big: a statewide California buildings view is
-8 row groups / 1.70 MB at the viewer's 5,000-row budget but 512 row groups / 103.90 MB at
-its unlimited 500,000-row one ([Measurements §6](/MEASUREMENTS)) — and even at the small
-one, the first row group is drawn at 181 ms against 321 ms for the last (§3).
+Each viewport change is debounced, planned once, and fetched progressively: one sublayer
+per row group, with the stable id `L{level}:{group}`, drawn as it arrives. deck.gl matches
+sublayers by id, so on a pan the row groups the new view still selects keep their GPU
+buffers; dropped ones are finalized and new ones added.
 
 ## Props
 
@@ -169,84 +129,68 @@ one, the first row group is drawn at 181 ms against 321 ms for the last (§3).
 
 | Prop | Type | Notes |
 |---|---|---|
-| `source` | `string \| COGeoParquetSource` | A Parquet URL, or a source you built (`createCOGeoParquetSource`, or `createDataSource(url, [COGeoParquetSourceLoader])`) to share its options and `core.fetch`. A URL is read through a source the layer builds, owns and closes; one you pass in is yours to close. The manifest is always the companion `<name>.gpqm` beside the Parquet |
-| `parquetUrl` | `string` | **Deprecated:** a shorthand for a string `source`. Setting both to different values is an error, reported through `onError` |
-| `missingManifest` | `"error" \| "plain"` | What to do when a `.parquet` URL has no manifest beside it. Default `"plain"` — see [Plain GeoParquet](/guide/plain-geoparquet). Applies to a URL `source` only |
+| `source` | `string \| COGeoParquetSource` | A Parquet URL, or a source you built (`createCOGeoParquetSource`, or `createDataSource(url, [COGeoParquetSourceLoader])`) to share options and `core.fetch`. The layer closes a source it built; one you pass in is yours to close. The manifest is always the companion `<name>.gpqm` beside the Parquet |
+| `parquetUrl` | `string` | **Deprecated** alias for a string `source`. Setting both to different values is an error, reported through `onError` |
+| `missingManifest` | `"error" \| "plain"` | What to do when a `.parquet` URL has no manifest beside it. Default `"plain"`; see [Plain GeoParquet](/guide/plain-geoparquet). URL `source` only |
+| `footer` | `ArrayBuffer \| Uint8Array \| string` | Parquet footer bytes or a URL, for the source the layer builds. Default: the manifest's own. See [The Parquet footer](/guide/source#the-parquet-footer) |
 
 ::: warning Upgrading from an earlier release
-The `manifestUrl`, `manifest`, `fetchRowGroup`, `onFetcher` and `renderer` props are gone. The layer
-reports any of them it still finds through `onError` (or one `console.warn` when `onError` is
-unset) and otherwise ignores it.
+The `manifestUrl`, `manifest`, `fetchRowGroup`, `onFetcher` and `renderer` props are gone. The
+layer reports any it finds through `onError` (or one `console.warn` when `onError` is unset)
+and ignores it.
 
-- `manifestUrl` / `manifest` → `source`. To read a manifest from somewhere else, put it beside
-  the Parquet as `<name>.gpqm`.
-- `fetchRowGroup` → `source`. To read through another Parquet reader, use the
+- `manifestUrl` / `manifest` → `source`. Put the manifest beside the Parquet as `<name>.gpqm`.
+- `fetchRowGroup` → `source`. To use another Parquet reader, use the
   [source](/guide/source) and hand its batches to your own layer.
-- `onFetcher` → `onSource`, which hands you the `COGeoParquetSource`. Its methods replace the
-  old handle's: `ready` → `getMetadata()`, `schema()` → `getColumns()`, `stats()` →
-  `getTelemetry()`, `dispose()` → `close()`.
-- `renderer` → nothing. The layer no longer uses `@geoarrow/deck.gl-geoarrow`: deck.gl's own
-  layers draw every geometry ([Drawing](#drawing)). Drop that package and its npm
-  `overrides` entry, and add `@deck.gl/layers` and `@math.gl/geometry` if the app does not
-  already have them. `pointProps` / `lineProps` / `polygonProps` keep their names, accessor
-  forms included. A `sublayer` factory that builds GeoArrow layers still works, as long as
-  the app installs `@geoarrow/deck.gl-geoarrow` itself: the props it receives have not
-  changed.
+- `onFetcher` → `onSource`, which passes the `COGeoParquetSource`: `ready` →
+  `getMetadata()`, `schema()` → `getColumns()`, `stats()` → `getTelemetry()`, `dispose()` →
+  `close()`.
+- `renderer` → nothing. The layer no longer uses `@geoarrow/deck.gl-geoarrow`; deck.gl's own
+  layers draw every geometry ([Drawing](#drawing)). Remove that package and its npm
+  `overrides` entry, and add `@deck.gl/layers` and `@math.gl/geometry`. `pointProps` /
+  `lineProps` / `polygonProps` are unchanged. A `sublayer` factory that builds GeoArrow
+  layers still works if the app installs `@geoarrow/deck.gl-geoarrow` itself.
 :::
 
 ::: info Read once, at init
-`source`, `columns`, `concurrency`, `cacheBytes` and `missingManifest` are read **once**, when
-the layer initializes a source it builds, because they decide how the source reads. Give the
-layer a new `id` (or pass a new source) to change any of them. (`columns` is the exception on
-the [plain path](/guide/plain-geoparquet): it is ignored outright rather than read once, so
-recolouring by another attribute there needs neither a new `id` nor a refetch.)
+`source`, `columns`, `concurrency`, `cacheBytes`, `footer` and `missingManifest` are read once,
+when the layer builds its source. Change them by giving the layer a new `id` (or a new
+source). On the [plain path](/guide/plain-geoparquet) `columns` is ignored.
 :::
 
 ### Planning and fetching
 
 | Prop | Default | Notes |
 |---|---|---|
-| `budget` | `60000` | Rows expected *on screen* (not rows fetched) before the plan stops climbing to a finer LOD level |
+| `budget` | `60000` | Rows expected *on screen* (not rows fetched) before the plan stops climbing to a finer LOD level. The prop to tune first |
 | `maxRanges` | `32` | Cap on the Hilbert ranges derived from the viewport |
-| `maxDilation` | `2^25` grid units | Largest `max_extent` a row group may widen the viewport query by; a row group claiming more is fetched outright instead of dilating the whole level |
-| `debounceMs` | `200` | Delay between a viewport/prop change and the next fetch, so a pan gesture does not re-plan every frame |
-| `simplify` | `1` | Screen-pixel tolerance for geometry thinning, or `false` for none — see [Simplify by zoom](/guide/simplify) |
-| `columns` | `null` | Passthrough attribute columns to carry through to every batch, e.g. `["class", "height"]` — see [Attribute columns](/guide/attributes). Ignored on the [plain path](/guide/plain-geoparquet), where every column is carried anyway |
-| `concurrency` | `8` | Range reads in flight, for the source the layer builds. Sized for HTTP/1.1's ~6 connections per origin; try 16–32 behind an HTTP/2 CDN |
-| `cacheBytes` | 192 MiB | Decode-cache budget, for the source the layer builds. Bounded by bytes, not entries, because row-group sizes vary by two orders of magnitude |
-
-`budget` is the one to reach for first. [Measurements §6](/MEASUREMENTS) is a table of what
-the same three views select at three budgets, and the spread is large: statewide
-`ca-buildings` is 8 row groups / 1.70 MB at 1,500 or 5,000 rows and 512 row groups /
-103.90 MB at 500,000.
-
-`cacheBytes` is 192 MiB because decoded is bigger than fetched: 103.90 MB of fetched row
-groups decode to 140.42 MB of Arrow ([Measurements §7](/MEASUREMENTS)).
+| `maxDilation` | `2^25` grid units | Largest `max_extent` a row group may widen the viewport query by; a row group claiming more is fetched outright instead |
+| `debounceMs` | `200` | Delay between a viewport or prop change and the next fetch |
+| `simplify` | `1` | Screen-pixel tolerance for geometry thinning, or `false`; see [Simplify by zoom](/guide/simplify) |
+| `columns` | `null` | Attribute columns to carry on every batch, e.g. `["class", "height"]`; see [Attribute columns](/guide/attributes). Ignored on the plain path, which carries every column |
+| `concurrency` | `8` | Range reads in flight. Suits HTTP/1.1; try 16–32 behind an HTTP/2 CDN |
+| `cacheBytes` | 192 MiB | Decode-cache budget, in bytes |
 
 ### Drawing
 
 | Prop | Notes |
 |---|---|
-| `pointProps` | Forwarded to the internal `NativePointLayer` when the geometry turns out to be Point / MultiPoint. Its `layer` picks the deck.gl class (`ScatterplotLayer` by default) |
-| `lineProps` | Forwarded to the internal `NativePathLayer` (deck.gl's `PathLayer`) for LineString / MultiLineString |
-| `polygonProps` | Forwarded to the internal `NativePolygonLayer` (deck.gl's `SolidPolygonLayer` for fills, `PathLayer` for outlines) for Polygon / MultiPolygon |
-| `sublayer` | `(family, props) => Layer \| null` — replaces the built-in family → class table entirely |
+| `pointProps` | Forwarded to `NativePointLayer` for Point / MultiPoint. Its `layer` picks the deck.gl class (`ScatterplotLayer` by default) |
+| `lineProps` | Forwarded to `NativePathLayer` (deck.gl's `PathLayer`) for LineString / MultiLineString |
+| `polygonProps` | Forwarded to `NativePolygonLayer` (deck.gl's `SolidPolygonLayer` for fills, `PathLayer` for outlines) for Polygon / MultiPolygon |
+| `sublayer` | `(family, props) => Layer \| null`: replaces the built-in family-to-class table |
+| `keepPreviousView` | Default `false`. On a zoom, keep the last completed view's row groups drawn until the new plan has fully drawn, so the map never goes blank between levels |
 
-`sublayer` receives `props` already complete — a stable id, the row group's batch as
-`data`, and the matching `pointProps`/`lineProps`/`polygonProps` — so
-`new WhateverLayer(props)` is a full implementation. Returning `null` draws nothing while
-keeping the fetch/decode path running, which is how you isolate a memory leak.
-
-`family` comes from the data's own `ARROW:extension:name`, never from a prop, so one
-factory can serve an artifact whose shape it does not know in advance.
+`sublayer` receives complete `props` (a stable id, the row group's batch as `data`, and the
+matching `pointProps` / `lineProps` / `polygonProps`), so `new WhateverLayer(props)` is a full
+implementation. `family` comes from the data. Returning `null` draws nothing while fetching
+and decoding continue, which helps isolate a memory leak.
 
 #### By geometry type
 
-The bucket that applies is decided by the artifact, so these are three independent
-examples, not three layers. Each shows the two accessor forms reachable from a static
-props object: a constant, and a `{ index, data }` function.
+The artifact decides which bucket applies, so these are three separate examples.
 
-**Point** — drawn with `ScatterplotLayer` unless `layer` names another class:
+**Point**, drawn with `ScatterplotLayer` unless `layer` names another class:
 
 ```js
 new COGeoParquetLayer({
@@ -268,7 +212,7 @@ new COGeoParquetLayer({
 })
 ```
 
-**LineString** — drawn with `PathLayer`:
+**LineString**, drawn with `PathLayer`:
 
 ```js
 new COGeoParquetLayer({
@@ -283,7 +227,7 @@ new COGeoParquetLayer({
 })
 ```
 
-**Polygon / MultiPolygon** — drawn with `SolidPolygonLayer` and a `PathLayer` outline:
+**Polygon / MultiPolygon**, drawn with `SolidPolygonLayer` and a `PathLayer` outline:
 
 ```js
 new COGeoParquetLayer({
@@ -297,12 +241,10 @@ new COGeoParquetLayer({
 })
 ```
 
-Colouring any of them by an attribute column is the same shape in each case — request the
-column with `columns`, read it with `data.data.getChild(name).get(index)`, and set an
-`updateTriggers` entry. [Attribute columns and styling](/guide/attributes) covers the rules
-and what carrying a column costs.
-
-Colouring by LOD level needs no `columns` at all, since every batch carries `lod_level`:
+To colour by an attribute, request it with `columns`, read it with
+`data.data.getChild(name).get(index)`, and set `updateTriggers`. See
+[Attribute columns and styling](/guide/attributes). Colouring by LOD level needs no
+`columns`, since every batch carries `lod_level`:
 
 ```js
 polygonProps: {
@@ -311,7 +253,7 @@ polygonProps: {
 ```
 
 Points can be drawn by any deck.gl layer with a `getPosition` accessor. Pass the class as
-`pointProps.layer` and that class's props beside it:
+`pointProps.layer` with its props beside it:
 
 ```js
 import { HeatmapLayer } from "@deck.gl/aggregation-layers";
@@ -326,65 +268,55 @@ new COGeoParquetLayer({
 #### How the layers draw
 
 Every geometry is drawn by deck.gl's own layers, fed the row group's coordinates as binary
-attributes: no per-feature objects are built. On a 512-row-group view of 3M LA buildings
-this cost a 0.45 s frame on zoom-out where `@geoarrow/deck.gl-geoarrow`'s outline layer, which
-earlier releases used, cost 3.1 s, and a filled view went from fourteen slow frames (worst
-1.05 s) to none, with up to a third less heap.
+attributes. No per-feature objects are built.
 
-| Prop | Default | Notes |
-|---|---|---|
-| `keepPreviousView` | `false` | On a zoom, the last completed view's row groups stay drawn under the new ones until the new plan has fully drawn, so the map never goes blank between levels |
-
-- Accessors take a constant, a `{ index, data }` function (`index` is the batch row), or
-  an Arrow column: an `arrow.Data` or `arrow.Vector` with one value per row
-  (`FixedSizeList<Uint8>` for a colour, a float for a width, radius or elevation). Where a
-  MultiPoint, MultiLineString or MultiPolygon draws more parts than it has rows, or an
-  outline draws a polygon's holes, each part reads its row's value, and picking reports
-  the row.
-- Polygons are triangulated with earcut on the main thread, using `@math.gl/geometry`
-  (a peer dependency). There is no worker and nothing loads from a CDN. A per-frame vertex
-  budget (`nativeAdmission.vertexBudget`, 250k by default) spreads a burst of row groups
-  over several frames.
+- Accessors take a constant, a `{ index, data }` function (`index` is the batch row), or an
+  Arrow column: an `arrow.Data` or `arrow.Vector` with one value per row
+  (`FixedSizeList<Uint8>` for a colour, a float for a width, radius or elevation). An Arrow
+  column needs the batch, so pass it from a `sublayer` factory (where `props.data` is the
+  batch), not from the static `pointProps` / `lineProps` / `polygonProps`.
+- When a Multi* geometry draws more parts than it has rows, or an outline draws a polygon's
+  holes, each part uses its row's value, and picking reports the row.
+- Polygons are triangulated with earcut from `@math.gl/geometry` on the main thread (no
+  worker, no CDN). A per-frame vertex budget (`nativeAdmission.vertexBudget`, default 250,000;
+  0 admits everything at once) spreads a burst of row groups over several frames.
 - An outline (`filled: false`) is pickable, and no invisible fill is triangulated for it.
-- `extruded` / `wireframe` / `getElevation` go to the `SolidPolygonLayer`. An extruded layer
-  draws no outline (as in deck.gl's `PolygonLayer`), so `getLineColor` colours the wireframe.
-- A `sublayer` factory can use the exported `NativePointLayer`, `NativePathLayer`,
-  `NativePolygonLayer` and `NativeSolidPolygonLayer` directly, with the `props` it receives.
+- `extruded`, `wireframe` and `getElevation` go to the `SolidPolygonLayer`. An extruded
+  layer draws no outline (as in deck.gl's `PolygonLayer`), so `getLineColor` colours the
+  wireframe.
+- `NativePointLayer`, `NativePathLayer`, `NativePolygonLayer`, `NativeSolidPolygonLayer` and
+  `nativeAdmission` are exported from `./layers` for use in a `sublayer` factory.
 
 ### Callbacks
 
 | Prop | Payload | Notes |
 |---|---|---|
-| `onPlan` | `{ bbox, plan, manifest }` | Right after `planView` runs, before any fetch |
-| `onRowGroup` | `{ level, group, rows, rowsHidden, arrived, planned, verticesDecoded, verticesDrawn }` | As each row group arrives — the only progress signal that moves while a view loads; `arrived / planned` is a progress fraction |
-| `onLodLoad` | `{ level, features, rowGroups, verticesDecoded, verticesDrawn, qMin }` | Once, when the *last* row group of a view has landed — long after the first pixels |
+| `onPlan` | `{ bbox, plan, manifest }` | After `planView` runs, before any fetch |
+| `onRowGroup` | `{ level, group, rows, rowsHidden, arrived, planned, verticesDecoded, verticesDrawn }` | As each row group arrives; `arrived / planned` is a progress fraction |
+| `onLodLoad` | `{ level, features, rowGroups, verticesDecoded, verticesDrawn, qMin }` | Once, when the last row group of a view has landed |
 | `onError` | `unknown` | [Real failures only](/guide/errors) |
-| `onSource` | `COGeoParquetSource \| null` | With the source the layer reads through, as soon as it resolves (built from a URL, or the one you passed); `null` when the layer is finalized or `source` changes to nothing |
+| `onSource` | `COGeoParquetSource \| null` | The source the layer reads through, once it resolves; `null` when the layer is finalized or `source` is cleared |
 
-`onRowGroup`'s `verticesDecoded` / `verticesDrawn` are the running counterparts of
-`onLodLoad`'s whole-view figures, so a HUD can show
-[thinning](/guide/simplify) while a view is still loading.
+`onRowGroup`'s vertex counts are running totals of `onLodLoad`'s, so a HUD can show
+[thinning](/guide/simplify) while a view loads.
 
-`onSource` is how an app reaches what only the source knows:
+`onSource` gives access to what the source knows:
 
-- **`getMetadata({ formatSpecificMetadata: true })`** — the artifact's bounding box (for
-  framing the camera), its byte length, the `ETag` every response is checked against, and
-  `source`: `"manifest"` when the manifest's embedded footer was used and the file's own was
-  never read, `"footer"` when it was read, `"plain"` for a manifest-less read. On the manifest path the decoded `manifest` is there too.
-- **`getColumns()`** — the file's columns, for a column picker.
-- **`getTelemetry()`** — bytes and requests actually on the wire, cache occupancy,
-  `coalescedSpans`, `footerBytes`, and `etagEnforcement`.
+- **`getMetadata({ formatSpecificMetadata: true })`**: the bounding box, byte length, the
+  `ETag` responses are checked against, the decoded `manifest` (manifest path), and `source`: `"manifest"`
+  (the manifest's embedded footer was used), `"footer"` (the file's own was read) or
+  `"plain"` (no manifest).
+- **`getColumns()`**: the file's columns, for a column picker.
+- **`getTelemetry()`**: bytes and requests on the wire, cache occupancy, `coalescedSpans`,
+  `footerBytes`, `etagEnforcement`.
 
-The layer calls it for a source you passed in as well as one it built; closing a source you
-passed is still your job. See [Using the source without deck.gl](/guide/source) for the
-full surface.
+It is called for a source you passed in as well; closing that one is still your job. See
+[Using the source without deck.gl](/guide/source).
 
 ## A fuller example
 
 ```js
 import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
-
-let source = null;
 
 const layer = new COGeoParquetLayer({
   id: "buildings",
@@ -397,10 +329,8 @@ const layer = new COGeoParquetLayer({
   polygonProps: { getFillColor: [110, 118, 132], filled: true, stroked: false },
 
   onSource: (s) => {
-    source = s;
-    // `boundingBox` is the artifact's own extent, straight from the manifest header —
-    // available before a single row group has been fetched, so the camera can be framed
-    // on the data rather than on a guess. It is absent when the artifact does not say.
+    // The manifest's bbox is known before any row group is fetched, so the camera can be
+    // framed on the data. `boundingBox` is absent when the artifact does not record one.
     if (s) s.getMetadata().then(({ layers }) => layers[0]?.boundingBox && frameCamera(layers[0].boundingBox));
   },
   onRowGroup: ({ arrived, planned }) => setProgress(arrived / planned),
@@ -408,8 +338,7 @@ const layer = new COGeoParquetLayer({
 });
 ```
 
-Every layer prop is documented at its definition in `packages/layers/src/layers.ts`, which
-stays the reference.
+Each prop is documented at its definition in `packages/layers/src/layers.ts`.
 
 ## Next
 

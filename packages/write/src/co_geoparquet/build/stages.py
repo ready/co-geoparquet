@@ -2,9 +2,7 @@
 
     Stage 1  one small row per feature (`lod.features_sql`): its quantized bbox centre
              and extent, vertex count, renderability and the selector's measurement -
-             computed by DuckDB in the scan, never by decoding geometry into Python. A
-             naive build materialised everything instead: ~2,667 B/feature marginal, about
-             43 GB for California's 16.1M buildings (docs/MEASUREMENTS.md).
+             computed by DuckDB in the scan, never by decoding geometry into Python.
     Stage 2  `assign_levels`: rank those rows and cut them into levels (`lod.assign`),
              in the same connection, so no per-feature array reaches Python.
     Stage 3  `stream_sorted`: join the levels back to the source and stream it out in

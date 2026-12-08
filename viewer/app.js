@@ -412,6 +412,8 @@ function fitToArtifact(bbox) {
 
 const state = {
   datasetId: null,
+  /** What `loadDataset` last opened (entry, file, mode), so a no-op re-open is skipped. */
+  loadedKey: null,
   /** From `onPlan` -- the layer fetches and decodes the manifest, this file just observes
    *  the one it used, which is what the inspector and the Hilbert overlay read. */
   manifest: null,
@@ -1037,6 +1039,13 @@ function renderAttrButtons() {
       // do it: a new function OBJECT is a changed prop, and the row groups are recoloured
       // from the Arrow they already hold with no request at all.
       if (state.source === "plain") sublayerFactory = buildSublayerFactory();
+      else {
+        // The replaced layer's counts no longer describe anything on screen; the new
+        // layer's `onPlan`/`onRowGroup` fill them in.
+        state.arrived = 0;
+        state.plannedGroups = 0;
+        updateProgress();
+      }
       repaint();
     };
   }
@@ -1325,7 +1334,14 @@ function updateHud({ level, features }) {
  * fresh one that opens the new artifact.
  */
 function loadDataset(id) {
-  if (!DATASETS[id]) return;
+  const ds = DATASETS[id];
+  if (!ds) return;
+  // Re-opening exactly what is open (same entry, same file, same missing-manifest mode)
+  // would reset the HUD while deck.gl keeps the layer as it is -- same id, same props -- so
+  // nothing would ever refill it. Nothing to do.
+  const key = `${id}|${sourceUrlOf(ds)}|${ds.parquet ? state.missingManifest : ""}`;
+  if (key === state.loadedKey) return;
+  state.loadedKey = key;
   $("err").textContent = "";
   state.datasetId = id;
   markDatasetButtons();
@@ -1777,10 +1793,16 @@ window.__cogpZoom = async (deltaZoom, opts = {}) => {
   };
   deckInstance.setProps({ initialViewState: currentViewState });
   repaint();
-  await new Promise((resolve) => {
-    const timer = setTimeout(resolve, opts.timeoutMs ?? 30_000);
-    loadWaiters.push(() => { clearTimeout(timer); resolve(); });
-  });
+  if (state.source === "plain") {
+    // A plain read holds the whole file and never re-plans, so no load follows a zoom:
+    // waiting for one would only run out the timeout. One frame is enough to draw it.
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  } else {
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, opts.timeoutMs ?? 30_000);
+      loadWaiters.push(() => { clearTimeout(timer); resolve(); });
+    });
+  }
   return { zoom: currentViewState.zoom, ...window.__cogpDiag() };
 };
 
