@@ -1,13 +1,12 @@
 /**
- * The pure half of the experimental `renderer: "native"` path (see `deck-native.ts`):
+ * The pure half of the native layers (see `deck-native.ts`):
  * turn one row group's GeoArrow `RecordBatch` into the flat buffers deck.gl's own
  * PathLayer / SolidPolygonLayer accept as binary attributes, and triangulate polygons.
  *
  * No deck.gl import, so it runs under `node --test`.
  *
  * - Coordinates are interleaved ONCE per batch into a `Float64Array` (deck.gl splits fp64
- *   positions into high/low parts itself, as it does for `@geoarrow/deck.gl-geoarrow`'s
- *   Float64 buffers). `Struct<x,y>` (what `geoarrow.ts` builds) and `FixedSizeList<2>` (what
+ *   positions into high/low parts itself). `Struct<x,y>` (what `geoarrow.ts` builds) and `FixedSizeList<2>` (what
  *   a plain GeoParquet read can hand over) are both accepted.
  * - Offsets are resolved down to VERTEX indices, which is what deck.gl's `startIndices`
  *   mean; a multi-geometry explodes into one drawn primitive per part, with a lookup back to
@@ -42,12 +41,13 @@ export interface FlatGeometry {
   readonly type: GeoArrowType;
   /** Interleaved xy for every vertex of the batch. */
   readonly positions: Float64Array;
-  /** Primitives drawn: rows for LineString, parts for MultiLineString, polygons (parts) for
-   *  Polygon/MultiPolygon. */
+  /** Primitives drawn: points for Point/MultiPoint, rows for LineString, parts for
+   *  MultiLineString, polygons (parts) for Polygon/MultiPolygon. */
   readonly length: number;
   /** Lines only: vertex start of each path, plus the end. */
   readonly startIndices?: Int32Array;
-  /** Lines only: path -> batch row, when a row explodes into several paths. */
+  /** Lines and points: path / point -> batch row, when a row explodes into several
+   *  (MultiLineString, MultiPoint). */
   readonly toRow?: Uint32Array;
   /** Polygons only. */
   readonly poly?: FlatPolygons;
@@ -64,11 +64,11 @@ export function geometryOf(batch: RecordBatch): { data: Data; type: GeoArrowType
     if (type === undefined) continue;
     const vector = batch.getChildAt(i)!;
     if (vector.data.length !== 1) {
-      throw new Error(`native renderer: geometry column has ${vector.data.length} chunks; expected 1`);
+      throw new Error(`co-geoparquet layers: geometry column has ${vector.data.length} chunks; expected 1`);
     }
     return { data: vector.data[0]!, type };
   }
-  throw new Error("native renderer: RecordBatch has no geoarrow.* geometry column");
+  throw new Error("co-geoparquet layers: RecordBatch has no geoarrow.* geometry column");
 }
 
 /** `Struct<x,y>` or `FixedSizeList<2>` coordinates -> interleaved xy. */
@@ -88,7 +88,7 @@ export function interleave(coords: Data): Float64Array {
   }
   const size = (coords.type as unknown as { listSize?: number }).listSize;
   if (children.length !== 1 || size !== 2) {
-    throw new Error(`native renderer: only XY coordinates are supported (got ${String(coords.type)})`);
+    throw new Error(`co-geoparquet layers: only XY coordinates are supported (got ${String(coords.type)})`);
   }
   const values = children[0]!.values as Float64Array | Float32Array;
   const f64 = values instanceof Float64Array ? values : Float64Array.from(values);
@@ -126,13 +126,21 @@ export function vertexCount(batch: RecordBatch): number {
 
 const flatCache = new WeakMap<RecordBatch, FlatGeometry>();
 
-/** Flatten a LineString / MultiLineString / Polygon / MultiPolygon batch. Cached per batch. */
+/** Flatten any of the six GeoArrow geometry types. Cached per batch. */
 export function flatten(batch: RecordBatch): FlatGeometry {
   const hit = flatCache.get(batch);
   if (hit !== undefined) return hit;
   const { data, type } = geometryOf(batch);
   let flat: FlatGeometry;
   switch (type.extensionName) {
+    case "geoarrow.point":
+      flat = { batch, type, positions: interleave(data), length: data.length, bin: {} };
+      break;
+    case "geoarrow.multipoint": {
+      const positions = interleave(data.children[0]!);
+      flat = { batch, type, positions, length: positions.length / 2, toRow: invert(offsetsOf(data)), bin: {} };
+      break;
+    }
     case "geoarrow.linestring":
       flat = {
         batch, type, positions: interleave(data.children[0]!), length: data.length,
@@ -174,7 +182,7 @@ export function flatten(batch: RecordBatch): FlatGeometry {
       break;
     }
     default:
-      throw new Error(`native renderer: ${type.extensionName} is not drawn natively (points stay on GeoArrow)`);
+      throw new Error(`co-geoparquet layers: ${type.extensionName} is not a geometry this package draws`);
   }
   flatCache.set(batch, flat);
   return flat;
@@ -217,7 +225,7 @@ export function trianglesFor(flat: FlatGeometry): Uint32Array {
   const hit = triCache.get(flat);
   if (hit !== undefined) return hit;
   const p = flat.poly;
-  if (p === undefined) throw new Error("native renderer: trianglesFor needs a polygon batch");
+  if (p === undefined) throw new Error("co-geoparquet layers: trianglesFor needs a polygon batch");
   const tri = triangulate(flat.positions, p.ringOffsets, p.polyRingOffsets);
   triCache.set(flat, tri);
   return tri;
@@ -226,7 +234,7 @@ export function trianglesFor(flat: FlatGeometry): Uint32Array {
 /**
  * A reader for an Arrow-column accessor, by batch ROW, or `null` when `value` is not one.
  *
- * Takes GeoArrow's documented form -- an `arrow.Data` (`FixedSizeList<Uint8>` for colours,
+ * Takes an `arrow.Data` (`FixedSizeList<Uint8>` for colours,
  * a float for numbers) -- and an `arrow.Vector` of the same. Duck-typed, so this module
  * needs no runtime apache-arrow import and does not trip over a second copy of the library.
  * A plain array or typed array is a constant, not a column.

@@ -1,32 +1,32 @@
 /**
- * EXPERIMENTAL: lines and polygons drawn with deck.gl's own PathLayer / SolidPolygonLayer
- * from flat binary attributes, instead of `@geoarrow/deck.gl-geoarrow`. Selected with
- * `COGeoParquetLayer`'s `renderer: "native"`; points always stay on GeoArrow.
+ * Every geometry this package draws, with deck.gl's own layers fed flat binary attributes:
+ * points with a point layer (`ScatterplotLayer` by default), lines with `PathLayer`, polygons
+ * with `SolidPolygonLayer` plus a `PathLayer` outline.
  *
- * Drop-in for the GeoArrow classes as far as this package and its viewer use them: same
- * `data` (one row group's `RecordBatch`), same prop names (`getColor`/`getWidth`,
- * `getFillColor`/`getLineColor`/`getLineWidth`, `filled`/`stroked`, `lineWidth*`), and the
- * same accessor contract -- a function accessor is called with ONE argument,
- * `{ index: row, data: { data: batch }, target }`, with a multi-geometry's parts mapped back
- * to their row; picking reports the row index and `object` = `batch.get(row)`.
+ * Each class takes one row group's `RecordBatch` as `data` and the prop names of the deck.gl
+ * layer it wraps (`getFillColor`/`getRadius`, `getColor`/`getWidth`,
+ * `getFillColor`/`getLineColor`/`getLineWidth`, `filled`/`stroked`, `lineWidth*`). Accessors:
  *
- * Differences from GeoArrow:
- * - an Arrow-column accessor -- GeoArrow's `arrow.Data` form, or an `arrow.Vector` -- is
- *   read row by row, through the part -> row map where a multi-geometry or a polygon's
- *   rings draw more objects than there are rows;
- * - earcut runs on the main thread (no worker, nothing fetched from a CDN), spread across
- *   frames by the admission budget below;
- * - a polygon layer that is not `filled` never triangulates (GeoArrow's PolygonLayer
- *   triangulates and uploads an invisible fill, and its outline is not pickable);
- * - `extruded`/`wireframe`/`getElevation` go to the SolidPolygonLayer (an extruded layer
- *   draws no PathLayer outline, as in deck.gl's PolygonLayer, so `getLineColor` colours the
- *   wireframe there).
+ * - a function is called with ONE argument, `{ index: row, data: { data: batch }, target }`;
+ * - an Arrow column -- an `arrow.Data` with one value per row (`FixedSizeList<Uint8>` for a
+ *   colour, a float for a size), or an `arrow.Vector` -- is read by row;
+ * - anything else is a constant.
+ *
+ * Where a row draws as several objects (MultiPoint, MultiLineString, MultiPolygon, or a
+ * polygon's holes drawn as outlines) each object is mapped back to its row, for accessors
+ * and for picking, which reports the row index and `object` = `batch.get(row)`.
+ *
+ * Polygons are triangulated with earcut on the main thread (no worker, nothing fetched from
+ * a CDN), spread across frames by the admission budget below; a polygon layer that is not
+ * `filled` never triangulates. `extruded`/`wireframe`/`getElevation` go to the
+ * SolidPolygonLayer (an extruded layer draws no PathLayer outline, as in deck.gl's
+ * PolygonLayer, so `getLineColor` colours the wireframe there).
  *
  * The flattening and earcut are in `native-geometry.ts`, which has no deck.gl import.
  */
 import { CompositeLayer } from "@deck.gl/core";
 import type { Layer, PickingInfo, UpdateParameters } from "@deck.gl/core";
-import { PathLayer, SolidPolygonLayer } from "@deck.gl/layers";
+import { PathLayer, ScatterplotLayer, SolidPolygonLayer } from "@deck.gl/layers";
 import type { RecordBatch } from "apache-arrow";
 import { arrowColumnReader, flatten, trianglesFor, vertexCount, wrapArrowColumn } from "./native-geometry.js";
 import type { FlatGeometry } from "./native-geometry.js";
@@ -91,7 +91,7 @@ function admit(cost: number, run: () => void): boolean {
 
 // ---------------------------------------------------------------- accessors
 
-/** GeoArrow's accessor contract: `fn({ index: row, data: { data: batch }, target })`. */
+/** The function-accessor contract: `fn({ index: row, data: { data: batch }, target })`. */
 function wrapAccessor(fn: (info: unknown) => unknown, batch: RecordBatch, toRow: Uint32Array | undefined) {
   const info = { index: 0, data: { data: batch }, target: null as unknown };
   return (_object: unknown, objectInfo: { index: number; target: unknown }) => {
@@ -168,7 +168,7 @@ abstract class NativeGatedLayer extends CompositeLayer<AnyProps> {
   }
 }
 
-/** LineString / MultiLineString as deck.gl's PathLayer (GeoArrowPathLayer's props). */
+/** LineString / MultiLineString as deck.gl's PathLayer (its props, less `getPath`). */
 export class NativePathLayer extends NativeGatedLayer {
   static override layerName = "NativePathLayer";
 
@@ -192,13 +192,13 @@ export class NativePathLayer extends NativeGatedLayer {
 }
 
 /**
- * Polygon / MultiPolygon, filled and/or stroked (GeoArrowPolygonLayer's props). Fill:
+ * Polygon / MultiPolygon, filled and/or stroked (deck.gl PolygonLayer's props). Fill:
  * SolidPolygonLayer with precomputed earcut `indices` and `_normalize: false`. Stroke:
  * PathLayer over every ring, holes included.
  */
 export class NativePolygonLayer extends NativeGatedLayer {
   static override layerName = "NativePolygonLayer";
-  // deck.gl's PolygonLayer (and so GeoArrowPolygonLayer) draws both by default.
+  // deck.gl's PolygonLayer draws both by default.
   static override defaultProps = { filled: true, stroked: true } as never;
 
   protected override costPerVertex(): number {
@@ -275,8 +275,57 @@ export class NativePolygonLayer extends NativeGatedLayer {
   }
 }
 
-/** Fill-only (GeoArrowSolidPolygonLayer's shape). */
+/** Fill-only (deck.gl SolidPolygonLayer's shape). */
 export class NativeSolidPolygonLayer extends NativePolygonLayer {
   static override layerName = "NativeSolidPolygonLayer";
   static override defaultProps = { filled: true, stroked: false } as never;
+}
+
+/** A deck.gl layer class that draws points from `getPosition`. */
+export type PointLayerClass = new (props: AnyProps) => Layer;
+
+/**
+ * Point / MultiPoint with any deck.gl point layer: `ScatterplotLayer` unless `layer` names
+ * another (`ColumnLayer`, `PointCloudLayer`, `HeatmapLayer`, ...), so this package needs
+ * no import of the modules those live in. Props are the inner layer's, less `getPosition`.
+ * Positions go in as xyz (z = 0), the attribute size every deck.gl point layer accepts.
+ */
+export class NativePointLayer extends NativeGatedLayer {
+  static override layerName = "NativePointLayer";
+  static override defaultProps = { layer: { type: "function", value: ScatterplotLayer, compare: true } } as never;
+
+  protected override costPerVertex(): number {
+    return 0; // nothing to compute beyond the copy below
+  }
+
+  override getPickingInfo({ info }: { info: PickingInfo }): PickingInfo {
+    const flat = this.state.flat;
+    return flat === null ? info : pickRow(info, flat, flat.toRow);
+  }
+
+  override renderLayers(): Layer | null {
+    const flat = this.state.flat;
+    if (!this.state.ready || flat === null) return null;
+    const bin = (flat.bin["points"] ??= {
+      data: flat.batch, length: flat.length,
+      attributes: { getPosition: { value: xyz(flat.positions), size: 3 } },
+    });
+    const [accessors, rest] = splitProps(this.props as AnyProps, ["getPosition"]);
+    const { layer: _layer, ...base } = rest;
+    const Inner = this.props["layer"] as PointLayerClass;
+    const props: AnyProps = { ...base, id: "points", data: bin };
+    applyAccessors(props, accessors, flat.batch, flat.toRow);
+    return new Inner(this.getSubLayerProps(props));
+  }
+}
+
+/** Interleaved xy -> xyz with z = 0. */
+function xyz(xy: Float64Array): Float64Array {
+  const n = xy.length / 2;
+  const out = new Float64Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    out[3 * i] = xy[2 * i]!;
+    out[3 * i + 1] = xy[2 * i + 1]!;
+  }
+  return out;
 }

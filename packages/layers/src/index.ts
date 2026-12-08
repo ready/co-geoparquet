@@ -83,21 +83,17 @@ export type { Bbox, PlannedLevel, PlanViewOptions, ViewPlan } from "./query.js";
 // `onLodLoad`'s `qMin`.
 
 // `COGeoParquetLayer` (layers.ts) is deliberately NOT re-exported from this barrel either,
-// for a second, independent reason: importing it pulls in
-// `@geoarrow/deck.gl-geoarrow`'s compiled output, whose `dist/layers/a5-layer.js` imports
-// "../utils/picking" with no `.js` extension -- invalid under plain Node ESM resolution
-// (works fine under a bundler's more lenient resolver, e.g. webpack/esbuild/vite, which is
-// presumably why it shipped). Re-exporting it here would make importing ANYTHING from
-// "@ready.net/co-geoparquet-layers" fail under plain `node --test`/ts-node, for consumers who never even
-// construct a `COGeoParquetLayer`. Import it directly from "./layers.js" instead, in a
-// bundler context (exactly how a real deck.gl app already consumes deck.gl's own layers).
+// for a second, independent reason: it imports deck.gl, an OPTIONAL peer dependency.
+// Re-exporting it here would make importing ANYTHING from "@ready.net/co-geoparquet-layers"
+// require deck.gl, for consumers who only want the source. Import it from "./layers.js"
+// instead (exactly how a deck.gl app already consumes deck.gl's own layers).
 export { resolveParquetUrl } from "./layer-support.js";
 // Accepting a bare `.parquet` URL: the companion-manifest convention, the probe that
 // applies it, and the two failures a consuming app has to be able to NAME rather than just
 // print. `MissingManifestError` in particular belongs in this barrel for the same reason
 // `ObjectChangedError` does: an app that offers "build a manifest, or read the whole file"
 // has to identify the error to offer it, and identifying it must not cost a
-// `@geoarrow/deck.gl-geoarrow` dependency (which importing `layers.ts` would).
+// deck.gl dependency (which importing `layers.ts` would).
 export {
   MissingManifestError,
   UnsupportedGeoParquetError,

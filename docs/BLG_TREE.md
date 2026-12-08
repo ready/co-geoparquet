@@ -75,8 +75,8 @@ geometry drawable by any GeoParquet reader is worth more than the bytes.
 **Inside GeoArrow itself?** GeoArrow coordinates are `struct<x, y, [z], [m]>`, so the error could
 travel as the `m` ("measure") dimension — `geoarrow.linestring().with_dimensions("XYM")` — and
 round-trip as `LINESTRING M (…)`. It costs 8 bytes per vertex instead of 1 (coordinates are
-float64), needs a finite sentinel for ∞, and `@geoarrow/deck.gl-geoarrow` would hand the third
-field to deck.gl as elevation unless the reader strips it. co-geoparquet uses the parallel column.
+float64), needs a finite sentinel for ∞, and a GeoArrow-aware renderer would read the third
+field as elevation unless the reader strips it. co-geoparquet uses the parallel column.
 
 | at tolerance 40 | err column | importance order |
 |---|---|---|

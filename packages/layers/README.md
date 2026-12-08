@@ -24,13 +24,14 @@ Required:
 | Package | Why |
 |---|---|
 | `@deck.gl/core` ^10.0.0-alpha.3 | The layer is a `CompositeLayer` |
-| `@geoarrow/deck.gl-geoarrow` ^0.4.2 | Draws the GeoArrow columns; brings its own deck.gl layer packages |
+| `@deck.gl/layers` ^10.0.0-alpha.3 | Its `ScatterplotLayer`, `PathLayer` and `SolidPolygonLayer` draw the geometry |
+| `@math.gl/geometry` ^5.0.5 | earcut, to triangulate polygon fills |
 | `@loaders.gl/core` ^5.0.5 | `COGeoParquetSource` is a loaders.gl 5 `DataSource` |
 | `@loaders.gl/tables` ^5.0.5 | Its `ParquetSource` reads the row groups, with or without a manifest |
 | `apache-arrow` >=21 | The record batches the source yields |
 
-On deck.gl 10 an app also needs one npm `overrides` entry (`@geoarrow/deck.gl-geoarrow` 0.4.2
-peers deck.gl ^9) — copy it from this package's `package.json`; see
+The deck.gl and math.gl packages are needed only for the `./layers` entry point; an app that
+uses only the source can leave them out. See
 [Installing](https://github.com/ready/co-geoparquet/blob/master/docs/guide/installing.md).
 
 ## Usage
@@ -54,7 +55,7 @@ about a missing manifest than work around it.
 | Import | Contains |
 |---|---|
 | `@ready.net/co-geoparquet-layers` | `COGeoParquetSource` (a loaders.gl 5 `DataSource`), manifest decoding, view planning, the byte-range stack, error types. No Parquet reader, no deck.gl |
-| `@ready.net/co-geoparquet-layers/layers` | `COGeoParquetLayer`. Separate because it pulls in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolve under plain Node |
+| `@ready.net/co-geoparquet-layers/layers` | `COGeoParquetLayer` and the native layers it draws with. Separate because it pulls in deck.gl, which a source-only app does not need |
 | `@ready.net/co-geoparquet-layers/plain` | **Deprecated**, kept for one release: `openPlainParquet`. Use the source |
 
 ## Documentation

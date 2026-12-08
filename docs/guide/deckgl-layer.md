@@ -25,11 +25,9 @@ npm test          # node --test dist/test/*.test.js
 `dist/` is gitignored, so that build is not optional in a checkout: the layer is imported
 from it, and the docs site and the demo viewer both read it from there.
 
-Peer dependencies: **`@deck.gl/core` 10.0.0-alpha.3**, **`@geoarrow/deck.gl-geoarrow` 0.4.2**
-(which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`),
-**`@loaders.gl/core` 5.0.5+**, **`@loaders.gl/tables` 5.0.5+** and **`apache-arrow` 21+**.
-An app on deck.gl 10 needs one npm `overrides` entry, given in
-[Installing](/guide/installing#apps-on-deck-gl-10-one-override). `@loaders.gl/tables`'
+Peer dependencies: **`@deck.gl/core`** and **`@deck.gl/layers` 10.0.0-alpha.3**,
+**`@math.gl/geometry` 5.0.5+** (earcut, for polygon fills), **`@loaders.gl/core` 5.0.5+**,
+**`@loaders.gl/tables` 5.0.5+** and **`apache-arrow` 21+**. `@loaders.gl/tables`'
 `ParquetSource` reads every row group, on the manifest path and the manifest-less
 [plain path](/guide/plain-geoparquet) alike; it is reached through a dynamic `import()`, so
 the main entry does not load it. Check `packages/layers/package.json` for the current set.
@@ -41,9 +39,9 @@ manifest decode, `planView`, `ObjectChangedError`), `./layers` (the deck.gl laye
 `COGeoParquetLayer`), and the deprecated `./plain` (`openPlainParquet`), which stays for one
 more release. The source reaches it for you; new code does not import it.
 `COGeoParquetLayer` is **not in the barrel**, because importing it
-pulls in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolve under
-plain Node — so re-exporting it from the barrel would break
-`import { decodeManifest } from "@ready.net/co-geoparquet-layers"` for consumers who never construct a layer.
+pulls in deck.gl, an optional peer dependency — so re-exporting it from the barrel would make
+`import { decodeManifest } from "@ready.net/co-geoparquet-layers"` require deck.gl for
+consumers who never construct a layer.
 
 It has a subpath of its own instead, `./layers`, so a consumer that draws imports from there
 and one that only decodes manifests never loads deck.gl:
@@ -176,7 +174,7 @@ one, the first row group is drawn at 181 ms against 321 ms for the last (§3).
 | `missingManifest` | `"error" \| "plain"` | What to do when a `.parquet` URL has no manifest beside it. Default `"plain"` — see [Plain GeoParquet](/guide/plain-geoparquet). Applies to a URL `source` only |
 
 ::: warning Upgrading from an earlier release
-The `manifestUrl`, `manifest`, `fetchRowGroup` and `onFetcher` props are gone. The layer
+The `manifestUrl`, `manifest`, `fetchRowGroup`, `onFetcher` and `renderer` props are gone. The layer
 reports any of them it still finds through `onError` (or one `console.warn` when `onError` is
 unset) and otherwise ignores it.
 
@@ -187,6 +185,13 @@ unset) and otherwise ignores it.
 - `onFetcher` → `onSource`, which hands you the `COGeoParquetSource`. Its methods replace the
   old handle's: `ready` → `getMetadata()`, `schema()` → `getColumns()`, `stats()` →
   `getTelemetry()`, `dispose()` → `close()`.
+- `renderer` → nothing. The layer no longer uses `@geoarrow/deck.gl-geoarrow`: deck.gl's own
+  layers draw every geometry ([Drawing](#drawing)). Drop that package and its npm
+  `overrides` entry, and add `@deck.gl/layers` and `@math.gl/geometry` if the app does not
+  already have them. `pointProps` / `lineProps` / `polygonProps` keep their names, accessor
+  forms included. A `sublayer` factory that builds GeoArrow layers still works, as long as
+  the app installs `@geoarrow/deck.gl-geoarrow` itself: the props it receives have not
+  changed.
 :::
 
 ::: info Read once, at init
@@ -222,9 +227,9 @@ groups decode to 140.42 MB of Arrow ([Measurements §7](/MEASUREMENTS)).
 
 | Prop | Notes |
 |---|---|
-| `pointProps` | Forwarded to the internal `GeoArrowScatterplotLayer` when the geometry turns out to be Point |
-| `lineProps` | Forwarded to the internal `GeoArrowPathLayer` for LineString |
-| `polygonProps` | Forwarded to the internal `GeoArrowPolygonLayer` for Polygon / MultiPolygon |
+| `pointProps` | Forwarded to the internal `NativePointLayer` when the geometry turns out to be Point / MultiPoint. Its `layer` picks the deck.gl class (`ScatterplotLayer` by default) |
+| `lineProps` | Forwarded to the internal `NativePathLayer` (deck.gl's `PathLayer`) for LineString / MultiLineString |
+| `polygonProps` | Forwarded to the internal `NativePolygonLayer` (deck.gl's `SolidPolygonLayer` for fills, `PathLayer` for outlines) for Polygon / MultiPolygon |
 | `sublayer` | `(family, props) => Layer \| null` — replaces the built-in family → class table entirely |
 
 `sublayer` receives `props` already complete — a stable id, the row group's batch as
@@ -241,7 +246,7 @@ The bucket that applies is decided by the artifact, so these are three independe
 examples, not three layers. Each shows the two accessor forms reachable from a static
 props object: a constant, and a `{ index, data }` function.
 
-**Point** — forwarded to `GeoArrowScatterplotLayer`:
+**Point** — drawn with `ScatterplotLayer` unless `layer` names another class:
 
 ```js
 new COGeoParquetLayer({
@@ -263,7 +268,7 @@ new COGeoParquetLayer({
 })
 ```
 
-**LineString** — forwarded to `GeoArrowPathLayer`:
+**LineString** — drawn with `PathLayer`:
 
 ```js
 new COGeoParquetLayer({
@@ -278,7 +283,7 @@ new COGeoParquetLayer({
 })
 ```
 
-**Polygon / MultiPolygon** — forwarded to `GeoArrowPolygonLayer`:
+**Polygon / MultiPolygon** — drawn with `SolidPolygonLayer` and a `PathLayer` outline:
 
 ```js
 new COGeoParquetLayer({
@@ -305,32 +310,46 @@ polygonProps: {
 }
 ```
 
-#### Experimental: deck.gl's own path and polygon layers
+Points can be drawn by any deck.gl layer with a `getPosition` accessor. Pass the class as
+`pointProps.layer` and that class's props beside it:
 
-Both props below are opt-in and may change.
+```js
+import { HeatmapLayer } from "@deck.gl/aggregation-layers";
+
+new COGeoParquetLayer({
+  id: "sensors-heat",
+  source: "https://…/sensors.parquet",
+  pointProps: { layer: HeatmapLayer, radiusPixels: 30, getWeight: 1 },
+})
+```
+
+#### How the layers draw
+
+Every geometry is drawn by deck.gl's own layers, fed the row group's coordinates as binary
+attributes: no per-feature objects are built. On a 512-row-group view of 3M LA buildings
+this cost a 0.45 s frame on zoom-out where `@geoarrow/deck.gl-geoarrow`'s outline layer, which
+earlier releases used, cost 3.1 s, and a filled view went from fourteen slow frames (worst
+1.05 s) to none, with up to a third less heap.
 
 | Prop | Default | Notes |
 |---|---|---|
-| `renderer` | `"geoarrow"` | `"native"` draws LineString / MultiLineString and Polygon / MultiPolygon with deck.gl's own `PathLayer` / `SolidPolygonLayer`, fed the row group's coordinates as binary attributes. Points stay on `GeoArrowScatterplotLayer` |
 | `keepPreviousView` | `false` | On a zoom, the last completed view's row groups stay drawn under the new ones until the new plan has fully drawn, so the map never goes blank between levels |
 
-How `renderer: "native"` differs from the GeoArrow layers:
-
-- `lineProps` / `polygonProps` keep the same names, including the `{ index, data }`
-  accessor form (`index` is the batch row), and GeoArrow's Arrow-column form: an
-  `arrow.Data` with one value per row (`FixedSizeList<Uint8>` for a colour, a float for a
-  width or elevation). An `arrow.Vector` works too. Where a MultiPolygon or MultiLineString
-  draws more parts than it has rows, or an outline draws a polygon's holes, each part reads
-  its row's value.
+- Accessors take a constant, a `{ index, data }` function (`index` is the batch row), or
+  an Arrow column: an `arrow.Data` or `arrow.Vector` with one value per row
+  (`FixedSizeList<Uint8>` for a colour, a float for a width, radius or elevation). Where a
+  MultiPoint, MultiLineString or MultiPolygon draws more parts than it has rows, or an
+  outline draws a polygon's holes, each part reads its row's value, and picking reports
+  the row.
 - Polygons are triangulated with earcut on the main thread, using `@math.gl/geometry`
-  (an optional peer dependency, needed only for `"native"`). There is no worker and nothing
-  loads from a CDN. A per-frame vertex budget (`nativeAdmission.vertexBudget`, 250k by
-  default) spreads a burst of row groups over several frames.
+  (a peer dependency). There is no worker and nothing loads from a CDN. A per-frame vertex
+  budget (`nativeAdmission.vertexBudget`, 250k by default) spreads a burst of row groups
+  over several frames.
 - An outline (`filled: false`) is pickable, and no invisible fill is triangulated for it.
-- Extrusion is untested.
-- `sublayer` still wins over `renderer`. A factory can use the exported
-  `NativePathLayer`, `NativePolygonLayer` and `NativeSolidPolygonLayer` directly. They take
-  the same props the GeoArrow classes get.
+- `extruded` / `wireframe` / `getElevation` go to the `SolidPolygonLayer`. An extruded layer
+  draws no outline (as in deck.gl's `PolygonLayer`), so `getLineColor` colours the wireframe.
+- A `sublayer` factory can use the exported `NativePointLayer`, `NativePathLayer`,
+  `NativePolygonLayer` and `NativeSolidPolygonLayer` directly, with the `props` it receives.
 
 ### Callbacks
 

@@ -31,8 +31,8 @@ an app to do anything with.
 
 All three are exported from the **main barrel** (`@ready.net/co-geoparquet-layers`), and that placement is
 deliberate: an app that offers the user a way forward has to be able to *name* the error to
-offer it, and naming it must not cost a `@geoarrow/deck.gl-geoarrow` dependency — which
-importing `layers.js` would.
+offer it, and naming it must not cost a deck.gl dependency — which importing `layers.js`
+would.
 
 ```js
 import {
@@ -74,7 +74,7 @@ problem rather than a missing file). The two ways forward are dropping back to t
 
 The file's own GeoParquet `geo` metadata says its geometry is WKB, or says nothing at all.
 These layers render GeoArrow-native geometry only — `geoarrow.point` through
-`geoarrow.multipolygon`; `@geoarrow/deck.gl-geoarrow` has no WKB support anywhere.
+`geoarrow.multipolygon`; they have no WKB decoder.
 
 It carries `parquetUrl` and `encoding` (`null` when the file declared none — a distinct
 problem, since the file may not be GeoParquet in any sense, and it gets its own message).

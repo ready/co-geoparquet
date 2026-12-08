@@ -19,7 +19,7 @@
  *   2. The read itself: one `RowGroupBatch`-shaped item per row group, level 0, every row
  *      -- and the geometry field carrying `ARROW:extension:name`, which parquet-wasm 0.6
  *      (the previous reader) did NOT write -- it handed back `List<Struct<{x,y}>>` with
- *      empty field metadata -- and which `@geoarrow/deck.gl-geoarrow`'s auto-inference needs.
+ *      empty field metadata -- and which the native layers find the geometry column by.
  *   3. That the whole table comes along -- attribute columns included, with no separate
  *      footer step -- because in this mode the table IS the file.
  *   4. That `vertex_err`/`simplify` are absent rather than approximated:
@@ -192,8 +192,7 @@ plainTest("plain mode: a real GeoParquet reads WHOLE -- every row group, every r
 plainTest("plain mode: the geometry field carries ARROW:extension:name, so a sublayer can be picked", async () => {
   // parquet-wasm 0.6 (the previous reader) did not apply GeoParquet `geo` -> GeoArrow
   // extension types, so its batch had EMPTY field metadata; without re-tagging,
-  // `@geoarrow/deck.gl-geoarrow`'s auto-inference finds no geometry column and every
-  // sublayer draws nothing.
+  // the native layers find no geometry column and no sublayer can draw.
   const server = await dataServer();
   const source = openPlainParquet({ parquetUrl: `${server.origin}/plain_demo.parquet` });
   try {
@@ -339,7 +338,7 @@ plainTest("plain mode: a Parquet with no `geo` metadata fails with encoding null
  * `tagGeometry` writes the file's declared GeoArrow encoding onto a column a reader
  * (parquet-wasm 0.6 did) handed back untagged. Until it checked, it would write ANY name onto ANY shape -- so a
  * third-party file whose `geo` metadata disagrees with its own Arrow schema was stamped
- * "correct" here and only failed later, inside `@geoarrow/deck.gl-geoarrow`, with a message
+ * "correct" here and only failed later, inside the polygon layer, with a message
  * naming nothing the user could act on.
  *
  * These need no fixture and no server: the input is a RecordBatch built by hand in exactly

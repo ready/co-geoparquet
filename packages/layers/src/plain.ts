@@ -8,11 +8,10 @@
  * can take the footer from the manifest instead of the file); none of that applies here, because with no manifest there is nothing to plan FROM. What is
  * left is what every other deck.gl / loaders.gl app already does:
  *
- *     @loaders.gl/tables ParquetSource -> Arrow record batches -> @geoarrow/deck.gl-geoarrow
+ *     @loaders.gl/tables ParquetSource -> Arrow record batches -> deck.gl layers
  *
  * so that is what this module is: a thin adapter from `ParquetSource` to the
- * {@link PlainSource} contract `source.ts` drives, not a Parquet reader of its own. When
- * deck.gl publishes its own `GeoArrowLayer`, these same batches go to it unchanged.
+ * {@link PlainSource} contract `source.ts` drives, not a Parquet reader of its own.
  *
  * ## What this path has, and what it does not
  *
@@ -98,7 +97,7 @@ export interface PlainGeometry {
  *   - no readable `geo` metadata at all: the file may not be GeoParquet in any sense;
  *   - a `geo` encoding that is not one of the six GeoArrow ones -- in practice `wkb`, which
  *     is GeoParquet's own DEFAULT and therefore what most files in the wild carry.
- *     `@geoarrow/deck.gl-geoarrow` has no WKB support anywhere in its stack (see
+ *     These layers have no WKB decoder (see
  *     `layer-support.ts`'s `assertRenderableEncoding` for the same finding on the manifest
  *     side), so this is a hard no rather than a slow path.
  *
@@ -188,9 +187,8 @@ function coordCount(data: Data): number {
 /**
  * The same batch with `ARROW:extension:name` on its geometry field.
  *
- * `@geoarrow/deck.gl-geoarrow`'s auto-inference finds a geometry column by exactly that tag
- * (`utils/utils.ts: findGeometryColumnIndex`); untagged, every sublayer would draw nothing
- * and say nothing about why. loaders.gl 5.0.3+ already tags the column from the file's `geo`
+ * `native-geometry.ts` and `familyForRecordBatch` find the geometry column by exactly that
+ * tag; untagged, no sublayer could draw it. loaders.gl 5.0.3+ already tags the column from the file's `geo`
  * metadata, so this is usually a no-op rewrite -- kept so the tag always matches what
  * {@link plainGeometry} decided, and so a reader that hands back an untagged column (as
  * parquet-wasm 0.6, the previous reader, did) still draws.

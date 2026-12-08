@@ -222,8 +222,8 @@ encoding for lines and polygons); with `--encoding wkb` the column is WKB, which
 safer choice for readers that predate GeoParquet 1.1. One row per feature in both cases.
 
 ::: warning `--encoding wkb` is not renderable by this repo's layer
-`COGeoParquetLayer` refuses a manifest declaring `encoding: "wkb"` outright, because
-`@geoarrow/deck.gl-geoarrow` has no WKB support anywhere — see
+`COGeoParquetLayer` refuses a manifest declaring `encoding: "wkb"` outright, because it has
+no WKB decoder — see
 [Errors](/guide/errors#two-plain-errors-worth-knowing). Build WKB for a consumer that
 needs it, and GeoArrow for anything you intend to draw with these layers.
 :::

@@ -10,7 +10,7 @@
 /** GeoArrow list-nesting depth: Point 0, LineString 1, Polygon 2, MultiPolygon 3. */
 export type GeometryDepth = 0 | 1 | 2 | 3;
 
-/** Which `@geoarrow/deck.gl-geoarrow` layer class draws a batch. A `Multi*` type maps to
+/** Which layer class draws a batch (`layers.ts`'s family table). A `Multi*` type maps to
  *  the same family as its singular: the family names the layer, not the geometry. */
 export type GeometryFamily = "Point" | "LineString" | "Polygon" | "MultiPolygon";
 

@@ -24,9 +24,9 @@ npm install @ready.net/co-geoparquet-layers
 Peer dependencies are `@loaders.gl/core` (`^5.0.5`), `@loaders.gl/tables` (`^5.0.5`) and
 `apache-arrow` (`>=21`), all required. The rest are optional, so install only what you use:
 
-- `@deck.gl/core` (`^10.0.0-alpha.3`) and `@geoarrow/deck.gl-geoarrow` (`^0.4.2`): only the
-  `./layers` entry point (`COGeoParquetLayer`) imports them. An app that uses only the
-  [source](./source.md) can leave both out.
+- `@deck.gl/core` and `@deck.gl/layers` (`^10.0.0-alpha.3`), and `@math.gl/geometry`
+  (`^5.0.5`, earcut for polygon fills): only the `./layers` entry point (`COGeoParquetLayer`)
+  imports them. An app that uses only the [source](./source.md) can leave them out.
 
 `@loaders.gl/tables`' `ParquetSource` reads both the manifest path and the
 [plain GeoParquet](./plain-geoparquet.md) path. It is reached through a dynamic `import()`,
@@ -43,32 +43,14 @@ Opening an artifact from the footer its manifest carries (no footer read) uses
 See [deck.gl layer](./deckgl-layer.md) for what each one is for, and
 `peerDependenciesMeta` in `packages/layers/package.json` for the current set.
 
-### Apps on deck.gl 10: one `override`
+### Apps on deck.gl 10
 
-`@geoarrow/deck.gl-geoarrow` 0.4.2 declares peers on deck.gl `^9`, so npm refuses (or
-duplicates) it next to deck.gl 10. Until it publishes a release for deck.gl 10, your app's
-`package.json` needs the same `overrides` entry this package uses for its own checkout:
-
-```json
-{
-  "overrides": {
-    "@geoarrow/deck.gl-geoarrow": {
-      "@deck.gl/core": "$@deck.gl/core",
-      "@deck.gl/layers": "$@deck.gl/layers",
-      "@deck.gl/geo-layers": "$@deck.gl/geo-layers",
-      "@deck.gl/aggregation-layers": "$@deck.gl/aggregation-layers"
-    }
-  }
-}
-```
-
-The `$name` form points each of those at the version your app itself depends on, so they
-must be direct dependencies of the app. Without it npm stops with an `ERESOLVE` error.
+No `overrides` entry is needed: the layer draws with deck.gl's own layers and has no
+dependency pinned to an older deck.gl. Earlier releases needed one for
+`@geoarrow/deck.gl-geoarrow`; an app upgrading can remove it.
 
 deck.gl 10.0.0-alpha.2 pinned `@loaders.gl/core` to exactly `5.0.0-rc.2` and needed a second
 override; alpha.3 depends on `^5.0.3`, so upgrade deck.gl rather than adding it.
-
-A source-only app, with no deck.gl in its tree, needs no override.
 
 ## Python: `co-geoparquet`
 

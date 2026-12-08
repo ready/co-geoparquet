@@ -22,32 +22,24 @@
  *   - deck.gl, as ONE prebuilt bundle re-exported by `./deck-shim.js`. Per-package CDN
  *     builds each bring their own @deck.gl/core and luma.gl and fail with "Shader module
  *     name collision";
- *   - `@geoarrow/deck.gl-geoarrow`, `apache-arrow` and `@loaders.gl/*` from esm.sh, all on
- *     one `apache-arrow` URL so GeoArrow's `instanceof` checks see the same classes. A
- *     second copy fails silently.
+ *   - `apache-arrow` and `@loaders.gl/*` from esm.sh, all on one `apache-arrow` URL so the
+ *     batches the package builds and the ones loaders.gl decodes share classes.
  */
 import {
-  COGeoParquetLayer, NativePathLayer, NativePolygonLayer, NativeSolidPolygonLayer,
+  COGeoParquetLayer, NativePathLayer, NativePointLayer, NativePolygonLayer, NativeSolidPolygonLayer,
 } from "../packages/layers/dist/src/layers.js";
 
 // Bare specifiers: index.html's import map sends `@deck.gl/*` to ./deck-shim.js (the one
-// deck.gl bundle) and GeoArrow to esm.sh with deck.gl and arrow external. See above.
+// deck.gl bundle). See above.
 import { Deck, WebMercatorViewport } from "@deck.gl/core";
 import { PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "@deck.gl/layers";
 import { MVTLayer } from "@deck.gl/geo-layers";
-import {
-  GeoArrowScatterplotLayer,
-  GeoArrowPathLayer,
-  GeoArrowPolygonLayer,
-  GeoArrowSolidPolygonLayer,
-  GeoArrowHeatmapLayer,
-  GeoArrowColumnLayer,
-  GeoArrowPointCloudLayer,
-} from "@geoarrow/deck.gl-geoarrow";
+import { ColumnLayer, PointCloudLayer } from "@deck.gl/layers";
+import { HeatmapLayer } from "@deck.gl/aggregation-layers";
 
 // Two more independently-deletable, decoupled panels, ported from the reference viewer's
 // `manifest-inspector.js` / `hilbert-overlay.js` (see those files' own docstrings for what
-// changed in the port). Neither imports anything deck.gl/GeoArrow-specific except the three
+// changed in the port). Neither imports anything deck.gl-specific except the three
 // plain layer classes `hilbertLayers` draws with -- passed in below, not read off a global.
 import { ManifestInspector, rowGroupChainHTML } from "./manifest-inspector.js";
 import { hilbertLayers } from "./hilbert-overlay.js";
@@ -145,18 +137,13 @@ const REMOTE_ID = "remote";
 // -- exactly the axis the task asks not to hardcode (no polygon layer offered for point
 // data, etc).
 //
-// Arc / Trips / Geohash (also shipped by @geoarrow/deck.gl-geoarrow) are deliberately
+// Arc / Trips / Geohash are deliberately
 // NOT offered for any family here: Arc needs source+target position columns, Trips needs
 // per-vertex timestamps, and Geohash needs a geohash-string column -- none of which
 // co-geoparquet's manifest/Parquet schema produces (docs/FORMAT.md "Output encoding": `geometry` +
 // `lod_level` only). Offering them would mean fabricating data to feed them, not
 // "deriving what's sensible from the data actually loaded".
 //
-// GeoArrowTextLayer is also omitted: unlike every other accessor here (a plain callback,
-// `{index, data} => value`), its `getText` prop is typed as a literal
-// `arrow.Data<arrow.Utf8>` -- a materialized Arrow Utf8 column, not an accessor function.
-// Wiring it would mean building that column by hand (Utf8 offset + UTF-8 byte buffers)
-// purely for this demo; skipped as out of scope, noted here rather than silently dropped.
 // Ordinal, coarsest first, and monotonic in lightness so the levels read in order rather
 // than as six unrelated hues: pale sand for L0 (the level every view fetches, so the one
 // that should carry) down through ember to madder, then two blues for the deep levels only a
@@ -313,7 +300,7 @@ function buildLayerRegistry() {
     Point: [
       {
         id: "scatterplot", label: "Scatterplot",
-        build: (props) => new GeoArrowScatterplotLayer({
+        build: (props) => new NativePointLayer({
           ...props, pickable: true, opacity: 0.7,
           getFillColor: lodColor, radiusUnits: "pixels", getRadius: 2,
           radiusMinPixels: 1, radiusMaxPixels: 5,
@@ -327,31 +314,29 @@ function buildLayerRegistry() {
         // arrival into one batch) gives up either first pixels or the identity-stable
         // `data` prop that keeps a pan off the upload path, for a demo layer.
         id: "heatmap", label: "Heatmap",
-        build: (props) => new GeoArrowHeatmapLayer({
-          ...props, radiusPixels: 40, intensity: 1, threshold: 0.02,
+        build: (props) => new NativePointLayer({
+          ...props, layer: HeatmapLayer, radiusPixels: 40, intensity: 1, threshold: 0.02,
         }),
       },
       {
         id: "column", label: "Columns",
-        build: (props) => new GeoArrowColumnLayer({
-          ...props, pickable: true,
+        build: (props) => new NativePointLayer({
+          ...props, layer: ColumnLayer, pickable: true,
           diskResolution: 6, radius: 18, extruded: true,
           getElevation: lodElevation, getFillColor: lodColor,
         }),
       },
       {
         id: "pointcloud", label: "Point cloud",
-        build: (props) => new GeoArrowPointCloudLayer({
-          ...props, pickable: true, pointSize: 3, getColor: lodColor,
+        build: (props) => new NativePointLayer({
+          ...props, layer: PointCloudLayer, pickable: true, pointSize: 3, getColor: lodColor,
         }),
       },
     ],
     LineString: [
       {
         id: "path", label: "Lines",
-        // `native`: the EXPERIMENTAL deck.gl-native classes (see "Renderer" in Internals).
-        // Same props; only the class changes. Points always stay on GeoArrow.
-        build: (props) => new (state.renderer === "native" ? NativePathLayer : GeoArrowPathLayer)({
+        build: (props) => new NativePathLayer({
           ...props, pickable: true,
           getColor: lodColor, getWidth: 2, widthUnits: "pixels", widthMinPixels: 1,
         }),
@@ -360,14 +345,14 @@ function buildLayerRegistry() {
     Polygon: [
       {
         id: "polygon", label: "Outline",
-        build: (props) => new (state.renderer === "native" ? NativePolygonLayer : GeoArrowPolygonLayer)({
+        build: (props) => new NativePolygonLayer({
           ...props, pickable: true, stroked: true, filled: false,
           getLineColor: lodColor, getLineWidth: 1, lineWidthUnits: "pixels", lineWidthMinPixels: 1,
         }),
       },
       {
         id: "solid", label: "Filled",
-        build: (props) => new (state.renderer === "native" ? NativeSolidPolygonLayer : GeoArrowSolidPolygonLayer)({
+        build: (props) => new NativeSolidPolygonLayer({
           ...props, pickable: true, filled: true, getFillColor: lodColor,
         }),
       },
@@ -444,9 +429,6 @@ const state = {
   family: null,
   layerId: null,
   budget: 5000,
-  /** `"geoarrow"` or the EXPERIMENTAL `"native"` (deck.gl's own Path/SolidPolygon layers) for
-   *  lines and polygons. `?renderer=native` presets it; Internals > Renderer switches it. */
-  renderer: new URLSearchParams(location.search).get("renderer") === "native" ? "native" : "geoarrow",
   /** The layer's `keepPreviousView`: keep the previous level drawn until the new one has
    *  loaded. `?keep=0` presets it off. */
   keepPrevious: new URLSearchParams(location.search).get("keep") !== "0",
@@ -457,7 +439,7 @@ const state = {
   /**
    * What to do when a pasted `.parquet` URL has no manifest beside it -- the layer's
    * `missingManifest` prop. This demo defaults to `"plain"` (the layer itself defaults to
-   * `"error"`): a pasted `.parquet` link renders through the GeoArrow layers rather than failing. The cost is that `"plain"`
+   * `"error"`): a pasted `.parquet` link renders through the same layers rather than failing. The cost is that `"plain"`
    * downloads the entire file, which for the artifacts this format exists to serve is
    * gigabytes; the layer warns with the real size, and the HUD's "offsets from" row says
    * `plain (whole file, <size>)`.
@@ -726,13 +708,11 @@ function buildSublayerFactory() {
     // ones. Colouring by `lod_level` has a constant key, so it costs nothing there.
     // The chosen layer type goes into the id. deck.gl matches sublayers by id alone and hands
     // a new layer the old one's state, so switching from outline to filled under the same
-    // `L{level}:{group}` id gave GeoArrowSolidPolygonLayer the outline layer's state: it was
-    // never initialized, never triangulated its data, and drew nothing.
-    // The renderer joins the id for the same reason, for the families it applies to.
-    const native = state.renderer === "native" && family !== "Point";
+    // `L{level}:{group}` id gave the filled layer the outline layer's state: it was never
+    // initialized, never triangulated its data, and drew nothing.
     return chosen.build({
       ...props,
-      id: `${props.id}-${chosen.id}${native ? "-native" : ""}`,
+      id: `${props.id}-${chosen.id}`,
       updateTriggers: { ...props.updateTriggers, getFillColor: state.domainKey, getColor: state.domainKey },
     });
   };
@@ -849,9 +829,6 @@ function cogpLayer() {
       // devserver.mjs was tuned against.
       debounceMs: 180,
       sublayer: sublayerFactory,
-      // Only consulted by the layer's built-in table, which `sublayer` replaces here -- passed
-      // anyway so the layer's props say what is drawn.
-      renderer: state.renderer,
       keepPreviousView: state.keepPrevious,
       onPlan: onPlan,
       onRowGroup: onRowGroup,
@@ -1613,14 +1590,11 @@ for (const b of document.querySelectorAll("#basemaps button")) {
   };
 }
 
-/** Internals > Renderer: which classes draw lines and polygons, and whether the previous
- *  level stays drawn while the next loads. Both re-render what is held; neither refetches.
- *  The URL is updated so a reload (or a shared link) keeps the choice. */
-function markRendererButtons() {
-  for (const b of document.querySelectorAll("#renderer button[data-rd]")) {
-    b.classList.toggle("sel", b.dataset.rd === state.renderer);
-  }
-  for (const b of document.querySelectorAll("#renderer button[data-keep]")) {
+/** Internals > Between levels: whether the previous level stays drawn while the next
+ *  loads. Re-renders what is held; never refetches. The URL is updated so a reload (or a
+ *  shared link) keeps the choice. */
+function markKeepButtons() {
+  for (const b of document.querySelectorAll("#between-levels button[data-keep]")) {
     b.classList.toggle("sel", (b.dataset.keep === "1") === state.keepPrevious);
   }
 }
@@ -1630,28 +1604,17 @@ function setUrlParam(name, value) {
   else url.searchParams.set(name, value);
   history.replaceState(null, "", url);
 }
-for (const b of document.querySelectorAll("#renderer button[data-rd]")) {
-  b.onclick = () => {
-    if (b.dataset.rd === state.renderer) return;
-    state.renderer = b.dataset.rd;
-    setUrlParam("renderer", state.renderer === "native" ? "native" : null);
-    markRendererButtons();
-    // A new factory object is what makes the layer rebuild its sublayers (see above).
-    sublayerFactory = buildSublayerFactory();
-    repaint();
-  };
-}
-for (const b of document.querySelectorAll("#renderer button[data-keep]")) {
+for (const b of document.querySelectorAll("#between-levels button[data-keep]")) {
   b.onclick = () => {
     const keep = b.dataset.keep === "1";
     if (keep === state.keepPrevious) return;
     state.keepPrevious = keep;
     setUrlParam("keep", keep ? null : "0");
-    markRendererButtons();
+    markKeepButtons();
     repaint();
   };
 }
-markRendererButtons();
+markKeepButtons();
 
 /** The `missing manifest` toggle. Only consulted for a `.parquet` dataset, and changing it
  *  re-opens the layer (its id carries the mode -- see `cogpLayer`), which is the whole point:

@@ -146,8 +146,8 @@ group is fetched** — so a 2 GB WKB file costs a metadata read, not a download.
 with their own messages:
 
 - the file declares GeoParquet encoding `"wkb"` (these layers render GeoArrow-native
-  geometry only — `geoarrow.point` through `geoarrow.multipolygon`, and
-  `@geoarrow/deck.gl-geoarrow` has no WKB support anywhere), or
+  geometry only — `geoarrow.point` through `geoarrow.multipolygon` — and have no WKB
+  decoder), or
 - it carries no readable GeoParquet `geo` metadata at all, so nothing says how (or whether)
   its geometry column is encoded.
 

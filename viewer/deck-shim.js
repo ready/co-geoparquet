@@ -3,8 +3,8 @@
  *
  * index.html loads deck.gl's prebuilt bundle (`deck.gl/dist.min.js`, a classic script that
  * defines `globalThis.deck`) before any module runs. The import map points every
- * `@deck.gl/*` specifier here, so app.js, the package's compiled `dist/src/*.js` and
- * `@geoarrow/deck.gl-geoarrow` all get the same classes and the same luma.gl shader modules.
+ * `@deck.gl/*` specifier here, so app.js and the package's compiled `dist/src/*.js` get the
+ * same classes and the same luma.gl shader modules.
  *
  * Per-package CDN builds (esm.sh) give each deck.gl package its own copy of `@deck.gl/core`
  * and luma.gl, and every layer then fails with "Shader module name collision".

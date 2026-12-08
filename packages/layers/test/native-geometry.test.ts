@@ -1,6 +1,6 @@
 /**
- * `native-geometry.ts` -- the flattening and earcut behind the experimental
- * `renderer: "native"` path. It has no deck.gl import, so unlike `deck-native.ts` and
+ * `native-geometry.ts` -- the flattening and earcut behind the native layers
+ * (`deck-native.ts`). It has no deck.gl import, so unlike `deck-native.ts` and
  * `layers.ts` it runs under plain `node --test`.
  *
  * What is checked is the bookkeeping deck.gl cannot check for us: that `startIndices` are
@@ -9,7 +9,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Field, Float32, FixedSizeList, makeData, makeVector, Uint8 } from "apache-arrow";
+import { Field, Float32, FixedSizeList, RecordBatch, Schema, makeData, makeVector, Uint8 } from "apache-arrow";
 
 import { buildRecordBatch } from "../src/geoarrow.js";
 import type { FeatureBatch } from "../src/geoarrow.js";
@@ -110,9 +110,26 @@ test("flatten: cached per batch, so the binary data handed to deck.gl keeps its 
   assert.equal(trianglesFor(flatten(batch)), trianglesFor(flatten(batch)));
 });
 
-test("flatten: points are not drawn natively", () => {
-  const points: FeatureBatch = { lodLevel: Uint8Array.from([0]), x: Float64Array.from([1]), y: Float64Array.from([2]), offsets: [] };
-  assert.throws(() => flatten(buildRecordBatch(0, points)), /points stay on GeoArrow/);
+test("flatten: points interleave one position per row, with no row map", () => {
+  const points: FeatureBatch = { lodLevel: Uint8Array.from([0, 0]), x: Float64Array.from([1, 3]), y: Float64Array.from([2, 4]), offsets: [] };
+  const flat = flatten(buildRecordBatch(0, points));
+  assert.equal(flat.length, 2);
+  assert.deepEqual(arr(flat.positions), [1, 2, 3, 4]);
+  assert.equal(flat.toRow, undefined);
+});
+
+test("flatten: a multipoint draws one position per point, each mapped to its row", () => {
+  // Built as linestrings (same nesting), then retagged: co-geoparquet never writes multipoint,
+  // but a plain GeoParquet can carry it.
+  const batch = buildRecordBatch(1, lines());
+  const fields = batch.schema.fields.map((f) =>
+    f.name === "geometry" ? new Field(f.name, f.type, f.nullable, new Map([["ARROW:extension:name", "geoarrow.multipoint"]])) : f);
+  const retagged = new RecordBatch(new Schema(fields, batch.schema.metadata), batch.data);
+  const flat = flatten(retagged);
+  assert.equal(flat.type.extensionName, "geoarrow.multipoint");
+  assert.equal(flat.length, 5);
+  assert.equal(flat.positions.length, 10);
+  assert.deepEqual(arr(flat.toRow!), [0, 0, 0, 1, 1]);
 });
 
 test("vertexCount: counts vertices without flattening", () => {

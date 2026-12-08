@@ -40,7 +40,6 @@
   "peerDependencies": {
     "@deck.gl/core": "^10.0.0-alpha.3",
     "@deck.gl/layers": "^10.0.0-alpha.3",
-    "@geoarrow/deck.gl-geoarrow": "^0.4.2",
     "@loaders.gl/core": "^5.0.5",
     "@loaders.gl/tables": "^5.0.5",
     "@math.gl/geometry": "^5.0.5",
@@ -51,9 +50,6 @@
       "optional": true
     },
     "@deck.gl/layers": {
-      "optional": true
-    },
-    "@geoarrow/deck.gl-geoarrow": {
       "optional": true
     },
     "@math.gl/geometry": {
@@ -67,7 +63,6 @@
     "@deck.gl/geo-layers": "10.0.0-alpha.3",
     "@deck.gl/layers": "10.0.0-alpha.3",
     "@deck.gl/mesh-layers": "10.0.0-alpha.3",
-    "@geoarrow/deck.gl-geoarrow": "^0.4.2",
     "@geoarrow/geoarrow-js": "^0.3.3",
     "@loaders.gl/core": "5.0.5",
     "@loaders.gl/tables": "5.0.5",
@@ -79,13 +74,5 @@
     "apache-arrow": "^21.0.0",
     "typescript": "^5.6.0"
   },
-  "license": "MIT",
-  "overrides": {
-    "@geoarrow/deck.gl-geoarrow": {
-      "@deck.gl/core": "$@deck.gl/core",
-      "@deck.gl/layers": "$@deck.gl/layers",
-      "@deck.gl/geo-layers": "$@deck.gl/geo-layers",
-      "@deck.gl/aggregation-layers": "$@deck.gl/aggregation-layers"
-    }
-  }
+  "license": "MIT"
 }

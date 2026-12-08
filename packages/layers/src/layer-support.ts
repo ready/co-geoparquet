@@ -1,15 +1,12 @@
 /**
  * Pure, framework-free helpers behind `layers.ts`'s `COGeoParquetLayer`.
  *
- * Deliberately split out of `layers.ts` itself: `layers.ts` constructs real
- * `@geoarrow/deck.gl-geoarrow` layer instances, and importing that package pulls in its
- * compiled `dist/layers/a5-layer.js`, which is broken under plain Node ESM (see the
- * containment comment in `index.ts` and the module docstring in `layers.ts`). Everything
- * in *this* module imports only `apache-arrow`, `@loaders.gl/core/geoarrow` (metadata and
- * layout inspection only -- no loaders, no workers, and it resolves cleanly under plain
- * Node ESM), and this package's own `net.ts` / `manifest.ts` / `geoarrow.ts` /
- * `view-plan.ts`, none of which has that problem (and the
- * last three only as types), so it is safe to unit test directly under `node --test` --
+ * Deliberately split out of `layers.ts` itself: `layers.ts` imports deck.gl, an optional
+ * peer dependency (see the module docstring in `layers.ts`). Everything in *this* module
+ * imports only `apache-arrow`, `@loaders.gl/core/geoarrow` (metadata and layout inspection
+ * only -- no loaders, no workers, and it resolves cleanly under plain Node ESM), and this
+ * package's own `net.ts` / `manifest.ts` / `geoarrow.ts` / `view-plan.ts` (the last three
+ * only as types), so it is safe to unit test directly under `node --test` --
  * which is the whole point of splitting it out: `COGeoParquetLayer`
  * itself needs a real `Deck`/WebGL context to exercise meaningfully (see `layers.ts`'s
  * docstring), but the logic it leans on for prop validation, sublayer selection and
@@ -132,7 +129,7 @@ export interface COGeoParquetFetchStats extends FetchStats {
 /** Stats reported to `COGeoParquetLayer`'s `onLodLoad` prop after a view's row groups
  *  have all loaded. Kept here (rather than in `layers.ts`) so a consumer can type an
  *  `onLodLoad` callback via `@ready.net/co-geoparquet-layers`'s main barrel without importing `layers.ts` --
- *  and therefore without pulling in `@geoarrow/deck.gl-geoarrow` -- since this is a
+ *  and therefore without pulling in deck.gl -- since this is a
  *  type-only need, erased at compile time. */
 export interface COGeoParquetLoadStats {
   /** Highest LOD level index loaded for this view (matches `ViewPlan.level`). */
@@ -161,6 +158,7 @@ const REMOVED_LAYER_PROPS: readonly (readonly [prop: string, replacement: string
   ["manifest", "`source` (the manifest is always the companion `<name>.gpqm` beside the Parquet)"],
   ["fetchRowGroup", "`source` (a `COGeoParquetSource`; to read through another Parquet reader, hand the source's batches to your own layer)"],
   ["onFetcher", "`onSource` (the handle's `ready`/`schema()`/`stats()`/`dispose()` are now `getMetadata()`/`getColumns()`/`getTelemetry()`/`close()`)"],
+  ["renderer", "the built-in native layers, which now draw every geometry (for other layer classes, pass a `sublayer` factory)"],
 ];
 
 /**
@@ -310,8 +308,8 @@ export class MissingManifestError extends Error {
  * {@link assertRenderableEncoding} does for an artifact).
  *
  * Same substance as that guard, different evidence: the file's own GeoParquet `geo`
- * metadata rather than a manifest header. `@geoarrow/deck.gl-geoarrow` recognises exactly
- * six `geoarrow.*` extension types and has no WKB support at all, so a `geo` metadata
+ * metadata rather than a manifest header. These layers draw exactly the six `geoarrow.*`
+ * extension types and have no WKB decoder, so a `geo` metadata
  * saying `wkb` -- which is the DEFAULT GeoParquet encoding, and therefore the common case
  * for a file nobody built for this reader -- describes bytes that cannot be rendered.
  * Failing loudly beats fetching the whole file and drawing nothing.
@@ -322,9 +320,8 @@ export class MissingManifestError extends Error {
  */
 /** Why WKB geometry cannot be drawn, in the words every refusal that meets one uses. */
 const WKB_UNSUPPORTED =
-  "@geoarrow/deck.gl-geoarrow has no WKB support at all -- it recognises only its six " +
-  "geoarrow.* extension types (point, linestring, polygon, multipoint, multilinestring, " +
-  "multipolygon). Convert the file with `co-geoparquet build <input> <output> --encoding geoarrow`.";
+  "these layers do not decode WKB -- they draw only the six GeoArrow geometry " +
+  "encodings (point, linestring, polygon, multipoint, multilinestring, multipolygon). Convert the file with `co-geoparquet build <input> <output> --encoding geoarrow`.";
 
 export class UnsupportedGeoParquetError extends Error {
   override readonly name = "UnsupportedGeoParquetError";
@@ -587,12 +584,10 @@ export function resolveParquetUrl(
 }
 
 /**
- * Guard against artifacts `@geoarrow/deck.gl-geoarrow` cannot render at all.
+ * Guard against artifacts these layers cannot render at all.
  *
- * That package recognises exactly six `geoarrow.*` extension names (point, linestring,
- * polygon, multipoint, multilinestring, multipolygon) -- verified directly against its
- * compiled source and `@geoarrow/geoarrow-js`'s: there is no WKB handling anywhere in
- * either package. A manifest whose header declares `encoding: "wkb"` (docs/FORMAT.md
+ * They draw exactly six `geoarrow.*` extension types (point, linestring, polygon,
+ * multipoint, multilinestring, multipolygon) and have no WKB decoder. A manifest whose header declares `encoding: "wkb"` (docs/FORMAT.md
  * "Output encoding") therefore describes a companion Parquet file
  * (`geometry: binary`, plain WKB) these layers cannot read at all -- without this guard,
  * `COGeoParquetLayer` would fetch real bytes, decode them, and silently render nothing,
@@ -717,9 +712,7 @@ export function retainKeys<T>(held: Map<string, T>, keep: ReadonlySet<string>): 
 
 /**
  * Determine which `GeometryFamily` a `RecordBatch` carries, by reading its geometry
- * field's `ARROW:extension:name` metadata -- the same tag
- * `@geoarrow/deck.gl-geoarrow`'s own layers use for auto-inference (see `geoarrow.ts`'s
- * module docstring). This is how `COGeoParquetLayer` picks a sublayer WITHOUT ever being
+ * field's `ARROW:extension:name` metadata. This is how `COGeoParquetLayer` picks a sublayer WITHOUT ever being
  * told a geometry depth: the depth was already baked into the batch's schema by
  * `geoarrow.ts`'s `buildRecordBatch` (which itself infers it from what `fetchRowGroup`
  * returns) or, on the plain path, by `plain.ts` from the file's `geo` encoding -- and this
@@ -729,16 +722,15 @@ export function retainKeys<T>(held: Map<string, T>, keep: ReadonlySet<string>): 
  * The extension TAG is what identifies the column, not the column's name. A co-geoparquet artifact's
  * geometry column is always called `geometry`, but a plain GeoParquet's `primary_column`
  * can be anything (`geom`, `the_geom`, `wkb_geometry`), and the plain path keeps the file's
- * own name -- deck.gl's auto-inference finds the column by extension name too, so renaming
+ * own name -- `native-geometry.ts` finds the column by extension name too, so renaming
  * it purely to satisfy this function would be a rewrite for nothing. The `"geometry"` name
  * is still accepted as a fallback so the "you forgot the metadata" error below stays
  * specific rather than degrading into "no geometry field".
  */
 export function familyForRecordBatch(batch: RecordBatch): GeometryFamily {
   for (const field of batch.schema.fields) {
-    // All six GeoArrow extension names, `Multi*` mapping to the same family as its singular:
-    // `@geoarrow/deck.gl-geoarrow`'s Scatterplot layer looks for POINT then MULTIPOINT, its
-    // Path layer LINESTRING then MULTILINESTRING, its Polygon layers POLYGON then MULTIPOLYGON.
+    // All six GeoArrow extension names, `Multi*` mapping to the same family as its singular
+    // (a MultiPoint is drawn by the point layer, a MultiLineString by the path layer).
     const family = geoArrowType(field.metadata.get("ARROW:extension:name"))?.family;
     if (family !== undefined) return family;
   }
@@ -769,8 +761,8 @@ export function familyForRecordBatch(batch: RecordBatch): GeometryFamily {
  * built they always do -- `geoarrow.ts`'s `buildRecordBatch` derives the tag from the depth
  * it just built, so this can only pass. The case that motivates the check is `plain.ts`,
  * which reads GeoParquet nobody here wrote: a column tagged `geoarrow.multipolygon` over a
- * Polygon-shaped type reaches `@geoarrow/deck.gl-geoarrow` as a nesting level it does not
- * expect, and fails inside the layer with a message naming nothing the user can act on.
+ * Polygon-shaped type reaches the polygon layer as a nesting level it does not expect, and
+ * fails inside the layer with a message naming nothing the user can act on.
  *
  * Deliberately NOT folded into {@link familyForRecordBatch}, which answers a different
  * question -- which sublayer draws this -- from the tag alone, and is called on every

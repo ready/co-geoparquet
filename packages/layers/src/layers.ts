@@ -55,41 +55,30 @@
  * `renderLayers` picks from a built-in family -> class table (Scatterplot / Path /
  * Polygon), which covers the common case and nothing more. The `sublayer` prop replaces
  * that table entirely: `(family, props) => Layer | null`, so a consumer can draw
- * `GeoArrowSolidPolygonLayer`, a heatmap, an extruded column layer, or nothing at all,
+ * `NativeSolidPolygonLayer`, a heatmap, an extruded column layer, or nothing at all,
  * per geometry family, without giving up progressive per-row-group rendering.
  *
- * ## Why this file is not testable under `node --test`, and not in the public barrel
+ * ## Why this file is not in the public barrel, and not exercised by `node --test`
  *
- * Two independent reasons:
- *
- * 1. `@geoarrow/deck.gl-geoarrow`'s published ESM build (0.4.1, still present in 0.4.2) has a real bug: its
- *    `dist/layers/a5-layer.js` (transitively pulled in by importing anything from the
- *    package's barrel `dist/index.js`, since that barrel re-exports every layer
- *    including `GeoArrowA5Layer`, and the package has no other export path -- see its
- *    `package.json`'s `exports` map) does `import { getPickingInfo } from
- *    "../utils/picking"` with no `.js` extension. That is invalid under plain Node ESM
- *    resolution (`ERR_MODULE_NOT_FOUND`), though it presumably works under a bundler's
- *    more lenient resolver (webpack/esbuild/vite), which is likely why it shipped
- *    unnoticed. This file imports that package, so importing THIS file breaks under
- *    plain Node the same way. That is why
- *    `index.ts`'s main barrel does not re-export `COGeoParquetLayer` either: a consumer
- *    imports it directly from `"@ready.net/co-geoparquet-layers/dist/layers.js"` (or the package's `layers`
- *    subpath, once bundled), in a bundler context -- exactly how a real deck.gl app
- *    already consumes deck.gl's own layers, none of which are re-exported through some
- *    unrelated barrel.
+ * 1. It imports deck.gl, which is an OPTIONAL peer dependency: a consumer that only wants
+ *    `COGeoParquetSource` (a Node script, a worker, another renderer) must be able to import
+ *    `index.ts` without installing deck.gl. So `index.ts` does not re-export
+ *    `COGeoParquetLayer`; a deck.gl app imports it from the package's `layers` subpath
+ *    (`"@ready.net/co-geoparquet-layers/dist/layers.js"`), the same way it already imports
+ *    deck.gl's own layers from their own modules.
  * 2. Constructing a deck.gl `Layer` and driving it through `initializeState` /
  *    `updateState` / `renderLayers` outside a real `LayerManager` (i.e. outside an
  *    actual `Deck`/`DeckGL` instance with a WebGL context) is not something `node --test`
  *    can exercise meaningfully. The pure logic this class leans on --
  *    prop validation, viewport-bounds-to-`Bbox` conversion, and sublayer-family
  *    selection -- is split into `layer-support.ts` and IS unit tested there, directly
- *    (see that module's docstring for why it's safe to import under plain Node).
+ *    (see that module's docstring for why it's safe to import under plain Node); the
+ *    geometry flattening the native layers do is in `native-geometry.ts`, also tested.
  */
 import { CompositeLayer } from "@deck.gl/core";
 import type { CompositeLayerProps, DefaultProps, Layer, LayersList, UpdateParameters } from "@deck.gl/core";
-import { GeoArrowPathLayer, GeoArrowPolygonLayer, GeoArrowScatterplotLayer } from "@geoarrow/deck.gl-geoarrow";
-import type { GeoArrowPathLayerProps, GeoArrowPolygonLayerProps, GeoArrowScatterplotLayerProps } from "@geoarrow/deck.gl-geoarrow";
-import type { RecordBatch } from "apache-arrow";
+import type { PathLayerProps, PolygonLayerProps, ScatterplotLayerProps } from "@deck.gl/layers";
+import type { Data, RecordBatch, Vector } from "apache-arrow";
 
 import type { Manifest } from "./manifest.js";
 import type { Bbox, ViewPlan } from "./query.js";
@@ -98,10 +87,12 @@ import type { DrawableRowGroup, SimplifyOptions } from "./view-plan.js";
 import type { COGeoParquetLoadStats, MissingManifestMode } from "./layer-support.js";
 import { DEFAULT_BUDGET, DEFAULT_MAX_RANGES, DEFAULT_SIMPLIFY, familyForRecordBatch, planKeys, removedLayerPropsNotice, resolveLayerSource, retainKeys, rowGroupKey, viewportBoundsToBbox } from "./layer-support.js";
 import { createCOGeoParquetSource } from "./source.js";
-import { NativePathLayer, NativePolygonLayer } from "./deck-native.js";
+import { NativePathLayer, NativePointLayer, NativePolygonLayer } from "./deck-native.js";
+import type { PointLayerClass } from "./deck-native.js";
 
-// EXPERIMENTAL native line/polygon classes, for a `sublayer` factory that wants them.
-export { NativePathLayer, NativePolygonLayer, NativeSolidPolygonLayer, nativeAdmission } from "./deck-native.js";
+// The classes the built-in family table uses, for a `sublayer` factory that wants them.
+export { NativePathLayer, NativePointLayer, NativePolygonLayer, NativeSolidPolygonLayer, nativeAdmission } from "./deck-native.js";
+export type { PointLayerClass } from "./deck-native.js";
 import type {
   COGeoParquetExplain, COGeoParquetReadOptions, COGeoParquetSource, COGeoParquetSourceOptions,
 } from "./source.js";
@@ -149,7 +140,7 @@ type _COGeoParquetLayerProps = {
    *
    * `"plain"` (the default): read the file as ORDINARY GeoParquet -- the whole thing, on the standard
    * GeoArrow route (**loaders.gl's `ParquetSource`** -> Arrow record batches -> these same
-   * per-row-group GeoArrow sublayers; see `plain.ts`, whose `@loaders.gl/tables` peer
+   * per-row-group sublayers; see `plain.ts`, whose `@loaders.gl/tables` peer
    * dependency is optional and dynamically imported only here). One `read({rowGroups: [n]})`
    * per row group, each yielding one Arrow batch drawn as it arrives. The source's `getMetadata` reports `formatSpecificMetadata.source: "plain"`.
    *
@@ -285,15 +276,19 @@ type _COGeoParquetLayerProps = {
   /** Debounce between a viewport/prop change and the next fetch, in milliseconds --
    *  avoids re-planning on every intermediate frame of a pan/zoom gesture. */
   debounceMs: number;
-  /** Props forwarded to the internal `GeoArrowScatterplotLayer`, used when the
-   *  artifact's geometry family turns out to be Point. Ignored otherwise. */
-  pointProps: Partial<Omit<GeoArrowScatterplotLayerProps, "id" | "data">>;
-  /** Props forwarded to the internal `GeoArrowPathLayer`, used when the artifact's
-   *  geometry family turns out to be LineString. Ignored otherwise. */
-  lineProps: Partial<Omit<GeoArrowPathLayerProps, "id" | "data">>;
-  /** Props forwarded to the internal `GeoArrowPolygonLayer`, used when the artifact's
-   *  geometry family turns out to be Polygon or MultiPolygon. Ignored otherwise. */
-  polygonProps: Partial<Omit<GeoArrowPolygonLayerProps, "id" | "data">>;
+  /** Props forwarded to the internal `NativePointLayer`, used when the artifact's geometry
+   *  family turns out to be Point. Ignored otherwise. `layer` picks the deck.gl class that
+   *  draws the points (ScatterplotLayer by default; HeatmapLayer, ColumnLayer,
+   *  PointCloudLayer or any class with a `getPosition` accessor), and the rest are that
+   *  class's props. */
+  pointProps: COGeoParquetPointProps;
+  /** Props forwarded to the internal `NativePathLayer` (deck.gl's PathLayer), used when the
+   *  artifact's geometry family turns out to be LineString. Ignored otherwise. */
+  lineProps: Partial<Omit<WithArrowAccessors<PathLayerProps>, "id" | "data" | "getPath">>;
+  /** Props forwarded to the internal `NativePolygonLayer` (deck.gl's SolidPolygonLayer for
+   *  fills, PathLayer for outlines), used when the artifact's geometry family turns out to be
+   *  Polygon or MultiPolygon. Ignored otherwise. */
+  polygonProps: Partial<Omit<WithArrowAccessors<PolygonLayerProps>, "id" | "data" | "getPolygon">>;
   /**
    * Build the deck.gl layer for ONE row group's Arrow batch, instead of using the built-in
    * family -> class table.
@@ -310,17 +305,6 @@ type _COGeoParquetLayerProps = {
    * layer types per family for an artifact whose shape it does not know in advance.
    */
   sublayer?: COGeoParquetSublayerFactory | null;
-  /**
-   * EXPERIMENTAL. Which classes the BUILT-IN family table uses for lines and polygons
-   * (ignored when `sublayer` is set -- a factory picks its own classes, and can use
-   * `NativePathLayer` / `NativePolygonLayer` / `NativeSolidPolygonLayer` from this module).
-   *
-   * - `"geoarrow"` (default): `@geoarrow/deck.gl-geoarrow`'s layers.
-   * - `"native"`: deck.gl's own PathLayer / SolidPolygonLayer fed flat binary attributes
-   *   (`deck-native.ts`). Points stay on GeoArrow either way. `lineProps`/`polygonProps`
-   *   carry over, Arrow-column accessors included.
-   */
-  renderer?: "geoarrow" | "native";
   /**
    * Keep the previous view's row groups drawn, underneath, until the new plan's row groups
    * have all arrived, instead of dropping them as soon as the new plan is known. Removes the
@@ -368,10 +352,28 @@ type _COGeoParquetLayerProps = {
   onSource?: ((source: COGeoParquetSource | null) => void) | null;
 };
 
+/** An attribute column given as an accessor: an Arrow `Data` or `Vector` with one value per
+ *  row of the batch (a `FixedSizeList<Uint8>` for colours, a float column for widths and
+ *  elevations). The native layers read it per drawn object, through the part-to-row map for
+ *  multi-part rows. */
+export type ArrowColumnAccessor = Data | Vector;
+
+/** A deck.gl props type whose `get*` accessors also take an {@link ArrowColumnAccessor}. */
+export type WithArrowAccessors<P> = {
+  [K in keyof P]: K extends `get${string}` ? P[K] | ArrowColumnAccessor : P[K];
+};
+
+/** `pointProps`: the drawing class in `layer`, plus that class's props. Typed as
+ *  ScatterplotLayer's (the default class); other classes' props pass through untyped. */
+export type COGeoParquetPointProps = Partial<Omit<WithArrowAccessors<ScatterplotLayerProps>, "id" | "data" | "getPosition">> & {
+  layer?: PointLayerClass;
+  [key: string]: unknown;
+};
+
 /** The props `COGeoParquetLayer` would have handed the built-in sublayer class for one row
  *  group -- a stable `id`, the row group's Arrow `RecordBatch` as `data`, and the matching
  *  `pointProps`/`lineProps`/`polygonProps` -- after `getSubLayerProps`. Passed to
- *  {@link COGeoParquetSublayerFactory} so `new SomeGeoArrowLayer(props)` is enough. */
+ *  {@link COGeoParquetSublayerFactory} so `new NativePolygonLayer(props)` is enough. */
 export type COGeoParquetSublayerProps = {
   readonly id: string;
   readonly data: RecordBatch;
@@ -444,7 +446,6 @@ const defaultProps: DefaultProps<COGeoParquetLayerProps> = {
   // it a new factory would never be called until something else -- a pan, a load --
   // happened to force an update, which on a completed PLAIN read is nothing at all.
   sublayer: { type: "function", value: null, optional: true, compare: true },
-  renderer: "geoarrow",
   keepPreviousView: false,
   onPlan: { type: "function", value: null, optional: true },
   onRowGroup: { type: "function", value: null, optional: true },
@@ -465,7 +466,7 @@ function warnOnce(message: string): void {
 /**
  * A pluggable deck.gl `CompositeLayer` that streams a cloud-optimized GeoParquet
  * artifact through a {@link COGeoParquetSource}: per viewport it asks the source for a plan
- * (`explain`), reads that plan's row groups (`readRowGroups`) and renders whichever GeoArrow
+ * (`explain`), reads that plan's row groups (`readRowGroups`) and renders whichever native
  * sublayer matches what the data actually contains. See this module's docstring for the
  * full rationale and the two reasons it isn't imported from `index.ts` or exercised by
  * `node --test`.
@@ -1154,7 +1155,6 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     const { rowGroups, outgoing } = this.state;
     if (rowGroups.size === 0 && outgoing.size === 0) return null;
     const sublayer = this.props.sublayer;
-    const native = this.props.renderer === "native";
     // One sublayer per ROW GROUP, id'd by its stable `L{level}:{group}` key: that is what
     // lets deck.gl diff the list across plans (unchanged ids keep their sublayer and its
     // GPU buffers, ids that went away are finalized, new ones are added) instead of
@@ -1177,20 +1177,16 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
         if (built) layers.push(built);
         continue;
       }
-      if (native && family !== "Point") {
-        layers.push(family === "LineString" ? new NativePathLayer(props) : new NativePolygonLayer(props));
-        continue;
-      }
       switch (family) {
         case "Point":
-          layers.push(new GeoArrowScatterplotLayer(props as GeoArrowScatterplotLayerProps));
+          layers.push(new NativePointLayer(props));
           break;
         case "LineString":
-          layers.push(new GeoArrowPathLayer(props as GeoArrowPathLayerProps));
+          layers.push(new NativePathLayer(props));
           break;
         case "Polygon":
         case "MultiPolygon":
-          layers.push(new GeoArrowPolygonLayer(props as GeoArrowPolygonLayerProps));
+          layers.push(new NativePolygonLayer(props));
           break;
       }
     }

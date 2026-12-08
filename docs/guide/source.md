@@ -16,8 +16,8 @@ import {
 } from "@ready.net/co-geoparquet-layers";
 ```
 
-Installing for the source alone needs no deck.gl: `@deck.gl/core` and
-`@geoarrow/deck.gl-geoarrow` are optional peers that only the `./layers` entry point imports.
+Installing for the source alone needs no deck.gl: `@deck.gl/core`, `@deck.gl/layers` and
+`@math.gl/geometry` are optional peers that only the `./layers` entry point imports.
 Add `@loaders.gl/core` 5, `@loaders.gl/tables` 5 (its `ParquetSource` reads artifacts with a
 manifest and [plain GeoParquet](/guide/plain-geoparquet) alike) and `apache-arrow`:
 
@@ -180,9 +180,9 @@ concatenate**.
 
 ## deck.gl 10: `data` as an `AsyncIterable`
 
-deck.gl 10 layers accept `data: AsyncIterable<RecordBatch>`, which the GeoArrow layers
-consume as Arrow batches. For a **static view**, a fixed box and zoom that you do not re-plan on every pan, hand it the
-source's iterator directly:
+deck.gl 10 layers accept `data: AsyncIterable<RecordBatch>`, so a layer that draws Arrow
+batches (for example `@geoarrow/deck.gl-geoarrow`'s, a separate install) can take the source's
+iterator directly for a **static view**, a fixed box and zoom that you do not re-plan on every pan:
 
 ```js
 import { GeoArrowPolygonLayer } from "@geoarrow/deck.gl-geoarrow";

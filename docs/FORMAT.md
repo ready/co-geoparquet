@@ -207,8 +207,8 @@ real GeoParquet, in one of two encodings (`co_geoparquet.build(..., encoding=...
   point encoding, de-quantized back to lon/lat degrees. Its `x` and `y` leaf columns are
   written with Parquet's `BYTE_STREAM_SPLIT` encoding — the point pipelines only; the
   geometry pipeline never applies it, on either encoding, because it measured byte-identical
-  with and without on nested geometry. Chosen by default because the renderer (deck.gl via
-  `@geoarrow/deck.gl-layers`) reads it natively and it is smaller.
+  with and without on nested geometry. Chosen by default because the renderer (this
+  repository's deck.gl layers) reads it without a decode step and it is smaller.
 - **`"wkb"`** — `geometry: binary`, standard WKB. Exists for tooling that only reads plain
   WKB geometry (e.g. DuckDB's core `spatial` extension via `ST_GeometryType`); the
   GeoArrow form needs a GeoArrow-aware reader (e.g. the `duck_geoarrow` community
@@ -272,8 +272,8 @@ it is that driver's support for the native encodings, not the file.
 Not in that table, because it is this repository's own reader rather than a third party:
 `@ready.net/co-geoparquet-layers` reads **`"geoarrow"` only**. `layer-support.ts`'s
 `assertRenderableEncoding` refuses a `"wkb"` header rather than fetching bytes it would
-render as nothing, since `@geoarrow/deck.gl-geoarrow` recognises the six `geoarrow.*`
-extension names and has no WKB path.
+render as nothing, since its layers draw the six `geoarrow.*` extension types and have no
+WKB decoder.
 
 Build with `--encoding wkb` when the artifact must be opened by whatever a consumer already
 has, and GeoArrow for anything those layers will draw; the manifest, the LOD ladder and the
