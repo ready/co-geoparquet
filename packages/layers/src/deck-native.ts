@@ -128,6 +128,8 @@ type GatedState = { ready: boolean; batch: RecordBatch | null; flat: FlatGeometr
 
 /** Renders nothing until its batch has been admitted (see {@link admit}). */
 abstract class NativeGatedLayer extends CompositeLayer<AnyProps> {
+  // deck.gl warns about any layer class without a name, the abstract base included.
+  static override layerName = "NativeGatedLayer";
   declare state: GatedState;
 
   override initializeState(): void {
