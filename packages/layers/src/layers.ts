@@ -318,7 +318,7 @@ type _COGeoParquetLayerProps = {
    * - `"geoarrow"` (default): `@geoarrow/deck.gl-geoarrow`'s layers.
    * - `"native"`: deck.gl's own PathLayer / SolidPolygonLayer fed flat binary attributes
    *   (`deck-native.ts`). Points stay on GeoArrow either way. `lineProps`/`polygonProps`
-   *   carry over, except Arrow-column accessors, which the native classes do not support.
+   *   carry over, Arrow-column accessors included.
    */
   renderer?: "geoarrow" | "native";
   /**
@@ -391,6 +391,10 @@ export interface COGeoParquetRowGroupInfo {
   readonly group: number;
   /** Rows this row group contributes after `lod_level` filtering. */
   readonly rows: number;
+  /** Of {@link rows}, the lines `simplify` hid on a `vertex_err.feature_cap` artifact: still
+   *  rows of the batch, with no vertices, and not drawn. `rows - rowsHidden` is what this row
+   *  group adds to `onLodLoad`'s `features`. */
+  readonly rowsHidden: number;
   /** Row groups of the current plan now held (including any inherited from the previous
    *  view without being re-fetched). */
   readonly arrived: number;
@@ -1041,7 +1045,7 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
         // worse progress bar for no saving -- it is a callback, not a re-render.
         const { verticesDecoded, verticesDrawn } = this._heldTotals();
         props.onRowGroup?.({
-          level: item.level, group: item.group, rows: item.rows,
+          level: item.level, group: item.group, rows: item.rows, rowsHidden: item.rowsHidden ?? 0,
           arrived: rowGroups.size, planned: this.state.plannedGroups,
           verticesDecoded, verticesDrawn,
         });
@@ -1128,7 +1132,7 @@ export class COGeoParquetLayer<ExtraPropsT extends object = object> extends Comp
     let verticesDecoded = 0;
     let verticesDrawn = 0;
     for (const held of this.state.rowGroups.values()) {
-      features += held.rows;
+      features += held.rows - (held.rowsHidden ?? 0);
       verticesDecoded += held.verticesDecoded;
       verticesDrawn += held.verticesDrawn;
     }

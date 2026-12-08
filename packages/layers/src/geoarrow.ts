@@ -453,6 +453,21 @@ export function vertexListKindFor(
   return vertexListKindFromTypes(types) ?? (depth >= 2 ? "rings" : "lines");
 }
 
+/** Rows of `batch` whose geometry has no vertex at all -- for a point batch (no offsets),
+ *  always 0. What {@link simplifyBatch} emptied is this count after minus before. */
+export function emptyRowCount(batch: FeatureBatch): number {
+  const offsets = batch.offsets;
+  if (offsets.length === 0) return 0;
+  let empty = 0;
+  for (let r = 0; r < batch.lodLevel.length; r++) {
+    let s = r;
+    let e = r + 1;
+    for (const o of offsets) { s = o[s]!; e = o[e]!; }
+    if (e <= s) empty += 1;
+  }
+  return empty;
+}
+
 /**
  * Thin a batch's geometry to the Douglas-Peucker vertex set at threshold `qMin`, rebuilding
  * the vertex offsets level -- WITHOUT ever removing a feature from the batch (a hidden line,

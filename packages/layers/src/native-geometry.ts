@@ -222,3 +222,48 @@ export function trianglesFor(flat: FlatGeometry): Uint32Array {
   triCache.set(flat, tri);
   return tri;
 }
+
+/**
+ * A reader for an Arrow-column accessor, by batch ROW, or `null` when `value` is not one.
+ *
+ * Takes GeoArrow's documented form -- an `arrow.Data` (`FixedSizeList<Uint8>` for colours,
+ * a float for numbers) -- and an `arrow.Vector` of the same. Duck-typed, so this module
+ * needs no runtime apache-arrow import and does not trip over a second copy of the library.
+ * A plain array or typed array is a constant, not a column.
+ */
+export function arrowColumnReader(value: unknown): ((row: number) => unknown) | null {
+  if (typeof value !== "object" || value === null || Array.isArray(value) || ArrayBuffer.isView(value)) return null;
+  const v = value as {
+    get?: (i: number) => unknown;
+    type?: { typeId?: unknown; listSize?: number };
+    children?: { values?: ArrayLike<number> & { subarray(a: number, b: number): ArrayLike<number> } }[];
+    values?: ArrayLike<unknown>;
+  };
+  if (typeof v.type?.typeId !== "number") return null;
+  if (typeof v.get === "function") {
+    const get = v.get.bind(value);
+    return (row) => {
+      const item = get(row);
+      return item !== null && typeof item === "object" ? Array.from(item as Iterable<unknown>) : item;
+    };
+  }
+  // `values` already starts at this Data's first row: arrow-js slices the buffer itself
+  // when it slices a Data, so `offset` must not be added again.
+  const size = v.type.listSize;
+  if (typeof size === "number") {
+    const values = v.children?.[0]?.values;
+    if (values === undefined) return null;
+    return (row) => Array.from(values.subarray(row * size, (row + 1) * size));
+  }
+  const values = v.values;
+  if (values === undefined) return null;
+  return (row) => values[row];
+}
+
+/** deck.gl accessor for drawn object `i`, reading row `toRow[i]` (or row `i` when every
+ *  object is a row). deck.gl's own Arrow handling indexes by OBJECT, which is not the row
+ *  once a multi-geometry is split into parts or a polygon's rings are drawn as outlines. */
+export function wrapArrowColumn(read: (row: number) => unknown, toRow: Uint32Array | undefined) {
+  return (_object: unknown, objectInfo: { index: number }) =>
+    read(toRow === undefined ? objectInfo.index : toRow[objectInfo.index]!);
+}

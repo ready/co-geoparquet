@@ -9,10 +9,11 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { Field, Float32, FixedSizeList, makeData, makeVector, Uint8 } from "apache-arrow";
 
 import { buildRecordBatch } from "../src/geoarrow.js";
 import type { FeatureBatch } from "../src/geoarrow.js";
-import { flatten, invert, resolve, triangulate, trianglesFor, vertexCount } from "../src/native-geometry.js";
+import { arrowColumnReader, flatten, invert, resolve, triangulate, trianglesFor, vertexCount, wrapArrowColumn } from "../src/native-geometry.js";
 
 const arr = (a: ArrayLike<number>): number[] => Array.from(a);
 
@@ -145,4 +146,34 @@ test("triangulate: MultiPolygon parts are triangulated separately", () => {
   const tri = triangulate(flat.positions, p.ringOffsets, p.polyRingOffsets);
   assert.equal(tri.length, (8 + 1 + 1) * 3);
   assert.ok(arr(tri.subarray(tri.length - 3)).every((i) => i >= 14 && i < 18));
+});
+
+test("wrapArrowColumn: a per-row colour column, as Data or Vector, is read through the part -> row map", () => {
+  const data = makeData({
+    type: new FixedSizeList(4, new Field("c", new Uint8())),
+    length: 3,
+    nullCount: 0,
+    child: makeData({ type: new Uint8(), data: Uint8Array.from([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255]) }),
+  });
+  const rows = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]];
+  for (const column of [data, makeVector(data)]) {
+    const read = arrowColumnReader(column)!;
+    assert.ok(read, "recognised as a column");
+    const toRow = flatten(buildRecordBatch(3, multiPolygons())).poly!.polyToRow!;
+    assert.deepEqual(arr(toRow), [0, 0, 1], "row 0 draws two parts, so part 1 is not row 1");
+    const get = wrapArrowColumn(read, toRow);
+    assert.deepEqual([0, 1, 2].map((part) => get(null, { index: part })), [rows[0], rows[0], rows[1]]);
+    // One object per row: the object index is the row.
+    assert.deepEqual(wrapArrowColumn(read, undefined)(null, { index: 2 }), rows[2]);
+  }
+  // A sliced Data reads from its own first row.
+  assert.deepEqual(arrowColumnReader(data.slice(1, 2))!(0), rows[1]);
+  // A float column (GeoArrow's FloatAccessor).
+  const widths = makeData({ type: new Float32(), data: Float32Array.from([1, 2.5, 4]) });
+  assert.equal(arrowColumnReader(widths)!(1), 2.5);
+  assert.equal(arrowColumnReader(widths.slice(2, 1))!(0), 4);
+  // Constants are not columns.
+  assert.equal(arrowColumnReader([255, 0, 0]), null);
+  assert.equal(arrowColumnReader(Uint8Array.of(1)), null);
+  assert.equal(arrowColumnReader(null), null);
 });

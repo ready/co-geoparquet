@@ -317,8 +317,11 @@ Both props below are opt-in and may change.
 How `renderer: "native"` differs from the GeoArrow layers:
 
 - `lineProps` / `polygonProps` keep the same names, including the `{ index, data }`
-  accessor form (`index` is the batch row). Arrow-column accessors (a `Vector` passed as
-  `getFillColor`) are not supported.
+  accessor form (`index` is the batch row), and GeoArrow's Arrow-column form: an
+  `arrow.Data` with one value per row (`FixedSizeList<Uint8>` for a colour, a float for a
+  width or elevation). An `arrow.Vector` works too. Where a MultiPolygon or MultiLineString
+  draws more parts than it has rows, or an outline draws a polygon's holes, each part reads
+  its row's value.
 - Polygons are triangulated with earcut on the main thread, using `@math.gl/geometry`
   (an optional peer dependency, needed only for `"native"`). There is no worker and nothing
   loads from a CDN. A per-frame vertex budget (`nativeAdmission.vertexBudget`, 250k by
@@ -334,7 +337,7 @@ How `renderer: "native"` differs from the GeoArrow layers:
 | Prop | Payload | Notes |
 |---|---|---|
 | `onPlan` | `{ bbox, plan, manifest }` | Right after `planView` runs, before any fetch |
-| `onRowGroup` | `{ level, group, rows, arrived, planned, verticesDecoded, verticesDrawn }` | As each row group arrives — the only progress signal that moves while a view loads; `arrived / planned` is a progress fraction |
+| `onRowGroup` | `{ level, group, rows, rowsHidden, arrived, planned, verticesDecoded, verticesDrawn }` | As each row group arrives — the only progress signal that moves while a view loads; `arrived / planned` is a progress fraction |
 | `onLodLoad` | `{ level, features, rowGroups, verticesDecoded, verticesDrawn, qMin }` | Once, when the *last* row group of a view has landed — long after the first pixels |
 | `onError` | `unknown` | [Real failures only](/guide/errors) |
 | `onSource` | `COGeoParquetSource \| null` | With the source the layer reads through, as soon as it resolves (built from a URL, or the one you passed); `null` when the layer is finalized or `source` changes to nothing |

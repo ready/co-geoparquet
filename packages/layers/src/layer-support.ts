@@ -137,7 +137,8 @@ export interface COGeoParquetFetchStats extends FetchStats {
 export interface COGeoParquetLoadStats {
   /** Highest LOD level index loaded for this view (matches `ViewPlan.level`). */
   readonly level: number;
-  /** Total features across every loaded level, after `lod_level` filtering. */
+  /** Total features drawn across every loaded level, after `lod_level` filtering. Lines
+   *  that `simplify` hides on a `vertex_err.feature_cap` artifact are not counted. */
   readonly features: number;
   /** Total row groups fetched across every loaded level. */
   readonly rowGroups: number;

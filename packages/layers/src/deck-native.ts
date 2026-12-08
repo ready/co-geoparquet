@@ -11,12 +11,16 @@
  * to their row; picking reports the row index and `object` = `batch.get(row)`.
  *
  * Differences from GeoArrow:
- * - accessors must be functions or constants; Arrow-column accessors are not supported;
+ * - an Arrow-column accessor -- GeoArrow's `arrow.Data` form, or an `arrow.Vector` -- is
+ *   read row by row, through the part -> row map where a multi-geometry or a polygon's
+ *   rings draw more objects than there are rows;
  * - earcut runs on the main thread (no worker, nothing fetched from a CDN), spread across
  *   frames by the admission budget below;
  * - a polygon layer that is not `filled` never triangulates (GeoArrow's PolygonLayer
  *   triangulates and uploads an invisible fill, and its outline is not pickable);
- * - extrusion/wireframe are passed through to SolidPolygonLayer but are untested.
+ * - `extruded`/`wireframe`/`getElevation` go to the SolidPolygonLayer (an extruded layer
+ *   draws no PathLayer outline, as in deck.gl's PolygonLayer, so `getLineColor` colours the
+ *   wireframe there).
  *
  * The flattening and earcut are in `native-geometry.ts`, which has no deck.gl import.
  */
@@ -24,7 +28,7 @@ import { CompositeLayer } from "@deck.gl/core";
 import type { Layer, PickingInfo, UpdateParameters } from "@deck.gl/core";
 import { PathLayer, SolidPolygonLayer } from "@deck.gl/layers";
 import type { RecordBatch } from "apache-arrow";
-import { flatten, trianglesFor, vertexCount } from "./native-geometry.js";
+import { arrowColumnReader, flatten, trianglesFor, vertexCount, wrapArrowColumn } from "./native-geometry.js";
 import type { FlatGeometry } from "./native-geometry.js";
 
 type AnyProps = Record<string, unknown>;
@@ -112,7 +116,9 @@ function splitProps(props: AnyProps, exclude: readonly string[]): [AnyProps, Any
 
 function applyAccessors(target: AnyProps, accessors: AnyProps, batch: RecordBatch, toRow: Uint32Array | undefined): void {
   for (const [key, value] of Object.entries(accessors)) {
-    target[key] = typeof value === "function" ? wrapAccessor(value as (info: unknown) => unknown, batch, toRow) : value;
+    if (typeof value === "function") { target[key] = wrapAccessor(value as (info: unknown) => unknown, batch, toRow); continue; }
+    const read = arrowColumnReader(value);
+    target[key] = read === null ? value : wrapArrowColumn(read, toRow);
   }
 }
 
@@ -222,9 +228,13 @@ export class NativePolygonLayer extends NativeGatedLayer {
     const p = flat.poly;
     const [accessors, rest] = splitProps(this.props as AnyProps, ["getPolygon"]);
     const {
-      filled, stroked, lineWidthUnits, lineWidthScale, lineWidthMinPixels, lineWidthMaxPixels,
+      filled: _filled, stroked: _stroked, lineWidthUnits, lineWidthScale, lineWidthMinPixels, lineWidthMaxPixels,
       lineJointRounded, lineMiterLimit, ...base
     } = rest;
+    // `rest` holds only the props passed in (own entries); deck.gl keeps defaults on the
+    // prototype, so these two are read from `this.props` or the class defaults are lost.
+    const filled = Boolean(this.props["filled"]);
+    const stroked = Boolean(this.props["stroked"]);
     const layers: Layer[] = [];
     if (filled && this.state.triangles !== null) {
       const bin = (flat.bin["fill"] ??= {
@@ -235,7 +245,10 @@ export class NativePolygonLayer extends NativeGatedLayer {
         },
       });
       const props: AnyProps = { _normalize: false, _windingOrder: "CCW", ...base, id: "fill", data: bin };
-      const { getLineColor: _lineColor, getLineWidth: _lineWidth, ...fillAccessors } = accessors;
+      const { getLineColor, getLineWidth: _lineWidth, ...fillAccessors } = accessors;
+      // SolidPolygonLayer draws an extruded wireframe's edges in getLineColor; anywhere
+      // else the colour belongs to the PathLayer outline below.
+      if (base["extruded"] && base["wireframe"] && getLineColor !== undefined) fillAccessors["getLineColor"] = getLineColor;
       applyAccessors(props, fillAccessors, flat.batch, p.polyToRow);
       layers.push(new SolidPolygonLayer(this.getSubLayerProps(props)));
     }

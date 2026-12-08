@@ -206,14 +206,42 @@ const CATEGORY_COLORS = [
 // be mistaken for each other.
 const RAMP = [[244, 238, 222], [233, 197, 124], [216, 140, 70], [178, 80, 45], [124, 42, 32]];
 
-/** FNV-1a, so a category's colour is stable across row groups, sessions and reloads --
- *  which a "first seen wins" counter would not be, since row groups arrive in network
- *  order. */
-function categoryColor(value) {
+/** A value's preferred palette slot: FNV-1a of the value, so a category's colour does
+ *  not depend on the order row groups arrive in -- which a plain "first seen wins" counter
+ *  would. */
+function categorySlot(value) {
   const s = String(value);
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
-  return CATEGORY_COLORS[Math.abs(h) % CATEGORY_COLORS.length];
+  return Math.abs(h) % CATEGORY_COLORS.length;
+}
+
+/**
+ * Give a newly seen category a palette slot. Hashing alone put two of eight values on one
+ * colour often enough to matter ("residential" and "commercial" both hash to slot 5), so a
+ * value whose preferred slot is already held by another value takes the next free one.
+ * The first eight values of a column are therefore always told apart; a value whose slot
+ * was free keeps its hashed colour, so colours only differ between sessions for values that
+ * collided. Past eight values, new ones fall back to the hash and share colours, and the
+ * legend says so. Returns `true` when the legend needs redrawing.
+ */
+function noteCategory(value) {
+  const key = String(value);
+  if (state.categories.has(key)) return false;
+  if (state.categories.size >= CATEGORY_COLORS.length) {
+    if (state.categoryOverflow) return false;
+    state.categoryOverflow = true;
+    return true;
+  }
+  const taken = new Set(state.categories.values());
+  let slot = categorySlot(key);
+  while (taken.has(slot)) slot = (slot + 1) % CATEGORY_COLORS.length;
+  state.categories.set(key, slot);
+  return true;
+}
+
+function categoryColor(value) {
+  return CATEGORY_COLORS[state.categories.get(String(value)) ?? categorySlot(value)];
 }
 
 function rampColor(t) {
@@ -492,6 +520,10 @@ const state = {
   domainKey: "",
   /** Row-group keys already folded into `domain`, so a repaint does not rescan them. */
   domainSeen: new Set(),
+  /** Palette slot of each category value seen so far for a string `colorColumn` (see
+   *  `noteCategory`), and whether more distinct values were seen than there are slots. */
+  categories: new Map(),
+  categoryOverflow: false,
   /** Whether the camera has been framed on the current dataset. `fitToArtifact` must fire
    *  once per DATASET, not once per source: picking an attribute column rebuilds the layer
    *  (and therefore its source), and yanking the camera back to the whole state because
@@ -723,15 +755,28 @@ function noteDomain(id, batch) {
   if (!column) return;
   let [lo, hi] = state.domain ?? [Infinity, -Infinity];
   let numeric = false;
+  const counts = new Map();
   for (let i = 0; i < column.length; i++) {
     const value = column.get(i);
-    if (typeof value !== "number" && typeof value !== "bigint") continue;
+    if (value === null || value === undefined) continue;
+    if (typeof value !== "number" && typeof value !== "bigint") {
+      const key = String(value);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      continue;
+    }
     const n = Number(value);
     if (!Number.isFinite(n)) continue;
     numeric = true;
     if (n < lo) lo = n;
     if (n > hi) hi = n;
   }
+  // Most frequent first, so the values that cover most of the map get the free slots. A
+  // slot is never reassigned, so row groups already drawn keep their colours.
+  let newCategory = false;
+  for (const [value] of [...counts].sort((a, b) => b[1] - a[1])) {
+    if (noteCategory(value)) newCategory = true;
+  }
+  if (newCategory) renderAttrLegend();
   if (!numeric) return;
   state.domain = [lo, hi];
   const key = `${state.colorColumn}:${lo}:${hi}`;
@@ -883,6 +928,8 @@ function onSource(dataSource) {
   state.domain = null;
   state.domainKey = state.colorColumn ? `${state.colorColumn}:pending` : "";
   state.domainSeen = new Set();
+  state.categories = new Map();
+  state.categoryOverflow = false;
   dataSource.getMetadata({ formatSpecificMetadata: true }).then(({ formatSpecificMetadata }) => {
     const { bbox, byteLength, etag, source, footerReason } = formatSpecificMetadata;
     // A stale `ready` from a dataset that has since been switched away from must not move
@@ -998,6 +1045,8 @@ function renderAttrButtons() {
       state.domain = null;
       state.domainKey = column ? `${column}:pending` : "";
       state.domainSeen = new Set();
+      state.categories = new Map();
+      state.categoryOverflow = false;
       renderAttrButtons();
       // On the MANIFEST path a new layer id (see `cogpLayer`) tears the old layer down and
       // opens a source that reads the new column set -- a re-plan and a refetch, which is
@@ -1034,10 +1083,13 @@ function renderAttrLegend() {
       `<span>${escapeHtml(state.colorColumn)}, range seen so far</span>`;
     return;
   }
+  const swatch = (c) => `<i style="background:rgb(${c[0]},${c[1]},${c[2]})"></i>`;
+  const values = [...state.categories].sort(([a], [b]) => a.localeCompare(b));
   el.innerHTML =
-    `<span>${escapeHtml(state.colorColumn)}, one colour per value</span>` +
-    CATEGORY_COLORS.map((c) => `<span><i style="background:rgb(${c[0]},${c[1]},${c[2]})"></i></span>`).join("") +
-    `<span><i style="background:rgb(${NO_VALUE_COLOR.join(",")})"></i> No value</span>`;
+    `<span>${escapeHtml(state.colorColumn)}${state.categoryOverflow ? ", most common values" : ""}</span>` +
+    values.map(([v, slot]) => `<span>${swatch(CATEGORY_COLORS[slot])} ${escapeHtml(v)}</span>`).join("") +
+    (state.categoryOverflow ? `<span>Other values share these colours</span>` : "") +
+    `<span>${swatch(NO_VALUE_COLOR)} No value</span>`;
 }
 
 /** The layer's `onError`, plus the one failure worth rewording: `MissingManifestError`
@@ -1331,6 +1383,8 @@ function loadDataset(id) {
   state.domain = null;
   state.domainKey = "";
   state.domainSeen = new Set();
+  state.categories = new Map();
+  state.categoryOverflow = false;
   state.fitted = null;
   inspector.reset();
   showChain();
