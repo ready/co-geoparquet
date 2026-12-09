@@ -1,6 +1,10 @@
-# Versioning, changelogs, GitHub Releases, and package publishing.
+# Versioning, changelogs, GitHub Releases, and package publishing -- deck.gl 9 line.
 #
-# release-please reads conventional commits on master and keeps one release PR open per
+# This branch (`deckgl-9`) publishes @ready.net/co-geoparquet-layers 1.x under the npm `latest`
+# tag. master carries the deck.gl 10 line (2.x betas under `next`) and the Python package, so
+# nothing here touches PyPI.
+#
+# release-please reads conventional commits on deckgl-9 and keeps one release PR open per
 # package (see release-please-config.json). Merging that PR creates the tag and the GitHub
 # Release; the publish jobs below run only in the workflow run that created a release, so a
 # normal push to master only updates the release PR.
@@ -12,14 +16,14 @@ name: release
 
 on:
   push:
-    branches: [master]
+    branches: [deckgl-9]
 
 permissions:
   contents: write
   pull-requests: write
 
 concurrency:
-  group: release
+  group: release-deckgl-9
   cancel-in-progress: false
 
 jobs:
@@ -28,14 +32,13 @@ jobs:
     outputs:
       layers_release: ${{ steps.rp.outputs['packages/layers--release_created'] }}
       layers_tag: ${{ steps.rp.outputs['packages/layers--tag_name'] }}
-      write_release: ${{ steps.rp.outputs['packages/write--release_created'] }}
-      write_tag: ${{ steps.rp.outputs['packages/write--tag_name'] }}
     steps:
       - id: rp
         uses: googleapis/release-please-action@v4
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          target-branch: deckgl-9
 
   # Publishes to npmjs.com through npm trusted publishing: the package's settings on
   # npmjs.com trust THIS workflow file in ready/co-geoparquet, and `npm publish` trades the
@@ -78,61 +81,7 @@ jobs:
       - name: Upgrade npm
         run: npm install -g npm@^11.5.1
 
+      # Explicit tag: this line owns `latest`. master publishes its betas with `--tag next`.
       - name: Publish
-        run: npm publish
+        run: npm publish --tag latest
         working-directory: packages/layers
-
-  # Publishes to pypi.org through PyPI trusted publishing: the `co-geoparquet` project's
-  # publisher settings on pypi.org trust THIS workflow file in ready/co-geoparquet, running
-  # in the `pypi` environment, and the publish action trades the job's OIDC token
-  # (`id-token: write`) for a short-lived upload token. No PyPI token is stored here.
-  # Renaming this file or the environment breaks publishing until the publisher is updated.
-  # The same wheel and sdist are attached to the GitHub Release first.
-  publish-python:
-    needs: release-please
-    if: needs.release-please.outputs.write_release == 'true'
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/project/co-geoparquet/
-    permissions:
-      contents: write
-      id-token: write
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.release-please.outputs.write_tag }}
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-
-      - name: Install
-        run: |
-          python -m pip install --upgrade pip build twine
-          python -m pip install -e "packages/write[dev]"
-
-      # A release with a failing test is not published; fix forward and cut a patch release.
-      - name: Test
-        run: python -m pytest -q
-        working-directory: packages/write
-
-      - name: Build wheel and sdist
-        run: |
-          python -m build --outdir dist
-          twine check --strict dist/*
-        working-directory: packages/write
-
-      # Before the PyPI step: that step writes attestation files into dist/, which do not
-      # belong on the release.
-      - name: Attach to the release
-        run: gh release upload "$TAG" packages/write/dist/* --clobber
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.release-please.outputs.write_tag }}
-
-      - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: packages/write/dist/

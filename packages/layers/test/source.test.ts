@@ -1,291 +1,247 @@
-/**
- * `source.ts`: `COGeoParquetSource` as a loaders.gl v5 `DataSource` -- the open path
- * (companion probe, manifest vs plain routing), `getMetadata`, `getSchema`, `getColumns`,
- * `getTelemetry` and `close`.
- *
- * Manifest-path tests run over the in-process `fileServer` (every request observable, no
- * socket); plain-path tests need a real listener (`httpFileServer`), because ParquetSource
- * makes its own range requests. Fixtures are gitignored; a test whose fixture is missing is skipped
- * with the command that rebuilds it.
- */
-import { test } from "node:test";
-import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-import path from "node:path";
-import { gunzipSync } from "node:zlib";
-
-import { createDataSource } from "@loaders.gl/core";
-import { convertArrowToSchema } from "@loaders.gl/core/schema-utils";
-import type { RecordBatch } from "apache-arrow";
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
 
 import {
-  COGeoParquetSource,
-  COGeoParquetSourceLoader,
-  createCOGeoParquetSource,
-} from "../src/source.js";
-import { MissingManifestError } from "../src/layer-support.js";
-import { createLoadersFetcher } from "../src/loaders-reader.js";
-import { decodeManifest } from "../src/manifest.js";
-import type { FetchLike } from "../src/net.js";
-import { fileServer, httpFileServer, routedFetch } from "./support/file-fetch.js";
+  familyForRecordBatch,
+  UnsupportedGeoParquetError
+} from '../src/layerSupport.js'
+import { ObjectChangedError } from '../src/net.js'
+import { createCOGeoParquetSource } from '../src/source.js'
+import { isPlanAborted } from '../src/viewPlan.js'
 
-const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../..");
-const DATA = path.join(REPO_ROOT, "viewer/data");
+import type { FetchLike } from '../src/net.js'
+import type { COGeoParquetSourceOptions } from '../src/source.js'
+import type { DrawableRowGroup } from '../src/viewPlan.js'
 
-/** A test that needs these gitignored `viewer/data` files, skipped with the rebuild
- *  command when any is missing. */
-function fixtureTest(files: readonly string[], rebuild: string, name: string, fn: () => Promise<void>): void {
-  const missing = files.filter((f) => !existsSync(path.join(DATA, f)));
-  if (missing.length === 0) test(name, fn);
-  else test(name, { skip: `needs viewer/data/{${missing.join(",")}}, which are gitignored -- build with \`${rebuild}\`` }, fn);
-}
-const VIEWER_FIXTURES = ".venv/bin/python packages/layers/test/support/gen_viewer_fixtures.py";
-const ATTRS_FIXTURES = ".venv/bin/python packages/layers/test/support/gen_attrs.py";
-const PLAIN_FIXTURES = ".venv/bin/python packages/layers/test/support/gen_plain.py";
+// The co-geoparquet artifacts are the viewer's committed ones; the plain GeoParquets
+// (a GAME result's shapes) live beside this test.
+const FIXTURES = path.join(__dirname, '..', '..', '..', 'viewer', 'data')
+const GAME_FIXTURES = path.join(__dirname, 'fixtures')
 
-/** loaders.gl types `core.fetch` as the DOM `fetch`; our fixture servers return a
- *  structural subset of `Response`, which is all the source reads. */
-const asCoreFetch = (impl: FetchLike): typeof fetch => impl as unknown as typeof fetch;
+const HOST = 'https://files.test/'
 
-/** `tx.parquet` and its manifest, served from one in-process fetch. */
-function txServer() {
-  const parquet = fileServer(path.join(DATA, "tx.parquet"));
-  const manifest = fileServer(path.join(DATA, "tx.gpqm"));
-  return { parquet, manifest, fetch: routedFetch({ "tx.parquet": parquet.impl, "tx.gpqm": manifest.impl }) };
+interface Seen {
+  url: string
+  range: string | null
 }
 
-test("constructor does no I/O", () => {
-  let calls = 0;
-  const counting: FetchLike = () => {
-    calls += 1;
-    return Promise.reject(new Error("no request expected"));
-  };
-  const source = new COGeoParquetSource("https://host/tx.parquet", { core: { fetch: asCoreFetch(counting) } });
-  assert.ok(source instanceof COGeoParquetSource);
-  assert.equal(calls, 0);
-});
-
-fixtureTest(["tx.parquet", "tx.gpqm"], VIEWER_FIXTURES, "manifest path metadata: one layer, manifest bbox, no footer read", async () => {
-  const server = txServer();
-  const source = createCOGeoParquetSource("https://host/tx.parquet", { core: { fetch: asCoreFetch(server.fetch) } });
-  const metadata = await source.getMetadata({ formatSpecificMetadata: true });
-  assert.equal(metadata.layers.length, 1);
-  assert.equal(metadata.formatSpecificMetadata?.["source"], "manifest");
-  assert.equal(metadata.formatSpecificMetadata?.["depth"], 0);
-
-  const bytes = gunzipSync(readFileSync(path.join(DATA, "tx.gpqm")));
-  const header = decodeManifest(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)).header;
-  const [w, s, e, n] = header.bbox!;
-  assert.deepEqual(metadata.layers[0]!.boundingBox, [[w, s], [e, n]]);
-  // The decoded manifest rides along (what `COGeoParquetLayer` hands `onPlan`).
-  assert.deepEqual((metadata.formatSpecificMetadata?.["manifest"] as { header: unknown }).header, header);
-  assert.deepEqual(metadata.layers[0]!.crs, ["EPSG:4326"]);
-
-  // The footer sits at the END of the file; on the manifest path nothing reads there.
-  const size = server.parquet.size;
-  assert.ok(server.parquet.ranges.every(([, end]) => end <= size - 8),
-    `no range touches the footer: ${JSON.stringify(server.parquet.ranges)}`);
-  // At most the one-byte request that sizes the object and pins its ETag.
-  assert.equal(source.getTelemetry().footerBytes, 0);
-  assert.equal(server.parquet.requests.length, 1, `only the 1-byte probe: ${JSON.stringify(server.parquet.requests)}`);
-  await source.close();
-});
-
-fixtureTest(["plain_demo.parquet"], PLAIN_FIXTURES, "plain path metadata: a manifest-less file reads as plain", async () => {
-  const server = await httpFileServer(DATA);
-  const warn = console.warn;
-  const warnings: unknown[] = [];
-  console.warn = (...args: unknown[]) => { warnings.push(args[0]); };
-  const source = createCOGeoParquetSource(`${server.origin}/plain_demo.parquet`, {});
-  try {
-    const metadata = await source.getMetadata({ formatSpecificMetadata: true });
-    assert.equal(metadata.formatSpecificMetadata?.["source"], "plain");
-    assert.equal(metadata.formatSpecificMetadata?.["geometryColumn"], "geometry");
-    assert.equal(metadata.formatSpecificMetadata?.["manifest"], undefined, "no manifest to hand over");
-    assert.equal(metadata.layers.length, 1);
-    assert.equal(warnings.length, 1, "the plain-mode notice is printed once");
-    assert.ok(server.seen.some((r) => r.path === "plain_demo.gpqm"), "the companion was probed");
-  } finally {
-    console.warn = warn;
-    await source.close();
-    await server.close();
+/** A fetch serving local files the way a bucket does: Range -> 206 + Content-Range + ETag. */
+const bucket = (files: Record<string, string>) => {
+  const seen: Seen[] = []
+  let etag = '"v1"'
+  const fetchImpl: FetchLike = async (url, init) => {
+    const range = init?.headers?.Range ?? null
+    seen.push({ url, range })
+    if (init?.signal?.aborted) {
+      throw Object.assign(new Error('aborted'), { name: 'AbortError' })
+    }
+    const file = files[url.replace(HOST, '').split('?')[0]]
+    if (file === undefined) return new Response(null, { status: 404 })
+    const bytes = readFileSync(file)
+    if (range === null) {
+      return new Response(new Uint8Array(bytes), {
+        status: 200,
+        headers: { ETag: etag }
+      })
+    }
+    const [, a, b] = /bytes=(\d+)-(\d+)/.exec(range)!
+    const start = Number(a)
+    const end = Math.min(Number(b), bytes.length - 1)
+    return new Response(new Uint8Array(bytes.subarray(start, end + 1)), {
+      status: 206,
+      headers: {
+        ETag: etag,
+        'Content-Range': `bytes ${start}-${end}/${bytes.length}`
+      }
+    })
   }
-});
-
-test("missingManifest error: a manifest-less file rejects with MissingManifestError", async () => {
-  const source = createCOGeoParquetSource("https://host/plain_demo.parquet", {
-    core: { fetch: asCoreFetch(routedFetch({})) },
-    cogeoparquet: { missingManifest: "error" },
-  });
-  await assert.rejects(() => source.getMetadata(), MissingManifestError);
-});
-
-fixtureTest(["tx.parquet", "tx.gpqm"], VIEWER_FIXTURES, "single probe under parallel calls", async () => {
-  const server = txServer();
-  const source = createCOGeoParquetSource("https://host/tx.parquet", { core: { fetch: asCoreFetch(server.fetch) } });
-  await Promise.all([source.getMetadata(), source.getSchema(), source.getMetadata()]);
-  const probes = server.manifest.requests.filter((r) => r.method === "HEAD" || r.range === "bytes=0-0");
-  assert.equal(probes.length, 1, `one companion probe: ${JSON.stringify(server.manifest.requests)}`);
-  assert.equal(server.manifest.requests.length, 2, "one probe and one manifest read");
-  await source.close();
-});
-
-test("open failure is sticky: the same error, and onError called once", async () => {
-  const errors: Error[] = [];
-  const source = createCOGeoParquetSource("https://host/plain_demo.parquet", {
-    core: { fetch: asCoreFetch(routedFetch({})), onError: (error) => { errors.push(error); } },
-    cogeoparquet: { missingManifest: "error" },
-  });
-  const e1 = await source.getMetadata().then(() => null, (e: unknown) => e);
-  const e2 = await source.getSchema().then(() => null, (e: unknown) => e);
-  assert.ok(e1 instanceof MissingManifestError);
-  assert.equal(e2, e1);
-  assert.equal(errors.length, 1);
-  assert.equal(errors[0], e1);
-});
-
-fixtureTest(["tx.parquet", "tx.gpqm"], VIEWER_FIXTURES, "getSchema has geometry and lod_level and reads no footer", async () => {
-  const server = txServer();
-  const source = createCOGeoParquetSource("https://host/tx.parquet", { core: { fetch: asCoreFetch(server.fetch) } });
-  const schema = await source.getSchema();
-  const names = schema.fields.map((f) => f.name);
-  assert.ok(names.includes("geometry"), names.join());
-  assert.ok(names.includes("lod_level"), names.join());
-  const geometry = schema.fields.find((f) => f.name === "geometry")!;
-  assert.equal(geometry.metadata?.["ARROW:extension:name"], "geoarrow.point");
-  // At most the one-byte request that sizes the object and pins its ETag.
-  assert.equal(source.getTelemetry().footerBytes, 0);
-  await source.close();
-});
-
-fixtureTest(["attrs.parquet", "attrs.gpqm"], ATTRS_FIXTURES, "getColumns lists attributes", async () => {
-  const parquet = fileServer(path.join(DATA, "attrs.parquet"));
-  const manifest = fileServer(path.join(DATA, "attrs.gpqm"));
-  const fetch = routedFetch({ "attrs.parquet": parquet.impl, "attrs.gpqm": manifest.impl });
-  const source = createCOGeoParquetSource("https://host/attrs.parquet", { core: { fetch: asCoreFetch(fetch) } });
-  const columns = await source.getColumns();
-
-  // The reference: the file's own footer (the manifest's trimmed footer must list the same).
-  const bytes = gunzipSync(readFileSync(path.join(DATA, "attrs.gpqm")));
-  const { footer: _footer, parquet_bytes: _bytes, ...header } = decodeManifest(
-    bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)).header;
-  const fetcher = createLoadersFetcher({
-    parquetUrl: "https://host/attrs.parquet",
-    manifest: { ...decodeManifest(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)), header },
-    fetchImpl: fileServer(path.join(DATA, "attrs.parquet")).impl,
-  });
-  assert.equal((await fetcher.ready).source, "footer");
-  const expected = await fetcher.schema();
-  fetcher.dispose();
-  assert.deepEqual(columns, expected);
-  assert.ok(columns.length > 1, "attrs.parquet carries attribute columns");
-  await source.close();
-});
-
-fixtureTest(["tx.parquet", "tx.gpqm"], VIEWER_FIXTURES, "close after open: later calls reject, telemetry still answers", async () => {
-  const server = txServer();
-  const source = createCOGeoParquetSource("https://host/tx.parquet", { core: { fetch: asCoreFetch(server.fetch) } });
-  await source.getMetadata();
-  await source.close();
-  await assert.rejects(() => source.getMetadata(), /closed/);
-  await assert.rejects(() => source.getSchema(), /closed/);
-  const telemetry = source.getTelemetry();
-  assert.equal(telemetry.source, "manifest");
-  assert.equal(typeof telemetry.requests, "number");
-});
-
-fixtureTest(["tx.parquet", "tx.gpqm"], VIEWER_FIXTURES, "close while open is in flight: that call and later ones reject", async () => {
-  const server = txServer();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => { release = resolve; });
-  const gated: FetchLike = async (url, init) => {
-    await gate;
-    return server.fetch(url, init);
-  };
-  const errors: Error[] = [];
-  const source = createCOGeoParquetSource("https://host/tx.parquet", {
-    core: { fetch: asCoreFetch(gated), onError: (error) => { errors.push(error); } },
-  });
-  const pending = source.getMetadata();
-  await source.close();
-  release();
-  await assert.rejects(() => pending);
-  await assert.rejects(() => source.getSchema(), /closed/);
-  assert.equal(errors.length, 0, "closing is not an open failure");
-  assert.equal(typeof source.getTelemetry().requests, "number");
-});
-
-fixtureTest(["tx.parquet", "tx.gpqm"], VIEWER_FIXTURES, "createDataSource picks our loader", async () => {
-  const server = txServer();
-  const source = await createDataSource("https://host/tx.parquet", [COGeoParquetSourceLoader], {
-    core: { fetch: asCoreFetch(server.fetch) },
-  });
-  assert.ok(source instanceof COGeoParquetSource);
-  assert.equal((await source.getMetadata({ formatSpecificMetadata: true })).formatSpecificMetadata?.["source"], "manifest");
-  await source.close();
-  assert.equal(COGeoParquetSourceLoader.testURL("x.parquet"), true);
-  assert.equal(COGeoParquetSourceLoader.testURL("x.fgb"), false);
-});
-
-fixtureTest(["attrs.parquet", "attrs.gpqm"], ATTRS_FIXTURES, "getSchema types attribute fields exactly as read() yields them", async () => {
-  const parquet = fileServer(path.join(DATA, "attrs.parquet"));
-  const manifest = fileServer(path.join(DATA, "attrs.gpqm"));
-  const fetch = routedFetch({ "attrs.parquet": parquet.impl, "attrs.gpqm": manifest.impl });
-  const source = createCOGeoParquetSource("https://host/attrs.parquet", {
-    core: { fetch: asCoreFetch(fetch) },
-    cogeoparquet: { columns: ["class", "height"] },
-  });
-  const schema = await source.getSchema();
-  assert.deepEqual(schema.fields.map((f) => f.name), ["lod_level", "geometry", "class", "height"]);
-  let batch: RecordBatch | undefined;
-  for await (const b of source.read({})) {
-    if (b.numRows > 0) { batch = b; break; }
+  return {
+    fetchImpl,
+    seen,
+    replace: (next: string) => {
+      etag = next
+    }
   }
-  assert.ok(batch !== undefined);
-  assert.deepEqual(convertArrowToSchema(batch.schema).fields, schema.fields);
-  await source.close();
-});
+}
 
-fixtureTest(["tx.parquet", "tx.gpqm"], VIEWER_FIXTURES, "close during read rejects the read and issues nothing more", async () => {
-  const server = txServer();
-  const source = createCOGeoParquetSource("https://host/tx.parquet", {
-    core: { fetch: asCoreFetch(server.fetch) },
-    cogeoparquet: { concurrency: 1 },
-  });
-  const iterator = source.read({ budget: 2_000_000 })[Symbol.asyncIterator]();
-  assert.equal((await iterator.next()).done, false);
-  await source.close();
-  const atClose = server.parquet.requests.length;
-  await assert.rejects(() => iterator.next(), /closed/);
-  await new Promise<void>((resolve) => { setTimeout(resolve, 50); });
-  assert.equal(server.parquet.requests.length, atClose, "no request starts after close()");
-});
+const readAll = async (
+  url: string,
+  options: COGeoParquetSourceOptions,
+  read: { zoom?: number; simplify?: number | false } = {}
+) => {
+  const source = createCOGeoParquetSource(url, options)
+  const explained = await source.explain(read)
+  const groups: DrawableRowGroup[] = []
+  for await (const item of source.readRowGroups(explained.viewPlan, {
+    simplify: explained.simplify
+  })) {
+    groups.push(item)
+  }
+  return { source, explained, groups }
+}
 
-test("barrel imports under plain Node", async () => {
-  const barrel = await import("../src/index.js");
-  const names = Object.keys(barrel);
-  for (const name of ["COGeoParquetSource", "createCOGeoParquetSource", "COGeoParquetSourceLoader", "DEFAULT_BUDGET"]) {
-    assert.ok(names.includes(name), `${name} is exported from the barrel`);
+const attrs = {
+  'attrs.parquet': path.join(FIXTURES, 'attrs.parquet'),
+  'attrs.gpqm': path.join(FIXTURES, 'attrs.gpqm')
+}
+
+describe('COGeoParquetSource on a co-geoparquet artifact', () => {
+  it('opens from the manifest footer and reads each row group in one range request', async () => {
+    const server = bucket(attrs)
+    const { source, explained, groups } = await readAll(
+      `${HOST}attrs.parquet`,
+      { fetch: server.fetchImpl, columns: ['class', 'height'] }
+    )
+    const parquetRequests = server.seen.filter((r) =>
+      r.url.endsWith('attrs.parquet')
+    )
+    const picked = explained.viewPlan.picked.flatMap((p) => p.groups)
+
+    expect(picked.length).toBeGreaterThan(0)
+    expect(groups).toHaveLength(picked.length)
+    // the one-byte identity probe, then one request per row group: no footer read
+    expect(parquetRequests[0].range).toBe('bytes=0-0')
+    expect(parquetRequests).toHaveLength(1 + groups.length)
+    expect(source.getTelemetry()).toMatchObject({
+      source: 'manifest',
+      footerBytes: 0
+    })
+
+    const { batch } = groups[0]
+    expect(familyForRecordBatch(batch)).toBe('Polygon')
+    expect(batch.schema.fields.map((f) => f.name)).toEqual([
+      'lod_level',
+      'geometry',
+      'class',
+      'height'
+    ])
+    expect(typeof batch.getChild('class')!.get(0)).toBe('string')
+    expect(typeof batch.getChild('height')!.get(0)).toBe('number')
+  })
+
+  it('reads an explicit manifest URL instead of probing for a companion', async () => {
+    const server = bucket(attrs)
+    await readAll(`${HOST}attrs.parquet?sig=a`, {
+      fetch: server.fetchImpl,
+      manifestUrl: `${HOST}attrs.gpqm?sig=b`
+    })
+
+    expect(server.seen[0].url).toBe(`${HOST}attrs.gpqm?sig=b`)
+    expect(server.seen.some((r) => r.url.includes('gpqm?sig=a'))).toBe(false)
+  })
+
+  it('thins vertex_err geometry by zoom and rebuilds it without refetching', async () => {
+    const server = bucket({
+      'polygons_verr.parquet': path.join(FIXTURES, 'polygons_verr.parquet'),
+      'polygons_verr.gpqm': path.join(FIXTURES, 'polygons_verr.gpqm')
+    })
+    const { source, explained, groups } = await readAll(
+      `${HOST}polygons_verr.parquet`,
+      { fetch: server.fetchImpl },
+      { zoom: 8, simplify: 1 }
+    )
+    const decoded = groups.reduce((n, g) => n + g.verticesDecoded, 0)
+    const drawn = groups.reduce((n, g) => n + g.verticesDrawn, 0)
+    const requests = server.seen.length
+
+    expect(explained.simplify.qMin).toBeGreaterThan(0)
+    expect(drawn).toBeLessThan(decoded)
+
+    const full = groups.map((g) => source.rebuild(g, { qMin: 0 }))
+    expect(full.reduce((n, g) => n + g.verticesDrawn, 0)).toBe(decoded)
+    expect(server.seen).toHaveLength(requests)
+  })
+
+  it('fails with ObjectChangedError when the object is replaced mid-session', async () => {
+    const server = bucket(attrs)
+    const source = createCOGeoParquetSource(`${HOST}attrs.parquet`, {
+      fetch: server.fetchImpl
+    })
+    const { viewPlan } = await source.explain()
+    server.replace('"v2"')
+
+    const reading = (async () => {
+      for await (const _ of source.readRowGroups(viewPlan)) {
+        // drain
+      }
+    })()
+    await expect(reading).rejects.toBeInstanceOf(ObjectChangedError)
+  })
+
+  it('stops reading when the plan is aborted', async () => {
+    const server = bucket(attrs)
+    const source = createCOGeoParquetSource(`${HOST}attrs.parquet`, {
+      fetch: server.fetchImpl,
+      concurrency: 1
+    })
+    const { viewPlan } = await source.explain()
+    const controller = new AbortController()
+    let read = 0
+    const reading = (async () => {
+      for await (const _ of source.readRowGroups(viewPlan, {
+        signal: controller.signal
+      })) {
+        read += 1
+        controller.abort()
+      }
+    })()
+
+    await expect(reading).rejects.toSatisfy(isPlanAborted)
+    expect(read).toBe(1)
+  })
+})
+
+describe('COGeoParquetSource on a plain GeoParquet (a GAME result)', () => {
+  const game = {
+    'multipolygon.parquet': path.join(
+      GAME_FIXTURES,
+      'multipolygon-geoarrow.parquet'
+    ),
+    'points.parquet': path.join(GAME_FIXTURES, 'point-interleaved.parquet'),
+    'wkb.parquet': path.join(GAME_FIXTURES, 'mixed-wkb.parquet')
   }
-  assert.equal(barrel.COGeoParquetSourceLoader.testURL("x.parquet"), true);
-  // Walk the barrel's STATIC import closure (relative `./x.js` imports only; dynamic
-  // `import()` is excluded) and check no reader, deck.gl or geoarrow module is reachable.
-  const distSrc = path.join(path.dirname(fileURLToPath(import.meta.url)), "../src");
-  const forbidden = /(?:from|import)\s*["'](hyparquet[^"']*|@loaders\.gl\/tables[^"']*|@deck\.gl\/[^"']*|@geoarrow\/deck\.gl-geoarrow)["']/;
-  const staticImport = /(?:from|import)\s*["'](\.\/[^"']+\.js)["']/g;
-  const closure = new Set<string>();
-  const queue = ["index.js"];
-  while (queue.length > 0) {
-    const file = queue.pop()!;
-    if (closure.has(file)) continue;
-    closure.add(file);
-    // Comments mention module names (index.js documents why layers.js is excluded).
-    const text = readFileSync(path.join(distSrc, file), "utf8").replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
-    assert.ok(!forbidden.test(text), `${file} statically imports a reader, deck.gl or geoarrow`);
-    for (const m of text.matchAll(staticImport)) queue.push(m[1]!.replace(/^\.\//, ""));
-  }
-  for (const banned of ["hyparquet.js", "plain.js", "loaders-reader.js", "layers.js"]) {
-    assert.ok(!closure.has(banned), `${banned} is not in the barrel's static closure`);
-  }
-});
+
+  beforeEach(() => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+  })
+
+  it('reads every row group and carries every scalar column', async () => {
+    const server = bucket(game)
+    const { explained, groups } = await readAll(`${HOST}multipolygon.parquet`, {
+      fetch: server.fetchImpl,
+      manifestUrl: null
+    })
+    const { batch } = groups[0]
+
+    expect(explained.spatial.support).toBe('none')
+    expect(server.seen.some((r) => r.url.endsWith('.gpqm'))).toBe(false)
+    expect(batch.numRows).toBe(2)
+    expect(familyForRecordBatch(batch)).toBe('MultiPolygon')
+    expect(batch.getChild('name')!.get(0)).toEqual(expect.any(String))
+    expect(typeof batch.getChild('pop')!.get(0)).toBe('bigint')
+  })
+
+  it('falls back to plain when the companion manifest is missing', async () => {
+    const server = bucket(game)
+    const { groups } = await readAll(`${HOST}points.parquet`, {
+      fetch: server.fetchImpl
+    })
+    const geometry = groups[0].batch.getChild('geometry')!
+
+    expect(server.seen[0].url).toBe(`${HOST}points.gpqm`)
+    expect(familyForRecordBatch(groups[0].batch)).toBe('Point')
+    expect(Number.isFinite(geometry.get(0)!.x)).toBe(true)
+  })
+
+  it('refuses WKB geometry before reading any row group', async () => {
+    const server = bucket(game)
+    const source = createCOGeoParquetSource(`${HOST}wkb.parquet`, {
+      fetch: server.fetchImpl,
+      manifestUrl: null
+    })
+
+    await expect(source.explain()).rejects.toBeInstanceOf(
+      UnsupportedGeoParquetError
+    )
+  })
+})

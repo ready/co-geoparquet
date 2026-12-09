@@ -1,8 +1,8 @@
 /**
  * The byte-bounded, per-row-group decode cache behind the manifest-path reader
- * (`loaders-reader.ts`). Dependency-free, so it is unit tested without a Parquet reader.
+ * (`parquetReader.ts`). Dependency-free, so it is unit tested without a Parquet reader.
  */
-import type { AttributeColumn, FeatureBatch } from "./geoarrow.js";
+import type { AttributeColumn, FeatureBatch } from './geoarrow.js'
 
 /**
  * Decoded row-group cache budget, in bytes.
@@ -19,7 +19,7 @@ import type { AttributeColumn, FeatureBatch } from "./geoarrow.js";
  * of a hundred megabytes decoded -- with room to spare, and is comfortably less than a
  * browser tab's memory budget.
  */
-export const CACHE_BYTE_BUDGET = 192 * 1024 * 1024;
+export const CACHE_BYTE_BUDGET = 192 * 1024 * 1024
 
 /**
  * Rough retained size of a decoded batch, for bounding the cache by bytes not entries.
@@ -34,36 +34,37 @@ export const CACHE_BYTE_BUDGET = 192 * 1024 * 1024;
  * budget it was given.
  */
 function batchBytes(batch: FeatureBatch): number {
-  let n = batch.x.byteLength + batch.y.byteLength + batch.lodLevel.byteLength;
-  for (const o of batch.offsets) n += o.byteLength;
-  for (const column of batch.attributes?.values() ?? []) n += attributeBytes(column);
-  return n;
+  let n = batch.x.byteLength + batch.y.byteLength + batch.lodLevel.byteLength
+  for (const o of batch.offsets) n += o.byteLength
+  for (const column of batch.attributes?.values() ?? [])
+    n += attributeBytes(column)
+  return n
 }
 
 function attributeBytes(column: AttributeColumn): number {
-  if (ArrayBuffer.isView(column)) return column.byteLength;
-  let perRow = 8;
+  if (ArrayBuffer.isView(column)) return column.byteLength
+  let perRow = 8
   for (let i = 0; i < column.length; i++) {
-    const value = column[i];
-    if (value === null || value === undefined) continue;
-    if (typeof value === "string") perRow += 2 * value.length;
-    break;
+    const value = column[i]
+    if (value === null || value === undefined) continue
+    if (typeof value === 'string') perRow += 2 * value.length
+    break
   }
-  return column.length * perRow;
+  return column.length * perRow
 }
 
 /** The byte-bounded per-row-group decode cache. See {@link CACHE_BYTE_BUDGET}. */
 export interface DecodeCache {
-  get(key: string): FeatureBatch | undefined;
-  put(key: string, batch: FeatureBatch): void;
-  clear(): void;
+  get(key: string): FeatureBatch | undefined
+  put(key: string, batch: FeatureBatch): void
+  clear(): void
   /** Entries held. */
-  readonly size: number;
+  readonly size: number
   /** Sum of {@link batchBytes} over the entries held. */
-  readonly bytes: number;
+  readonly bytes: number
   /** Entries evicted so far -- a number that climbs steadily means the budget is too small
    *  for the way the caller pans, and every eviction is a re-decode later. */
-  readonly evicted: number;
+  readonly evicted: number
 }
 
 /**
@@ -78,31 +79,37 @@ export interface DecodeCache {
  * to LRU without tracking access times. The last entry is never evicted: a row group bigger
  * than the whole budget must still be returnable.
  */
-export function createDecodeCache(
-  { cacheBytes = CACHE_BYTE_BUDGET }: { readonly cacheBytes?: number } = {},
-): DecodeCache {
-  const entries = new Map<string, FeatureBatch>();
-  let bytes = 0;
-  let evicted = 0;
+export function createDecodeCache({
+  cacheBytes = CACHE_BYTE_BUDGET
+}: { readonly cacheBytes?: number } = {}): DecodeCache {
+  const entries = new Map<string, FeatureBatch>()
+  let bytes = 0
+  let evicted = 0
   return {
     get: (key) => entries.get(key),
     put(key, batch) {
-      entries.set(key, batch);
-      bytes += batchBytes(batch);
+      entries.set(key, batch)
+      bytes += batchBytes(batch)
       while (bytes > cacheBytes && entries.size > 1) {
         // Non-null: `entries.size > 1`, so there is a first key.
-        const oldest = entries.keys().next().value!;
-        bytes -= batchBytes(entries.get(oldest)!);
-        entries.delete(oldest);
-        evicted += 1;
+        const oldest = entries.keys().next().value!
+        bytes -= batchBytes(entries.get(oldest)!)
+        entries.delete(oldest)
+        evicted += 1
       }
     },
     clear() {
-      entries.clear();
-      bytes = 0;
+      entries.clear()
+      bytes = 0
     },
-    get size() { return entries.size; },
-    get bytes() { return bytes; },
-    get evicted() { return evicted; },
-  };
+    get size() {
+      return entries.size
+    },
+    get bytes() {
+      return bytes
+    },
+    get evicted() {
+      return evicted
+    }
+  }
 }

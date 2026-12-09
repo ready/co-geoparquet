@@ -1,14 +1,11 @@
 {
   "name": "@ready.net/co-geoparquet-layers",
   "version": "0.3.0",
-  "description": "Cloud-optimized GeoParquet: manifest decode, viewport query planning, deck.gl layer",
+  "description": "Cloud-optimized GeoParquet for deck.gl 9: manifest decode, viewport query planning, deck.gl layer",
   "repository": {
     "type": "git",
     "url": "https://github.com/ready/co-geoparquet.git",
     "directory": "packages/layers"
-  },
-  "publishConfig": {
-    "access": "public"
   },
   "type": "module",
   "main": "./dist/src/index.js",
@@ -17,14 +14,6 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "import": "./dist/src/index.js"
-    },
-    "./layers": {
-      "types": "./dist/src/layers.d.ts",
-      "import": "./dist/src/layers.js"
-    },
-    "./plain": {
-      "types": "./dist/src/plain.d.ts",
-      "import": "./dist/src/plain.js"
     }
   },
   "files": [
@@ -33,50 +22,33 @@
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test dist/test/*.test.js"
+    "test": "vitest run"
   },
   "peerDependencies": {
-    "@deck.gl/core": "^10.0.0-alpha.3",
+    "@deck.gl/core": "^9.1.0",
     "@geoarrow/deck.gl-geoarrow": "^0.4.2",
-    "@loaders.gl/core": "^5.0.5",
-    "@loaders.gl/tables": "^5.0.5",
-    "apache-arrow": ">=21"
-  },
-  "peerDependenciesMeta": {
-    "@deck.gl/core": {
-      "optional": true
-    },
-    "@geoarrow/deck.gl-geoarrow": {
-      "optional": true
-    }
+    "apache-arrow": ">=21",
+    "hyparquet": "^1.31.5"
   },
   "devDependencies": {
-    "@deck.gl/aggregation-layers": "10.0.0-alpha.3",
-    "@deck.gl/core": "10.0.0-alpha.3",
-    "@deck.gl/extensions": "10.0.0-alpha.3",
-    "@deck.gl/geo-layers": "10.0.0-alpha.3",
-    "@deck.gl/layers": "10.0.0-alpha.3",
-    "@deck.gl/mesh-layers": "10.0.0-alpha.3",
-    "@geoarrow/deck.gl-geoarrow": "^0.4.2",
-    "@geoarrow/geoarrow-js": "^0.3.3",
-    "@loaders.gl/core": "5.0.5",
-    "@loaders.gl/tables": "5.0.5",
-    "@luma.gl/core": "^10.0.0",
-    "@luma.gl/engine": "^10.0.0",
-    "@math.gl/polygon": "^4.1.0",
+    "@deck.gl/aggregation-layers": "^9.4.1",
+    "@deck.gl/core": "^9.4.1",
+    "@deck.gl/geo-layers": "^9.4.1",
+    "@deck.gl/layers": "^9.4.1",
+    "@geoarrow/deck.gl-geoarrow": "0.4.2",
     "@types/node": "^22.0.0",
-    "apache-arrow": "^21.0.0",
-    "typescript": "^5.6.0"
+    "apache-arrow": "21.2.0",
+    "hyparquet": "^1.31.5",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.11"
   },
   "license": "MIT",
-  "overrides": {
-    "@geoarrow/deck.gl-geoarrow": {
-      "@deck.gl/core": "$@deck.gl/core",
-      "@deck.gl/layers": "$@deck.gl/layers",
-      "@deck.gl/geo-layers": "$@deck.gl/geo-layers",
-      "@deck.gl/aggregation-layers": "$@deck.gl/aggregation-layers"
-    }
+  "dependencies": {
+    "zstd-codec": "^0.1.5"
+  },
+  "publishConfig": {
+    "access": "public"
   }
 }

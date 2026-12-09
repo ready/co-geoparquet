@@ -3,25 +3,26 @@
  * the query box, and the row budget that decides how many LOD levels a view gets.
  */
 
-import type { HilbertRange, HilbertRangesOptions } from "./hilbert.js";
-import { hilbertRanges } from "./hilbert.js";
-import { lonlatToXY, SCALE } from "./mercator.js";
-import type { Manifest, ManifestLayer } from "./manifest.js";
-import { levelCodes, requireField } from "./manifest.js";
+import { hilbertRanges } from './hilbert.js'
+import { levelCodes, requireField } from './manifest.js'
+import { lonlatToXY, SCALE } from './mercator.js'
+
+import type { HilbertRange, HilbertRangesOptions } from './hilbert.js'
+import type { Manifest, ManifestLayer } from './manifest.js'
 
 /** First index i in [0, arr.length) such that arr[i] > v (`"gt"`) or arr[i] >= v (`"ge"`);
  *  `arr` sorted ascending. */
-function bisect(arr: BigInt64Array, v: bigint, bound: "gt" | "ge"): number {
-  let lo = 0;
-  let hi = arr.length;
+function bisect(arr: BigInt64Array, v: bigint, bound: 'gt' | 'ge'): number {
+  let lo = 0
+  let hi = arr.length
   while (lo < hi) {
-    const mid = (lo + hi) >> 1;
+    const mid = (lo + hi) >> 1
     // Non-null: mid is always in [lo, hi) here, and hi <= arr.length.
-    const below = bound === "gt" ? arr[mid]! <= v : arr[mid]! < v;
-    if (below) lo = mid + 1;
-    else hi = mid;
+    const below = bound === 'gt' ? arr[mid]! <= v : arr[mid]! < v
+    if (below) lo = mid + 1
+    else hi = mid
   }
-  return lo;
+  return lo
 }
 
 /**
@@ -37,66 +38,74 @@ function bisect(arr: BigInt64Array, v: bigint, bound: "gt" | "ge"): number {
 export function coveredFraction(
   layer: ManifestLayer,
   i: number,
-  ranges: readonly HilbertRange[],
+  ranges: readonly HilbertRange[]
 ): number {
   // Non-null: callers only pass i in [0, layer.rowGroupCount), and hilbertStart has
   // rowGroupCount + 1 entries, so both i and i+1 are always in bounds.
-  const lo = layer.hilbertStart[i]!;
-  const hi = layer.hilbertStart[i + 1]!;
-  const span = hi - lo;
-  if (span <= 0n) return 1;
-  let overlap = 0n;
+  const lo = layer.hilbertStart[i]!
+  const hi = layer.hilbertStart[i + 1]!
+  const span = hi - lo
+  if (span <= 0n) return 1
+  let overlap = 0n
   for (const [s, e] of ranges) {
-    const a = s > lo ? s : lo;
-    const b = e < hi ? e : hi;
-    if (b > a) overlap += b - a;
+    const a = s > lo ? s : lo
+    const b = e < hi ? e : hi
+    if (b > a) overlap += b - a
   }
-  if (overlap <= 0n) return 0;
-  if (overlap >= span) return 1;
-  return Number(overlap) / Number(span);
+  if (overlap <= 0n) return 0
+  if (overlap >= span) return 1
+  return Number(overlap) / Number(span)
 }
 
 /** Row group indices in `layer` whose Hilbert span intersects any of `ranges`, ascending. */
-export function rowGroupsForRanges(layer: ManifestLayer, ranges: readonly HilbertRange[]): number[] {
-  const n = layer.rowGroupCount;
-  if (ranges.length === 0 || n <= 0) return [];
-  const hit = new Uint8Array(n);
+export function rowGroupsForRanges(
+  layer: ManifestLayer,
+  ranges: readonly HilbertRange[]
+): number[] {
+  const n = layer.rowGroupCount
+  if (ranges.length === 0 || n <= 0) return []
+  const hit = new Uint8Array(n)
   for (const [s, e] of ranges) {
-    const lo = Math.max(0, bisect(layer.hilbertStart, s, "gt") - 1);
-    const hi = Math.min(n, bisect(layer.hilbertStart, e, "ge"));
-    for (let i = lo; i < hi; i++) hit[i] = 1;
+    const lo = Math.max(0, bisect(layer.hilbertStart, s, 'gt') - 1)
+    const hi = Math.min(n, bisect(layer.hilbertStart, e, 'ge'))
+    for (let i = lo; i < hi; i++) hit[i] = 1
   }
-  const out: number[] = [];
+  const out: number[] = []
   for (let i = 0; i < n; i++) {
-    if (hit[i]) out.push(i);
+    if (hit[i]) out.push(i)
   }
-  return out;
+  return out
 }
 
 /** One LOD level's contribution to a plan: which row groups within it were selected. */
 export interface PlannedLevel {
-  readonly level: number;
-  readonly groups: readonly number[];
+  readonly level: number
+  readonly groups: readonly number[]
 }
 
 export interface ViewPlan {
   /** Highest LOD level index included in the plan, or -1 if the manifest has no layers. */
-  readonly level: number;
-  readonly picked: readonly PlannedLevel[];
+  readonly level: number
+  readonly picked: readonly PlannedLevel[]
   /**
    * The viewport's own Hilbert decomposition — **undilated**, i.e. not the ranges a
    * `max_extent` layer was actually planned with (see {@link dilationBucket}). This is the
    * viewport's footprint on the curve, which is what a caller visualising the query would
    * draw; the dilation is a fetch-side correction and would misrepresent it.
    */
-  readonly ranges: readonly HilbertRange[];
+  readonly ranges: readonly HilbertRange[]
   /** Rows actually read (sum of full row_count for every selected row group). */
-  readonly plannedRows: number;
+  readonly plannedRows: number
   /** Rows expected on screen (row_count weighted by {@link coveredFraction}), rounded. */
-  readonly estimatedRows: number;
+  readonly estimatedRows: number
 }
 
-export type Bbox = readonly [west: number, south: number, east: number, north: number];
+export type Bbox = readonly [
+  west: number,
+  south: number,
+  east: number,
+  north: number
+]
 
 /**
  * Default for {@link PlanViewOptions.maxDilation}: 2^25 grid units, 1/64 of the grid. It is
@@ -105,7 +114,7 @@ export type Bbox = readonly [west: number, south: number, east: number, north: n
  * artifacts from that writer the cap is never reached, and for any other producer it bounds
  * what one enormous feature can cost a plan.
  */
-export const DEFAULT_MAX_DILATION = 2 ** 25;
+export const DEFAULT_MAX_DILATION = 2 ** 25
 
 export interface PlanViewOptions extends HilbertRangesOptions {
   /**
@@ -115,7 +124,7 @@ export interface PlanViewOptions extends HilbertRangesOptions {
    * it is the only correct answer, and doing so costs one row group rather than every row
    * group the dilated box would sweep in. Default {@link DEFAULT_MAX_DILATION}.
    */
-  readonly maxDilation?: number;
+  readonly maxDilation?: number
   /**
    * The view's `vertex_err` threshold (`geoarrow.ts`'s `qMinForZoom`), or omitted/`0` when
    * not thinning. On an artifact whose header carries `level_codes` (see `manifest.ts`'s
@@ -124,7 +133,7 @@ export interface PlanViewOptions extends HilbertRangesOptions {
    * whose every feature is below it would be fetched only to be hidden. The row budget can
    * still stop the climb earlier, never later. Without `level_codes` this is ignored.
    */
-  readonly qMin?: number;
+  readonly qMin?: number
 }
 
 /**
@@ -158,13 +167,16 @@ export interface PlanViewOptions extends HilbertRangesOptions {
  * over-dilation it costs is under 2x on a bound that is already deliberately loose.
  */
 function dilationBucket(layer: ManifestLayer, i: number): number {
-  const field = layer.fields.get("max_extent");
-  if (!field) return 0;
+  const field = layer.fields.get('max_extent')
+  if (!field) return 0
   // Non-null: callers only pass i in [0, layer.rowGroupCount), and every field array has
   // rowGroupCount entries.
-  const raw = field.representation === "bigint" ? Number(field.values[i]!) : field.values[i]!;
-  if (!(raw > 0)) return 0;
-  return 2 ** Math.ceil(Math.log2(raw));
+  const raw =
+    field.representation === 'bigint'
+      ? Number(field.values[i]!)
+      : field.values[i]!
+  if (!(raw > 0)) return 0
+  return 2 ** Math.ceil(Math.log2(raw))
 }
 
 /**
@@ -176,49 +188,49 @@ export function planView(
   manifest: Manifest,
   bbox: Bbox,
   budget = 500_000,
-  opts: PlanViewOptions = {},
+  opts: PlanViewOptions = {}
 ): ViewPlan {
-  const { maxDilation = DEFAULT_MAX_DILATION, qMin = 0, ...rangeOpts } = opts;
+  const { maxDilation = DEFAULT_MAX_DILATION, qMin = 0, ...rangeOpts } = opts
   // The code plan: a prefix of the ladder, since `levelCodes` only validates maxima that
   // never rise from one layer to the next. `undefined` leaves the budget as the only limit.
-  const codes = qMin > 0 ? levelCodes(manifest) : undefined;
-  const [w, s, e, n] = bbox;
-  const [x0, y1] = lonlatToXY(w, s);
-  const [x1, y0] = lonlatToXY(e, n);
-  const bx0 = Math.min(x0, x1);
-  const by0 = Math.min(y0, y1);
-  const bx1 = Math.max(x0, x1);
-  const by1 = Math.max(y0, y1);
-  const ranges = hilbertRanges(bx0, by0, bx1, by1, rangeOpts);
+  const codes = qMin > 0 ? levelCodes(manifest) : undefined
+  const [w, s, e, n] = bbox
+  const [x0, y1] = lonlatToXY(w, s)
+  const [x1, y0] = lonlatToXY(e, n)
+  const bx0 = Math.min(x0, x1)
+  const by0 = Math.min(y0, y1)
+  const bx1 = Math.max(x0, x1)
+  const by1 = Math.max(y0, y1)
+  const ranges = hilbertRanges(bx0, by0, bx1, by1, rangeOpts)
 
   // Layers of the same artifact usually share one dilation (a level's `max_extent` maxima
   // are often equal, and points dilate by 0), so decompose each distinct one once.
-  const byDilation = new Map<number, readonly HilbertRange[]>([[0, ranges]]);
+  const byDilation = new Map<number, readonly HilbertRange[]>([[0, ranges]])
   const rangesDilatedBy = (d: number): readonly HilbertRange[] => {
-    let cached = byDilation.get(d);
+    let cached = byDilation.get(d)
     if (cached === undefined) {
       cached = hilbertRanges(
         Math.max(0, bx0 - d),
         Math.max(0, by0 - d),
         Math.min(SCALE, bx1 + d),
         Math.min(SCALE, by1 + d),
-        rangeOpts,
-      );
-      byDilation.set(d, cached);
+        rangeOpts
+      )
+      byDilation.set(d, cached)
     }
-    return cached;
-  };
+    return cached
+  }
 
-  let level = -1;
-  let cumEst = 0;
-  let cumRows = 0;
-  const picked: PlannedLevel[] = [];
+  let level = -1
+  let cumEst = 0
+  let cumRows = 0
+  const picked: PlannedLevel[] = []
 
   for (let L = 0; L < manifest.layers.length; L++) {
     // Non-null: L is bounded by manifest.layers.length in the loop condition.
-    const layer = manifest.layers[L]!;
+    const layer = manifest.layers[L]!
     // Non-null: `levelCodes` guarantees one pair per layer.
-    if (L > 0 && codes !== undefined && codes[L]![1] < qMin) break;
+    if (L > 0 && codes !== undefined && codes[L]![1] < qMin) break
     // A geometry row group is SELECTED against the ranges of the query box dilated by its
     // own `max_extent` (see `dilationBucket`) — a row group reached only by the dilation
     // still has to be fetched, or the features that cross in from outside never arrive —
@@ -227,45 +239,48 @@ export function planView(
     // there however far its longest feature reaches. Charging the dilated coverage
     // instead would keep line artifacts pinned to the coarsest level at every zoom (see
     // `dilationBucket`).
-    const rowCount = requireField(layer, "row_count", "number");
-    let idx: number[];
-    if (!layer.fields.has("max_extent")) {
+    const rowCount = requireField(layer, 'row_count', 'number')
+    let idx: number[]
+    if (!layer.fields.has('max_extent')) {
       // Points: nothing to dilate by, so this is one binary-search pass over the layer,
       // which stays sub-millisecond even for a manifest with tens of thousands of groups.
-      idx = rowGroupsForRanges(layer, ranges);
+      idx = rowGroupsForRanges(layer, ranges)
     } else {
-      const byBucket = new Map<number, number[]>();
-      idx = [];
+      const byBucket = new Map<number, number[]>()
+      idx = []
       for (let i = 0; i < layer.rowGroupCount; i++) {
-        const d = dilationBucket(layer, i);
+        const d = dilationBucket(layer, i)
         // Past the cap, the row group is taken outright -- see `PlanViewOptions.maxDilation`.
-        if (d > maxDilation) { idx.push(i); continue; }
-        const members = byBucket.get(d);
-        if (members === undefined) byBucket.set(d, [i]);
-        else members.push(i);
+        if (d > maxDilation) {
+          idx.push(i)
+          continue
+        }
+        const members = byBucket.get(d)
+        if (members === undefined) byBucket.set(d, [i])
+        else members.push(i)
       }
       for (const [d, members] of byBucket) {
-        const hit = new Set(rowGroupsForRanges(layer, rangesDilatedBy(d)));
+        const hit = new Set(rowGroupsForRanges(layer, rangesDilatedBy(d)))
         for (const i of members) {
-          if (hit.has(i)) idx.push(i);
+          if (hit.has(i)) idx.push(i)
         }
       }
-      idx.sort((p, q) => p - q);
+      idx.sort((p, q) => p - q)
     }
-    let est = 0;
-    let rows = 0;
+    let est = 0
+    let rows = 0
     for (const i of idx) {
       // Non-null: idx entries are in [0, rowGroupCount), the length of every field array.
-      const count = rowCount[i]!;
-      rows += count;
-      est += count * coveredFraction(layer, i, ranges);
+      const count = rowCount[i]!
+      rows += count
+      est += count * coveredFraction(layer, i, ranges)
     }
     // Budget against rows expected ON SCREEN, not rows fetched.
-    if (cumEst + est > budget && L > 0) break;
-    cumEst += est;
-    cumRows += rows;
-    picked.push({ level: L, groups: idx });
-    level = L;
+    if (cumEst + est > budget && L > 0) break
+    cumEst += est
+    cumRows += rows
+    picked.push({ level: L, groups: idx })
+    level = L
   }
 
   return {
@@ -273,6 +288,6 @@ export function planView(
     picked,
     ranges,
     plannedRows: cumRows,
-    estimatedRows: Math.round(cumEst),
-  };
+    estimatedRows: Math.round(cumEst)
+  }
 }
