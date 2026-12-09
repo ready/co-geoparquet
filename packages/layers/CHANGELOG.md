@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.0.1](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v1.0.0...co-geoparquet-layers-v1.0.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **layers:** load zstd-codec when a bundler exposes it only as default ([3fc6e31](https://github.com/ready/co-geoparquet/commit/3fc6e312faa9c645882f88bd8ca1347da3e43f8f))
+* **layers:** tag multipoint and multilinestring with their own type ([#49](https://github.com/ready/co-geoparquet/issues/49)) ([3fc6e31](https://github.com/ready/co-geoparquet/commit/3fc6e312faa9c645882f88bd8ca1347da3e43f8f))
+
 ## [1.0.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.3.0...co-geoparquet-layers-v1.0.0) (2026-12-09)
 
 
