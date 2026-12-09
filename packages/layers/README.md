@@ -13,8 +13,11 @@ package, `co-geoparquet`, builds the artifacts this one reads.
 
 ## Install
 
+This is the deck.gl 10 line, published as `2.x` betas under the npm `next` tag. Apps on
+deck.gl 9 install `1.x`, the `latest` tag, built from the `deckgl-9` branch.
+
 ```sh
-npm install @ready.net/co-geoparquet-layers
+npm install @ready.net/co-geoparquet-layers@next
 ```
 
 ### Peer dependencies

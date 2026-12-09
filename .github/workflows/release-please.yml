@@ -78,8 +78,11 @@ jobs:
       - name: Upgrade npm
         run: npm install -g npm@^11.5.1
 
+      # master is the deck.gl 10 line: 2.x betas under the npm `next` tag. `latest` belongs to
+      # the deck.gl 9 line (1.x), released from the `deckgl-9` branch. A plain `npm publish`
+      # would move `latest` here, so the tag is always explicit.
       - name: Publish
-        run: npm publish
+        run: npm publish --tag next
         working-directory: packages/layers
 
   # Publishes to pypi.org through PyPI trusted publishing: the `co-geoparquet` project's

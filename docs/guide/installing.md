@@ -9,15 +9,23 @@ co-geoparquet ships two packages from one repository:
 
 Each package has its own version and `CHANGELOG.md`, released by
 [release-please](https://github.com/googleapis/release-please) with tags
-`co-geoparquet-layers-vX.Y.Z` and `co-geoparquet-vX.Y.Z`.
+`co-geoparquet-layers-vX.Y.Z` and `co-geoparquet-vX.Y.Z`: deck.gl 10 and Python from
+`master`, deck.gl 9 from `deckgl-9`.
 
 ## Node: `@ready.net/co-geoparquet-layers`
 
 Published on [npmjs.com](https://www.npmjs.com/package/@ready.net/co-geoparquet-layers);
-no registry configuration or token needed:
+no registry configuration or token needed. Two release lines share the package name:
+
+| deck.gl | Versions | Branch | Install |
+|---|---|---|---|
+| 9 | `1.x` | `deckgl-9` | `npm install @ready.net/co-geoparquet-layers` |
+| 10 (beta) | `2.x` betas | `master` | `npm install @ready.net/co-geoparquet-layers@next` |
+
+The rest of this page describes the deck.gl 10 line (`@next`).
 
 ```bash
-npm install @ready.net/co-geoparquet-layers
+npm install @ready.net/co-geoparquet-layers@next
 ```
 
 Peer dependencies (see `peerDependencies` in `packages/layers/package.json`):
