@@ -8,7 +8,6 @@
       "component": "co-geoparquet-layers",
       "package-name": "@ready.net/co-geoparquet-layers",
       "changelog-path": "CHANGELOG.md",
-      "release-as": "1.0.0",
       "extra-files": [
         "src/version.ts"
       ]
