@@ -9,8 +9,7 @@
  * Per-package CDN builds (esm.sh) give each deck.gl package its own copy of `@deck.gl/core`
  * and luma.gl, and every layer then fails with "Shader module name collision".
  *
- * The export list is every name the 10.0.0-alpha.3 bundle defines. Regenerate it if the
- * deck.gl version in index.html changes.
+ * Shared entry points for the viewer and the bundled GeoArrow layers.
  */
 const deck = globalThis.deck;
 if (!deck) {

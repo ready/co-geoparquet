@@ -14,6 +14,7 @@
  *   - `onLodLoad` feeds the whole-view numbers.
  *   - `onSource` hands over the layer's `COGeoParquetSource`: bbox, byte length, and the
  *     wire counters behind "This view" and `__cogpDiag`.
+ *   - `onClick` exposes the picked batch and row-group key for the feature inspector.
  *   - `onError` shows failures in the panel, including `ObjectChangedError` (the artifact
  *     was replaced mid-session; only a reload fixes it).
  *
@@ -22,11 +23,16 @@
  *   - deck.gl, as ONE prebuilt bundle re-exported by `./deck-shim.js`. Per-package CDN
  *     builds each bring their own @deck.gl/core and luma.gl and fail with "Shader module
  *     name collision";
- *   - `@geoarrow/deck.gl-geoarrow`, `apache-arrow` and `@loaders.gl/*` from esm.sh, all on
+ *   - `@geoarrow/deck.gl-geoarrow` and `apache-arrow` from esm.sh, both on
  *     one `apache-arrow` URL so GeoArrow's `instanceof` checks see the same classes. A
  *     second copy fails silently.
  */
-import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
+import {
+  COGeoParquetLayer,
+  COGeoParquetSourceClosedError,
+  PolygonFillLayer,
+  rowToFeature,
+} from "../packages/layers/dist/src/index.js";
 
 // Bare specifiers: index.html's import map sends `@deck.gl/*` to ./deck-shim.js (the one
 // deck.gl bundle) and GeoArrow to esm.sh with deck.gl and arrow external. See above.
@@ -37,7 +43,6 @@ import {
   GeoArrowScatterplotLayer,
   GeoArrowPathLayer,
   GeoArrowPolygonLayer,
-  GeoArrowSolidPolygonLayer,
   GeoArrowHeatmapLayer,
   GeoArrowColumnLayer,
   GeoArrowPointCloudLayer,
@@ -86,6 +91,13 @@ const DATASETS = {
     label: "Texas, 5M points (47.5 MB)",
     manifest: "./data/tx.gpqm",
   },
+  lines: { label: "Lines", manifest: "./data/lines.gpqm" },
+  buildings: { label: "Buildings with attributes", manifest: "./data/attrs.gpqm", columns: "all" },
+  thinning: { label: "Polygons with vertex thinning", manifest: "./data/polygons_verr_lod.gpqm" },
+  multipoint: { label: "MultiPoint", manifest: "../packages/layers/test/fixtures/multipoint.gpqm" },
+  multiline: { label: "MultiLineString", manifest: "../packages/layers/test/fixtures/multilinestring.gpqm" },
+  multipolygon: { label: "Plain MultiPolygon", parquet: "../packages/layers/test/fixtures/multipolygon-geoarrow.parquet", manifest: false },
+  plain: { label: "Plain GeoParquet", parquet: "./data/plain_demo.parquet", manifest: false },
 };
 
 /**
@@ -330,12 +342,13 @@ function buildLayerRegistry() {
         id: "polygon", label: "Outline",
         build: (props) => new GeoArrowPolygonLayer({
           ...props, pickable: true, stroked: true, filled: false,
+          _subLayerProps: { fill: { type: PolygonFillLayer } },
           getLineColor: lodColor, getLineWidth: 1, lineWidthUnits: "pixels", lineWidthMinPixels: 1,
         }),
       },
       {
         id: "solid", label: "Filled",
-        build: (props) => new GeoArrowSolidPolygonLayer({
+        build: (props) => new PolygonFillLayer({
           ...props, pickable: true, filled: true, getFillColor: lodColor,
         }),
       },
@@ -633,6 +646,7 @@ const deckInstance = new Deck({
   canvas: "deck-canvas",
   initialViewState: INITIAL_VIEW_STATE,
   controller: true,
+  pickingRadius: 4,
   onViewStateChange: ({ viewState }) => {
     currentViewState = viewState;
     // Re-planning is `COGeoParquetLayer`'s job now (it debounces the viewport change
@@ -754,6 +768,7 @@ function sourceUrlOf(ds) {
 function cogpLayer() {
   const ds = DATASETS[state.datasetId];
   if (!ds) return [];
+  const projectedColumn = ds.columns === "all" || state.source === "plain" ? null : state.colorColumn;
   return [
     new COGeoParquetLayer({
       // The chosen attribute column is part of the id, deliberately. `columns` decides how
@@ -775,12 +790,22 @@ function cogpLayer() {
       // file to show data it already holds. `state.source` only becomes `"plain"` after the
       // first `ready`, by which point `loadDataset` has already reset `colorColumn` to
       // null, so this pins the component at its initial value rather than changing it.
-      id: `co-geoparquet-${state.datasetId}-${state.source === "plain" ? "geometry" : state.colorColumn ?? "geometry"}` +
+      id: `co-geoparquet-${state.datasetId}-${projectedColumn ?? "geometry"}` +
         (ds.parquet ? `-${state.missingManifest}` : ""),
       source: sourceUrlOf(ds),
-      missingManifest: ds.parquet ? state.missingManifest : "error",
-      // Ignored on the plain path (see above), so it is not sent there at all.
-      ...(state.colorColumn && state.source !== "plain" ? { columns: [state.colorColumn] } : {}),
+      manifestUrl: ds.manifest ?? null,
+      missingManifest: ds.manifest === false ? "plain" : ds.parquet ? state.missingManifest : "error",
+      columns: ds.columns ?? (projectedColumn ? [projectedColumn] : null),
+      pickable: true,
+      onClick: ({ batch, rowGroupKey, index }) => {
+        if (!batch) return;
+        const feature = rowToFeature(batch, index);
+        $("picked-feature").textContent = JSON.stringify({
+          rowGroupKey, index, geometry: feature.geometry?.type ?? null,
+          properties: feature.properties,
+        }, null, 2);
+        return true;
+      },
       budget: state.budget,
       // Thinning is a RENDER-side prop, not a read-side one: the layer reads the column
       // whenever the artifact advertises it, and it rides inside the geometry's own byte
@@ -862,6 +887,7 @@ function onLodLoad(stats) {
 function onSource(dataSource) {
   if (!dataSource) return;
   state.dataSource = dataSource;
+  $("attrLoad").disabled = false;
   // A fresh source reads different columns, so nothing learned from the previous one's
   // batches applies; the footer schema does (it describes the file, not the read).
   state.domain = null;
@@ -907,7 +933,11 @@ function onSource(dataSource) {
       state.fitted = state.datasetId;
       fitToArtifact(bbox);
     }
-  }, showError).catch((e) => {
+  }, (error) => {
+    if (state.dataSource === dataSource && !(error instanceof COGeoParquetSourceClosedError)) {
+      showError(error);
+    }
+  }).catch((e) => {
     // A throw inside the handler above (not a getMetadata rejection, which showError took):
     // log it rather than leave an unhandled rejection.
     console.error("onSource handler failed", e);
@@ -938,11 +968,14 @@ async function loadAttributeColumns() {
       ? `${columns.length} columns`
       : `${columns.length} columns, ${fmtB(wire.footerBytes)} of footer read`;
   } catch (e) {
+    if (state.dataSource !== dataSource || e instanceof COGeoParquetSourceClosedError) return;
     showError(e);
     $("attrState").textContent = "Could not list columns";
   } finally {
-    $("attrLoad").disabled = false;
-    renderAttrButtons();
+    if (state.dataSource === dataSource) {
+      $("attrLoad").disabled = false;
+      renderAttrButtons();
+    }
   }
 }
 
@@ -1282,6 +1315,7 @@ function updateHud({ level, features }) {
 function loadDataset(id) {
   if (!DATASETS[id]) return;
   $("err").textContent = "";
+  $("picked-feature").textContent = "Click a feature on the map.";
   state.datasetId = id;
   markDatasetButtons();
 

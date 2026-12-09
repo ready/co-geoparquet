@@ -65,7 +65,7 @@ The `cogeoparquet` options are fixed for the life of the source:
 | Option | Default | Meaning |
 |---|---|---|
 | `missingManifest` | `"plain"` | With no `<name>.gpqm` beside the Parquet: read it as [plain GeoParquet](/guide/plain-geoparquet), or reject with `MissingManifestError` (`"error"`) |
-| `columns` | `[]` | Passthrough attribute columns, as in [Attribute columns](/guide/attributes). A column outside the manifest's `attributes` costs a read of the file's own footer |
+| `columns` | `[]` | Attribute names, or `"all"` for every supported scalar attribute. `"all"` uses the file's full footer. See [Attribute columns](/guide/attributes). |
 | `concurrency` | `8` | Range reads in flight |
 | `cacheBytes` | 192 MiB | Decode-cache budget (manifest path) |
 | `footer` | the manifest's | The Parquet footer as bytes or a URL ([below](#the-parquet-footer)) |
@@ -162,7 +162,8 @@ The read options are the same for `explain`, `read` and `query`:
 | `signal` | none | An `AbortSignal` |
 
 Every batch carries its provenance under the Arrow metadata key `cogeoparquet.provenance`.
-`close()` aborts reads in flight, drops the caches and makes every later call reject.
+`close()` aborts reads in flight and drops the caches. Interrupted and later reads reject
+with `COGeoParquetSourceClosedError`. Use `isPlanAborted(error)` to identify cancellation.
 
 ### Low-level: `readRowGroups` and `rebuild`
 

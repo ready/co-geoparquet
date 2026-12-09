@@ -31,7 +31,8 @@
  * actually the coverage-weighted estimate). This port shows both, labeled, so the panel
  * describes what `planView` does now rather than what the frozen reference's JS did.
  */
-import { geometrySpan, lonlatToXY, requireField } from "../packages/layers/dist/src/index.js";
+import { geometrySpan, requireField } from "../packages/layers/dist/src/manifest.js";
+import { lonlatToXY } from "../packages/layers/dist/src/mercator.js";
 
 const fmt = (n) => n.toLocaleString();
 const short = (v) => {

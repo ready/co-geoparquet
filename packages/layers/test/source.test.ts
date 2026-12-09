@@ -6,7 +6,11 @@ import {
   UnsupportedGeoParquetError
 } from '../src/layerSupport.js'
 import { ObjectChangedError } from '../src/net.js'
-import { createCOGeoParquetSource } from '../src/source.js'
+import { rowToFeature } from '../src/rowToFeature.js'
+import {
+  COGeoParquetSourceClosedError,
+  createCOGeoParquetSource
+} from '../src/source.js'
 import { isPlanAborted } from '../src/viewPlan.js'
 
 import type { FetchLike } from '../src/net.js'
@@ -131,6 +135,26 @@ describe('COGeoParquetSource on a co-geoparquet artifact', () => {
     expect(server.seen.some((r) => r.url.includes('gpqm?sig=a'))).toBe(false)
   })
 
+  it('discovers all scalar attributes in one open even if the manifest footer is trimmed', async () => {
+    const server = bucket(attrs)
+    const { source, groups } = await readAll(`${HOST}attrs.parquet`, {
+      fetch: server.fetchImpl,
+      manifestUrl: `${HOST}attrs.gpqm`,
+      columns: 'all'
+    })
+
+    expect(source.getTelemetry()).toMatchObject({ source: 'footer' })
+    expect(groups[0].batch.getChild('class')!.get(0)).toEqual(expect.any(String))
+    expect(groups[0].batch.getChild('height')!.get(0)).toEqual(expect.any(Number))
+    const requests = server.seen.length
+    await expect(source.getColumns()).resolves.toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'class' }),
+      expect.objectContaining({ name: 'height' })
+    ]))
+    expect(server.seen).toHaveLength(requests)
+    expect(server.seen.filter((request) => request.url.endsWith('.gpqm'))).toHaveLength(1)
+  })
+
   it('thins vertex_err geometry by zoom and rebuilds it without refetching', async () => {
     const server = bucket({
       'polygons_verr.parquet': path.join(FIXTURES, 'polygons_verr.parquet'),
@@ -190,6 +214,32 @@ describe('COGeoParquetSource on a co-geoparquet artifact', () => {
     await expect(reading).rejects.toSatisfy(isPlanAborted)
     expect(read).toBe(1)
   })
+
+  it('classifies closure during open and on later calls as cancellation', async () => {
+    const onError = vi.fn()
+    const source = createCOGeoParquetSource(`${HOST}attrs.parquet`, {
+      fetch: bucket(attrs).fetchImpl,
+      onError
+    })
+    const opening = source.getMetadata()
+    await source.close()
+
+    await expect(opening).rejects.toSatisfy(isPlanAborted)
+    await expect(source.getColumns()).rejects.toBeInstanceOf(COGeoParquetSourceClosedError)
+    expect(onError).not.toHaveBeenCalled()
+  })
+
+  it('classifies closure during iteration as cancellation', async () => {
+    const source = createCOGeoParquetSource(`${HOST}attrs.parquet`, {
+      fetch: bucket(attrs).fetchImpl,
+      concurrency: 1
+    })
+    const { viewPlan } = await source.explain()
+    const rows = source.readRowGroups(viewPlan)
+    expect((await rows.next()).done).toBe(false)
+    await source.close()
+    await expect(rows.next()).rejects.toSatisfy(isPlanAborted)
+  })
   // Nesting depth alone reads a MultiPoint as a LineString and a
   // MultiLineString as a Polygon, so the tag must come from the manifest.
   it.each([
@@ -213,6 +263,9 @@ describe('COGeoParquetSource on a co-geoparquet artifact', () => {
           .metadata.get('ARROW:extension:name')
       ).toBe(`geoarrow.${type}`)
       expect(familyForRecordBatch(batch)).toBe(family)
+      expect(rowToFeature(batch, 0).geometry).toMatchObject({
+        type: type === 'multipoint' ? 'MultiPoint' : 'MultiLineString'
+      })
     }
   )
 })
@@ -245,6 +298,14 @@ describe('COGeoParquetSource on a plain GeoParquet (a GAME result)', () => {
     expect(familyForRecordBatch(batch)).toBe('MultiPolygon')
     expect(batch.getChild('name')!.get(0)).toEqual(expect.any(String))
     expect(typeof batch.getChild('pop')!.get(0)).toBe('bigint')
+    const feature = rowToFeature(batch, 0)
+    expect(feature).toMatchObject({
+      type: 'Feature',
+      geometry: { type: 'MultiPolygon' },
+      properties: { name: batch.getChild('name')!.get(0) }
+    })
+    expect(feature.properties).not.toHaveProperty('geometry')
+    expect(() => JSON.stringify(feature)).not.toThrow()
   })
 
   it('falls back to plain when the companion manifest is missing', async () => {
@@ -257,6 +318,10 @@ describe('COGeoParquetSource on a plain GeoParquet (a GAME result)', () => {
     expect(server.seen[0].url).toBe(`${HOST}points.gpqm`)
     expect(familyForRecordBatch(groups[0].batch)).toBe('Point')
     expect(Number.isFinite(geometry.get(0)!.x)).toBe(true)
+    expect(rowToFeature(groups[0].batch, 0).geometry).toEqual({
+      type: 'Point',
+      coordinates: [geometry.get(0)!.x, geometry.get(0)!.y]
+    })
   })
 
   it('refuses WKB geometry before reading any row group', async () => {

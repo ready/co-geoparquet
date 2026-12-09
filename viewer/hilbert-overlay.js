@@ -26,7 +26,7 @@
  *   the ranges     the segments the current query actually selected, highlighted; this is
  *                  why a rectangle needs several ranges rather than one
  */
-import { ORDER, xyToLonLat, lonlatToXY } from "../packages/layers/dist/src/index.js";
+import { ORDER, xyToLonLat, lonlatToXY } from "../packages/layers/dist/src/mercator.js";
 
 /** Forward Hilbert index at a small order (fits in a Number for order <= ~26). */
 function hilbertSmall(cx, cy, order) {

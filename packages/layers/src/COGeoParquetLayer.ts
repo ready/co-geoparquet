@@ -30,7 +30,11 @@ import {
   rowGroupKey,
   viewportBoundsToBbox
 } from './layerSupport.js'
-import { createCOGeoParquetSource } from './source.js'
+import { PolygonFillLayer } from './PolygonFillLayer.js'
+import {
+  COGeoParquetSourceClosedError,
+  createCOGeoParquetSource
+} from './source.js'
 
 import type { GeometryFamily } from './geoarrow.js'
 import type { COGeoParquetLoadStats, MissingManifestMode } from './layerSupport.js'
@@ -38,6 +42,7 @@ import type { Manifest } from './manifest.js'
 import type { FetchLike } from './net.js'
 import type { Bbox, ViewPlan } from './query.js'
 import type {
+  COGeoParquetColumns,
   COGeoParquetExplain,
   COGeoParquetReadOptions,
   COGeoParquetSource,
@@ -47,8 +52,11 @@ import type { DrawableRowGroup, SimplifyOptions } from './viewPlan.js'
 import type {
   CompositeLayerProps,
   DefaultProps,
+  GetPickingInfoParams,
   Layer,
+  LayerProps,
   LayersList,
+  PickingInfo,
   UpdateParameters
 } from '@deck.gl/core'
 import type {
@@ -116,6 +124,7 @@ type _COGeoParquetLayerProps = {
    * row group was found in -- the `lod_level` COLUMN is opt-in in the artifact and never
    * needed here). `null` (the default) reads geometry alone,
    * which is also what lets the manifest's trimmed footer stand in for the file's.
+   * Use `'all'` to discover and read every supported scalar attribute in one open.
    *
    * The columns arrive as extra fields on the `RecordBatch` a sublayer receives as `data`,
    * so an accessor reads one as `data.data.getChild("height").get(index)`. Names must be
@@ -130,7 +139,7 @@ type _COGeoParquetLayerProps = {
    * footer to locate anything in. A consumer recolouring by another attribute there needs
    * neither a new `id` nor a refetch.
    */
-  columns?: string[] | null
+  columns?: COGeoParquetColumns | null
   /**
    * Screen-space geometry tolerance in PIXELS, or `false` for none. Default `1`.
    *
@@ -233,7 +242,7 @@ type _COGeoParquetLayerProps = {
    * reader's `HttpFile` saw a different length or `ETag`): the artifact was overwritten on the server
    * while this session was reading it, so ranges already read are from the previous
    * version and no amount of retrying helps -- an app should tell the user to reload.
-   * A superseded plan's cancelled reads are NOT reported here; they are expected.
+   * Reads cancelled by a superseded plan or by the source's `close()` are expected.
    *
    * Left unset, a failure while opening the source is re-thrown as an unhandled rejection
    * and one during a load propagates out of the async load, which is loud but hard for an
@@ -251,7 +260,22 @@ type _COGeoParquetLayerProps = {
    * picker) and `getTelemetry()` (bytes and requests actually on the wire, cache occupancy).
    */
   onSource?: ((source: COGeoParquetSource | null) => void) | null
+  onClick?: COGeoParquetPickingCallback<'onClick'>
+  onHover?: COGeoParquetPickingCallback<'onHover'>
 }
+
+/** For picks from row-based sublayers, `index` is the row index in `batch`. */
+export type COGeoParquetPickingInfo = PickingInfo & {
+  readonly rowGroupKey?: string
+  readonly batch?: RecordBatch
+}
+
+type COGeoParquetPickingCallback<K extends 'onClick' | 'onHover'> =
+  | ((
+      info: COGeoParquetPickingInfo,
+      event: Parameters<NonNullable<LayerProps[K]>>[1]
+    ) => boolean | void)
+  | null
 
 /** The props `COGeoParquetLayer` would have handed the built-in sublayer class for one row
  *  group -- a stable `id`, the row group's Arrow `RecordBatch` as `data`, and the matching
@@ -260,6 +284,7 @@ type _COGeoParquetLayerProps = {
 export type COGeoParquetSublayerProps = {
   readonly id: string
   readonly data: RecordBatch
+  readonly rowGroupKey: string
 } & Record<string, unknown>
 
 /** See `COGeoParquetLayer`'s `sublayer` prop. */
@@ -289,7 +314,10 @@ export interface COGeoParquetRowGroupInfo {
 }
 
 /** All props supported by `COGeoParquetLayer`. */
-export type COGeoParquetLayerProps = CompositeLayerProps &
+export type COGeoParquetLayerProps = Omit<
+  CompositeLayerProps,
+  'onClick' | 'onHover'
+> &
   _COGeoParquetLayerProps
 
 const defaultProps: DefaultProps<COGeoParquetLayerProps> = {
@@ -346,6 +374,14 @@ export class COGeoParquetLayer<
     defaultProps
   static override layerName = 'COGeoParquetLayer'
 
+  constructor(...props: Array<Partial<ExtraPropsT & COGeoParquetLayerProps>>) {
+    super(
+      ...(props as ConstructorParameters<
+        typeof CompositeLayer<ExtraPropsT & Required<_COGeoParquetLayerProps>>
+      >)
+    )
+  }
+
   /**
    * ALL of this layer's lifetime state lives here, and none of it in private instance
    * fields -- which is not a style choice but the deck.gl contract, and getting it wrong
@@ -387,6 +423,7 @@ export class COGeoParquetLayer<
      * `retainKeys`).
      */
     rowGroups: Map<string, DrawableRowGroup>
+    pickingRows: WeakMap<Layer, { rowGroupKey: string; batch: RecordBatch }>
     /** Row groups the current plan selected, for `onRowGroup`'s `planned`. */
     plannedGroups: number
     /** LOD level of the most recent completed plan, so a re-thin -- which happens without a
@@ -438,6 +475,7 @@ export class COGeoParquetLayer<
       kind: null,
       manifest: null,
       rowGroups: new Map(),
+      pickingRows: new WeakMap(),
       plannedGroups: 0,
       lastLevel: -1,
       plainLoaded: false,
@@ -510,6 +548,7 @@ export class COGeoParquetLayer<
    *  than a failure -- but called for an abort that came from anywhere else, since a read
    *  cancelled by something other than the current plan is data silently missing. */
   private _fail(error: unknown): void {
+    if (error instanceof COGeoParquetSourceClosedError) return
     const onError = this._live.props.onError
     if (onError) onError(error)
     else throw error
@@ -932,17 +971,8 @@ export class COGeoParquetLayer<
         this._scheduleFlush(generation)
       }
     } catch (e) {
-      // ONLY this layer's own cancellation is expected -- `_load` aborts `controller` itself
-      // when a newer view supersedes this load (and `finalizeState`/a `source` change does
-      // when the source goes away), so `controller.signal.aborted` is the whole test for "we
-      // did this".
-      //
-      // An `AbortError` arriving while our own signal is still live is emphatically NOT
-      // that: it is a read that was shared with a plan that has since been superseded and
-      // that cancelled it (see `view-plan.ts`'s `ForeignAbortError`).
-      // Treating it as cancellation would leave a plan half-drawn with nothing in flight
-      // and no error shown -- so it goes to `onError` like any other failure, alongside
-      // `ObjectChangedError`, which an app should turn into "the dataset changed, reload".
+      // A shared read can fail with ForeignAbortError while this plan is still live.
+      // Send that through _fail, which recognizes closure of this plan's source.
       if (controller.signal.aborted) return
       this._fail(e)
       return
@@ -1011,6 +1041,21 @@ export class COGeoParquetLayer<
     }
   }
 
+  override getPickingInfo(params: GetPickingInfoParams): COGeoParquetPickingInfo {
+    const info = super.getPickingInfo(params)
+    const rows = params.sourceLayer && this.state.pickingRows.get(params.sourceLayer)
+    if (
+      rows &&
+      info.picked &&
+      Number.isInteger(info.index) &&
+      info.index >= 0 &&
+      info.index < rows.batch.numRows
+    ) {
+      return Object.assign(info, rows)
+    }
+    return info
+  }
+
   renderLayers(): Layer | null | LayersList {
     const rowGroups = this.state.rowGroups
     if (rowGroups.size === 0) return null
@@ -1020,42 +1065,48 @@ export class COGeoParquetLayer<
     // GPU buffers, ids that went away are finalized, new ones are added) instead of
     // rebuilding one big per-level layer every time a read lands.
     const layers: Layer[] = []
-    for (const [id, { batch }] of rowGroups.entries()) {
+    for (const [rowGroupKey, { batch }] of rowGroups) {
       // From the DATA, not from a prop: `familyForRecordBatch` reads the batch's
       // `ARROW:extension:name`, which `geoarrow.ts` wrote from the depth inferred from
       // what the source returned -- so neither this layer nor its caller is ever told a
       // geometry depth.
       const family = familyForRecordBatch(batch)
-      const props = this.getSubLayerProps({
-        id,
-        ...this._familyProps(family),
-        data: batch
-      }) as COGeoParquetSublayerProps
-      if (sublayer) {
-        // A factory that returns null draws nothing for this row group -- the fetch and
-        // decode still happened, which is exactly what a "is the leak in rendering?" bisect
-        // needs.
-        const built = sublayer(family, props)
-        if (built) layers.push(built)
-        continue
-      }
-      switch (family) {
-        case 'Point':
-          layers.push(
-            new GeoArrowScatterplotLayer(props as GeoArrowScatterplotLayerProps)
-          )
-          break
-        case 'LineString':
-          layers.push(new GeoArrowPathLayer(props as GeoArrowPathLayerProps))
-          break
-        case 'Polygon':
-        case 'MultiPolygon':
-          layers.push(
-            new GeoArrowPolygonLayer(props as GeoArrowPolygonLayerProps)
-          )
-          break
+      const props = {
+        ...this.getSubLayerProps({ id: rowGroupKey, ...this._familyProps(family) }),
+        data: batch,
+        rowGroupKey
+      } as COGeoParquetSublayerProps
+      const layer = sublayer
+        ? sublayer(family, props)
+        : this._defaultSublayer(family, props)
+      if (layer) {
+        this.state.pickingRows.set(layer, { rowGroupKey, batch })
+        layers.push(layer)
       }
     }
     return layers
+  }
+
+  private _defaultSublayer(
+    family: GeometryFamily,
+    props: COGeoParquetSublayerProps
+  ): Layer {
+    switch (family) {
+      case 'Point':
+        return new GeoArrowScatterplotLayer(props as GeoArrowScatterplotLayerProps)
+      case 'LineString':
+        return new GeoArrowPathLayer(props as GeoArrowPathLayerProps)
+      case 'Polygon':
+      case 'MultiPolygon': {
+        const polygonProps = props as GeoArrowPolygonLayerProps
+        return new GeoArrowPolygonLayer({
+          ...polygonProps,
+          _subLayerProps: {
+            ...polygonProps._subLayerProps,
+            fill: { type: PolygonFillLayer, ...polygonProps._subLayerProps?.fill }
+          }
+        })
+      }
+    }
   }
 }

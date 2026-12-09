@@ -5,7 +5,7 @@
 // then break the moment the docs are deployed. But the viewer is deliberately build-free:
 // `viewer/app.js` reaches its layer by RELATIVE path,
 //
-//     import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
+//     import { COGeoParquetLayer } from "../packages/layers/dist/src/index.js";
 //
 // so the only staging that leaves that import untouched is to reproduce the repo's own
 // shape inside the built site: `/viewer/` and `/packages/layers/dist/` as siblings. Doing
@@ -89,6 +89,7 @@ const MIME: Record<string, string> = {
 const MOUNTS: ReadonlyArray<readonly [string, string]> = [
   ["/viewer/", path.join(REPO_ROOT, "viewer")],
   ["/packages/layers/dist/", path.join(REPO_ROOT, "packages", "layers", "dist")],
+  ["/packages/layers/test/fixtures/", path.join(REPO_ROOT, "packages", "layers", "test", "fixtures")],
   // The TypeScript the compiled source maps name, served raw (Vite would otherwise
   // transform it) so devtools can show the real source next to the running module.
   ["/packages/layers/src/", path.join(REPO_ROOT, "packages", "layers", "src")],
@@ -188,7 +189,7 @@ async function sendFile(file: string, req: IncomingMessage, res: ServerResponse)
 // ---- build ----------------------------------------------------------------------------
 
 /** Copy the viewer and the compiled layer into the built site, preserving the repo's own
- *  relative layout so `../packages/layers/dist/src/layers.js` resolves unchanged. */
+ *  relative layout so `../packages/layers/dist/src/index.js` resolves unchanged. */
 /**
  * Write `viewer/datasets.local.js` into the staged site.
  *
@@ -265,24 +266,30 @@ export async function stageViewer(outDir: string) {
     sources++;
   }
 
-  let data = "not staged (DOCS_VIEWER_DATA=1 to include)";
-  if (STAGE_VIEWER_DATA) {
-    const dataOut = path.join(viewerOut, "data");
-    await fs.mkdir(dataOut, { recursive: true });
-    for (const name of ["tx.gpqm", "tx.parquet"]) {
-      await fs.copyFile(
-        path.join(REPO_ROOT, "viewer", "data", name),
-        path.join(dataOut, name),
-      );
+  const viewerData = [
+    "lines.gpqm", "lines.parquet", "attrs.gpqm", "attrs.parquet",
+    "polygons_verr_lod.gpqm", "polygons_verr_lod.parquet", "plain_demo.parquet",
+    ...(STAGE_VIEWER_DATA ? ["tx.gpqm", "tx.parquet"] : []),
+  ];
+  const fixtures = [
+    "multipoint.gpqm", "multipoint.parquet", "multilinestring.gpqm",
+    "multilinestring.parquet", "multipolygon-geoarrow.parquet",
+  ];
+  for (const [dir, files] of [
+    ["viewer/data", viewerData],
+    ["packages/layers/test/fixtures", fixtures],
+  ] as const) {
+    await fs.mkdir(path.join(outDir, dir), { recursive: true });
+    for (const name of files) {
+      await fs.copyFile(path.join(REPO_ROOT, dir, name), path.join(outDir, dir, name));
     }
-    data = "staged";
   }
 
   const datasets = await stageDatasetList(viewerOut);
 
   console.log(
     `  co-geoparquet: staged viewer (${VIEWER_FILES.length} files) + ${copied} compiled modules + ` +
-      `${sources} sources; viewer/data/tx.*: ${data}; ` +
+      `${sources} sources; viewer/data/tx.*: ${STAGE_VIEWER_DATA ? "staged" : "not staged"}; ` +
       (datasets
         ? `dataset list: ${ARTIFACTS.length} remote artifacts`
         : "dataset list: none (COGP_ARTIFACT_BASE unset)"),

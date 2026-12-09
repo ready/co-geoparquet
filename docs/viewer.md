@@ -140,8 +140,14 @@ node viewer/devserver.mjs [port] [logfile]
 # then open http://127.0.0.1:5199/viewer/index.html
 ```
 
-The standalone viewer ships with one dataset, the bundled Texas artifact. To list more, copy `viewer/datasets.local.example.js` to `viewer/datasets.local.js` and put
-your own bucket in it:
+Use the dataset picker to try points, lines, polygons, multi-geometries, and plain GeoParquet.
+**Buildings with attributes** reads all scalar properties in one open. After clicking a map
+feature, open **Picked feature** to see its row group, row index, GeoJSON geometry type,
+and properties. **Polygons with vertex thinning** lets you try the fill while changing
+simplification.
+
+To add your own datasets, copy `viewer/datasets.local.example.js` to `viewer/datasets.local.js`
+and set the bucket URL.
 
 ```sh
 cp viewer/datasets.local.example.js viewer/datasets.local.js
@@ -188,7 +194,7 @@ cd docs && VIEWER_DEV_URL=http://127.0.0.1:5199 npm run docs:dev
 
 For the deployed site the viewer is copied in at build time (`docs/.vitepress/stage-viewer.mts`),
 reproducing the repo's own layout — `/viewer/` and `/packages/layers/dist/` as siblings —
-so the viewer's relative import of `../packages/layers/dist/src/layers.js` resolves with no
+so the viewer's relative import of `../packages/layers/dist/src/index.js` resolves with no
 edit to the viewer itself.
 
 </div>
