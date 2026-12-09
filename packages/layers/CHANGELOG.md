@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.3.0...co-geoparquet-layers-v1.0.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **layers:** requires deck.gl ^9.1, apache-arrow >=21 and hyparquet ^1.31.5 as peers; loaders.gl is no longer used. The "./layers" and "./plain" entry points are removed, so import COGeoParquetLayer from the package root. COGeoParquetSource no longer extends the loaders.gl DataSource and COGeoParquetSourceLoader is gone.
+
+### Features
+
+* **layers:** port layer package to deck.gl 9 and loaders.gl 4 ([#45](https://github.com/ready/co-geoparquet/issues/45)) ([9838e4d](https://github.com/ready/co-geoparquet/commit/9838e4df161bbda05d25059a9ff05652bdbb1555))
+
 ## [0.3.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.2.0...co-geoparquet-layers-v0.3.0) (2026-12-04)
 
 
