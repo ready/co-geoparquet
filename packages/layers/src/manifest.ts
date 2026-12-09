@@ -45,24 +45,27 @@
  * loud failure here is far preferable to a quietly-corrupted byte offset downstream.
  */
 export function toSafeNumber(v: bigint, field: string): number {
-  if (v > BigInt(Number.MAX_SAFE_INTEGER) || v < BigInt(Number.MIN_SAFE_INTEGER)) {
+  if (
+    v > BigInt(Number.MAX_SAFE_INTEGER) ||
+    v < BigInt(Number.MIN_SAFE_INTEGER)
+  ) {
     throw new Error(
       `gpqm: field "${field}" value ${v} exceeds Number.MAX_SAFE_INTEGER (${Number.MAX_SAFE_INTEGER}); ` +
-        "the format documents this field as structurally bounded, but this " +
-        "manifest violates that bound and cannot be safely narrowed to a JS number",
-    );
+        'the format documents this field as structurally bounded, but this ' +
+        'manifest violates that bound and cannot be safely narrowed to a JS number'
+    )
   }
-  return Number(v);
+  return Number(v)
 }
 
-const MAGIC = "GPQM3\0\0\0";
+const MAGIC = 'GPQM3\0\0\0'
 
 /**
  * Declared wire width of a manifest field, per docs/FORMAT.md's "Types" table. It says how
  * wide the value is once the varint stream is decoded and narrowed, and is deliberately
  * *not* what decides in-memory representation; see {@link FieldRepresentation} for that.
  */
-type WireWidth = "int32" | "int64";
+type WireWidth = 'int32' | 'int64'
 
 /**
  * How this reader holds a decoded field's values in memory: `"bigint"` for fields with no
@@ -71,7 +74,7 @@ type WireWidth = "int32" | "int64";
  * order-31 quantization grid — which this reader narrows, checking the bound at decode
  * time via {@link toSafeNumber} rather than trusting it silently.
  */
-export type FieldRepresentation = "bigint" | "number";
+export type FieldRepresentation = 'bigint' | 'number'
 
 /**
  * A decoded per-row-group array, tagged by its in-memory representation so consumers
@@ -79,13 +82,13 @@ export type FieldRepresentation = "bigint" | "number";
  * 2^53; `representation: "number"` arrays are values this reader has already checked fit.
  */
 export type ManifestFieldArray =
-  | { readonly representation: "bigint"; readonly values: BigInt64Array }
-  | { readonly representation: "number"; readonly values: Float64Array };
+  | { readonly representation: 'bigint'; readonly values: BigInt64Array }
+  | { readonly representation: 'number'; readonly values: Float64Array }
 
 interface FieldSpec {
-  readonly wire: string;
-  readonly wireWidth: WireWidth;
-  readonly representation: FieldRepresentation;
+  readonly wire: string
+  readonly wireWidth: WireWidth
+  readonly representation: FieldRepresentation
 }
 
 // Every field named in the format's Types table, with its wire width and the in-memory
@@ -99,31 +102,31 @@ interface FieldSpec {
 // {@link geometrySpan}. Readers that read through a Parquet footer (this package's do)
 // address row groups by index and need neither.
 const KNOWN_FIELDS: readonly FieldSpec[] = [
-  { wire: "row_start", wireWidth: "int64", representation: "number" },
-  { wire: "row_count", wireWidth: "int32", representation: "number" },
-  { wire: "byte_offset_geom", wireWidth: "int64", representation: "number" },
-  { wire: "byte_length_geom", wireWidth: "int32", representation: "number" },
+  { wire: 'row_start', wireWidth: 'int64', representation: 'number' },
+  { wire: 'row_count', wireWidth: 'int32', representation: 'number' },
+  { wire: 'byte_offset_geom', wireWidth: 'int64', representation: 'number' },
+  { wire: 'byte_length_geom', wireWidth: 'int32', representation: 'number' },
   // Optional (written only with `vertex_err=True`): byte length of the `vertex_err` chunk that sits
   // immediately before the geometry span, so its offset is `byte_offset_geom - byte_length_verr`.
-  { wire: "byte_length_verr", wireWidth: "int32", representation: "number" },
-  { wire: "num_values", wireWidth: "int32", representation: "number" },
-  { wire: "max_extent", wireWidth: "int64", representation: "number" },
-];
-const FIELD_BY_WIRE = new Map(KNOWN_FIELDS.map((f) => [f.wire, f] as const));
+  { wire: 'byte_length_verr', wireWidth: 'int32', representation: 'number' },
+  { wire: 'num_values', wireWidth: 'int32', representation: 'number' },
+  { wire: 'max_extent', wireWidth: 'int64', representation: 'number' }
+]
+const FIELD_BY_WIRE = new Map(KNOWN_FIELDS.map((f) => [f.wire, f] as const))
 
 function fieldSpecFor(wire: string): FieldSpec {
-  const known = FIELD_BY_WIRE.get(wire);
-  if (known !== undefined) return known;
+  const known = FIELD_BY_WIRE.get(wire)
+  if (known !== undefined) return known
   // The indexed attribute fields cannot be enumerated in `KNOWN_FIELDS` -- there is one pair
   // per addressed column and the count is per artifact -- so their widths are matched rather
   // than looked up. Offsets are int64 and lengths int32, per docs/FORMAT.md's Types table.
   if (/^byte_offset_attr\d+$/.test(wire)) {
-    return { wire, wireWidth: "int64", representation: "number" };
+    return { wire, wireWidth: 'int64', representation: 'number' }
   }
   if (/^byte_length_attr\d+$/.test(wire)) {
-    return { wire, wireWidth: "int32", representation: "number" };
+    return { wire, wireWidth: 'int32', representation: 'number' }
   }
-  return { wire, wireWidth: "int64", representation: "bigint" };
+  return { wire, wireWidth: 'int64', representation: 'bigint' }
 }
 
 /**
@@ -138,15 +141,15 @@ function fieldSpecFor(wire: string): FieldSpec {
  * subtree not shaped like a GeoArrow one).
  */
 export interface ParquetSchemaElement {
-  readonly name: string;
+  readonly name: string
   /** Physical type — set on leaf elements only, which is how a leaf is recognised. */
-  readonly type?: string;
-  readonly type_length?: number;
-  readonly repetition_type?: string;
+  readonly type?: string
+  readonly type_length?: number
+  readonly repetition_type?: string
   /** Set on group elements only; the number of immediate children that follow. */
-  readonly num_children?: number;
-  readonly converted_type?: string;
-  readonly logical_type?: unknown;
+  readonly num_children?: number
+  readonly converted_type?: string
+  readonly logical_type?: unknown
 }
 
 /**
@@ -157,37 +160,37 @@ export interface ParquetSchemaElement {
  *
  * The keys named below are the ones this reader actually reads. `footer` and
  * `parquet_bytes` are what let it skip the Parquet file's own footer (see
- * `loaders-reader.ts`); they are declared, not required: a manifest carrying neither still
+ * `parquetReader.ts`); they are declared, not required: a manifest carrying neither still
  * decodes, and the reader falls back to the file's footer for it.
  */
 export interface ManifestHeader {
-  readonly fields: readonly string[];
-  readonly order?: number;
+  readonly fields: readonly string[]
+  readonly order?: number
   /** Manifest layout version — `"0.2"` for the single-geometry-range layout every current
    *  producer writes. A reader keys off `fields` and the 0.2 header keys rather than off
    *  this string, which is why nothing branches on it; it is here to be reported. */
-  readonly version?: string;
-  readonly row_group_size?: number;
-  readonly rows?: number;
-  readonly renderable_rows?: number;
-  readonly parquet?: string;
-  readonly kind?: "geometry";
-  readonly encoding?: "geoarrow" | "wkb";
+  readonly version?: string
+  readonly row_group_size?: number
+  readonly rows?: number
+  readonly renderable_rows?: number
+  readonly parquet?: string
+  readonly kind?: 'geometry'
+  readonly encoding?: 'geoarrow' | 'wkb'
   /** `[west, south, east, north]` in lon/lat that the whole artifact covers — 0.2's
    *  replacement for reading the Parquet footer's GeoParquet `geo` bbox just to frame a
    *  camera. */
-  readonly bbox?: readonly number[];
+  readonly bbox?: readonly number[]
   /** GeoJSON-style geometry type names present in the artifact, e.g. `["Point"]` — 0.2's
    *  replacement for reading `geo`'s `encoding` just to learn the GeoArrow nesting depth. */
-  readonly geometry_types?: readonly string[];
+  readonly geometry_types?: readonly string[]
   /** Parquet compression codec of the geometry column chunks, e.g. `"zstd"`. Recorded
    *  rather than assumed, since the reader has to hand it to the page decoder. */
-  readonly codec?: string;
+  readonly codec?: string
   /** The geometry column's Parquet schema subtree — see {@link ParquetSchemaElement}. */
-  readonly parquet_schema?: readonly ParquetSchemaElement[];
+  readonly parquet_schema?: readonly ParquetSchemaElement[]
   /** The companion Parquet's exact size in bytes. With {@link ManifestHeader.footer}, what
    *  lets a reader open the file without probing it. */
-  readonly parquet_bytes?: number;
+  readonly parquet_bytes?: number
   /**
    * Base64 of the companion Parquet's thrift `FileMetaData` (no length or `PAR1` trailer),
    * trimmed to the geometry column, `vertex_err` and the {@link ManifestHeader.attributes}
@@ -195,7 +198,7 @@ export interface ManifestHeader {
    * metadata kept. A reader hands it to its Parquet reader in place of the file's own footer
    * (see docs/FORMAT.md, "Supplied footer").
    */
-  readonly footer?: string;
+  readonly footer?: string
   /**
    * Passthrough attribute columns this manifest addresses, in the order their
    * `byte_offset_attrN` / `byte_length_attrN` field pairs appear in `fields`. Absent when
@@ -206,9 +209,9 @@ export interface ManifestHeader {
    * `vertex_err`); a column outside them makes the reader read the file's own footer. See docs/FORMAT.md, "Attribute columns".
    */
   readonly attributes?: readonly {
-    readonly name: string;
-    readonly parquet_schema?: readonly ParquetSchemaElement[];
-  }[];
+    readonly name: string
+    readonly parquet_schema?: readonly ParquetSchemaElement[]
+  }[]
   /**
    * Present only on an artifact whose companion Parquet carries the optional
    * `vertex_err: list<uint8>` column (`co-geoparquet build --vertex-err`); absent otherwise, and
@@ -228,18 +231,18 @@ export interface ManifestHeader {
    * levels by code (`query.ts`'s `planView`). Read it through {@link featureCapGuard}.
    */
   readonly vertex_err?: {
-    readonly encoding?: string;
-    readonly units?: string;
-    readonly feature_cap?: boolean;
-  };
+    readonly encoding?: string
+    readonly units?: string
+    readonly feature_cap?: boolean
+  }
   /**
    * One `[min, max]` pair per manifest layer, in layer order: the range of feature
    * importance codes in that layer, descending (layer 0 holds the highest). Written beside
    * `vertex_err.feature_cap`. Untrusted shape: read it through {@link levelCodes}, which
    * answers `undefined` for anything malformed rather than failing the decode.
    */
-  readonly level_codes?: readonly (readonly [number, number])[];
-  readonly [key: string]: unknown;
+  readonly level_codes?: readonly (readonly [number, number])[]
+  readonly [key: string]: unknown
 }
 
 /**
@@ -250,49 +253,60 @@ export interface ManifestHeader {
  */
 export interface ManifestLayer {
   /** Row groups in this layer (n). */
-  readonly rowGroupCount: number;
+  readonly rowGroupCount: number
   /**
    * n+1 monotone non-decreasing 62-bit Hilbert indices, one per row group plus a
    * sentinel. Per FORMAT.md, entry `n` bounds the last row group (this layer's largest
    * Hilbert value + 1) — it is NOT the next layer's first value, since layers restart at
    * low Hilbert.
    */
-  readonly hilbertStart: BigInt64Array;
+  readonly hilbertStart: BigInt64Array
   /** Per-row-group arrays named in `header.fields`, each of length n. */
-  readonly fields: ReadonlyMap<string, ManifestFieldArray>;
+  readonly fields: ReadonlyMap<string, ManifestFieldArray>
 }
 
-export type ManifestMagic = "GPQM3";
+export type ManifestMagic = 'GPQM3'
 
 export interface Manifest {
-  readonly magic: ManifestMagic;
-  readonly header: ManifestHeader;
-  readonly layers: readonly ManifestLayer[];
+  readonly magic: ManifestMagic
+  readonly header: ManifestHeader
+  readonly layers: readonly ManifestLayer[]
 }
 
 /** LEB128 of zigzagged first-order deltas, narrowed to bigint (exact for any int64 value). */
-function decodeVarints(view: DataView, pos: number, count: number, sink: (i: number, value: bigint) => void): void {
-  let acc = 0n;
-  let p = pos;
+function decodeVarints(
+  view: DataView,
+  pos: number,
+  count: number,
+  sink: (i: number, value: bigint) => void
+): void {
+  let acc = 0n
+  let p = pos
   for (let i = 0; i < count; i++) {
-    let v = 0n;
-    let shift = 0n;
+    let v = 0n
+    let shift = 0n
     for (;;) {
-      const b = view.getUint8(p);
-      p += 1;
-      v |= BigInt(b & 0x7f) << shift;
-      if ((b & 0x80) === 0) break;
-      shift += 7n;
+      const b = view.getUint8(p)
+      p += 1
+      v |= BigInt(b & 0x7f) << shift
+      if ((b & 0x80) === 0) break
+      shift += 7n
     }
-    acc += (v >> 1n) ^ -(v & 1n);
-    sink(i, acc);
+    acc += (v >> 1n) ^ -(v & 1n)
+    sink(i, acc)
   }
 }
 
-function decodeVarintsBigInt(view: DataView, pos: number, count: number): BigInt64Array {
-  const out = new BigInt64Array(count);
-  decodeVarints(view, pos, count, (i, value) => { out[i] = value; });
-  return out;
+function decodeVarintsBigInt(
+  view: DataView,
+  pos: number,
+  count: number
+): BigInt64Array {
+  const out = new BigInt64Array(count)
+  decodeVarints(view, pos, count, (i, value) => {
+    out[i] = value
+  })
+  return out
 }
 
 /**
@@ -301,29 +315,47 @@ function decodeVarintsBigInt(view: DataView, pos: number, count: number): BigInt
  * documents as structurally bounded, and loud (throws) rather than silently wrong if a
  * real manifest ever violates that bound.
  */
-function decodeVarintsNumber(view: DataView, pos: number, count: number, field: string): Float64Array {
-  const out = new Float64Array(count);
-  decodeVarints(view, pos, count, (i, value) => { out[i] = toSafeNumber(value, field); });
-  return out;
+function decodeVarintsNumber(
+  view: DataView,
+  pos: number,
+  count: number,
+  field: string
+): Float64Array {
+  const out = new Float64Array(count)
+  decodeVarints(view, pos, count, (i, value) => {
+    out[i] = toSafeNumber(value, field)
+  })
+  return out
 }
 
-function decodeField(view: DataView, pos: number, count: number, spec: FieldSpec): ManifestFieldArray {
-  return spec.representation === "bigint"
-    ? { representation: "bigint", values: decodeVarintsBigInt(view, pos, count) }
-    : { representation: "number", values: decodeVarintsNumber(view, pos, count, spec.wire) };
+function decodeField(
+  view: DataView,
+  pos: number,
+  count: number,
+  spec: FieldSpec
+): ManifestFieldArray {
+  return spec.representation === 'bigint'
+    ? {
+        representation: 'bigint',
+        values: decodeVarintsBigInt(view, pos, count)
+      }
+    : {
+        representation: 'number',
+        values: decodeVarintsNumber(view, pos, count, spec.wire)
+      }
 }
 
 function readMagic(bytes: Uint8Array): string {
-  let s = "";
+  let s = ''
   for (let i = 0; i < 8; i++) {
     // Non-null: loop bound is fixed at 8 and callers guarantee byteLength >= 8.
-    s += String.fromCharCode(bytes[i]!);
+    s += String.fromCharCode(bytes[i]!)
   }
-  return s;
+  return s
 }
 
 function isStringArray(v: unknown): v is string[] {
-  return Array.isArray(v) && v.every((x) => typeof x === "string");
+  return Array.isArray(v) && v.every((x) => typeof x === 'string')
 }
 
 /**
@@ -333,62 +365,65 @@ function isStringArray(v: unknown): v is string[] {
  */
 export function decodeManifest(buffer: ArrayBuffer): Manifest {
   if (buffer.byteLength < 12) {
-    throw new Error("gpqm: buffer too short to contain a magic + header length");
+    throw new Error('gpqm: buffer too short to contain a magic + header length')
   }
-  const bytes = new Uint8Array(buffer);
-  const view = new DataView(buffer);
-  const magicStr = readMagic(bytes);
+  const bytes = new Uint8Array(buffer)
+  const view = new DataView(buffer)
+  const magicStr = readMagic(bytes)
   if (magicStr !== MAGIC) {
-    throw new Error(`gpqm: not a gpqm manifest (bad magic ${JSON.stringify(magicStr)})`);
+    throw new Error(
+      `gpqm: not a gpqm manifest (bad magic ${JSON.stringify(magicStr)})`
+    )
   }
-  const magic: ManifestMagic = "GPQM3";
+  const magic: ManifestMagic = 'GPQM3'
 
-  const hdrLen = view.getUint32(8, true);
-  const headerJson = new TextDecoder().decode(bytes.subarray(12, 12 + hdrLen));
-  const parsedHeader: unknown = JSON.parse(headerJson);
-  if (typeof parsedHeader !== "object" || parsedHeader === null) {
-    throw new Error("gpqm: header is not a JSON object");
+  const hdrLen = view.getUint32(8, true)
+  const headerJson = new TextDecoder().decode(bytes.subarray(12, 12 + hdrLen))
+  const parsedHeader: unknown = JSON.parse(headerJson)
+  if (typeof parsedHeader !== 'object' || parsedHeader === null) {
+    throw new Error('gpqm: header is not a JSON object')
   }
-  const headerRecord = parsedHeader as Record<string, unknown>;
-  const declaredFields = headerRecord["fields"];
+  const headerRecord = parsedHeader as Record<string, unknown>
+  const declaredFields = headerRecord['fields']
   if (!isStringArray(declaredFields)) {
-    throw new Error("gpqm: header.fields is required and must be a string array");
+    throw new Error(
+      'gpqm: header.fields is required and must be a string array'
+    )
   }
-  const fieldNames: readonly string[] = declaredFields;
-  const header = { ...headerRecord, fields: fieldNames } as ManifestHeader;
+  const fieldNames: readonly string[] = declaredFields
+  const header = { ...headerRecord, fields: fieldNames } as ManifestHeader
 
-  let pos = 12 + hdrLen;
-  const layers: ManifestLayer[] = [];
+  let pos = 12 + hdrLen
+  const layers: ManifestLayer[] = []
 
   while (pos < buffer.byteLength) {
-    const n = view.getUint32(pos, true);
-    pos += 4;
+    const n = view.getUint32(pos, true)
+    pos += 4
 
-    let hilbertStart: BigInt64Array;
-    const fields = new Map<string, ManifestFieldArray>();
+    const fields = new Map<string, ManifestFieldArray>()
 
-    let blen = view.getUint32(pos, true);
-    pos += 4;
-    const arrayStart = pos;
-    hilbertStart = decodeVarintsBigInt(view, arrayStart, n + 1);
+    let blen = view.getUint32(pos, true)
+    pos += 4
+    const arrayStart = pos
+    const hilbertStart = decodeVarintsBigInt(view, arrayStart, n + 1)
     // Advance by the declared byte length, not the decode loop's own bookkeeping — blen
     // is the wire contract (FORMAT.md); trusting it (rather than recomputing) is also
     // what lets a reader skip an array whose contents it doesn't need to decode.
-    pos = arrayStart + blen;
+    pos = arrayStart + blen
 
     for (const wire of fieldNames) {
-      blen = view.getUint32(pos, true);
-      pos += 4;
-      const spec = fieldSpecFor(wire);
-      const fieldStart = pos;
-      fields.set(wire, decodeField(view, fieldStart, n, spec));
-      pos = fieldStart + blen;
+      blen = view.getUint32(pos, true)
+      pos += 4
+      const spec = fieldSpecFor(wire)
+      const fieldStart = pos
+      fields.set(wire, decodeField(view, fieldStart, n, spec))
+      pos = fieldStart + blen
     }
 
-    layers.push({ rowGroupCount: n, hilbertStart, fields });
+    layers.push({ rowGroupCount: n, hilbertStart, fields })
   }
 
-  return { magic, header, layers };
+  return { magic, header, layers }
 }
 
 /** Look up a field by wire name, asserting it decoded at the given representation. Throws
@@ -398,45 +433,53 @@ export function decodeManifest(buffer: ArrayBuffer): Manifest {
 export function requireField(
   layer: ManifestLayer,
   wire: string,
-  representation: "bigint",
-): BigInt64Array;
+  representation: 'bigint'
+): BigInt64Array
 export function requireField(
   layer: ManifestLayer,
   wire: string,
-  representation: "number",
-): Float64Array;
+  representation: 'number'
+): Float64Array
 export function requireField(
   layer: ManifestLayer,
   wire: string,
-  representation: FieldRepresentation,
+  representation: FieldRepresentation
 ): BigInt64Array | Float64Array {
-  const field = layer.fields.get(wire);
+  const field = layer.fields.get(wire)
   if (!field) {
-    throw new Error(`gpqm: layer has no field "${wire}" (header.fields did not declare it)`);
+    throw new Error(
+      `gpqm: layer has no field "${wire}" (header.fields did not declare it)`
+    )
   }
   if (field.representation !== representation) {
-    throw new Error(`gpqm: field "${wire}" is ${field.representation}, not ${representation}`);
+    throw new Error(
+      `gpqm: field "${wire}" is ${field.representation}, not ${representation}`
+    )
   }
-  return field.values;
+  return field.values
 }
 
 /** Half-open byte range `[start, end)` of one row group's geometry column group. */
-export type GeometrySpan = readonly [start: number, end: number];
+export type GeometrySpan = readonly [start: number, end: number]
 
 /** Read one number out of a declared field, or `undefined` if the manifest does not
  *  declare it. Unlike {@link requireField} this is a probe, not an assertion: the two
  *  geometry layouts are alternatives, so "absent" is an expected answer. */
-function optionalNumberAt(layer: ManifestLayer, wire: string, i: number): number | undefined {
-  const field = layer.fields.get(wire);
-  if (!field) return undefined;
-  const value = field.values[i];
+function optionalNumberAt(
+  layer: ManifestLayer,
+  wire: string,
+  i: number
+): number | undefined {
+  const field = layer.fields.get(wire)
+  if (!field) return undefined
+  const value = field.values[i]
   if (value === undefined) {
     throw new Error(
       `gpqm: row group ${i} is out of range for field "${wire}" (this layer has ` +
-        `${layer.rowGroupCount} row groups)`,
-    );
+        `${layer.rowGroupCount} row groups)`
+    )
   }
-  return typeof value === "bigint" ? toSafeNumber(value, wire) : value;
+  return typeof value === 'bigint' ? toSafeNumber(value, wire) : value
 }
 
 /**
@@ -453,16 +496,16 @@ function optionalNumberAt(layer: ManifestLayer, wire: string, i: number): number
  * message says nothing about the manifest.
  */
 export function geometrySpan(layer: ManifestLayer, i: number): GeometrySpan {
-  const geomOffset = optionalNumberAt(layer, "byte_offset_geom", i);
-  const geomLength = optionalNumberAt(layer, "byte_length_geom", i);
+  const geomOffset = optionalNumberAt(layer, 'byte_offset_geom', i)
+  const geomLength = optionalNumberAt(layer, 'byte_length_geom', i)
   if (geomOffset !== undefined && geomLength !== undefined) {
-    return [geomOffset, geomOffset + geomLength];
+    return [geomOffset, geomOffset + geomLength]
   }
   throw new Error(
-    "gpqm: this layer declares no geometry byte range — expected " +
+    'gpqm: this layer declares no geometry byte range — expected ' +
       '"byte_offset_geom" + "byte_length_geom". Declared: ' +
-      `[${[...layer.fields.keys()].join(", ")}]`,
-  );
+      `[${[...layer.fields.keys()].join(', ')}]`
+  )
 }
 
 /**
@@ -483,16 +526,19 @@ export function geometrySpan(layer: ManifestLayer, i: number): GeometrySpan {
  * it stays right for whichever field set the manifest declares, including field sets a later
  * layout may add.
  */
-export function vertexErrSpan(layer: ManifestLayer, i: number): GeometrySpan | undefined {
-  const length = optionalNumberAt(layer, "byte_length_verr", i);
-  if (length === undefined || !(length > 0)) return undefined;
-  const [geomStart] = geometrySpan(layer, i);
-  return [geomStart - length, geomStart];
+export function vertexErrSpan(
+  layer: ManifestLayer,
+  i: number
+): GeometrySpan | undefined {
+  const length = optionalNumberAt(layer, 'byte_length_verr', i)
+  if (length === undefined || !(length > 0)) return undefined
+  const [geomStart] = geometrySpan(layer, i)
+  return [geomStart - length, geomStart]
 }
 
 /** The one `vertex_err` quantisation this reader understands (docs/FORMAT.md: "A reader
  *  that does not recognise the `encoding` string must not interpret the column"). */
-export const VERTEX_ERR_ENCODING = "log2x8";
+export const VERTEX_ERR_ENCODING = 'log2x8'
 
 /**
  * Whether a manifest header declares a `vertex_err` column THIS reader can decode.
@@ -506,9 +552,9 @@ export const VERTEX_ERR_ENCODING = "log2x8";
  * always a correct answer.
  */
 export function readableVertexErr(header: ManifestHeader): boolean {
-  const declared = header.vertex_err;
-  if (declared === null || typeof declared !== "object") return false;
-  return (declared as { encoding?: unknown }).encoding === VERTEX_ERR_ENCODING;
+  const declared = header.vertex_err
+  if (declared === null || typeof declared !== 'object') return false
+  return (declared as { encoding?: unknown }).encoding === VERTEX_ERR_ENCODING
 }
 
 /**
@@ -520,19 +566,24 @@ export function readableVertexErr(header: ManifestHeader): boolean {
  * fatal, exactly as an unknown `vertex_err` encoding is: without these the planner falls
  * back to the row budget alone, which is what every artifact without them gets anyway.
  */
-export function levelCodes(manifest: Manifest): readonly (readonly [number, number])[] | undefined {
-  const raw: unknown = manifest.header.level_codes;
-  if (!readableVertexErr(manifest.header) || !Array.isArray(raw)) return undefined;
-  if (raw.length !== manifest.layers.length || raw.length === 0) return undefined;
-  const code = (v: unknown): v is number => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 255;
-  let prevMax = Infinity;
+export function levelCodes(
+  manifest: Manifest
+): readonly (readonly [number, number])[] | undefined {
+  const raw: unknown = manifest.header.level_codes
+  if (!readableVertexErr(manifest.header) || !Array.isArray(raw))
+    return undefined
+  if (raw.length !== manifest.layers.length || raw.length === 0)
+    return undefined
+  const code = (v: unknown): v is number =>
+    Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 255
+  let prevMax = Infinity
   for (const pair of raw) {
-    if (!Array.isArray(pair) || pair.length !== 2) return undefined;
-    const [lo, hi] = pair as unknown[];
-    if (!code(lo) || !code(hi) || lo > hi || hi > prevMax) return undefined;
-    prevMax = hi;
+    if (!Array.isArray(pair) || pair.length !== 2) return undefined
+    const [lo, hi] = pair as unknown[]
+    if (!code(lo) || !code(hi) || lo > hi || hi > prevMax) return undefined
+    prevMax = hi
   }
-  return raw as readonly (readonly [number, number])[];
+  return raw as readonly (readonly [number, number])[]
 }
 
 /**
@@ -546,7 +597,12 @@ export function levelCodes(manifest: Manifest): readonly (readonly [number, numb
  * without layer 0's range there is no guard, and an unguarded hide can empty the map.
  */
 export function featureCapGuard(manifest: Manifest): number | undefined {
-  const declared = manifest.header.vertex_err;
-  if (declared === null || typeof declared !== "object" || declared.feature_cap !== true) return undefined;
-  return levelCodes(manifest)?.[0]?.[0];
+  const declared = manifest.header.vertex_err
+  if (
+    declared === null ||
+    typeof declared !== 'object' ||
+    declared.feature_cap !== true
+  )
+    return undefined
+  return levelCodes(manifest)?.[0]?.[0]
 }

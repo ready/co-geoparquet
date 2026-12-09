@@ -74,3 +74,6 @@ viewer/datasets.local.js
 
 # Local scratch space for spikes and experiments (downloaded data, renders, logs).
 .tmp/
+
+# The plain GeoParquet shapes (GAME results) the layer package's source test reads.
+!packages/layers/test/fixtures/*.parquet

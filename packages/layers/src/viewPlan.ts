@@ -5,8 +5,7 @@
  *
  * Fetching the actual row bytes is deliberately NOT this package's job: this package has
  * no Parquet-reading dependency (see the module docstring in `geoarrow.ts`). The caller
- * supplies {@link RowGroupFetcher}, typically backed by a Parquet reader such as
- * loaders.gl's `ParquetSource`, and reports back already-decoded columns as a {@link FeatureBatch}.
+ * supplies {@link RowGroupFetcher}, backed by `parquetReader.ts`, and reports back already-decoded columns as a {@link FeatureBatch}.
  *
  * That fetcher is called ONCE PER ROW GROUP, concurrently, never per coalesced run of
  * adjacent row groups. Coalescing here would cut HTTP requests, but a run's `[start, end)`
@@ -15,8 +14,8 @@
  * re-runs it (nested-object assembly over every vertex in the run) even though the bytes
  * were already cached. Per-row-group bounds are stable, so the caller's decode cache hits
  * for every group the new view has in common with the old one. Cutting HTTP requests is the
- * reader's job, below this one (`ParquetSource`'s `HttpFile` coalesces a row group's column
- * chunks into range reads), so coalescing here would buy nothing on the wire and cost the
+ * reader's job, below this one (`parquetReader.ts` reads a row group's column chunks in
+ * one range request), so coalescing here would buy nothing on the wire and cost the
  * cache its hit rate.
  *
  * Two entry points sit on one fetch engine (`streamParts`): {@link streamViewPlan} yields
@@ -24,19 +23,23 @@
  * first row group instead of waiting for the last, and {@link loadViewPlan} collects that
  * stream into one batch per LEVEL for callers that want the whole view at once.
  *
- * This module (like `geoarrow.ts`) is internal implementation detail, not exported from
- * `index.ts`'s public barrel -- `layers.ts`'s `COGeoParquetLayer` is the intended public
- * seam, and it deliberately does not surface geometry depth in its own props (see
+ * `COGeoParquetLayer` is the intended public seam, and it deliberately does not surface geometry depth in its own props (see
  * {@link loadViewPlan}'s docstring for how depth is inferred instead of passed around).
  */
-import type { Manifest, ManifestLayer } from "./manifest.js";
-import { requireField } from "./manifest.js";
-import { isAbort } from "./net.js";
-import { arrivals } from "./arrivals.js";
-import type { ViewPlan } from "./query.js";
-import type { FeatureBatch, GeometryDepth, VertexListKind } from "./geoarrow.js";
-import { buildRecordBatch, concatFeatureBatches, selectLevel, simplifyBatch } from "./geoarrow.js";
-import type { RecordBatch } from "apache-arrow";
+import { arrivals } from './arrivals.js'
+import {
+  buildRecordBatch,
+  concatFeatureBatches,
+  selectLevel,
+  simplifyBatch
+} from './geoarrow.js'
+import { requireField } from './manifest.js'
+import { isAbort } from './net.js'
+
+import type { FeatureBatch, GeometryDepth, VertexListKind } from './geoarrow.js'
+import type { Manifest, ManifestLayer } from './manifest.js'
+import type { ViewPlan } from './query.js'
+import type { RecordBatch } from 'apache-arrow'
 
 /** Fetch and decode ONE row group's rows (`[start, end)` in file row order) at a given
  *  LOD level. The caller (backed by whichever Parquet reader it chooses) is responsible
@@ -51,16 +54,19 @@ import type { RecordBatch } from "apache-arrow";
  *  `signal` is whatever was passed to {@link loadViewPlan}, forwarded unchanged. A fetcher
  *  that reads over the network should pass it to `fetch` so a superseded plan's reads are
  *  actually cancelled rather than merely ignored. */
-export type RowGroupFetcher = (
-  run: { level: number; start: number; end: number; signal?: AbortSignal },
-) => Promise<FeatureBatch>;
+export type RowGroupFetcher = (run: {
+  level: number
+  start: number
+  end: number
+  signal?: AbortSignal
+}) => Promise<FeatureBatch>
 
 /** Thrown by {@link loadViewPlan} when its `signal` aborts. Distinguishable from a real
  *  failure so a caller can drop it silently: a superseded plan is expected, not an error. */
 export class PlanAbortedError extends Error {
-  override readonly name = "PlanAbortedError";
-  constructor(message = "view plan aborted") {
-    super(message);
+  override readonly name = 'PlanAbortedError'
+  constructor(message = 'view plan aborted') {
+    super(message)
   }
 }
 
@@ -77,14 +83,14 @@ export class PlanAbortedError extends Error {
  * `cause` carries the original `AbortError`.
  */
 export class ForeignAbortError extends Error {
-  override readonly name = "ForeignAbortError";
+  override readonly name = 'ForeignAbortError'
   constructor(cause: unknown) {
     super(
-      "a row group read was cancelled by something other than this view plan, whose own " +
-        "signal is still live, so this view cannot be completed -- pan or zoom to plan " +
-        "the view again, or reload the page.",
-      { cause },
-    );
+      'a row group read was cancelled by something other than this view plan, whose own ' +
+        'signal is still live, so this view cannot be completed -- pan or zoom to plan ' +
+        'the view again, or reload the page.',
+      { cause }
+    )
   }
 }
 
@@ -92,14 +98,14 @@ export class ForeignAbortError extends Error {
  *  with, so a caller can test one thing instead of two. Deliberately FALSE for
  *  {@link ForeignAbortError}, which is a failure rather than this plan's cancellation. */
 export function isPlanAborted(e: unknown): boolean {
-  return e instanceof PlanAbortedError || isAbort(e);
+  return e instanceof PlanAbortedError || isAbort(e)
 }
 
 /** One LOD level's contribution to a drawable view: the level index and the Arrow
  *  RecordBatch a GeoArrow-consuming deck.gl layer draws for it. */
 export interface LevelBatch {
-  readonly level: number;
-  readonly batch: RecordBatch;
+  readonly level: number
+  readonly batch: RecordBatch
 }
 
 /**
@@ -115,11 +121,11 @@ export interface LevelBatch {
  * `data` object again and is not charged for a re-upload.
  */
 export interface DrawableRowGroup {
-  readonly level: number;
-  readonly group: number;
+  readonly level: number
+  readonly group: number
   /** Rows this row group contributes AFTER `lod_level` filtering, i.e. `batch.numRows`. */
-  readonly rows: number;
-  readonly batch: RecordBatch;
+  readonly rows: number
+  readonly batch: RecordBatch
   /**
    * The DECODED, UNSIMPLIFIED columns `batch` was built from -- level-filtered, but before
    * any `vertex_err` thinning -- or `null` where there are none to carry.
@@ -130,19 +136,16 @@ export interface DrawableRowGroup {
    * only with the file. `COGeoParquetLayer` keeps it for exactly that, and
    * {@link buildRowGroupBatch} is the function it rebuilds through.
    *
-   * `null` on the PLAIN-GeoParquet path (`plain.ts`), and only there: that path's Arrow
-   * batch comes straight out of loaders.gl's `ParquetSource` rather than being built from decoded columns,
-   * and there is nothing to rebuild it AT -- a file with no manifest declares no
-   * `vertex_err` quantisation, so thinning is off and the threshold is fixed at 0 (see
-   * `COGeoParquetLayer`'s `simplify` prop). {@link RowGroupBatch} is the narrower type
-   * every manifest-backed path yields, where it is always present.
+   * `null` only for a batch with nothing to rebuild from. A plain GeoParquet keeps its part,
+   * but declares no `vertex_err` quantisation, so its threshold stays 0 (see
+   * `COGeoParquetLayer`'s `simplify` prop).
    */
-  readonly part: FeatureBatch | null;
+  readonly part: FeatureBatch | null
   /** Vertices this row group DECODED, i.e. before thinning. */
-  readonly verticesDecoded: number;
+  readonly verticesDecoded: number
   /** Vertices `batch` actually carries -- equal to {@link verticesDecoded} whenever nothing
    *  was thinned (no `vertex_err` column, or a threshold nothing fell below). */
-  readonly verticesDrawn: number;
+  readonly verticesDrawn: number
 }
 
 /** A {@link DrawableRowGroup} that carries its decoded columns -- what every
@@ -151,7 +154,7 @@ export interface DrawableRowGroup {
  *  those two never has to null-check `part`, while the layer -- which also holds plain
  *  mode's `part`-less batches in the same map -- has one type that covers both. */
 export interface RowGroupBatch extends DrawableRowGroup {
-  readonly part: FeatureBatch;
+  readonly part: FeatureBatch
 }
 
 /** How much geometry thinning to apply when building a `RecordBatch`. */
@@ -161,20 +164,23 @@ export interface SimplifyOptions {
    * `geoarrow.ts`'s `qMinForZoom(zoom, pixels)`. Omitted or `0` draws every decoded vertex,
    * which is also what happens on any artifact that carries no `vertex_err` column.
    */
-  readonly qMin?: number;
+  readonly qMin?: number
   /**
    * Whether the artifact's innermost vertex lists are closed rings or open lines -- what
    * tells a depth-2 MultiLineString apart from a Polygon, which nesting depth alone cannot.
    * Omitted lets `geoarrow.ts`'s `simplifyBatch` fall back to depth; get it from a manifest
    * header with `vertexListKindFor(header.geometry_types, depth)`.
    */
-  readonly lists?: VertexListKind;
+  readonly lists?: VertexListKind
   /**
    * On a `vertex_err.feature_cap` artifact, layer 0's lowest importance code
    * (`manifest.ts`'s `featureCapGuard`): lines whose every code is below
    * `min(qMin, hideGuard)` are hidden rather than floored at their ends. Omitted never hides.
    */
-  readonly hideGuard?: number;
+  readonly hideGuard?: number
+  /** The geometry's `geoarrow.*` tag, when depth alone does not say (see
+   *  `geoarrow.ts`'s `buildRecordBatch`). */
+  readonly extensionName?: string
 }
 
 /**
@@ -196,9 +202,17 @@ function thinAndBuild(
   qMin: number,
   lists: VertexListKind | undefined,
   hideGuard?: number,
+  extensionName?: string
 ): { thinned: FeatureBatch; batch: RecordBatch } {
-  const thinned = simplifyBatch(part, qMin, lists, hideGuard);
-  return { thinned, batch: buildRecordBatch(depth ?? inferDepth(part.offsets.length), thinned) };
+  const thinned = simplifyBatch(part, qMin, lists, hideGuard)
+  const resolved = depth ?? inferDepth(part.offsets.length)
+  return {
+    thinned,
+    batch:
+      extensionName === undefined
+        ? buildRecordBatch(resolved, thinned)
+        : buildRecordBatch(resolved, thinned, extensionName)
+  }
 }
 
 export function buildRowGroupBatch(
@@ -206,9 +220,16 @@ export function buildRowGroupBatch(
   group: number,
   part: FeatureBatch,
   depth: GeometryDepth | undefined,
-  { qMin = 0, lists, hideGuard }: SimplifyOptions = {},
+  { qMin = 0, lists, hideGuard, extensionName }: SimplifyOptions = {}
 ): RowGroupBatch {
-  const { thinned, batch } = thinAndBuild(part, depth, qMin, lists, hideGuard);
+  const { thinned, batch } = thinAndBuild(
+    part,
+    depth,
+    qMin,
+    lists,
+    hideGuard,
+    extensionName
+  )
   return {
     level,
     group,
@@ -216,8 +237,8 @@ export function buildRowGroupBatch(
     batch,
     part,
     verticesDecoded: part.x.length,
-    verticesDrawn: thinned.x.length,
-  };
+    verticesDrawn: thinned.x.length
+  }
 }
 
 /** One row group's decoded rows, filtered to its level but not yet built into Arrow --
@@ -226,16 +247,19 @@ export function buildRowGroupBatch(
  *  concatenates a level's parts and builds one for the lot (so neither pays for the
  *  other's Arrow construction). */
 interface StreamedPart {
-  readonly level: number;
-  readonly group: number;
-  readonly part: FeatureBatch;
+  readonly level: number
+  readonly group: number
+  readonly part: FeatureBatch
 }
 
-function rowFields(layer: ManifestLayer): { rowStart: Float64Array; rowCount: Float64Array } {
+function rowFields(layer: ManifestLayer): {
+  rowStart: Float64Array
+  rowCount: Float64Array
+} {
   return {
-    rowStart: requireField(layer, "row_start", "number"),
-    rowCount: requireField(layer, "row_count", "number"),
-  };
+    rowStart: requireField(layer, 'row_start', 'number'),
+    rowCount: requireField(layer, 'row_count', 'number')
+  }
 }
 
 /**
@@ -251,13 +275,18 @@ function rowFields(layer: ManifestLayer): { rowStart: Float64Array; rowCount: Fl
  * than silently mis-building a geometry column.
  */
 function inferDepth(offsetsLength: number): GeometryDepth {
-  if (offsetsLength === 0 || offsetsLength === 1 || offsetsLength === 2 || offsetsLength === 3) {
-    return offsetsLength;
+  if (
+    offsetsLength === 0 ||
+    offsetsLength === 1 ||
+    offsetsLength === 2 ||
+    offsetsLength === 3
+  ) {
+    return offsetsLength
   }
   throw new Error(
     `view-plan: a fetched FeatureBatch has ${offsetsLength} offsets levels, which is not a ` +
-      "valid GeoArrow nesting depth (expected 0 Point .. 3 MultiPolygon)",
-  );
+      'valid GeoArrow nesting depth (expected 0 Point .. 3 MultiPolygon)'
+  )
 }
 
 /**
@@ -288,9 +317,9 @@ async function* streamParts(
   manifest: Manifest,
   plan: ViewPlan,
   fetchRowGroup: RowGroupFetcher,
-  signal?: AbortSignal,
+  signal?: AbortSignal
 ): AsyncGenerator<StreamedPart, void, void> {
-  if (signal?.aborted) throw new PlanAbortedError();
+  if (signal?.aborted) throw new PlanAbortedError()
 
   const stream = arrivals<StreamedPart>({
     signal,
@@ -305,32 +334,33 @@ async function* streamParts(
     // plan (see {@link ForeignAbortError}), and passing it on as an abort is what let a
     // superseded plan's cancellation kill the plan that replaced it, silently. It is a
     // failure, and it is named as one.
-    mapError: (e) => (isAbort(e) ? new ForeignAbortError(e) : e),
-  });
+    mapError: (e) => (isAbort(e) ? new ForeignAbortError(e) : e)
+  })
 
   dispatch: for (const { level, groups } of plan.picked) {
-    if (groups.length === 0) continue;
+    if (groups.length === 0) continue
     // Non-null: level comes from plan.picked, built in query.ts from
     // manifest.layers[level] directly, so it is always a valid index.
-    const layer = manifest.layers[level]!;
-    const { rowStart, rowCount } = rowFields(layer);
+    const layer = manifest.layers[level]!
+    const { rowStart, rowCount } = rowFields(layer)
     for (const group of groups) {
       // Checked before each dispatch, not once up front: a plan is hundreds of reads and a
       // view change lands while most of them are still unissued -- not issuing them is worth
       // far more than cancelling them afterwards (see `loadViewPlan`'s docstring). The drain
       // below then ends as an abort, not as a complete (but truncated) stream.
-      if (signal?.aborted) break dispatch;
+      if (signal?.aborted) break dispatch
       // Non-null: callers pass row-group indices that are valid for this layer, i.e.
       // within [0, rowStart.length) === [0, rowCount.length).
-      const start = rowStart[group]!;
-      const end = start + rowCount[group]!;
+      const start = rowStart[group]!
+      const end = start + rowCount[group]!
       stream.track(
-        fetchRowGroup(signal ? { level, start, end, signal } : { level, start, end })
-          .then((rows) => ({ level, group, part: selectLevel(rows, level) })),
-      );
+        fetchRowGroup(
+          signal ? { level, start, end, signal } : { level, start, end }
+        ).then((rows) => ({ level, group, part: selectLevel(rows, level) }))
+      )
     }
   }
-  yield* stream.drain();
+  yield* stream.drain()
 }
 
 /**
@@ -362,10 +392,15 @@ export async function* streamViewPlan(
   depth: GeometryDepth | undefined,
   fetchRowGroup: RowGroupFetcher,
   signal?: AbortSignal,
-  simplify: SimplifyOptions = {},
+  simplify: SimplifyOptions = {}
 ): AsyncGenerator<RowGroupBatch, void, void> {
-  for await (const { level, group, part } of streamParts(manifest, plan, fetchRowGroup, signal)) {
-    yield buildRowGroupBatch(level, group, part, depth, simplify);
+  for await (const { level, group, part } of streamParts(
+    manifest,
+    plan,
+    fetchRowGroup,
+    signal
+  )) {
+    yield buildRowGroupBatch(level, group, part, depth, simplify)
   }
 }
 
@@ -393,7 +428,7 @@ export async function* streamViewPlan(
  *
  * `depth` is normally left `undefined` so it is inferred from what `fetchRowGroup`
  * actually returns (see {@link inferDepth}) -- this is what lets a caller (notably
- * `layers.ts`'s `COGeoParquetLayer`) pick a geometry family without knowing the depth
+ * `COGeoParquetLayer.ts`'s `COGeoParquetLayer`) pick a geometry family without knowing the depth
  * up front, keeping "depth" out of any public API. Passing it explicitly is still
  * supported for callers that already know it (and is exercised by this module's own
  * tests, which pass an explicit depth).
@@ -404,7 +439,7 @@ export async function loadViewPlan(
   depth: GeometryDepth | undefined,
   fetchRowGroup: RowGroupFetcher,
   signal?: AbortSignal,
-  { qMin = 0, lists, hideGuard }: SimplifyOptions = {},
+  { qMin = 0, lists, hideGuard, extensionName }: SimplifyOptions = {}
 ): Promise<readonly LevelBatch[]> {
   // Collect the arrival-ordered stream, then re-impose plan order. Two orderings matter and
   // they are not the same one: `streamParts` hands parts over as the network delivers them,
@@ -413,29 +448,46 @@ export async function loadViewPlan(
   // reading the groups back in plan order is what re-imposes it. (Cancellation, and the
   // rule that a read rejecting after an abort is not an error, both live in `streamParts`;
   // an abort surfaces here as a `PlanAbortedError` thrown by the `for await`.)
-  const parts = new Map<string, FeatureBatch>();
-  for await (const { level, group, part } of streamParts(manifest, plan, fetchRowGroup, signal)) {
-    parts.set(`${level}:${group}`, part);
+  const parts = new Map<string, FeatureBatch>()
+  for await (const { level, group, part } of streamParts(
+    manifest,
+    plan,
+    fetchRowGroup,
+    signal
+  )) {
+    parts.set(`${level}:${group}`, part)
   }
 
-  const out: LevelBatch[] = [];
+  const out: LevelBatch[] = []
   for (const { level, groups } of plan.picked) {
-    if (groups.length === 0) continue;
+    if (groups.length === 0) continue
     const levelParts = groups.map((group) => {
-      const part = parts.get(`${level}:${group}`);
+      const part = parts.get(`${level}:${group}`)
       if (part === undefined) {
         // Unreachable: the stream yields every selected group exactly once or ends by
         // throwing. Checked rather than asserted because silently dropping a row group
         // would show up as missing geometry, not as an error.
-        throw new Error(`loadViewPlan: no batch arrived for level ${level} row group ${group}`);
+        throw new Error(
+          `loadViewPlan: no batch arrived for level ${level} row group ${group}`
+        )
       }
-      return part;
-    });
+      return part
+    })
     // `levelParts` is non-empty: `groups` was checked above, and there is one part per group.
     // Thinning AFTER the concat, not per part: the two give the same vertex set (the
     // threshold is per-vertex and the concat only renumbers offsets), and doing it once
     // over the merged batch means one pass instead of one per row group.
-    out.push({ level, batch: thinAndBuild(concatFeatureBatches(levelParts), depth, qMin, lists, hideGuard).batch });
+    out.push({
+      level,
+      batch: thinAndBuild(
+        concatFeatureBatches(levelParts),
+        depth,
+        qMin,
+        lists,
+        hideGuard,
+        extensionName
+      ).batch
+    })
   }
-  return out;
+  return out
 }

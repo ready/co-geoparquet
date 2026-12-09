@@ -21,79 +21,95 @@ export interface Arrivals<T> {
    * `signal` is still live ends the stream with that error; rejections after an abort are
    * the abort's own noise and are dropped.
    */
-  track(job: Promise<T | null>): void;
+  track(job: Promise<T | null>): void
   /** The tracked results, in the order they arrived. */
-  drain(): AsyncGenerator<T, void, void>;
+  drain(): AsyncGenerator<T, void, void>
 }
 
 export interface ArrivalsOptions {
-  readonly signal?: AbortSignal | undefined;
+  readonly signal?: AbortSignal | undefined
   /** An extra "stop now" condition checked alongside `signal.aborted` -- e.g. a source that
    *  was disposed while the stream was running. */
-  readonly stopped?: () => boolean;
+  readonly stopped?: () => boolean
   /** What the consumer sees on abort: the Error to throw, or `undefined` to end quietly. */
-  readonly onAbort: () => Error | undefined;
+  readonly onAbort: () => Error | undefined
   /** Re-labels a job's rejection before it is recorded as the failure. */
-  readonly mapError?: (error: unknown) => unknown;
+  readonly mapError?: (error: unknown) => unknown
 }
 
-export function arrivals<T>({ signal, stopped, onAbort, mapError }: ArrivalsOptions): Arrivals<T> {
-  const queue: T[] = [];
-  let outstanding = 0;
+export function arrivals<T>({
+  signal,
+  stopped,
+  onAbort,
+  mapError
+}: ArrivalsOptions): Arrivals<T> {
+  const queue: T[] = []
+  let outstanding = 0
   /** The first rejection seen, boxed so `undefined` stays "no failure yet". */
-  let failure: { readonly error: unknown } | undefined;
-  let wake: (() => void) | undefined;
+  let failure: { readonly error: unknown } | undefined
+  let wake: (() => void) | undefined
   const notify = (): void => {
-    const resume = wake;
-    wake = undefined;
-    resume?.();
-  };
-  const halted = (): boolean => (signal?.aborted ?? false) || (stopped?.() ?? false);
+    const resume = wake
+    wake = undefined
+    resume?.()
+  }
+  const halted = (): boolean =>
+    (signal?.aborted ?? false) || (stopped?.() ?? false)
 
   return {
     track(job) {
-      outstanding += 1;
-      job.then(
-        (item) => { if (item !== null) queue.push(item); },
-        (error: unknown) => {
-          if (failure === undefined && !halted()) {
-            failure = { error: mapError === undefined ? error : mapError(error) };
+      outstanding += 1
+      job
+        .then(
+          (item) => {
+            if (item !== null) queue.push(item)
+          },
+          (error: unknown) => {
+            if (failure === undefined && !halted()) {
+              failure = {
+                error: mapError === undefined ? error : mapError(error)
+              }
+            }
           }
-        },
-      ).finally(() => {
-        outstanding -= 1;
-        notify();
-      });
+        )
+        .finally(() => {
+          outstanding -= 1
+          notify()
+        })
     },
 
     async *drain() {
       // `signal`'s own abort event wakes a waiting consumer too, so a superseded stream ends
       // promptly even if the reads it is waiting on never settle (a torn-off range read may
       // simply never resolve).
-      const onAbortEvent = (): void => { notify(); };
-      signal?.addEventListener("abort", onAbortEvent);
+      const onAbortEvent = (): void => {
+        notify()
+      }
+      signal?.addEventListener('abort', onAbortEvent)
       try {
         for (;;) {
           if (halted()) {
-            const error = onAbort();
-            if (error !== undefined) throw error;
-            return;
+            const error = onAbort()
+            if (error !== undefined) throw error
+            return
           }
-          if (failure !== undefined) throw failure.error;
-          const next = queue.shift();
+          if (failure !== undefined) throw failure.error
+          const next = queue.shift()
           if (next !== undefined) {
-            yield next;
-            continue;
+            yield next
+            continue
           }
-          if (outstanding === 0) return;
-          await new Promise<void>((resolve) => { wake = resolve; });
+          if (outstanding === 0) return
+          await new Promise<void>((resolve) => {
+            wake = resolve
+          })
         }
       } finally {
         // Also runs when the consumer abandons the stream early (a `break` out of a
         // `for await`, or a layer that was removed): the in-flight jobs are `signal`'s to
         // cancel, but this listener must not outlive the generator.
-        signal?.removeEventListener("abort", onAbortEvent);
+        signal?.removeEventListener('abort', onAbortEvent)
       }
-    },
-  };
+    }
+  }
 }

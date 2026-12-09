@@ -3,13 +3,8 @@
  * stats overlay reads, the existence probe for a companion manifest, and the errors a
  * caller has to be able to tell apart (a superseded read vs a changed object).
  *
- * Deliberately dependency-free, so `@ready.net/co-geoparquet-layers`'s main entry point stays
- * free of a Parquet reader (see `index.ts`) and this module can be unit tested with a fake
- * `fetch` and no network at all.
- *
- * Range reads themselves belong to loaders.gl: both paths read through `ParquetSource`,
- * whose `HttpFile` sizes the object, coalesces ranges and checks every response against the
- * object's length and validators.
+ * Dependency-free, so it is unit tested with a fake `fetch`. The range reads themselves
+ * are `parquetReader.ts`'s.
  *
  * ## Concurrency: why the default is 8, and when to raise it
  *
@@ -28,7 +23,7 @@
 
 /** Range reads in flight at once, by default. See the module docstring for why 8 and when
  *  to raise it. */
-export const DEFAULT_CONCURRENCY = 8;
+export const DEFAULT_CONCURRENCY = 8
 
 /**
  * Cap how many jobs run at once.
@@ -39,20 +34,24 @@ export const DEFAULT_CONCURRENCY = 8;
  * done at issue time, which cancellation cannot undo. See the module docstring.
  */
 export function limiter(max: number): <T>(fn: () => Promise<T>) => Promise<T> {
-  let active = 0;
-  const queue: (() => Promise<unknown>)[] = [];
+  let active = 0
+  const queue: (() => Promise<unknown>)[] = []
   const pump = (): void => {
     while (active < max && queue.length) {
       // Non-null: `queue.length` was just checked.
-      const job = queue.shift()!;
-      active++;
-      void job().finally(() => { active--; pump(); });
+      const job = queue.shift()!
+      active++
+      void job().finally(() => {
+        active--
+        pump()
+      })
     }
-  };
-  return <T>(fn: () => Promise<T>): Promise<T> => new Promise<T>((resolve, reject) => {
-    queue.push(() => fn().then(resolve, reject));
-    pump();
-  });
+  }
+  return <T>(fn: () => Promise<T>): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      queue.push(() => fn().then(resolve, reject))
+      pump()
+    })
 }
 
 // ---- wire stats ----------------------------------------------------------------------
@@ -67,35 +66,41 @@ export function limiter(max: number): <T>(fn: () => Promise<T>) => Promise<T> {
  */
 export interface FetchStats {
   /** Requests ISSUED. */
-  requests: number;
+  requests: number
   /** Bytes requested, summed over responses -- what the format's "we fetched x% of the
    *  file" claim is measured against. */
-  bytes: number;
-  inflight: number;
-  peakInflight: number;
-  completed: number;
-  aborted: number;
-  failed: number;
+  bytes: number
+  inflight: number
+  peakInflight: number
+  completed: number
+  aborted: number
+  failed: number
   /** The object version reads are checked against, or `null` when the host exposed no
    *  `ETag` (cross-origin, unless it is listed in `Access-Control-Expose-Headers`). */
-  etag: string | null;
+  etag: string | null
   /** Whether that check is in force. See {@link EtagEnforcement}. */
-  etagEnforcement: EtagEnforcement;
+  etagEnforcement: EtagEnforcement
 }
 
 /** How reads are held to one version of the object: `response-etag` when every range
- *  response's `ETag` is compared with the one the object was opened at (loaders.gl's
- *  `HttpFile` does this, and fails the read when it differs), `unpinned` when the host
+ *  response's `ETag` is compared with the one the object was opened at (a mismatch
+ *  fails the read with {@link ObjectChangedError}), `unpinned` when the host
  *  exposed no `ETag` and only the object's length is checked. */
-export type EtagEnforcement = "response-etag" | "unpinned";
+export type EtagEnforcement = 'response-etag' | 'unpinned'
 
 /** A zeroed {@link FetchStats} checked against `etag` (`null` for an unpinned read). */
 export function createFetchStats(etag: string | null): FetchStats {
   return {
-    requests: 0, bytes: 0, inflight: 0, peakInflight: 0, completed: 0, aborted: 0, failed: 0,
+    requests: 0,
+    bytes: 0,
+    inflight: 0,
+    peakInflight: 0,
+    completed: 0,
+    aborted: 0,
+    failed: 0,
     etag,
-    etagEnforcement: etag === null ? "unpinned" : "response-etag",
-  };
+    etagEnforcement: etag === null ? 'unpinned' : 'response-etag'
+  }
 }
 
 // ---- the manifest probe --------------------------------------------------------------
@@ -104,7 +109,7 @@ export function createFetchStats(etag: string | null): FetchStats {
  *  cache but revalidates every entry with the server first (a `304` when nothing changed),
  *  whatever `Cache-Control` the host sent -- `immutable` included. `"reload"` skips the
  *  cache for the request and refreshes the entry with what the server answers. */
-export type FetchCacheMode = "no-cache" | "reload";
+export type FetchCacheMode = 'no-cache' | 'reload'
 
 /** The subset of `fetch` this module uses, so tests (and a caller that needs to add auth
  *  headers or route through a proxy) can supply their own. The global `fetch` satisfies
@@ -113,34 +118,34 @@ export type FetchCacheMode = "no-cache" | "reload";
 export type FetchLike = (
   url: string,
   init?: {
-    method?: string | undefined;
-    headers?: Record<string, string> | undefined;
-    signal?: AbortSignal | undefined;
-    cache?: FetchCacheMode | undefined;
-  },
+    method?: string | undefined
+    headers?: Record<string, string> | undefined
+    signal?: AbortSignal | undefined
+    cache?: FetchCacheMode | undefined
+  }
 ) => Promise<{
-  readonly status: number;
-  readonly ok: boolean;
-  readonly headers: { get(name: string): string | null };
-  arrayBuffer(): Promise<ArrayBuffer>;
-}>;
+  readonly status: number
+  readonly ok: boolean
+  readonly headers: { get(name: string): string | null }
+  arrayBuffer(): Promise<ArrayBuffer>
+}>
 
 /** `fetch`, with the init object rebuilt field by field: under
  *  `exactOptionalPropertyTypes` a `headers?: Record<string, string> | undefined` is not
  *  assignable to `RequestInit["headers"]`, and spreading would carry the `undefined`s
  *  through. */
 const defaultFetch: FetchLike = (url, init) => {
-  const request: RequestInit = {};
-  if (init?.method !== undefined) request.method = init.method;
-  if (init?.headers !== undefined) request.headers = init.headers;
-  if (init?.signal !== undefined) request.signal = init.signal;
-  if (init?.cache !== undefined) request.cache = init.cache;
-  return fetch(url, request);
-};
+  const request: RequestInit = {}
+  if (init?.method !== undefined) request.method = init.method
+  if (init?.headers !== undefined) request.headers = init.headers
+  if (init?.signal !== undefined) request.signal = init.signal
+  if (init?.cache !== undefined) request.cache = init.cache
+  return fetch(url, request)
+}
 
 export interface ObjectPresence {
-  readonly present: boolean;
-  readonly status: number | null;
+  readonly present: boolean
+  readonly status: number | null
 }
 
 /**
@@ -165,25 +170,33 @@ export interface ObjectPresence {
  */
 export async function probeExists(
   url: string,
-  { fetchImpl = defaultFetch, signal }: {
-    readonly fetchImpl?: FetchLike;
-    readonly signal?: AbortSignal | undefined;
-  } = {},
+  {
+    fetchImpl = defaultFetch,
+    signal
+  }: {
+    readonly fetchImpl?: FetchLike
+    readonly signal?: AbortSignal | undefined
+  } = {}
 ): Promise<ObjectPresence> {
-  const r = await oneByteGet(url, fetchImpl, signal);
+  const r = await oneByteGet(url, fetchImpl, signal)
   if (r !== undefined) {
-    if (r.status === 206 || r.status === 200) return { present: true, status: r.status };
+    if (r.status === 206 || r.status === 200)
+      return { present: true, status: r.status }
     if (r.status === 403 || r.status === 404 || r.status === 410) {
-      return { present: false, status: r.status };
+      return { present: false, status: r.status }
     }
   }
   // Anything else is not an answer about existence -- ask HEAD as well.
   try {
-    const h = await fetchImpl(url, { method: "HEAD", signal, cache: "no-cache" });
-    return { present: h.ok, status: h.status };
+    const h = await fetchImpl(url, {
+      method: 'HEAD',
+      signal,
+      cache: 'no-cache'
+    })
+    return { present: h.ok, status: h.status }
   } catch (e) {
-    if (isAbort(e)) throw e;
-    return { present: false, status: null };
+    if (isAbort(e)) throw e
+    return { present: false, status: null }
   }
 }
 
@@ -197,13 +210,17 @@ export async function probeExists(
 async function oneByteGet(
   url: string,
   fetchImpl: FetchLike,
-  signal: AbortSignal | undefined,
+  signal: AbortSignal | undefined
 ): Promise<Awaited<ReturnType<FetchLike>> | undefined> {
   try {
-    return await fetchImpl(url, { headers: { Range: "bytes=0-0" }, signal, cache: "no-cache" });
+    return await fetchImpl(url, {
+      headers: { Range: 'bytes=0-0' },
+      signal,
+      cache: 'no-cache'
+    })
   } catch (e) {
-    if (isAbort(e)) throw e;
-    return undefined;
+    if (isAbort(e)) throw e
+    return undefined
   }
 }
 
@@ -222,56 +239,53 @@ async function oneByteGet(
  * this is not.
  */
 export class ObjectChangedError extends Error {
-  override readonly name = "ObjectChangedError";
+  override readonly name = 'ObjectChangedError'
   /** The object whose version changed. */
-  readonly url: string;
+  readonly url: string
   /** The `ETag` this session opened the object at, or `null` when the host exposed none
    *  (the change was then seen in the object's length). */
-  readonly expected: string | null;
+  readonly expected: string | null
   /** What the server answered with, when it said. */
-  readonly received: string | null;
+  readonly received: string | null
 
-  constructor(url: string, expected: string | null, received: string | null, options?: { cause?: unknown }) {
+  constructor(
+    url: string,
+    expected: string | null,
+    received: string | null,
+    options?: { cause?: unknown }
+  ) {
     super(
       `${url} changed on the server while it was being read (opened at ` +
-        `${expected === null ? "a different length" : `ETag ${expected}`}, server now serves ` +
-        `${received ?? "a different version"}). Byte ranges already read are from the previous ` +
-        "version, so this view cannot be completed -- reload the page to read the new one.",
-      options,
-    );
-    this.url = url;
-    this.expected = expected;
-    this.received = received;
+        `${expected === null ? 'a different length' : `ETag ${expected}`}, server now serves ` +
+        `${received ?? 'a different version'}). Byte ranges already read are from the previous ` +
+        'version, so this view cannot be completed -- reload the page to read the new one.',
+      options
+    )
+    this.url = url
+    this.expected = expected
+    this.received = received
   }
-}
-
-/** loaders.gl's identity failures -- the object's length or validators changed, or a
- *  supplied footer does not match it -- as {@link ObjectChangedError}; anything else as is. */
-export function objectChanged(error: unknown, url: string, etag: string | null): unknown {
-  const message = error instanceof Error ? error.message : "";
-  if (!/HTTP file (length|ETag|Last-Modified value) changed|stale footer/.test(message)) return error;
-  return new ObjectChangedError(url, etag, null, { cause: error });
 }
 
 /** The `AbortError` a read throws when it notices its plan was superseded before it was
  *  issued -- shaped like the one a cancelled `fetch` rejects with, so {@link isAbort} and
  *  every caller treat the two alike. */
-export function abortError(message = "aborted"): Error {
-  const e = new Error(message);
-  e.name = "AbortError";
-  return e;
+export function abortError(message = 'aborted'): Error {
+  const e = new Error(message)
+  e.name = 'AbortError'
+  return e
 }
 
 /** True for the `AbortError` a cancelled `fetch` rejects with, and for the synthetic one
  *  {@link abortError} makes for a read whose plan was superseded before it was issued. */
 export function isAbort(e: unknown): boolean {
-  if (typeof e !== "object" || e === null) return false;
-  const { name, message } = e as { name?: unknown; message?: unknown };
+  if (typeof e !== 'object' || e === null) return false
+  const { name, message } = e as { name?: unknown; message?: unknown }
   // The one known false positive of the message heuristic below, and the one it must not
   // make: `view-plan.ts`'s `ForeignAbortError` reports a read cancelled by a plan OTHER
   // than the caller's, which is a failure to show precisely because it is not the caller's
   // cancellation -- and its message says "cancelled". Matched by name so this
   // module still imports nothing.
-  if (name === "ForeignAbortError") return false;
-  return name === "AbortError" || /abort/i.test(String(message ?? ""));
+  if (name === 'ForeignAbortError') return false
+  return name === 'AbortError' || /abort/i.test(String(message ?? ''))
 }

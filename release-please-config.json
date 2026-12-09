@@ -2,25 +2,15 @@
   "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
   "separate-pull-requests": false,
   "include-component-in-tag": true,
-  "bump-minor-pre-major": true,
-  "bump-patch-for-minor-pre-major": true,
   "packages": {
     "packages/layers": {
       "release-type": "node",
       "component": "co-geoparquet-layers",
       "package-name": "@ready.net/co-geoparquet-layers",
       "changelog-path": "CHANGELOG.md",
+      "release-as": "1.0.0",
       "extra-files": [
         "src/version.ts"
-      ]
-    },
-    "packages/write": {
-      "release-type": "python",
-      "component": "co-geoparquet",
-      "package-name": "co-geoparquet",
-      "changelog-path": "CHANGELOG.md",
-      "extra-files": [
-        "src/co_geoparquet/__init__.py"
       ]
     }
   }

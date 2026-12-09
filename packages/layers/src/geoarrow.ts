@@ -18,7 +18,7 @@
  *   2. Selecting which features belong at a given `lod_level` -- co-geoparquet's own semantics,
  *      not something any GeoArrow layer has an opinion about.
  *
- * Both operate on {@link FeatureBatch}, the reader-neutral shape `loaders-reader.ts` builds
+ * Both operate on {@link FeatureBatch}, the reader-neutral shape `parquetReader.ts` builds
  * from a decoded row range of the `geometry` column -- deliberately not a loaders.gl or
  * Arrow type, so this module needs no Parquet reader of its own. See `view-plan.ts` for the
  * piece that stitches this together with `query.ts`'s `planView`.
@@ -36,26 +36,42 @@
  * cast. This module's own exported functions return the precise `Data<Struct<...>>` /
  * `Data<List<...>>` types rather than lying via `ga.data.*`; callers handing a built
  * geometry column to an explicit `getPosition`/`getPath`/`getPolygon` accessor need a
- * cast at that seam (documented at the call site in `layers.ts`). Auto-inference (not
+ * cast at that seam (documented at the call site in `COGeoParquetLayer.ts`). Auto-inference (not
  * passing those accessors at all, letting the layer find the `geometry` column itself)
  * does not hit this mismatch, since it works off `ARROW:extension:name` field metadata,
  * not the narrower static type.
  */
-import type { DataType } from "apache-arrow";
 import {
-  Bool, Field, Float64, Int64, List, Null, RecordBatch, Schema, Struct, Uint8, Utf8,
-  makeData, vectorFromArray,
-} from "apache-arrow";
-import type { Data } from "apache-arrow";
-import { ORDER } from "./mercator.js";
+  Bool,
+  Field,
+  Float64,
+  Int64,
+  List,
+  Null,
+  RecordBatch,
+  Schema,
+  Struct,
+  Uint8,
+  Utf8,
+  makeData,
+  vectorFromArray
+} from 'apache-arrow'
+
+import { EXTENSION_NAME_BY_DEPTH, geoArrowType } from './geometryTypes.js'
+import { ORDER } from './mercator.js'
+
+import type { GeometryDepth, VertexListKind } from './geometryTypes.js'
+import type { DataType, Data } from 'apache-arrow'
 
 /** GeoArrow list-nesting depth of the `geometry` column: 0 = Point, 1 = LineString,
  *  2 = Polygon, 3 = MultiPolygon. Matches docs/FORMAT.md's "Output encoding". */
-import type { GeometryDepth, VertexListKind } from "./geometry-types.js";
-import { EXTENSION_NAME_BY_DEPTH, geoArrowType } from "./geometry-types.js";
 
-export type { GeometryDepth, GeometryFamily, VertexListKind } from "./geometry-types.js";
-export { EXTENSION_NAME_BY_DEPTH, FAMILY_BY_DEPTH } from "./geometry-types.js";
+export type {
+  GeometryDepth,
+  GeometryFamily,
+  VertexListKind
+} from './geometryTypes.js'
+export { EXTENSION_NAME_BY_DEPTH, FAMILY_BY_DEPTH } from './geometryTypes.js'
 
 /**
  * Decoded columns for one batch of features, in the shape any Parquet reader hands back
@@ -71,13 +87,13 @@ export { EXTENSION_NAME_BY_DEPTH, FAMILY_BY_DEPTH } from "./geometry-types.js";
  * this batch, monotone non-decreasing.
  */
 export interface FeatureBatch {
-  readonly lodLevel: Uint8Array;
-  readonly x: Float64Array;
-  readonly y: Float64Array;
-  readonly offsets: readonly Int32Array[];
+  readonly lodLevel: Uint8Array
+  readonly x: Float64Array
+  readonly y: Float64Array
+  readonly offsets: readonly Int32Array[]
   /**
-   * Passthrough ATTRIBUTE columns a caller asked to carry (`createLoadersFetcher({ columns })`
-   * in `loaders-reader.ts`), one entry per column, each aligned with
+   * Passthrough ATTRIBUTE columns a caller asked to carry (`createParquetFetcher({ columns })`
+   * in `parquetReader.ts`), one entry per column, each aligned with
    * `lodLevel` -- i.e. one value per FEATURE, not per vertex. Absent (the default) is
    * geometry-only, which is what every read did before attributes existed.
    *
@@ -88,11 +104,11 @@ export interface FeatureBatch {
    * decoded values, or a typed array -- and Arrow construction happens exactly once, at the
    * end, where the schema is being built anyway.
    */
-  readonly attributes?: ReadonlyMap<string, AttributeColumn> | undefined;
+  readonly attributes?: ReadonlyMap<string, AttributeColumn> | undefined
   /**
    * The OPTIONAL `vertex_err` column, one value per VERTEX and aligned index-for-index with
    * `x`/`y` -- present only on an artifact built with `vertex_err=True` / `--vertex-err`
-   * whose reader asked for it (`createLoadersFetcher({ vertexErr })` in `loaders-reader.ts`).
+   * whose reader asked for it (`createParquetFetcher({ vertexErr })` in `parquetReader.ts`).
    *
    * Each value is that vertex's Douglas-Peucker deviation, quantised per docs/FORMAT.md's
    * "`vertex_err`" wire contract: `255` = {@link VERTEX_ERR_KEEP}, "never drop" (a ring's
@@ -105,27 +121,31 @@ export interface FeatureBatch {
    * Absent is the normal case and costs nothing: every consumer of a `FeatureBatch` treats
    * "no column" as "nothing to thin".
    */
-  readonly vertexErr?: Uint8Array | undefined;
+  readonly vertexErr?: Uint8Array | undefined
 }
 
 /** The reserved `vertex_err` code meaning "never drop this vertex" -- a ring's first and
  *  last vertex, and every vertex of a ring too short to have an interior. Kept distinct
  *  from 254 (a merely enormous error) precisely so a reader can tell a MANDATORY vertex
  *  from a large one; see docs/FORMAT.md's "`vertex_err`". */
-export const VERTEX_ERR_KEEP = 255;
+export const VERTEX_ERR_KEEP = 255
 
-/** One decoded attribute column: per-feature values. `loaders-reader.ts` yields ordinary JS
+/** One decoded attribute column: per-feature values. `parquetReader.ts` yields ordinary JS
  *  arrays (of `number`, `string`, `boolean`, `bigint`, `Date`, or `null`); a typed array
  *  works too, which {@link buildRecordBatch} handles. */
-export type AttributeColumn = ArrayLike<unknown>;
+export type AttributeColumn = ArrayLike<unknown>
 
 /** Number of items {@link FeatureBatch} carries at nesting `level` (0 = outermost,
  *  matching `offsets[level]`; `level === depth` is the virtual vertex level, sized by
  *  `x`/`y` directly rather than an offsets array). */
-function sizeAtLevel(batch: FeatureBatch, level: number, depth: number): number {
-  if (level === depth) return batch.x.length;
+function sizeAtLevel(
+  batch: FeatureBatch,
+  level: number,
+  depth: number
+): number {
+  if (level === depth) return batch.x.length
   // Non-null: callers only pass level < depth === batch.offsets.length.
-  return batch.offsets[level]!.length - 1;
+  return batch.offsets[level]!.length - 1
 }
 
 /**
@@ -145,73 +165,90 @@ function gatherRanges(
   ranges: readonly (readonly [number, number])[],
   x: Float64Array,
   y: Float64Array,
-  vertexErr?: Uint8Array | undefined,
-): { offsets: Int32Array[]; x: Float64Array; y: Float64Array; vertexErr?: Uint8Array } {
+  vertexErr?: Uint8Array | undefined
+): {
+  offsets: Int32Array[]
+  x: Float64Array
+  y: Float64Array
+  vertexErr?: Uint8Array
+} {
   if (depthIdx >= offsetsChain.length) {
-    let total = 0;
-    for (const [s, e] of ranges) total += e - s;
-    const outX = new Float64Array(total);
-    const outY = new Float64Array(total);
-    const outErr = vertexErr === undefined ? undefined : new Uint8Array(total);
-    let o = 0;
+    let total = 0
+    for (const [s, e] of ranges) total += e - s
+    const outX = new Float64Array(total)
+    const outY = new Float64Array(total)
+    const outErr = vertexErr === undefined ? undefined : new Uint8Array(total)
+    let o = 0
     for (const [s, e] of ranges) {
-      outX.set(x.subarray(s, e), o);
-      outY.set(y.subarray(s, e), o);
-      outErr?.set(vertexErr!.subarray(s, e), o);
-      o += e - s;
+      outX.set(x.subarray(s, e), o)
+      outY.set(y.subarray(s, e), o)
+      outErr?.set(vertexErr!.subarray(s, e), o)
+      o += e - s
     }
-    return { offsets: [], x: outX, y: outY, ...(outErr === undefined ? {} : { vertexErr: outErr }) };
+    return {
+      offsets: [],
+      x: outX,
+      y: outY,
+      ...(outErr === undefined ? {} : { vertexErr: outErr })
+    }
   }
   // Non-null: depthIdx < offsetsChain.length here (the `if` above returned otherwise).
-  const childOffsets = offsetsChain[depthIdx]!;
+  const childOffsets = offsetsChain[depthIdx]!
   // `newOffsets` needs one entry PER INDIVIDUAL CHILD ITEM across all of `ranges`, not
   // one per range: a range can span several child items at once (e.g. a kept feature's
   // ring-index range [0,2) covers 2 rings), and each of those still needs its own
   // boundary in the offsets array we're building for this level -- collapsing them
   // into a single entry per input range silently merged a polygon's separate rings
   // (and, at depth 3, a MultiPolygon's separate parts) into one.
-  let totalItems = 0;
-  for (const [s, e] of ranges) totalItems += e - s;
-  const newOffsets = new Int32Array(totalItems + 1);
-  const childRanges: [number, number][] = [];
-  let idx = 0;
-  let acc = 0;
+  let totalItems = 0
+  for (const [s, e] of ranges) totalItems += e - s
+  const newOffsets = new Int32Array(totalItems + 1)
+  const childRanges: [number, number][] = []
+  let idx = 0
+  let acc = 0
   for (const [s, e] of ranges) {
     for (let k = s; k < e; k++) {
-      newOffsets[idx] = acc;
-      idx += 1;
+      newOffsets[idx] = acc
+      idx += 1
       // Non-null: k is within [s, e) which callers guarantee is within childOffsets'
       // valid range (k+1 <= childOffsets.length - 1).
-      const a = childOffsets[k]!;
-      const b = childOffsets[k + 1]!;
-      childRanges.push([a, b]);
-      acc += b - a;
+      const a = childOffsets[k]!
+      const b = childOffsets[k + 1]!
+      childRanges.push([a, b])
+      acc += b - a
     }
   }
-  newOffsets[idx] = acc;
-  const inner = gatherRanges(offsetsChain, depthIdx + 1, childRanges, x, y, vertexErr);
+  newOffsets[idx] = acc
+  const inner = gatherRanges(
+    offsetsChain,
+    depthIdx + 1,
+    childRanges,
+    x,
+    y,
+    vertexErr
+  )
   return {
     offsets: [newOffsets, ...inner.offsets],
     x: inner.x,
     y: inner.y,
-    ...(inner.vertexErr === undefined ? {} : { vertexErr: inner.vertexErr }),
-  };
+    ...(inner.vertexErr === undefined ? {} : { vertexErr: inner.vertexErr })
+  }
 }
 
 /** The attribute columns of `batch`, restricted to the feature indices in `keep` (in that
  *  order), or `undefined` when the batch carries none. */
 function gatherAttributes(
   attributes: ReadonlyMap<string, AttributeColumn> | undefined,
-  keep: readonly number[],
+  keep: readonly number[]
 ): Map<string, AttributeColumn> | undefined {
-  if (attributes === undefined || attributes.size === 0) return undefined;
-  const out = new Map<string, AttributeColumn>();
+  if (attributes === undefined || attributes.size === 0) return undefined
+  const out = new Map<string, AttributeColumn>()
   for (const [name, column] of attributes) {
-    const picked = new Array<unknown>(keep.length);
-    for (let i = 0; i < keep.length; i++) picked[i] = column[keep[i]!];
-    out.set(name, picked);
+    const picked = new Array<unknown>(keep.length)
+    for (let i = 0; i < keep.length; i++) picked[i] = column[keep[i]!]
+    out.set(name, picked)
   }
-  return out;
+  return out
 }
 
 /**
@@ -233,31 +270,42 @@ function gatherAttributes(
  * caller keying GPU uploads off the built batch benefits from.)
  */
 export function selectLevel(batch: FeatureBatch, level: number): FeatureBatch {
-  let allAtLevel = true;
+  let allAtLevel = true
   for (let i = 0; i < batch.lodLevel.length; i++) {
-    if (batch.lodLevel[i] !== level) { allAtLevel = false; break; }
+    if (batch.lodLevel[i] !== level) {
+      allAtLevel = false
+      break
+    }
   }
-  if (allAtLevel) return batch;
+  if (allAtLevel) return batch
 
-  const keep: number[] = [];
+  const keep: number[] = []
   for (let i = 0; i < batch.lodLevel.length; i++) {
-    if (batch.lodLevel[i] === level) keep.push(i);
+    if (batch.lodLevel[i] === level) keep.push(i)
   }
-  const attributes = gatherAttributes(batch.attributes, keep);
+  const attributes = gatherAttributes(batch.attributes, keep)
 
   // One unit range per kept FEATURE: `gatherRanges` walks the offsets chain from there, so
   // the same indices that select attributes above select geometry here. At depth 0 the
   // chain is empty and the ranges select vertices directly, which is the point case.
   const gathered = gatherRanges(
-    batch.offsets, 0, keep.map((i) => [i, i + 1] as const), batch.x, batch.y, batch.vertexErr);
+    batch.offsets,
+    0,
+    keep.map((i) => [i, i + 1] as const),
+    batch.x,
+    batch.y,
+    batch.vertexErr
+  )
   return {
     lodLevel: new Uint8Array(keep.length).fill(level),
     x: gathered.x,
     y: gathered.y,
     offsets: gathered.offsets,
     ...(attributes === undefined ? {} : { attributes }),
-    ...(gathered.vertexErr === undefined ? {} : { vertexErr: gathered.vertexErr }),
-  };
+    ...(gathered.vertexErr === undefined
+      ? {}
+      : { vertexErr: gathered.vertexErr })
+  }
 }
 
 /** The attribute columns of `parts`, concatenated in order. Throws when the parts disagree
@@ -265,101 +313,111 @@ export function selectLevel(batch: FeatureBatch, level: number): FeatureBatch {
  *  `columns` list, so a mismatch is a bug, and filling the gap with nulls would hide it
  *  behind a column that silently renders as "no data" for part of the view. */
 function concatAttributes(
-  parts: readonly FeatureBatch[],
+  parts: readonly FeatureBatch[]
 ): Map<string, AttributeColumn> | undefined {
   // Non-null: callers only call this with a non-empty `parts`.
-  const first = parts[0]!.attributes;
+  const first = parts[0]!.attributes
   if (first === undefined || first.size === 0) {
-    const rogue = parts.findIndex((p) => p.attributes !== undefined && p.attributes.size > 0);
+    const rogue = parts.findIndex(
+      (p) => p.attributes !== undefined && p.attributes.size > 0
+    )
     if (rogue > 0) {
       throw new Error(
         `geoarrow: batch 0 carries no attribute columns but batch ${rogue} carries ` +
-          `[${[...parts[rogue]!.attributes!.keys()].join(", ")}] -- these batches did not come ` +
-          "from the same read",
-      );
+          `[${[...parts[rogue]!.attributes!.keys()].join(', ')}] -- these batches did not come ` +
+          'from the same read'
+      )
     }
-    return undefined;
+    return undefined
   }
-  const out = new Map<string, AttributeColumn>();
+  const out = new Map<string, AttributeColumn>()
   for (const name of first.keys()) {
-    const merged: unknown[] = [];
+    const merged: unknown[] = []
     for (const part of parts) {
-      const column = part.attributes?.get(name);
+      const column = part.attributes?.get(name)
       if (column === undefined) {
         throw new Error(
           `geoarrow: attribute column "${name}" is missing from one of the batches being ` +
-            "concatenated -- these batches did not come from the same read",
-        );
+            'concatenated -- these batches did not come from the same read'
+        )
       }
       if (column.length !== part.lodLevel.length) {
         throw new Error(
           `geoarrow: attribute column "${name}" has ${column.length} values for a batch of ` +
-            `${part.lodLevel.length} features`,
-        );
+            `${part.lodLevel.length} features`
+        )
       }
-      for (let i = 0; i < column.length; i++) merged.push(column[i]);
+      for (let i = 0; i < column.length; i++) merged.push(column[i])
     }
-    out.set(name, merged);
+    out.set(name, merged)
   }
-  return out;
+  return out
 }
 
 /** Merge multiple {@link FeatureBatch} values (e.g. one per fetched row group) into one,
  *  renumbering every offsets level so it indexes into the concatenated arrays, and
  *  concatenating any attribute columns alongside. */
-export function concatFeatureBatches(parts: readonly FeatureBatch[]): FeatureBatch {
+export function concatFeatureBatches(
+  parts: readonly FeatureBatch[]
+): FeatureBatch {
   // Non-null: callers only call this with a non-empty `parts`.
-  if (parts.length === 1) return parts[0]!;
-  const attributes = concatAttributes(parts);
-  const totalFeatures = parts.reduce((a, p) => a + p.lodLevel.length, 0);
-  const lodLevel = new Uint8Array(totalFeatures);
-  let fo = 0;
+  if (parts.length === 1) return parts[0]!
+  const attributes = concatAttributes(parts)
+  const totalFeatures = parts.reduce((a, p) => a + p.lodLevel.length, 0)
+  const lodLevel = new Uint8Array(totalFeatures)
+  let fo = 0
   for (const p of parts) {
-    lodLevel.set(p.lodLevel, fo);
-    fo += p.lodLevel.length;
+    lodLevel.set(p.lodLevel, fo)
+    fo += p.lodLevel.length
   }
 
-  const totalCoords = parts.reduce((a, p) => a + p.x.length, 0);
-  const x = new Float64Array(totalCoords);
-  const y = new Float64Array(totalCoords);
+  const totalCoords = parts.reduce((a, p) => a + p.x.length, 0)
+  const x = new Float64Array(totalCoords)
+  const y = new Float64Array(totalCoords)
   // All-or-nothing, unlike `attributes` (which throws on a mismatch): `vertex_err` is an
   // OPTIONAL column, so one part carrying it and another not is a legitimate shape -- a
   // manifest whose layers do not all declare `byte_length_verr`, say. Filling the gap with
   // a default would be a per-vertex error nobody measured, and thresholding it would drop
   // real geometry, so the merged batch simply has no column and thinning becomes the
   // documented no-op.
-  const withErr = parts.every((p) => p.vertexErr !== undefined);
-  const vertexErr = withErr ? new Uint8Array(totalCoords) : undefined;
-  let co = 0;
+  const withErr = parts.every((p) => p.vertexErr !== undefined)
+  const vertexErr = withErr ? new Uint8Array(totalCoords) : undefined
+  let co = 0
   for (const p of parts) {
-    x.set(p.x, co);
-    y.set(p.y, co);
-    vertexErr?.set(p.vertexErr!, co);
-    co += p.x.length;
+    x.set(p.x, co)
+    y.set(p.y, co)
+    vertexErr?.set(p.vertexErr!, co)
+    co += p.x.length
   }
 
   // Non-null: parts is non-empty (checked above).
-  const depth = parts[0]!.offsets.length;
-  const offsets: Int32Array[] = [];
+  const depth = parts[0]!.offsets.length
+  const offsets: Int32Array[] = []
   for (let level = 0; level < depth; level++) {
-    const totalAtLevel = parts.reduce((a, p) => a + sizeAtLevel(p, level, depth), 0);
-    const merged = new Int32Array(totalAtLevel + 1);
-    let idx = 0;
-    let base = 0;
+    const totalAtLevel = parts.reduce(
+      (a, p) => a + sizeAtLevel(p, level, depth),
+      0
+    )
+    const merged = new Int32Array(totalAtLevel + 1)
+    let idx = 0
+    let base = 0
     for (const p of parts) {
       // Non-null: level < depth === p.offsets.length.
-      const arr = p.offsets[level]!;
-      for (let i = 0; i < arr.length - 1; i++) merged[idx++] = arr[i]! + base;
-      base += sizeAtLevel(p, level + 1, depth);
+      const arr = p.offsets[level]!
+      for (let i = 0; i < arr.length - 1; i++) merged[idx++] = arr[i]! + base
+      base += sizeAtLevel(p, level + 1, depth)
     }
-    merged[idx] = base;
-    offsets.push(merged);
+    merged[idx] = base
+    offsets.push(merged)
   }
   return {
-    lodLevel, x, y, offsets,
+    lodLevel,
+    x,
+    y,
+    offsets,
     ...(attributes === undefined ? {} : { attributes }),
-    ...(vertexErr === undefined ? {} : { vertexErr }),
-  };
+    ...(vertexErr === undefined ? {} : { vertexErr })
+  }
 }
 
 // ---- thinning by zoom ------------------------------------------------------------------
@@ -399,18 +457,21 @@ export function concatFeatureBatches(parts: readonly FeatureBatch[]): FeatureBat
  * row group's Arrow batch and re-uploads its GPU buffers to produce an identical picture.
  *
  * `undefined` header -- a manifest-less read -- is also unlicensed, for the same reason and
- * as `plain.ts` documents.
+ * as `parquetReader.ts` documents.
  */
 export function thinningLicensed(
-  header: { readonly vertex_err?: unknown } | null | undefined,
+  header: { readonly vertex_err?: unknown } | null | undefined
 ): boolean {
-  return header != null && header.vertex_err !== undefined;
+  return header != null && header.vertex_err !== undefined
 }
 
 export function qMinForZoom(zoom: number, pixels: number): number {
-  const tGrid = (pixels * 2 ** ORDER) / (256 * 2 ** zoom);
-  if (!Number.isFinite(tGrid)) return VERTEX_ERR_KEEP;
-  return Math.min(VERTEX_ERR_KEEP, Math.max(0, Math.round(8 * Math.log2(1 + tGrid))));
+  const tGrid = (pixels * 2 ** ORDER) / (256 * 2 ** zoom)
+  if (!Number.isFinite(tGrid)) return VERTEX_ERR_KEEP
+  return Math.min(
+    VERTEX_ERR_KEEP,
+    Math.max(0, Math.round(8 * Math.log2(1 + tGrid)))
+  )
 }
 
 /**
@@ -425,21 +486,21 @@ export function qMinForZoom(zoom: number, pixels: number): number {
  * not have to know any batch's depth to do it.
  */
 export function vertexListKindFromTypes(
-  types: readonly string[] | undefined,
+  types: readonly string[] | undefined
 ): VertexListKind | undefined {
-  if (types === undefined || types.length === 0) return undefined;
-  let rings = false;
-  let lines = false;
+  if (types === undefined || types.length === 0) return undefined
+  let rings = false
+  let lines = false
   for (const type of types) {
-    const lists = geoArrowType(type)?.lists;
-    if (lists === "rings") rings = true;
-    else if (lists === "lines") lines = true;
+    const lists = geoArrowType(type)?.lists
+    if (lists === 'rings') rings = true
+    else if (lists === 'lines') lines = true
   }
   // Both kinds at once is ambiguous, and the tie goes to depth for the same reason the
   // absent case does: a ring floor on a line only over-keeps two vertices, while a line
   // floor on a ring leaves a sliver.
-  if (rings === lines) return undefined;
-  return rings ? "rings" : "lines";
+  if (rings === lines) return undefined
+  return rings ? 'rings' : 'lines'
 }
 
 /** {@link vertexListKindFromTypes} with nesting `depth` as the fallback: depth 0-1 cannot be
@@ -448,9 +509,9 @@ export function vertexListKindFromTypes(
  *  internally, exported so a caller can see the answer it will get. */
 export function vertexListKindFor(
   types: readonly string[] | undefined,
-  depth: number,
+  depth: number
 ): VertexListKind {
-  return vertexListKindFromTypes(types) ?? (depth >= 2 ? "rings" : "lines");
+  return vertexListKindFromTypes(types) ?? (depth >= 2 ? 'rings' : 'lines')
 }
 
 /**
@@ -547,130 +608,158 @@ export function simplifyBatch(
   batch: FeatureBatch,
   qMin: number,
   lists?: VertexListKind,
-  hideGuard?: number,
+  hideGuard?: number
 ): FeatureBatch {
-  const err = batch.vertexErr;
+  const err = batch.vertexErr
   // The two "nothing to do" tests that need nothing but the arguments come FIRST, so a
   // caller that is not thinning at all (`simplify: false`, or any artifact without the
   // column) does not so much as read `offsets` -- which is what keeps this an exact
   // pass-through for an artifact that carries no `vertex_err` column.
-  if (err === undefined || qMin <= 0) return batch;
-  const depth = batch.offsets.length;
-  if (depth === 0) return batch;
+  if (err === undefined || qMin <= 0) return batch
+  const depth = batch.offsets.length
+  if (depth === 0) return batch
 
   // A ring needs 4 vertices to enclose anything (first == last); a line needs 2, which the
   // 255 sentinels guarantee it always has. Depth 0-1 can never be a closed ring whatever a
   // caller passes, since a Polygon is depth 2 -- so `lists` can only ever LOWER the floor,
   // never raise it past what the nesting admits.
-  const ringed = depth >= 2 && lists !== "lines";
-  const minVertices = ringed ? 4 : 2;
+  const ringed = depth >= 2 && lists !== 'lines'
+  const minVertices = ringed ? 4 : 2
   // Lines whose every code is below this are hidden outright; 0 (never) without a guard.
-  const qHide = ringed || hideGuard === undefined ? 0 : Math.min(qMin, hideGuard);
-  const inner = batch.offsets[depth - 1]!;
-  const keep = new Uint8Array(batch.x.length);
+  const qHide =
+    ringed || hideGuard === undefined ? 0 : Math.min(qMin, hideGuard)
+  const inner = batch.offsets[depth - 1]!
+  const keep = new Uint8Array(batch.x.length)
   /** Reused across lists, so the floor does not allocate per ring over a million-vertex
    *  batch. Holds candidate indices while they are ranked. */
-  const ranked: number[] = [];
+  const ranked: number[] = []
   /** Vertices the THRESHOLD removed, before the floor gave any back -- a cheap "is this an
    *  identity?" pre-check, not the final count. */
-  let thresholdDropped = 0;
+  let thresholdDropped = 0
 
   for (let l = 0; l < inner.length - 1; l++) {
-    const from = inner[l]!;
-    const to = inner[l + 1]!;
-    if (to <= from) continue;
+    const from = inner[l]!
+    const to = inner[l + 1]!
+    if (to <= from) continue
     if (qHide > 0) {
-      let max = 0;
-      for (let v = from; v < to; v++) if (err[v]! > max) max = err[v]!;
-      if (max < qHide) { thresholdDropped += to - from; continue; }
+      let max = 0
+      for (let v = from; v < to; v++) if (err[v]! > max) max = err[v]!
+      if (max < qHide) {
+        thresholdDropped += to - from
+        continue
+      }
     }
-    let kept = 0;
+    let kept = 0
     for (let v = from; v < to; v++) {
-      if (err[v]! >= qMin) { keep[v] = 1; kept += 1; }
+      if (err[v]! >= qMin) {
+        keep[v] = 1
+        kept += 1
+      }
     }
-    if (kept === to - from) continue;          // nothing thinned: leave it exactly as it was
-    thresholdDropped += (to - from) - kept;
-    if (kept >= minVertices) continue;
+    if (kept === to - from) continue // nothing thinned: leave it exactly as it was
+    thresholdDropped += to - from - kept
+    if (kept >= minVertices) continue
 
     // ---- the floor: put back the most important vertices this list has ----
     // Candidates are every vertex but the CLOSING one, which is added back unconditionally
     // so the result's last vertex is the list's own last -- for a ring, a duplicate of its
     // first, i.e. still closed.
-    for (let v = from; v < to; v++) keep[v] = 0;
-    ranked.length = 0;
-    for (let v = from; v < to - 1; v++) ranked.push(v);
+    for (let v = from; v < to; v++) keep[v] = 0
+    ranked.length = 0
+    for (let v = from; v < to - 1; v++) ranked.push(v)
     // `(code desc, original index asc)`: a stable, total order, so two readers -- and one
     // reader at two thresholds -- pick the same vertices for a ring full of ties.
-    ranked.sort((a, b) => (err[b]! - err[a]!) || (a - b));
-    const take = Math.min(minVertices - 1, ranked.length);
-    for (let i = 0; i < take; i++) keep[ranked[i]!] = 1;
-    keep[to - 1] = 1;
+    ranked.sort((a, b) => err[b]! - err[a]! || a - b)
+    const take = Math.min(minVertices - 1, ranked.length)
+    for (let i = 0; i < take; i++) keep[ranked[i]!] = 1
+    keep[to - 1] = 1
   }
 
   // The common case at a deep zoom, and the one worth not copying a million coordinates
   // for: the threshold is below every vertex's error, so this is an identity.
-  if (thresholdDropped === 0) return batch;
+  if (thresholdDropped === 0) return batch
 
-  let keptVertices = 0;
-  for (let v = 0; v < keep.length; v++) keptVertices += keep[v]!;
+  let keptVertices = 0
+  for (let v = 0; v < keep.length; v++) keptVertices += keep[v]!
   // The floor can restore vertices the threshold dropped, so "something was thinned" does
   // not imply "fewer vertices survive" -- a batch of nothing but minimal quads comes back
   // whole, and copying it would cost a GPU re-upload for an identical picture.
-  if (keptVertices === batch.x.length) return batch;
+  if (keptVertices === batch.x.length) return batch
 
-  const x = new Float64Array(keptVertices);
-  const y = new Float64Array(keptVertices);
-  const vertexErr = new Uint8Array(keptVertices);
-  const innerOffsets = new Int32Array(inner.length);
-  let acc = 0;
+  const x = new Float64Array(keptVertices)
+  const y = new Float64Array(keptVertices)
+  const vertexErr = new Uint8Array(keptVertices)
+  const innerOffsets = new Int32Array(inner.length)
+  let acc = 0
   for (let l = 0; l < inner.length - 1; l++) {
-    innerOffsets[l] = acc;
+    innerOffsets[l] = acc
     for (let v = inner[l]!; v < inner[l + 1]!; v++) {
-      if (keep[v] === 0) continue;
-      x[acc] = batch.x[v]!;
-      y[acc] = batch.y[v]!;
-      vertexErr[acc] = err[v]!;
-      acc += 1;
+      if (keep[v] === 0) continue
+      x[acc] = batch.x[v]!
+      y[acc] = batch.y[v]!
+      vertexErr[acc] = err[v]!
+      acc += 1
     }
   }
-  innerOffsets[inner.length - 1] = acc;
+  innerOffsets[inner.length - 1] = acc
 
   // Every level above the vertex level is unchanged -- no list lost a child and no feature
   // was removed (a hidden line is an empty list, not a missing one) -- so they are passed through by REFERENCE rather than rebuilt, and so are
   // the per-feature arrays. `offsets` itself is a fresh array only because its last entry
   // differs; the arrays inside it are the caller's own.
-  const offsets = [...batch.offsets.slice(0, depth - 1), innerOffsets];
+  const offsets = [...batch.offsets.slice(0, depth - 1), innerOffsets]
   return {
     lodLevel: batch.lodLevel,
-    x, y, vertexErr, offsets,
-    ...(batch.attributes === undefined ? {} : { attributes: batch.attributes }),
-  };
+    x,
+    y,
+    vertexErr,
+    offsets,
+    ...(batch.attributes === undefined ? {} : { attributes: batch.attributes })
+  }
 }
 
 // ---- Arrow construction ----------------------------------------------------------
 
-type VertexStruct = Struct<{ x: Float64; y: Float64 }>;
+type VertexStruct = Struct<{ x: Float64; y: Float64 }>
 
-function vertexStructData(x: Float64Array, y: Float64Array): Data<VertexStruct> {
-  const xField = Field.new({ name: "x", type: new Float64(), nullable: false });
-  const yField = Field.new({ name: "y", type: new Float64(), nullable: false });
+function vertexStructData(
+  x: Float64Array,
+  y: Float64Array
+): Data<VertexStruct> {
+  const xField = Field.new({ name: 'x', type: new Float64(), nullable: false })
+  const yField = Field.new({ name: 'y', type: new Float64(), nullable: false })
   return makeData({
     type: new Struct([xField, yField]),
     length: x.length,
-    children: [makeData({ type: new Float64(), data: x }), makeData({ type: new Float64(), data: y })],
-  });
+    children: [
+      makeData({ type: new Float64(), data: x }),
+      makeData({ type: new Float64(), data: y })
+    ]
+  })
 }
 
-function wrapList<T extends DataType>(child: Data<T>, offsets: Int32Array, name: string): Data<List<T>> {
-  const field = Field.new({ name, type: child.type, nullable: false });
-  return makeData({ type: new List(field), length: offsets.length - 1, valueOffsets: offsets, child });
+function wrapList<T extends DataType>(
+  child: Data<T>,
+  offsets: Int32Array,
+  name: string
+): Data<List<T>> {
+  const field = Field.new({ name, type: child.type, nullable: false })
+  return makeData({
+    type: new List(field),
+    length: offsets.length - 1,
+    valueOffsets: offsets,
+    child
+  })
 }
 
 /** Point (depth 0): a bare `struct<x,y>`, one per feature. Structurally a valid GeoArrow
  *  Point per `@geoarrow/geoarrow-js`'s runtime `isPoint` check (see module docstring for
  *  why the return type is the precise `Struct` type rather than `ga.data.PointData`). */
-export function buildPointGeometry(x: Float64Array, y: Float64Array): Data<VertexStruct> {
-  return vertexStructData(x, y);
+export function buildPointGeometry(
+  x: Float64Array,
+  y: Float64Array
+): Data<VertexStruct> {
+  return vertexStructData(x, y)
 }
 
 /** LineString (depth 1): `list<vertices: struct<x,y>>`, one list per feature.
@@ -678,9 +767,9 @@ export function buildPointGeometry(x: Float64Array, y: Float64Array): Data<Verte
 export function buildLineStringGeometry(
   x: Float64Array,
   y: Float64Array,
-  offsets: readonly [Int32Array],
+  offsets: readonly [Int32Array]
 ): Data<List<VertexStruct>> {
-  return wrapList(vertexStructData(x, y), offsets[0], "vertices");
+  return wrapList(vertexStructData(x, y), offsets[0], 'vertices')
 }
 
 /** Polygon (depth 2): `list<rings: list<vertices: struct<x,y>>>`.
@@ -689,10 +778,10 @@ export function buildLineStringGeometry(
 export function buildPolygonGeometry(
   x: Float64Array,
   y: Float64Array,
-  offsets: readonly [Int32Array, Int32Array],
+  offsets: readonly [Int32Array, Int32Array]
 ): Data<List<List<VertexStruct>>> {
-  const rings = wrapList(vertexStructData(x, y), offsets[1], "vertices");
-  return wrapList(rings, offsets[0], "rings");
+  const rings = wrapList(vertexStructData(x, y), offsets[1], 'vertices')
+  return wrapList(rings, offsets[0], 'rings')
 }
 
 /** MultiPolygon (depth 3): `list<parts: list<rings: list<vertices: struct<x,y>>>>`.
@@ -702,30 +791,37 @@ export function buildPolygonGeometry(
 export function buildMultiPolygonGeometry(
   x: Float64Array,
   y: Float64Array,
-  offsets: readonly [Int32Array, Int32Array, Int32Array],
+  offsets: readonly [Int32Array, Int32Array, Int32Array]
 ): Data<List<List<List<VertexStruct>>>> {
-  const rings = wrapList(vertexStructData(x, y), offsets[2], "vertices");
-  const parts = wrapList(rings, offsets[1], "rings");
-  return wrapList(parts, offsets[0], "parts");
+  const rings = wrapList(vertexStructData(x, y), offsets[2], 'vertices')
+  const parts = wrapList(rings, offsets[1], 'rings')
+  return wrapList(parts, offsets[0], 'parts')
 }
 
 function buildGeometryData(depth: GeometryDepth, batch: FeatureBatch): Data {
   switch (depth) {
     case 0:
-      return buildPointGeometry(batch.x, batch.y);
+      return buildPointGeometry(batch.x, batch.y)
     case 1:
       // Non-null: caller-supplied batch.offsets must have length === depth.
-      return buildLineStringGeometry(batch.x, batch.y, [batch.offsets[0]!]);
+      return buildLineStringGeometry(batch.x, batch.y, [batch.offsets[0]!])
     case 2:
-      return buildPolygonGeometry(batch.x, batch.y, [batch.offsets[0]!, batch.offsets[1]!]);
+      return buildPolygonGeometry(batch.x, batch.y, [
+        batch.offsets[0]!,
+        batch.offsets[1]!
+      ])
     case 3:
-      return buildMultiPolygonGeometry(batch.x, batch.y, [batch.offsets[0]!, batch.offsets[1]!, batch.offsets[2]!]);
+      return buildMultiPolygonGeometry(batch.x, batch.y, [
+        batch.offsets[0]!,
+        batch.offsets[1]!,
+        batch.offsets[2]!
+      ])
   }
 }
 
 /**
  * Turn one decoded attribute column into Arrow `Data`, with the type INFERRED from the
- * values -- because nothing upstream carries it: `loaders-reader.ts` hands over plain
+ * values -- because nothing upstream carries it: `parquetReader.ts` hands over plain
  * values, and the Parquet physical type does not travel with them.
  *
  * The mapping is deliberately explicit rather than left to `vectorFromArray`'s own
@@ -747,30 +843,39 @@ function attributeData(name: string, column: AttributeColumn): Data {
   // A typed array already carries its type; Arrow's own inference is exactly right for it.
   if (ArrayBuffer.isView(column)) {
     // Non-null: `vectorFromArray` of a single array always produces exactly one chunk.
-    return vectorFromArray(column as never).data[0]! as Data;
+    return vectorFromArray(column as never).data[0]! as Data
   }
-  const values = Array.from({ length: column.length }, (_, i) => column[i]);
-  const sample = values.find((v) => v !== null && v !== undefined);
-  const kind = sample === undefined ? "null" : typeof sample;
+  const values = Array.from({ length: column.length }, (_, i) => column[i])
+  const sample = values.find((v) => v !== null && v !== undefined)
+  const kind = sample === undefined ? 'null' : typeof sample
   const build = (type: DataType | undefined): Data =>
     // Non-null: as above -- one input array, one output chunk.
-    (type === undefined ? vectorFromArray(values as never) : vectorFromArray(values as never, type))
-      .data[0]! as Data;
+    (type === undefined
+      ? vectorFromArray(values as never)
+      : vectorFromArray(values as never, type)
+    ).data[0]! as Data
   switch (kind) {
-    case "null": return build(new Null());
-    case "string": return build(new Utf8());
-    case "number": return build(new Float64());
-    case "bigint": return build(new Int64());
-    case "boolean": return build(new Bool());
-    case "object":
-      if (sample instanceof Date) return build(undefined);
+    case 'null':
+      return build(new Null())
+    case 'string':
+      return build(new Utf8())
+    case 'number':
+      return build(new Float64())
+    case 'bigint':
+      return build(new Int64())
+    case 'boolean':
+      return build(new Bool())
+    case 'object':
+      if (sample instanceof Date) return build(undefined)
       throw new Error(
         `geoarrow: attribute column "${name}" holds nested values ` +
-          `(${Array.isArray(sample) ? "an array" : "an object"}), which this pipeline does not ` +
-          "carry -- a deck.gl accessor has no use for one. Request a scalar column instead.",
-      );
+          `(${Array.isArray(sample) ? 'an array' : 'an object'}), which this pipeline does not ` +
+          'carry -- a deck.gl accessor has no use for one. Request a scalar column instead.'
+      )
     default:
-      throw new Error(`geoarrow: attribute column "${name}" holds ${kind} values, which Arrow cannot hold`);
+      throw new Error(
+        `geoarrow: attribute column "${name}" holds ${kind} values, which Arrow cannot hold`
+      )
   }
 }
 
@@ -782,7 +887,7 @@ function attributeData(name: string, column: AttributeColumn): Data {
  * column does; a nested sample throws, as the column would.
  */
 export function attributeFieldType(name: string, sample: unknown): DataType {
-  return attributeData(name, [sample]).type;
+  return attributeData(name, [sample]).type
 }
 
 /**
@@ -798,36 +903,46 @@ export function attributeFieldType(name: string, sample: unknown): DataType {
  * claim about the result is that a value may be missing. They come AFTER geometry so the
  * first two field indices are unchanged for any caller that reads them positionally.
  */
-export function buildRecordBatch(depth: GeometryDepth, batch: FeatureBatch): RecordBatch {
-  const geometryData = buildGeometryData(depth, batch);
+export function buildRecordBatch(
+  depth: GeometryDepth,
+  batch: FeatureBatch,
+  /** The geometry's `geoarrow.*` tag, when depth alone is ambiguous (a plain MultiPoint or
+   *  MultiLineString file); defaults to the tag for `depth`. */
+  extensionName: string = EXTENSION_NAME_BY_DEPTH[depth]
+): RecordBatch {
+  const geometryData = buildGeometryData(depth, batch)
   const geometryField = Field.new({
-    name: "geometry",
+    name: 'geometry',
     type: geometryData.type,
     nullable: false,
-    metadata: new Map([["ARROW:extension:name", EXTENSION_NAME_BY_DEPTH[depth]]]),
-  });
-  const lodLevelField = Field.new({ name: "lod_level", type: new Uint8(), nullable: false });
-  const lodLevelData = makeData({ type: new Uint8(), data: batch.lodLevel });
+    metadata: new Map([['ARROW:extension:name', extensionName]])
+  })
+  const lodLevelField = Field.new({
+    name: 'lod_level',
+    type: new Uint8(),
+    nullable: false
+  })
+  const lodLevelData = makeData({ type: new Uint8(), data: batch.lodLevel })
 
-  const fields = [lodLevelField, geometryField];
-  const children: Data[] = [lodLevelData, geometryData];
+  const fields = [lodLevelField, geometryField]
+  const children: Data[] = [lodLevelData, geometryData]
   for (const [name, column] of batch.attributes ?? []) {
     if (column.length !== batch.lodLevel.length) {
       throw new Error(
         `geoarrow: attribute column "${name}" has ${column.length} values for a batch of ` +
-          `${batch.lodLevel.length} features`,
-      );
+          `${batch.lodLevel.length} features`
+      )
     }
-    const data = attributeData(name, column);
-    fields.push(Field.new({ name, type: data.type, nullable: true }));
-    children.push(data);
+    const data = attributeData(name, column)
+    fields.push(Field.new({ name, type: data.type, nullable: true }))
+    children.push(data)
   }
 
-  const schema = new Schema(fields);
+  const schema = new Schema(fields)
   const rowData = makeData({
     type: new Struct(fields),
     length: batch.lodLevel.length,
-    children,
-  });
-  return new RecordBatch(schema, rowData);
+    children
+  })
+  return new RecordBatch(schema, rowData)
 }
