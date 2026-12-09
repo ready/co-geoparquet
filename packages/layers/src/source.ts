@@ -461,6 +461,7 @@ function simplifyOptions(opened: Opened, qMin: number): SimplifyOptions {
   const hideGuard = featureCapGuard(opened.manifest)
   return {
     qMin,
+    extensionName: opened.ready.extensionName,
     ...(lists === undefined ? {} : { lists }),
     ...(hideGuard === undefined ? {} : { hideGuard })
   }

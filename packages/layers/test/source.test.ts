@@ -13,8 +13,9 @@ import type { FetchLike } from '../src/net.js'
 import type { COGeoParquetSourceOptions } from '../src/source.js'
 import type { DrawableRowGroup } from '../src/viewPlan.js'
 
-// The co-geoparquet artifacts are the viewer's committed ones; the plain GeoParquets
-// (a GAME result's shapes) live beside this test.
+// The co-geoparquet artifacts are the viewer's committed ones, except the
+// multipoint and multilinestring ones, which live beside this test with the
+// plain GeoParquets (a GAME result's shapes).
 const FIXTURES = path.join(__dirname, '..', '..', '..', 'viewer', 'data')
 const GAME_FIXTURES = path.join(__dirname, 'fixtures')
 
@@ -189,6 +190,31 @@ describe('COGeoParquetSource on a co-geoparquet artifact', () => {
     await expect(reading).rejects.toSatisfy(isPlanAborted)
     expect(read).toBe(1)
   })
+  // Nesting depth alone reads a MultiPoint as a LineString and a
+  // MultiLineString as a Polygon, so the tag must come from the manifest.
+  it.each([
+    ['multipoint', 'Point'],
+    ['multilinestring', 'LineString']
+  ] as const)(
+    'tags a %s artifact with its own type, not the type of its depth',
+    async (type, family) => {
+      const server = bucket({
+        [`${type}.parquet`]: path.join(GAME_FIXTURES, `${type}.parquet`),
+        [`${type}.gpqm`]: path.join(GAME_FIXTURES, `${type}.gpqm`)
+      })
+      const { groups } = await readAll(`${HOST}${type}.parquet`, {
+        fetch: server.fetchImpl
+      })
+      const { batch } = groups[0]
+
+      expect(
+        batch.schema.fields
+          .find((f) => f.name === 'geometry')!
+          .metadata.get('ARROW:extension:name')
+      ).toBe(`geoarrow.${type}`)
+      expect(familyForRecordBatch(batch)).toBe(family)
+    }
+  )
 })
 
 describe('COGeoParquetSource on a plain GeoParquet (a GAME result)', () => {

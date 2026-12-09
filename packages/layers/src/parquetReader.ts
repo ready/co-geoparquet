@@ -414,7 +414,12 @@ function manifestGeometry(
         'usable `geometry_types` and the file has no readable GeoParquet `geo` metadata'
     )
   }
-  const extensionName = EXTENSION_NAME_BY_DEPTH[depth]
+  // Depth alone reads a MultiPoint as a LineString and a MultiLineString as a Polygon.
+  const declared = (manifest.header.geometry_types ?? [])
+    .map((t) => geoArrowType(t))
+    .find((t) => t !== undefined && t.depth === depth)
+  const extensionName =
+    declared?.extensionName ?? EXTENSION_NAME_BY_DEPTH[depth]
   return {
     depth,
     encoding: extensionName.slice('geoarrow.'.length),
@@ -561,8 +566,10 @@ let zstdReady: Promise<ZstdSimple> | null = null
 function loadZstd(): Promise<ZstdSimple> {
   zstdReady ??= import('zstd-codec')
     .then(
-      ({ ZstdCodec }) =>
+      (mod) =>
         new Promise<ZstdSimple>((resolve) => {
+          // zstd-codec is CommonJS: a bundler may expose it only as `default`.
+          const ZstdCodec = mod.ZstdCodec ?? mod.default?.ZstdCodec
           ZstdCodec.run((zstd: { Simple: new () => ZstdSimple }) =>
             resolve(new zstd.Simple())
           )
