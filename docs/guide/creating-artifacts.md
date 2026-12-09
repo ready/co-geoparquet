@@ -21,7 +21,8 @@ also a CLI flag**, and the tables below list both.
 ## Input requirements
 
 The input must already be **GeoParquet in lon/lat degrees** (OGC:CRS84 / EPSG:4326), with
-its geometry in either WKB or a GeoArrow encoding. `co-geoparquet` reads the file's `geo` metadata
+its geometry in either WKB or a GeoArrow encoding (a GeoArrow input is read through a
+temporary WKB copy; see [No intermediate files](#the-parquet)). `co-geoparquet` reads the file's `geo` metadata
 and rejects a declared CRS it cannot use:
 
 ```
@@ -254,6 +255,13 @@ A build writes the two files above and nothing else, failed or not. A point inpu
 quantized and Hilbert-indexed by DuckDB as it is read, rather than staged as a copy first
 (which was 4.5 GB for the Overture US points), and DuckDB spills its sort to its own
 temporary directory (`--spill-dir`), which it cleans up itself.
+
+The one exception is a GeoArrow-encoded input. DuckDB cannot read a GeoArrow column as
+`GEOMETRY`, so the build first streams the input, one row group at a time, into a WKB copy
+under `--spill-dir` (or the system temp directory) and reads that. The copy is removed when
+the build ends, failed or not. It costs one pass over the input, recorded as
+`BuildResult.stages["wkb_input"]` (not counted in `seconds`): 45 ms for 200,000 points and
+73 ms for 200,000 polygons. A WKB input is read as it is.
 :::
 
 ### The manifest
