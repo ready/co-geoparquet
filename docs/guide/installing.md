@@ -8,17 +8,26 @@ co-geoparquet ships two packages from one repository:
 | `co-geoparquet` (Python writer and CLI) | pypi.org, plus the wheel and sdist attached to each GitHub Release |
 
 Releases are cut by [release-please](https://github.com/googleapis/release-please) from
-conventional commits on `master`. Tags are `co-geoparquet-layers-vX.Y.Z` and
+conventional commits on `master` (deck.gl 10, Python) and on `deckgl-9` (deck.gl 9). Tags are `co-geoparquet-layers-vX.Y.Z` and
 `co-geoparquet-vX.Y.Z`, and each package has its own `CHANGELOG.md` and its own version;
 one release pull request carries whichever of them have pending changes.
 
 ## Node: `@ready.net/co-geoparquet-layers`
 
 Published publicly on [npmjs.com](https://www.npmjs.com/package/@ready.net/co-geoparquet-layers);
-no registry configuration or token needed:
+no registry configuration or token needed.
+
+Two release lines share the package name:
+
+| deck.gl | Versions | Branch | Install |
+|---|---|---|---|
+| 9 | `1.x` | `deckgl-9` | `npm install @ready.net/co-geoparquet-layers` |
+| 10 (beta) | `2.x` betas | `master` | `npm install @ready.net/co-geoparquet-layers@next` |
+
+The rest of this page describes the deck.gl 10 line (`@next`).
 
 ```bash
-npm install @ready.net/co-geoparquet-layers
+npm install @ready.net/co-geoparquet-layers@next
 ```
 
 Peer dependencies are `@loaders.gl/core` (`^5.0.5`), `@loaders.gl/tables` (`^5.0.5`) and
