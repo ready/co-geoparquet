@@ -64,7 +64,7 @@ export type RowGroupFetcher = (run: {
 /** Thrown by {@link loadViewPlan} when its `signal` aborts. Distinguishable from a real
  *  failure so a caller can drop it silently: a superseded plan is expected, not an error. */
 export class PlanAbortedError extends Error {
-  override readonly name = 'PlanAbortedError'
+  override readonly name: string = 'PlanAbortedError'
   constructor(message = 'view plan aborted') {
     super(message)
   }

@@ -1,5 +1,9 @@
 import { defineConfig } from 'vitest/config'
 
 export default defineConfig({
-  test: { globals: true, include: ['test/**/*.test.ts'] }
+  test: {
+    globals: true,
+    include: ['test/**/*.test.ts'],
+    server: { deps: { inline: ['@geoarrow/deck.gl-geoarrow'] } }
+  }
 })

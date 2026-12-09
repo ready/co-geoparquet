@@ -76,7 +76,7 @@ export interface ParquetFetcherOptions {
   readonly manifestUrl?: string | null
   /** Attribute columns to carry with every row group (manifest path; the plain path
    *  carries every scalar column). */
-  readonly columns?: readonly string[]
+  readonly columns?: readonly string[] | 'all'
   readonly concurrency?: number
   /** Decode-cache budget in bytes; `0` caches nothing. */
   readonly cacheBytes?: number
@@ -225,7 +225,7 @@ export function createParquetFetcher(
     // `lod_level` is the level the row group was found in, so it is never read; the plain
     // path's synthetic batches add their own.
     const skip = new Set([geometryColumn, 'lod_level', VERTEX_ERR_COLUMN])
-    const attributes = plain
+    const attributes = plain || attributeColumns === 'all'
       ? topLevel
           .filter((e) => !skip.has(e.name) && isScalarColumn(e))
           .map((e) => e.name)
@@ -441,13 +441,19 @@ interface FooterChoice {
  */
 export function chooseFooter(
   manifest: Manifest,
-  columns: readonly string[],
+  columns: readonly string[] | 'all',
   callerFooter: boolean
 ): FooterChoice {
   if (callerFooter) {
     return {
       fromManifest: false,
       reason: "a caller-supplied footer (`footer`); the file's own was not read"
+    }
+  }
+  if (columns === 'all') {
+    return {
+      fromManifest: false,
+      reason: 'all attributes requested, so the full Parquet schema was read'
     }
   }
   const { footer, parquet_bytes: bytes, attributes = [] } = manifest.header

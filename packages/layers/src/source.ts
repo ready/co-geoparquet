@@ -70,9 +70,9 @@ export interface COGeoParquetSourceOptions {
   /** With no manifest found: read the file plain (`"plain"`, default) or reject with
    *  `MissingManifestError`. */
   readonly missingManifest?: MissingManifestMode
-  /** Attribute columns carried with every row group (manifest path; the plain path carries
-   *  every scalar column). */
-  readonly columns?: readonly string[]
+  /** Attribute projection for manifest reads. `'all'` discovers all supported scalar
+   *  attributes from the Parquet schema. Plain reads always carry them. */
+  readonly columns?: COGeoParquetColumns
   /** Range reads in flight at once. */
   readonly concurrency?: number
   /** Decode-cache budget in bytes (manifest path). */
@@ -84,6 +84,8 @@ export interface COGeoParquetSourceOptions {
   /** The Parquet's `ETag`; every range response must carry it. */
   readonly etag?: string
 }
+
+export type COGeoParquetColumns = readonly string[] | 'all'
 
 export interface COGeoParquetReadOptions {
   /** `[[west, south], [east, north]]`. Omitted plans the artifact's own bbox. */
@@ -133,8 +135,12 @@ const GEOMETRY_COLUMN = 'geometry'
 
 const WORLD_BBOX: Bbox = [-180, -90, 180, 90]
 
-function closedError(): Error {
-  return new Error('COGeoParquetSource: the source is closed')
+export class COGeoParquetSourceClosedError extends PlanAbortedError {
+  override readonly name = 'COGeoParquetSourceClosedError'
+
+  constructor() {
+    super('COGeoParquetSource: the source is closed')
+  }
 }
 
 export class COGeoParquetSource {
@@ -177,7 +183,9 @@ export class COGeoParquetSource {
 
   /** The file's top-level columns, for a column picker. */
   async getColumns(): Promise<readonly COGeoParquetColumn[]> {
-    return (await this.open()).fetcher.schema()
+    const columns = await (await this.open()).fetcher.schema()
+    this.throwIfClosed()
+    return columns
   }
 
   /** Plan a read without reading: which row groups it fetches and at what thinning. */
@@ -229,7 +237,7 @@ export class COGeoParquetSource {
       )
       completed = true
     } catch (error) {
-      if (this.closed) throw closedError()
+      this.throwIfClosed()
       throw error
     } finally {
       unlink()
@@ -263,13 +271,15 @@ export class COGeoParquetSource {
     this.fetcher?.dispose()
   }
 
-  private open(): Promise<Opened> {
-    if (this.closed) return Promise.reject(closedError())
-    return (this.opening ??= this.openOnce().catch((error: unknown) => {
-      if (this.closed) throw closedError()
+  private async open(): Promise<Opened> {
+    this.throwIfClosed()
+    const opened = await (this.opening ??= this.openOnce().catch((error: unknown) => {
+      this.throwIfClosed()
       this.options.onError?.(error)
       throw error
     }))
+    this.throwIfClosed()
+    return opened
   }
 
   private async openOnce(): Promise<Opened> {
@@ -378,7 +388,7 @@ export class COGeoParquetSource {
   }
 
   private throwIfClosed(): void {
-    if (this.closed) throw closedError()
+    if (this.closed) throw new COGeoParquetSourceClosedError()
   }
 
   private readonly fetchLike: FetchLike = (url, init) =>

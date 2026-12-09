@@ -91,6 +91,11 @@
     <div id="attrLegend"></div>
   </details>
 
+  <details class="group">
+    <summary>Picked feature</summary>
+    <pre class="feature-json" tabindex="0" aria-label="Picked feature details"><code id="picked-feature">Click a feature on the map.</code></pre>
+  </details>
+
   <div id="err" role="alert"></div>
 
   <footer class="hud-foot">
@@ -176,31 +181,8 @@
   </details>
 </aside>
 
-<!-- The bare specifiers @ready.net/co-geoparquet-layers's compiled `dist/src/*.js` carries at
-     runtime, and nothing else.
-
-     `@loaders.gl/core/geoarrow` (from layer-support.js) and `@loaders.gl/core/loader-utils` +
-     `@loaders.gl/core/schema-utils` (from source.js) are STATIC imports of modules layers.js
-     loads, so they are needed before anything is drawn -- unlike the readers below. Pinned to
-     the same `apache-arrow` as everything else for the reason spelled out at the bottom.
-
-     `@loaders.gl/tables/parquet` and `@loaders.gl/core` (its main entry, for `createDataSource`)
-     are loaded by both readers, each reached through a DYNAMIC import() from source.js:
-     loaders-reader.js on the manifest path (this page's case for a `.gpqm` dataset), plain.js
-     when a pasted `.parquet` has no `.gpqm` beside it. A dynamic import is still resolved by
-     the import map. There is no wasm binary to resolve.
-
-     LOAD-BEARING: there is exactly one deck.gl on this page. deck.gl's prebuilt bundle is
-     loaded as a classic script just below, before any module runs, and every `@deck.gl/*`
-     specifier maps to ./deck-shim.js, which re-exports `globalThis.deck`. Per-package esm.sh
-     builds would each pull in their own @deck.gl/core and luma.gl, and every layer would fail
-     with "Shader module name collision". GeoArrow's layers are built with those packages
-     marked `?external=`, so they resolve through this map too.
-
-     The same goes for `apache-arrow`: one URL, so the `RecordBatch` the package builds is
-     `instanceof` the classes @geoarrow/geoarrow-js checks against. A second copy would fail
-     SILENTLY. -->
-<script src="https://cdn.jsdelivr.net/npm/deck.gl@10.0.0-alpha.3/dist.min.js"></script>
+<!-- Share one deck.gl and one Arrow instance across the viewer and GeoArrow layers. -->
+<script src="https://cdn.jsdelivr.net/npm/deck.gl@9.4.1/dist.min.js"></script>
 <script type="importmap">
 {
   "imports": {
@@ -211,12 +193,9 @@
     "@deck.gl/aggregation-layers": "./deck-shim.js",
     "@deck.gl/extensions": "./deck-shim.js",
     "@deck.gl/mesh-layers": "./deck-shim.js",
-    "@geoarrow/deck.gl-geoarrow": "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?external=@deck.gl/core,@deck.gl/layers,@deck.gl/geo-layers,@deck.gl/aggregation-layers,apache-arrow",
-    "@loaders.gl/core/geoarrow": "https://esm.sh/@loaders.gl/core@5.0.5/geoarrow?deps=apache-arrow@21.2.0",
-    "@loaders.gl/core/loader-utils": "https://esm.sh/@loaders.gl/core@5.0.5/loader-utils?deps=apache-arrow@21.2.0",
-    "@loaders.gl/core/schema-utils": "https://esm.sh/@loaders.gl/core@5.0.5/schema-utils?deps=apache-arrow@21.2.0",
-    "@loaders.gl/core": "https://esm.sh/@loaders.gl/core@5.0.5?deps=apache-arrow@21.2.0",
-    "@loaders.gl/tables/parquet": "https://esm.sh/@loaders.gl/tables@5.0.5/parquet?deps=@loaders.gl/core@5.0.5,apache-arrow@21.2.0"
+    "@geoarrow/deck.gl-geoarrow": "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?bundle&external=@deck.gl/core,@deck.gl/layers,@deck.gl/geo-layers,@deck.gl/aggregation-layers,apache-arrow",
+    "hyparquet": "https://esm.sh/hyparquet@1.34.3",
+    "zstd-codec": "https://esm.sh/zstd-codec@0.1.5?bundle"
   }
 }
 </script>

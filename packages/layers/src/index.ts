@@ -1,14 +1,23 @@
 export { VERSION } from './version.js'
+export { PolygonFillLayer } from './PolygonFillLayer.js'
+export { rowToFeature } from './rowToFeature.js'
+export type { COGeoParquetFeature } from './rowToFeature.js'
 export { COGeoParquetLayer } from './COGeoParquetLayer.js'
 export type {
   COGeoParquetLayerProps,
+  COGeoParquetPickingInfo,
   COGeoParquetPlanInfo,
   COGeoParquetRowGroupInfo,
   COGeoParquetSublayerFactory,
   COGeoParquetSublayerProps
 } from './COGeoParquetLayer.js'
-export { COGeoParquetSource, createCOGeoParquetSource } from './source.js'
+export {
+  COGeoParquetSource,
+  COGeoParquetSourceClosedError,
+  createCOGeoParquetSource
+} from './source.js'
 export type {
+  COGeoParquetColumns,
   COGeoParquetExplain,
   COGeoParquetMetadata,
   COGeoParquetReadOptions,

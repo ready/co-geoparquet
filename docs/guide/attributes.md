@@ -21,6 +21,9 @@ new COGeoParquetLayer({
 })
 ```
 
+Pass `columns: "all"` to read every supported scalar attribute. The source opens the
+full Parquet schema once and uses it for both projection and `getColumns()`.
+
 Requested columns arrive as extra fields on each row group's `RecordBatch`, so an accessor
 is a plain `getChild(name).get(index)` — null-safe, because a row group may carry no value.
 

@@ -1,7 +1,7 @@
 # The deck.gl layer
 
 `@ready.net/co-geoparquet-layers` is a TypeScript package: a manifest decoder, a
-viewport-to-byte-range query planner, a loaders.gl 5 `DataSource` ([`COGeoParquetSource`](/guide/source))
+viewport-to-byte-range query planner, a Parquet reader ([`COGeoParquetSource`](/guide/source))
 and a deck.gl layer on top of it (strict mode).
 
 ## Install and import
@@ -18,55 +18,26 @@ To work on the package itself, from a checkout of this repository:
 ```sh
 cd packages/layers
 npm install
-npm run build     # tsc -p tsconfig.json -> dist/
-npm test          # node --test dist/test/*.test.js
+npm run build
+npm test
 ```
 
 `dist/` is gitignored, so that build is not optional in a checkout: the layer is imported
 from it, and the docs site and the demo viewer both read it from there.
 
-Peer dependencies: **`@deck.gl/core` 10.0.0-alpha.3**, **`@geoarrow/deck.gl-geoarrow` 0.4.2**
-(which brings its own deck.gl layer packages and `@geoarrow/geoarrow-js`),
-**`@loaders.gl/core` 5.0.5+**, **`@loaders.gl/tables` 5.0.5+** and **`apache-arrow` 21+**.
-An app on deck.gl 10 needs one npm `overrides` entry, given in
-[Installing](/guide/installing#apps-on-deck-gl-10-one-override). `@loaders.gl/tables`'
-`ParquetSource` reads every row group, on the manifest path and the manifest-less
-[plain path](/guide/plain-geoparquet) alike; it is reached through a dynamic `import()`, so
-the main entry does not load it. Check `packages/layers/package.json` for the current set.
-
-### Why the layer has its own subpath
-
-`package.json`'s `exports` map publishes three entries: `.` (the barrel — `COGeoParquetSource`,
-manifest decode, `planView`, `ObjectChangedError`), `./layers` (the deck.gl layer,
-`COGeoParquetLayer`), and the deprecated `./plain` (`openPlainParquet`), which stays for one
-more release. The source reaches it for you; new code does not import it.
-`COGeoParquetLayer` is **not in the barrel**, because importing it
-pulls in `@geoarrow/deck.gl-geoarrow`, whose published ESM build does not resolve under
-plain Node — so re-exporting it from the barrel would break
-`import { decodeManifest } from "@ready.net/co-geoparquet-layers"` for consumers who never construct a layer.
-
-It has a subpath of its own instead, `./layers`, so a consumer that draws imports from there
-and one that only decodes manifests never loads deck.gl:
+This branch uses deck.gl 9 with GeoArrow 0.4, Apache Arrow 21+, and hyparquet.
+The package's root entry exports the layer, source, and feature conversion helper.
 
 ```js
-import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
+import { COGeoParquetLayer, rowToFeature } from "@ready.net/co-geoparquet-layers";
 ```
 
-A deep path such as `@ready.net/co-geoparquet-layers/dist/src/layers.js` will not resolve —
-the `exports` map refuses undeclared subpaths (`ERR_PACKAGE_PATH_NOT_EXPORTED`) — so use
-the subpath. The [demo viewer](/viewer) is served from the repository without an install, so it reaches
-the same module by relative path:
+The [demo viewer](/viewer) uses the compiled entry and resolves the dependencies through
+an import map.
 
 ```js
-import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
+import { COGeoParquetLayer } from "../packages/layers/dist/src/index.js";
 ```
-
-::: warning Import-map note
-In a browser the source's dynamic `import()` resolves as `./loaders-reader.js` (or
-`./plain.js` on the manifest-less path), a relative URL next to the compiled layer — so the
-page's import map must be able to resolve *that module's* own bare
-`@loaders.gl/tables/parquet` / `@loaders.gl/core` specifiers, not just the layer's. `viewer/index.html` is a worked example.
-:::
 
 ## The minimal layer
 
@@ -80,6 +51,31 @@ it, plans the viewport, and streams the selected row groups — byte probe,
 range coalescing, byte cache, concurrency gate, abortable reads, per-row-group decode cache
 all live in the source — and the layer picks its own sublayer (Scatterplot / Path / Polygon) from the geometry family the
 data turns out to contain, read off the batch's `ARROW:extension:name`.
+
+## Picking a feature
+
+Enable `pickable` to receive deck.gl pick info in `onClick` and `onHover`. For a row pick,
+`rowGroupKey` identifies the row group, and `index` addresses the row in `batch`.
+Custom sublayer factories also receive `props.rowGroupKey`. Their picking handlers
+should preserve the batch row index. Use `rowToFeature` to convert a picked row to GeoJSON.
+
+```ts
+new COGeoParquetLayer({
+  id: "buildings",
+  source: "/buildings.parquet",
+  columns: "all",
+  pickable: true,
+  onClick: ({ batch, index, rowGroupKey }) => {
+    if (batch) showFeature(rowToFeature(batch, index), rowGroupKey)
+  }
+})
+```
+
+Reads cancelled by `source.close()` reject with `COGeoParquetSourceClosedError`, which
+`isPlanAborted(error)` recognizes. The layer skips its `onError` callback for these
+cancellations. The default polygon sublayer retains its last fill while its new vertices
+are being triangulated. Custom GeoArrow polygon sublayers can use the exported
+`PolygonFillLayer` as their fill.
 
 ## Coming from a regular deck.gl layer
 
@@ -206,7 +202,7 @@ recolouring by another attribute there needs neither a new `id` nor a refetch.)
 | `maxDilation` | `2^25` grid units | Largest `max_extent` a row group may widen the viewport query by; a row group claiming more is fetched outright instead of dilating the whole level |
 | `debounceMs` | `200` | Delay between a viewport/prop change and the next fetch, so a pan gesture does not re-plan every frame |
 | `simplify` | `1` | Screen-pixel tolerance for geometry thinning, or `false` for none — see [Simplify by zoom](/guide/simplify) |
-| `columns` | `null` | Passthrough attribute columns to carry through to every batch, e.g. `["class", "height"]` — see [Attribute columns](/guide/attributes). Ignored on the [plain path](/guide/plain-geoparquet), where every column is carried anyway |
+| `columns` | `null` | Pass `["class", "height"]` to project specific attributes or `"all"` to read every supported scalar attribute from the full footer. Plain reads always carry supported scalar attributes. |
 | `concurrency` | `8` | Range reads in flight, for the source the layer builds. Sized for HTTP/1.1's ~6 connections per origin; try 16–32 behind an HTTP/2 CDN |
 | `cacheBytes` | 192 MiB | Decode-cache budget, for the source the layer builds. Bounded by bytes, not entries, because row-group sizes vary by two orders of magnitude |
 
@@ -336,7 +332,7 @@ full surface.
 ## A fuller example
 
 ```js
-import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers/layers";
+import { COGeoParquetLayer } from "@ready.net/co-geoparquet-layers";
 
 let source = null;
 
