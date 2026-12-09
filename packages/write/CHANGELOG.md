@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.3.0...co-geoparquet-v0.3.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* **write:** build from GeoArrow-encoded GeoParquet input ([#48](https://github.com/ready/co-geoparquet/issues/48)) ([4d769c6](https://github.com/ready/co-geoparquet/commit/4d769c6a69cca2d5b4ce9e7c25f692e3f1afbf1b))
+
 ## [0.3.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.2.0...co-geoparquet-v0.3.0) (2026-12-04)
 
 
