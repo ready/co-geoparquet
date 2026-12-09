@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.1.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v1.0.1...co-geoparquet-layers-v1.1.0) (2026-12-09)
+
+
+### Features
+
+* **layers:** add feature picking and scalar attribute discovery ([#52](https://github.com/ready/co-geoparquet/issues/52)) ([0fbf914](https://github.com/ready/co-geoparquet/commit/0fbf9142041ef373592cf29d1d05fdf581b091bd))
+* **layers:** preserve polygon fills during triangulation ([0fbf914](https://github.com/ready/co-geoparquet/commit/0fbf9142041ef373592cf29d1d05fdf581b091bd))
+* **viewer:** add datasets and picked feature inspection ([0fbf914](https://github.com/ready/co-geoparquet/commit/0fbf9142041ef373592cf29d1d05fdf581b091bd))
+
 ## [1.0.1](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v1.0.0...co-geoparquet-layers-v1.0.1) (2026-12-09)
 
 
