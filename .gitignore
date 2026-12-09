@@ -12,6 +12,7 @@ packages/layers/dist/
 node_modules/
 *.parquet
 *.gpqm
+!packages/layers/test/fixtures/*.gpqm
 !conformance/fixtures/*.gpqm
 # The Texas demo artifact ships WITH the repo so the published viewer works with no
 # external storage and no bucket name baked into a public page. 5M Overture points
