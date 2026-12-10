@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v1.1.0...co-geoparquet-layers-v1.2.0) (2026-12-10)
+
+
+### Features
+
+* **layers:** load attribute columns on demand ([#55](https://github.com/ready/co-geoparquet/issues/55)) ([b28560c](https://github.com/ready/co-geoparquet/commit/b28560ce857cc61d3e5fc69346e11f6f9742df98))
+
 ## [1.1.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v1.0.1...co-geoparquet-layers-v1.1.0) (2026-12-09)
 
 
