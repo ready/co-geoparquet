@@ -20,25 +20,26 @@ def test_null_level_is_255():
     assert NULL_LEVEL == 255
 
 
-def test_geoarrow_opts_split_the_coordinate_leaves_found_in_the_schema():
-    """BYTE_STREAM_SPLIT on the float64 coordinate leaves, which is where it pays.
+@pytest.mark.parametrize("depth", [0, 1, 2, 3])
+def test_geoarrow_opts_split_the_written_coordinate_leaves(tmp_path, depth):
+    """Check the footer because PyArrow silently ignores unmatched encoding paths."""
+    geometry_type = pa.struct([("x", pa.float64()), ("y", pa.float64())])
+    value = {"x": -118.0, "y": 34.0}
+    for _ in range(depth):
+        geometry_type = pa.list_(pa.field("vertex", geometry_type))
+        value = [value]
 
-    Read off the schema rather than spelled, because pyarrow SILENTLY IGNORES a
-    `column_encoding` key matching no leaf - measured at 839 vs 2,110 bytes on the same
-    5,000-row struct column, with no error either way. A hard-coded `geometry.x` would
-    turn any change in GeoArrow's nesting into a silent size regression.
-    """
-    import pyarrow as pa
-    coord = pa.struct([("x", pa.float64()), ("y", pa.float64())])
-    flat = pa.schema([("geometry", coord)])
-    assert geoarrow_write_opts(flat)["column_encoding"] == {
-        "geometry.x": "BYTE_STREAM_SPLIT", "geometry.y": "BYTE_STREAM_SPLIT"}
+    table = pa.table({"geom": pa.array([value], type=geometry_type), "x": [42.0]})
+    path = tmp_path / "coords.parquet"
+    pq.write_table(table, path, **geoarrow_write_opts(table.schema, geometry_column="geom"))
 
-    # nested (polygon) geometry: the leaves are deeper, and are still found
-    nested = pa.schema([("geometry",
-                         pa.list_(pa.field("element", pa.list_(pa.field("element", coord)))))])
-    assert set(geoarrow_write_opts(nested)["column_encoding"]) == {
-        "geometry.element.element.x", "geometry.element.element.y"}
+    group = pq.read_metadata(path).row_group(0)
+    leaves = {group.column(i).path_in_schema: group.column(i).encodings
+              for i in range(group.num_columns)}
+    prefix = "geom" + ".list.element" * depth
+    assert "BYTE_STREAM_SPLIT" in leaves[f"{prefix}.x"]
+    assert "BYTE_STREAM_SPLIT" in leaves[f"{prefix}.y"]
+    assert "BYTE_STREAM_SPLIT" not in leaves["x"]
 
 
 def test_geoarrow_opts_refuse_a_schema_with_no_coordinate_leaves():

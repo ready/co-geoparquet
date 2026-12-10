@@ -23,7 +23,7 @@ from ..columns import LOD_COLUMN, VERTEX_ERR_COLUMN
 #: which is what makes one tolerance mean the same thing at every latitude.
 VERTEX_ERR_HEADER = {"encoding": "log2x8", "units": "grid"}
 
-#: Parquet write options for a WKB artifact, and for the geometry pipeline generally: one
+#: Shared Parquet write options for WKB and GeoArrow. A WKB artifact has one
 #: binary leaf, so there is no per-leaf `column_encoding` to set. `geoarrow_write_opts()`
 #: below adds BYTE_STREAM_SPLIT for the two float64 coordinate leaves. Defined once here
 #: rather than per builder, so the two builders can't drift apart on it.
@@ -35,33 +35,26 @@ VALID_ENCODINGS = ("geoarrow", "wkb")
 
 
 def geoarrow_write_opts(schema, geometry_column="geometry"):
-    """`WKB_WRITE_OPTS` plus BYTE_STREAM_SPLIT on the float64 coordinate leaves.
+    """Write float64 coordinate leaves with BYTE_STREAM_SPLIT.
 
-    The leaf paths are READ FROM `schema` rather than spelled here, because pyarrow
-    SILENTLY IGNORES a `column_encoding` key that matches no leaf - the file still
-    writes, just without the encoding. Measured on a 5,000-row struct column: 839 bytes
-    with the right paths, 2,110 with wrong ones, and no error either way. Hard-coding
-    `geometry.x` would therefore turn any change in GeoArrow's nesting, or any geometry
-    column not called `geometry`, into a silent 2.5x size regression.
-
-    Raises instead, so the failure is a stopped build rather than a bigger artifact.
+    PyArrow silently ignores encoding options that use unmatched Parquet paths.
+    Derive the paths from the Arrow schema and use the compliant Parquet LIST layout.
     """
-    leaves = [f"{f}" for f in _float_leaf_paths(schema, geometry_column)]
+    leaves = _float_leaf_paths(schema, geometry_column)
     if not leaves:
         raise ValueError(
             f"no float64 coordinate leaves under {geometry_column!r} in the schema "
             f"about to be written: {schema.names}. BYTE_STREAM_SPLIT could not be "
             "applied, and pyarrow would accept that silently - refusing instead.")
-    return dict(WKB_WRITE_OPTS,
-                column_encoding={leaf: "BYTE_STREAM_SPLIT" for leaf in leaves})
+    return dict(
+        WKB_WRITE_OPTS,
+        use_compliant_nested_type=True,
+        column_encoding={leaf: "BYTE_STREAM_SPLIT" for leaf in leaves},
+    )
 
 
 def _float_leaf_paths(schema, geometry_column):
-    """Dotted paths of the float64 leaves under `geometry_column`, in schema order.
-
-    Walks the arrow type rather than assuming `x`/`y`: a GeoArrow coordinate struct is
-    `x`/`y` today, but the encoding applies to whatever float64 leaves the column has.
-    """
+    """Return Parquet paths to float64 leaves under `geometry_column` in schema order."""
     try:
         field = schema.field(geometry_column)
     except KeyError:
@@ -75,7 +68,9 @@ def _float_leaf_paths(schema, geometry_column):
             for i in range(t.num_fields):
                 walk(t.field(i), f"{path}.{t.field(i).name}")
         elif pa.types.is_list(t) or pa.types.is_large_list(t):
-            walk(t.value_field, f"{path}.{t.value_field.name}")
+            # The compliant LIST layout always writes list.element, even when
+            # the Arrow value field has a different name.
+            walk(t.value_field, f"{path}.list.element")
         elif pa.types.is_float64(t):
             out.append(path)
 
