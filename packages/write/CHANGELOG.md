@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.3.1...co-geoparquet-v0.3.2) (2026-12-10)
+
+
+### Bug Fixes
+
+* **write:** apply byte stream split to nested GeoArrow coordinates ([#54](https://github.com/ready/co-geoparquet/issues/54)) ([40a5109](https://github.com/ready/co-geoparquet/commit/40a5109c235dfd3f3a5b890831e6109de3599c7d))
+
 ## [0.3.1](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.3.0...co-geoparquet-v0.3.1) (2026-12-09)
 
 
