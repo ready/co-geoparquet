@@ -279,9 +279,11 @@ has, and GeoArrow for anything those layers will draw; the manifest, the LOD lad
 byte ranges are identical either way, and `conformance/fixtures/points_wkb` pins that the
 field set does not change with the encoding.
 `packages/write/tests/test_third_party_readers.py` is this table, as tests: each row builds an
-artifact and reads it back with that reader, checking the values rather than only that the read
-succeeded. The DuckDB rows always run; geopandas and GDAL skip when the package is absent, and
-the GDAL check runs in a child process (its Parquet driver and `duckdb` cannot share one).
+artifact and reads it back with that reader. The tests check exact geometry round trips for all
+six 2D native encodings with GeoPandas and DuckDB's `duck_geoarrow` extension. Plain pandas
+reads the native coordinate column, which the tests decode explicitly with `geoarrow-pyarrow`.
+The writer's dev extra installs GeoPandas. The tests skip `duck_geoarrow` and GDAL when they
+are unavailable. The GDAL check runs in a child process.
 
 ### One geometry span, both encodings
 

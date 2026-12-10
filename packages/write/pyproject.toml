@@ -28,7 +28,7 @@ Changelog = "https://github.com/ready/co-geoparquet/blob/master/packages/write/C
 Issues = "https://github.com/ready/co-geoparquet/issues"
 
 [project.optional-dependencies]
-dev = ["pytest>=9", "shapely>=2.1"]
+dev = ["pytest>=9", "shapely>=2.1", "geopandas>=1.1"]
 
 [project.scripts]
 co-geoparquet = "co_geoparquet.cli:main"

@@ -22,6 +22,8 @@ import co_geoparquet
 
 GEOMS = {
     "point": [shapely.Point(-118.0 + i * 1e-3, 34.0 + (i % 37) * 1e-3) for i in range(500)],
+    "multipoint": [shapely.MultiPoint([(-118 + i * 1e-3, 34), (-118 + i * 1e-3, 34.01)])
+                   for i in range(300)],
     "linestring": [shapely.LineString([(-118 + i * 1e-3, 34), (-118 + i * 1e-3, 34.01),
                                        (-117.99 + i * 1e-3, 34.02)]) for i in range(300)],
     "multilinestring": [shapely.MultiLineString([

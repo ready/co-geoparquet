@@ -5,10 +5,8 @@ the table cannot drift from what the readers actually do: if a reader gains supp
 GeoParquet 1.1's native GeoArrow encodings, the corresponding `xfail` here starts passing
 and says so.
 
-Only DuckDB is a hard dependency of this package, so only those tests always run. geopandas
-and GDAL are read through `pytest.importorskip`, and `duck_geoarrow` is a DuckDB *community*
-extension whose install needs network access - skipped rather than failed when unavailable,
-because a reader's absence is not this writer's defect.
+GeoPandas is installed by the dev extra. GDAL is optional, and `duck_geoarrow` is a DuckDB
+community extension whose test skips when the extension cannot be installed.
 
 What every test here checks is the VALUE, not merely that a read succeeded: a reader that
 returns 3,000 rows of the wrong shape is worse than one that refuses the file.
@@ -18,12 +16,16 @@ import json
 import subprocess
 import sys
 
+import geoarrow.pyarrow as ga
+import geopandas
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import shapely
 from shapely import LineString, Point, Polygon
+from shapely.affinity import translate
 
 import co_geoparquet
 
@@ -36,7 +38,8 @@ def _source(tmp_path, name, geoms):
     """A plain GeoParquet input: WKB geometry plus `geo` metadata."""
     wkb = pa.array(shapely.to_wkb(np.asarray(geoms, dtype=object)), type=pa.binary())
     geo = {"version": "1.1.0", "primary_column": "geometry",
-           "columns": {"geometry": {"encoding": "WKB", "crs": None}}}
+           "columns": {"geometry": {"encoding": "WKB", "crs": None,
+                                    "geometry_types": [geoms[0].geom_type]}}}
     t = pa.table({"geometry": wkb,
                   "name": pa.array([f"f{i}" for i in range(len(geoms))])})
     p = tmp_path / f"{name}_src.parquet"
@@ -87,6 +90,37 @@ def artifacts(tmp_path_factory):
     return made
 
 
+@pytest.fixture(scope="module", params=[
+    "POINT (1.123456789 2.987654321)",
+    "MULTIPOINT ((1 2), (3 4))",
+    "LINESTRING (1 2, 3 4, 5 2)",
+    "MULTILINESTRING ((1 2, 3 4, 5 2), (6 4, 7 3))",
+    "POLYGON ((1 1, 5 1, 5 5, 1 5, 1 1), (2 2, 2 3, 3 3, 3 2, 2 2))",
+    "MULTIPOLYGON (((1 1, 5 1, 5 5, 1 5, 1 1), (2 2, 2 3, 3 3, 3 2, 2 2)), "
+    "((6 1, 8 1, 8 3, 6 3, 6 1)))",
+], ids=lambda wkt: wkt.split()[0].lower())
+def native_artifact(tmp_path_factory, request):
+    geom = shapely.from_wkt(request.param)
+    kind = geom.geom_type.lower()
+    geoms = [translate(geom, xoff=offset) for offset in (20, 0, -20)]
+    tmp = tmp_path_factory.mktemp(kind)
+    src = _source(tmp, kind, geoms)
+    output = co_geoparquet.build(src, tmp / "native.parquet", row_group_size=2, threads=1)
+    geo = json.loads(pq.read_metadata(output.parquet).metadata[b"geo"])
+    assert geo["version"] == "1.1.0"
+    assert geo["primary_column"] == "geometry"
+    assert geo["columns"]["geometry"]["encoding"] == kind
+    assert geo["columns"]["geometry"]["geometry_types"] == [geom.geom_type]
+    expected = {f"f{i}": geometry for i, geometry in enumerate(geoms)}
+    return output.parquet, kind, expected
+
+
+def _assert_geometries(expected, names, geometries):
+    assert sorted(names) == sorted(expected)
+    for name, geometry in zip(names, geometries, strict=True):
+        assert shapely.equals_exact(geometry, expected[name], tolerance=0), name
+
+
 def _duckdb(extensions=("spatial",)):
     duckdb = pytest.importorskip("duckdb")
     con = duckdb.connect()
@@ -134,29 +168,39 @@ def test_duckdb_spatial_alone_does_not_decode_the_geoarrow_encoding(artifacts):
 
 # --- DuckDB + duck_geoarrow: the community extension that does decode it -------------
 
-@pytest.mark.parametrize("grain,kind,metric", [("polygons", "polygon", "area"),
-                                               ("lines", "linestring", "length")])
-def test_duck_geoarrow_decodes_the_native_encoding(artifacts, grain, kind, metric):
-    """`st_geomfromgeoarrow(<kind>, geometry)` over our default encoding, values checked."""
-    con = _duckdb(("spatial", "duck_geoarrow"))
-    con.execute("SET enable_geoparquet_conversion=false;")
-    fn = "ST_Area" if metric == "area" else "ST_Length"
-    n, total = con.execute(f"""
-        SELECT count(*), sum({fn}(geom))::DOUBLE FROM (
-            SELECT st_geomfromgeoarrow('{kind}', geometry) AS geom
-            FROM read_parquet('{artifacts[(grain, 'geoarrow')]}'))""").fetchone()
-    truth = artifacts[(grain, "truth")]
-    assert n == truth["n"]
-    assert total == pytest.approx(truth[metric], rel=_RTOL)
+def test_duck_geoarrow_decodes_the_native_encoding(native_artifact):
+    path, kind, expected = native_artifact
+    with _duckdb(("spatial", "duck_geoarrow")) as con:
+        con.execute("SET enable_geoparquet_conversion=false")
+        rows = con.execute("""
+            SELECT name, ST_AsWKB(st_geomfromgeoarrow(?, geometry))
+            FROM read_parquet(?)
+        """, [kind, str(path)]).fetchall()
+    names, wkb = zip(*rows, strict=True)
+    _assert_geometries(expected, names, shapely.from_wkb(wkb))
 
 
 # --- geopandas: reads both encodings --------------------------------------------------
 
+def test_geopandas_decodes_the_native_encoding(native_artifact):
+    path, _, expected = native_artifact
+    gdf = geopandas.read_parquet(path)
+    _assert_geometries(expected, gdf["name"], gdf.geometry)
+
+
+def test_pandas_reads_native_coordinates_for_explicit_geoarrow_decoding(native_artifact):
+    path, kind, expected = native_artifact
+    frame = pd.read_parquet(path, engine="pyarrow", dtype_backend="pyarrow")
+    storage = frame["geometry"].array.__arrow_array__().combine_chunks()
+    storage.validate(full=True)
+    geometry_type = getattr(ga, kind)()
+    wkb = ga.as_wkb(geometry_type.wrap_array(storage)).storage.to_pylist()
+    _assert_geometries(expected, frame["name"], shapely.from_wkb(wkb))
+
+
 @pytest.mark.filterwarnings("ignore:Geometry is in a geographic CRS")
-@pytest.mark.parametrize("encoding", ["geoarrow", "wkb"])
-def test_geopandas_reads_both_encodings_with_correct_geometry(artifacts, encoding):
-    geopandas = pytest.importorskip("geopandas")
-    gdf = geopandas.read_parquet(artifacts[("polygons", encoding)])
+def test_geopandas_reads_wkb_encoding_with_correct_geometry(artifacts):
+    gdf = geopandas.read_parquet(artifacts[("polygons", "wkb")])
     truth = artifacts[("polygons", "truth")]
     assert len(gdf) == truth["n"]
     assert set(gdf.geometry.geom_type) == {"Polygon"}
