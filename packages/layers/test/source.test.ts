@@ -231,6 +231,31 @@ describe('COGeoParquetSource on a co-geoparquet artifact', () => {
     await source.close()
   })
 
+  it('loads the codec for a newly projected column outside the embedded footer', async () => {
+    const server = bucket({
+      'mixed-codec.parquet': path.join(GAME_FIXTURES, 'mixed-codec.parquet'),
+      'mixed-codec.gpqm': path.join(GAME_FIXTURES, 'mixed-codec.gpqm')
+    })
+    // The embedded footer describes Snappy geometry. Only the file footer describes ZSTD height.
+    const { source, explained, groups } = await readAll(`${HOST}mixed-codec.parquet`, {
+      manifestUrl: `${HOST}mixed-codec.gpqm`,
+      fetch: server.fetchImpl
+    })
+    expect(source.getTelemetry().footerBytes).toBe(0)
+    await expect(source.getColumns()).resolves.toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'height' })
+    ]))
+    const requests = server.seen.length
+    const [projected] = await collect(source.readRowGroups(explained.viewPlan, {
+      columns: ['height']
+    }))
+
+    expect(server.seen).toHaveLength(requests + 1)
+    expect(projected.part?.x).toBe(groups[0].part?.x)
+    expect(Array.from(projected.batch.getChild('height')!)).toEqual([45, 12])
+    await source.close()
+  })
+
   it('thins vertex_err geometry by zoom and rebuilds it without refetching', async () => {
     const server = bucket({
       'polygons_verr.parquet': path.join(FIXTURES, 'polygons_verr.parquet'),

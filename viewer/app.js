@@ -45,7 +45,6 @@ import {
   GeoArrowPolygonLayer,
   GeoArrowHeatmapLayer,
   GeoArrowColumnLayer,
-  GeoArrowPointCloudLayer,
 } from "@geoarrow/deck.gl-geoarrow";
 
 // Two more independently-deletable, decoupled panels, ported from the reference viewer's
@@ -319,12 +318,6 @@ function buildLayerRegistry() {
           ...props, pickable: true,
           diskResolution: 6, radius: 18, extruded: true,
           getElevation: lodElevation, getFillColor: lodColor,
-        }),
-      },
-      {
-        id: "pointcloud", label: "Point cloud",
-        build: (props) => new GeoArrowPointCloudLayer({
-          ...props, pickable: true, pointSize: 3, getColor: lodColor,
         }),
       },
     ],

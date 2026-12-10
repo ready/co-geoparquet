@@ -115,6 +115,7 @@ export interface ParquetFetcher extends COGeoParquetFetcher {
 interface Projection {
   readonly metadata: FileMetaData
   readonly attributes: readonly string[]
+  readonly compressors: Compressors
 }
 
 interface Opened {
@@ -156,6 +157,7 @@ export function createParquetFetcher(
   let footerBytes = 0
   let footerSource: GeometrySource = plain ? 'plain' : 'footer'
   let fullMetadata: Promise<FileMetaData> | undefined
+  let fullCompressors: Promise<Compressors> | undefined
 
   const opened = (async (): Promise<Opened> => {
     const choice: FooterChoice = plain
@@ -326,7 +328,7 @@ export function createParquetFetcher(
             columns,
             rowStart: start,
             rowEnd: end,
-            compressors: open.compressors,
+            compressors: projection?.compressors ?? open.compressors,
             onComplete: (decoded: unknown[][]) => {
               rows = decoded
             }
@@ -380,30 +382,29 @@ export function createParquetFetcher(
     }
   }
 
+  const readFullFooter = (file: RangeFile): Promise<FileMetaData> =>
+    (fullMetadata ??= parquetMetadataAsync({
+      byteLength: file.byteLength,
+      slice: async (start, end) => {
+        const bytes = await file.read(start, end ?? file.byteLength, own.signal)
+        footerBytes += bytes.byteLength
+        return bytes
+      }
+    }).catch((error: unknown) => {
+      fullMetadata = undefined
+      throw error
+    }))
+
   const resolveProjection = async (
     columns: readonly string[] | 'all'
   ): Promise<Projection> => {
     const open = await opened
     const geometry = open.ready.geometryColumn
-    let metadata = open.metadata
-    if (
+    const needsFullFooter =
       open.ready.source === 'manifest' &&
       manifest !== null &&
       !chooseFooter(manifest, columns, false).fromManifest
-    ) {
-      fullMetadata ??= parquetMetadataAsync({
-        byteLength: open.file.byteLength,
-        slice: async (start, end) => {
-          const bytes = await open.file.read(start, end ?? open.file.byteLength, own.signal)
-          footerBytes += bytes.byteLength
-          return bytes
-        }
-      }).catch((error: unknown) => {
-        fullMetadata = undefined
-        throw error
-      })
-      metadata = await fullMetadata
-    }
+    const metadata = needsFullFooter ? await readFullFooter(open.file) : open.metadata
     const schema = parquetSchema(metadata).children.map(({ element }) => element)
     const attributes = resolveAttributes(schema, geometry, columns)
     for (const name of attributes) {
@@ -414,7 +415,14 @@ export function createParquetFetcher(
         )
       }
     }
-    return { metadata, attributes }
+    // A column absent from the embedded footer can use a different codec.
+    const compressors = needsFullFooter
+      ? await (fullCompressors ??= compressorsFor(metadata).catch((error: unknown) => {
+          fullCompressors = undefined
+          throw error
+        }))
+      : open.compressors
+    return { metadata, attributes, compressors }
   }
 
   return {
@@ -427,7 +435,13 @@ export function createParquetFetcher(
       }
     },
     ready: opened.then((o) => o.ready),
-    schema: async () => parquetColumns((await opened).metadata),
+    async schema() {
+      const open = await opened
+      const metadata = open.ready.source === 'manifest'
+        ? await readFullFooter(open.file)
+        : open.metadata
+      return parquetColumns(metadata)
+    },
     stats: (): COGeoParquetFetchStats => ({
       ...stats,
       cachedRowGroups: cache.size,
