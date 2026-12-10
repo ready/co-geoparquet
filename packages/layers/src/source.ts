@@ -214,6 +214,9 @@ export class COGeoParquetSource {
   async *readRowGroups(
     plan: ViewPlan,
     options: {
+      /** Attribute columns for this read. Omitted uses the source's default.
+       *  On manifest reads, cached groups fetch only columns they are missing. */
+      readonly columns?: COGeoParquetColumns
       readonly simplify?: SimplifyOptions
       readonly signal?: AbortSignal
     } = {}
@@ -231,7 +234,9 @@ export class COGeoParquetSource {
         opened.manifest,
         plan,
         undefined,
-        opened.fetcher.fetchRowGroup,
+        options.columns === undefined || opened.kind === 'plain'
+          ? opened.fetcher.fetchRowGroup
+          : opened.fetcher.projectRowGroups(options.columns),
         signal,
         options.simplify ?? {}
       )
