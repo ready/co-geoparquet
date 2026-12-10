@@ -18,8 +18,8 @@ What this file pins:
 4. a round-trip: read the artifact back, rebuild the DP keep-mask from the
    column, and compare it against `vertex_errors` recomputed from the artifact's
    own coordinates;
-5. off by default, byte-for-byte: the shipped conformance manifest is still
-   reproduced exactly by a default build;
+5. off by default: a default build retains the shipped conformance
+   manifest's spatial layout;
 6. the manifest contract - `byte_length_verr` present iff the column is, and
    `byte_offset_geom - byte_length_verr` addressing the column chunk as the
    Parquet footer reports it.
@@ -346,12 +346,9 @@ class TestOffByDefault:
         assert VERTEX_ERR_COLUMN not in header
         assert "byte_length_verr" not in header["fields"]
 
-    def test_a_default_build_still_reproduces_the_shipped_conformance_manifest(
+    def test_default_build_preserves_the_shipped_conformance_layout(
             self, tmp_path):
-        """The strongest available "byte-identical to before this change" pin:
-        `conformance/fixtures/polygon_geoarrow.gpqm` is committed, and
-        `Manifest.write` gzips deterministically, so a default build of the same
-        input must reproduce it byte for byte."""
+        """Compare the default build with the existing reader fixture."""
         import sys
         from pathlib import Path
 
@@ -362,28 +359,19 @@ class TestOffByDefault:
         finally:
             sys.path.pop(0)
         gen._polygon_geoarrow(tmp_path, "polygon_geoarrow")
-        built = (tmp_path / "polygon_geoarrow.gpqm").read_bytes()
-        shipped = (root / "conformance" / "fixtures"
-                   / "polygon_geoarrow.gpqm").read_bytes()
-        # The committed fixture predates the supplied-footer keys (`parquet_bytes`,
-        # `footer`), which a build now appends to the header. Everything else -- every
-        # other header key and the whole layer stream -- must still match byte for byte.
-        import gzip
-        import json
-        import struct
+        built = Manifest.read(tmp_path / "polygon_geoarrow.gpqm")
+        shipped = Manifest.read(root / "conformance" / "fixtures" / "polygon_geoarrow.gpqm")
+        file_header_keys = {"parquet_bytes", "footer"}
+        layout_header = {key: value for key, value in built.header.items()
+                         if key not in file_header_keys}
+        assert layout_header == shipped.header
 
-        def split(gz):
-            raw = gzip.decompress(gz)
-            (n,) = struct.unpack_from("<I", raw, 8)
-            return json.loads(raw[12:12 + n]), raw[12 + n:]
-
-        built_header, built_layers = split(built)
-        shipped_header, shipped_layers = split(shipped)
-        for key in ("parquet_bytes", "footer"):
-            built_header.pop(key)
-            shipped_header.pop(key, None)
-        assert built_header == shipped_header
-        assert built_layers == shipped_layers
+        # The legacy fixture uses plain coordinate pages. The new encoding
+        # changes file spans while preserving the spatial layout.
+        fields = ["hilbert_start", "row_start", "row_count", "num_values", "max_extent"]
+        for new, old in zip(built.layers, shipped.layers, strict=True):
+            for field in fields:
+                np.testing.assert_array_equal(new.array(field), old.array(field))
 
     def test_a_user_column_named_vertex_err_passes_through_when_off(self, tmp_path):
         values = (np.arange(400) % 7).astype(np.int64)

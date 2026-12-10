@@ -30,7 +30,7 @@ import pyarrow.parquet as pq
 
 from ..columns import (BYTES_COLUMN, EXTENT_COLUMN, HILBERT_COLUMN, LEVEL_COLUMN,
                        LOD_COLUMN, NULL_LEVEL)
-from ..io.writer import VALID_ENCODINGS, WKB_WRITE_OPTS
+from ..io.writer import VALID_ENCODINGS, WKB_WRITE_OPTS, geoarrow_write_opts
 from ..manifest.format import FieldSet, Manifest
 from ..manifest.spans import ArtifactSpans, make_layer
 from .rowgroup import RowGroup, RowGroupCutter
@@ -98,6 +98,8 @@ class ArtifactBuilder:
         return False
 
     def _write_options(self, schema):
+        if self.config.encoding == "geoarrow":
+            return geoarrow_write_opts(schema)
         return WKB_WRITE_OPTS
 
     def _header(self, run, groups, spans):

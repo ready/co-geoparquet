@@ -22,15 +22,19 @@ import co_geoparquet
 
 GEOMS = {
     "point": [shapely.Point(-118.0 + i * 1e-3, 34.0 + (i % 37) * 1e-3) for i in range(500)],
+    "multipoint": [shapely.MultiPoint([(-118 + i * 1e-3, 34), (-118 + i * 1e-3, 34.01)])
+                   for i in range(300)],
     "linestring": [shapely.LineString([(-118 + i * 1e-3, 34), (-118 + i * 1e-3, 34.01),
                                        (-117.99 + i * 1e-3, 34.02)]) for i in range(300)],
+    "multilinestring": [shapely.MultiLineString([
+        [(-118 + i * 1e-3, 34), (-118 + i * 1e-3, 34.01)],
+        [(-118 + i * 1e-3, 34.02), (-118 + i * 1e-3, 34.03)],
+    ]) for i in range(300)],
     "polygon": [shapely.box(-118 + i * 1e-3, 34, -118 + i * 1e-3 + 5e-4, 34 + 5e-4)
                 for i in range(300)],
     "multipolygon": [shapely.MultiPolygon([shapely.box(-118 + i * 1e-3, 34, -117.9995 + i * 1e-3,
                                                        34.0005)]) for i in range(300)],
 }
-GEO_TYPE = {"point": "Point", "linestring": "LineString", "polygon": "Polygon",
-            "multipolygon": "MultiPolygon"}
 
 
 def _write(path, geoms, encoding, coord_type=ga.CoordType.SEPARATED):
@@ -42,7 +46,7 @@ def _write(path, geoms, encoding, coord_type=ga.CoordType.SEPARATED):
         col = native.storage
     geo = {"version": "1.1.0", "primary_column": "geometry",
            "columns": {"geometry": {"encoding": encoding,
-                                    "geometry_types": [GEO_TYPE[encoding.lower()]]
+                                    "geometry_types": [geoms[0].geom_type]
                                     if encoding != "WKB" else []}}}
     table = pa.table({"id": pa.array(range(len(geoms)), pa.int64()), "geometry": col})
     table = table.replace_schema_metadata({b"geo": json.dumps(geo).encode()})
@@ -72,6 +76,16 @@ def test_geoarrow_input_builds_the_same_artifact_as_wkb(tmp_path, kind):
     assert _rows(b.parquet) == _rows(a.parquet)
     assert b.manifest.exists()
     assert "wkb_input" in b.stages and "wkb_input" not in a.stages
+    metadata = pq.read_metadata(b.parquet)
+    coordinate_indices = [
+        i for i in range(metadata.num_columns)
+        if metadata.schema.column(i).path.startswith("geometry.")
+    ]
+    assert len(coordinate_indices) == 2
+    for i in range(metadata.num_row_groups):
+        group = metadata.row_group(i)
+        for column_index in coordinate_indices:
+            assert "BYTE_STREAM_SPLIT" in group.column(column_index).encodings
 
 
 def test_interleaved_geoarrow_input(tmp_path):

@@ -204,11 +204,10 @@ real GeoParquet, in one of two encodings (`co_geoparquet.build(..., encoding=...
 `BuildConfig.encoding`, default `"geoarrow"`):
 
 - **`"geoarrow"`** (default) — `geometry: struct<x: double, y: double>`, a GeoArrow-native
-  point encoding, de-quantized back to lon/lat degrees. Its `x` and `y` leaf columns are
-  written with Parquet's `BYTE_STREAM_SPLIT` encoding — the point pipelines only; the
-  geometry pipeline never applies it, on either encoding, because it measured byte-identical
-  with and without on nested geometry. Chosen by default because the renderer (deck.gl via
-  `@geoarrow/deck.gl-layers`) reads it natively and it is smaller.
+  point encoding that preserves the source longitude and latitude. The writer applies
+  Parquet's lossless `BYTE_STREAM_SPLIT` encoding to the float64 coordinate leaves of points,
+  lines, and polygons, including nested multipart geometry. The map renderer reads GeoArrow
+  natively.
 - **`"wkb"`** — `geometry: binary`, standard WKB. Exists for tooling that only reads plain
   WKB geometry (e.g. DuckDB's core `spatial` extension via `ST_GeometryType`); the
   GeoArrow form needs a GeoArrow-aware reader (e.g. the `duck_geoarrow` community
@@ -280,9 +279,11 @@ has, and GeoArrow for anything those layers will draw; the manifest, the LOD lad
 byte ranges are identical either way, and `conformance/fixtures/points_wkb` pins that the
 field set does not change with the encoding.
 `packages/write/tests/test_third_party_readers.py` is this table, as tests: each row builds an
-artifact and reads it back with that reader, checking the values rather than only that the read
-succeeded. The DuckDB rows always run; geopandas and GDAL skip when the package is absent, and
-the GDAL check runs in a child process (its Parquet driver and `duckdb` cannot share one).
+artifact and reads it back with that reader. The tests check exact geometry round trips for all
+six 2D native encodings with GeoPandas and DuckDB's `duck_geoarrow` extension. Plain pandas
+reads the native coordinate column, which the tests decode explicitly with `geoarrow-pyarrow`.
+The writer's dev extra installs GeoPandas. The tests skip `duck_geoarrow` and GDAL when they
+are unavailable. The GDAL check runs in a child process.
 
 ### One geometry span, both encodings
 
