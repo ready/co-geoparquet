@@ -3,8 +3,10 @@ import { GeoArrowPolygonLayer, GeoArrowScatterplotLayer } from '@geoarrow/deck.g
 import { COGeoParquetLayer } from '../src/COGeoParquetLayer.js'
 import { PolygonFillLayer } from '../src/PolygonFillLayer.js'
 import { buildRecordBatch } from '../src/geoarrow.js'
+import { createCOGeoParquetSource } from '../src/source.js'
 
 import type { Layer, PickingInfo } from '@deck.gl/core'
+import type { COGeoParquetExplain } from '../src/source.js'
 import type { DrawableRowGroup } from '../src/viewPlan.js'
 
 function pointGroup(): DrawableRowGroup {
@@ -57,6 +59,69 @@ describe('COGeoParquetLayer picking', () => {
       mode: 'hover',
       sourceLayer
     })).not.toHaveProperty('batch')
+  })
+})
+
+describe('COGeoParquetLayer column projection', () => {
+  it('keeps the previous sublayer until the new style has its columns', async () => {
+    const source = createCOGeoParquetSource('https://files.test/points.parquet')
+    const before = pointGroup()
+    const after = {
+      ...before,
+      batch: buildRecordBatch(0, {
+        x: Float64Array.of(-118),
+        y: Float64Array.of(34),
+        offsets: [],
+        lodLevel: Uint8Array.of(2),
+        attributes: new Map([['height', [12]]])
+      })
+    }
+    const viewPlan: COGeoParquetExplain['viewPlan'] = {
+      level: 2,
+      picked: [{ level: 2, groups: [3] }],
+      ranges: [],
+      estimatedRows: 1,
+      plannedRows: 1
+    }
+    vi.spyOn(source, 'explain').mockResolvedValue({
+      spatial: { enabled: true, support: 'pushdown' },
+      viewPlan,
+      simplify: {}
+    })
+    let release!: () => void
+    const waiting = new Promise<void>((resolve) => { release = resolve })
+    const read = vi.spyOn(source, 'readRowGroups').mockImplementation(async function* () {
+      await waiting
+      yield after
+    })
+
+    const layer = new COGeoParquetLayer({
+      id: 'map',
+      source,
+      columns: ['height'],
+      sublayer: (_family, props) => {
+        expect(props.data.getChild('height')?.get(0)).toBe(12)
+        return new GeoArrowScatterplotLayer(props)
+      }
+    })
+    layer.initializeState()
+    layer.state.source = source
+    layer.state.opened = true
+    layer.state.kind = 'manifest'
+    layer.state.rowGroups.set('L2:3', before)
+    const previous = new GeoArrowScatterplotLayer({ data: before.batch })
+    vi.spyOn(layer, 'getSubLayers').mockReturnValue([previous])
+    vi.spyOn(layer, 'setNeedsUpdate').mockImplementation(() => {})
+    layer['_readOptions'] = () => ({ bbox: [-180, -90, 180, 90], options: {} })
+
+    const loading = layer['_load']()
+    expect(layer.renderLayers()).toEqual([previous])
+    release()
+    await loading
+
+    expect(read).toHaveBeenCalledWith(viewPlan, expect.objectContaining({ columns: ['height'] }))
+    const [next] = layer.renderLayers() as Layer[]
+    expect(next.props.data).toBe(after.batch)
   })
 })
 

@@ -88,6 +88,11 @@ export function createDecodeCache({
   return {
     get: (key) => entries.get(key),
     put(key, batch) {
+      const previous = entries.get(key)
+      if (previous !== undefined) {
+        bytes -= batchBytes(previous)
+        entries.delete(key)
+      }
       entries.set(key, batch)
       bytes += batchBytes(batch)
       while (bytes > cacheBytes && entries.size > 1) {

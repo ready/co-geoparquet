@@ -66,6 +66,12 @@ import type {
 } from '@geoarrow/deck.gl-geoarrow'
 import type { RecordBatch } from 'apache-arrow'
 
+function sameColumns(a: COGeoParquetColumns | null, b: COGeoParquetColumns | null): boolean {
+  return a === b ||
+    (Array.isArray(a) && Array.isArray(b) && a.length === b.length &&
+      a.every((name, index) => name === b[index]))
+}
+
 /** Info handed to `onPlan`, right after the source plans the current viewport (`explain`) and
  *  before any fetch. */
 export interface COGeoParquetPlanInfo {
@@ -122,22 +128,17 @@ type _COGeoParquetLayerProps = {
    * `sublayer` accessor can style by the data -- e.g. `["class", "height"]`. Geometry is
    * implicit, and so is the LOD level (every batch carries it, from the manifest layer the
    * row group was found in -- the `lod_level` COLUMN is opt-in in the artifact and never
-   * needed here). `null` (the default) reads geometry alone,
-   * which is also what lets the manifest's trimmed footer stand in for the file's.
-   * Use `'all'` to discover and read every supported scalar attribute in one open.
+   * needed here). `null` (the default) uses the source's default projection, which is
+   * geometry alone for a URL source. Use `'all'` for every supported scalar attribute.
    *
    * The columns arrive as extra fields on the `RecordBatch` a sublayer receives as `data`,
    * so an accessor reads one as `data.data.getChild("height").get(index)`. Names must be
    * top-level columns of the companion Parquet -- the source's `getColumns()` lists them --
    * and nested ones (a struct, a list) are refused.
    *
-   * Read once, when the layer builds its source, because it decides how the source reads:
-   * give the layer a new `id` to change it. Ignored for a source object (pass `columns` to
-   * `createCOGeoParquetSource` instead), and ignored
-   * outright on the plain-GeoParquet path (`missingManifest: "plain"`), where every column
-   * is carried regardless -- the table IS the file, so there is nothing to select and no
-   * footer to locate anything in. A consumer recolouring by another attribute there needs
-   * neither a new `id` nor a refetch.
+   * Changing this prop keeps the current sublayers visible until the new projection
+   * is ready. Cached groups fetch only missing columns from the same source.
+   * Plain GeoParquet reads always include every supported scalar column.
    */
   columns?: COGeoParquetColumns | null
   /**
@@ -423,6 +424,7 @@ export class COGeoParquetLayer<
      * `retainKeys`).
      */
     rowGroups: Map<string, DrawableRowGroup>
+    drawnColumns: COGeoParquetColumns | null
     pickingRows: WeakMap<Layer, { rowGroupKey: string; batch: RecordBatch }>
     /** Row groups the current plan selected, for `onRowGroup`'s `planned`. */
     plannedGroups: number
@@ -475,6 +477,7 @@ export class COGeoParquetLayer<
       kind: null,
       manifest: null,
       rowGroups: new Map(),
+      drawnColumns: null,
       pickingRows: new WeakMap(),
       plannedGroups: 0,
       lastLevel: -1,
@@ -590,8 +593,15 @@ export class COGeoParquetLayer<
     if (props.simplify !== oldProps.simplify) {
       this._scheduleRethin()
     }
+    const changingColumns = this.state.kind === 'manifest' &&
+      !sameColumns(props.columns, oldProps.columns)
+    if (changingColumns) {
+      this.state.generation += 1
+      this.state.abort?.abort()
+    }
     if (
       changeFlags.viewportChanged ||
+      changingColumns ||
       props.budget !== oldProps.budget ||
       props.maxDilation !== oldProps.maxDilation ||
       props.maxRanges !== oldProps.maxRanges
@@ -610,6 +620,7 @@ export class COGeoParquetLayer<
     this.state.opened = false
     this.state.kind = null
     this.state.manifest = null
+    this.state.drawnColumns = this.props.columns
     this.state.plannedGroups = 0
     this.state.lastLevel = -1
     this.state.plainLoaded = false
@@ -730,9 +741,7 @@ export class COGeoParquetLayer<
    * The whole point of `FeatureBatch` surviving on `RowGroupBatch.part`: thinning is a pure
    * function of the decoded columns plus a threshold, so a camera move that changes the
    * threshold costs an Arrow rebuild (the source's `rebuild`) and nothing else -- no plan,
-   * no request, no Parquet decode. (Which is why `simplify` is not a "give the layer a new
-   * id" prop like `columns` is: `columns` changes what is READ, this changes only what is
-   * drawn from it.)
+   * no request, no Parquet decode.
    *
    * `seq` orders the explains this comes from (`state.thinSeq`): one older than the last
    * applied is dropped. Idempotent for an unchanged threshold -- and it must be, because an
@@ -909,6 +918,7 @@ export class COGeoParquetLayer<
     // be reporting a decision nobody made (and would hand a viewer a synthetic manifest to
     // draw a Hilbert overlay from, which would be a fiction).
     const plain = this.state.kind === 'plain'
+    const changingColumns = !plain && !sameColumns(props.columns, this.state.drawnColumns)
     const manifest = this.state.manifest
     if (!plain && manifest !== null) props.onPlan?.({ bbox, plan, manifest })
 
@@ -920,9 +930,12 @@ export class COGeoParquetLayer<
     // a re-thin that explained later and resolved first wins (see `state.thinSeq`).
     const simplify = this.state.simplify ?? explained.simplify
 
-    const rowGroups = this.state.rowGroups
+    const rowGroups = changingColumns
+      ? new Map<string, DrawableRowGroup>()
+      : this.state.rowGroups
     if (plan.level < 0) {
-      rowGroups.clear()
+      this.state.rowGroups.clear()
+      this.state.drawnColumns = props.columns
       this.state.plannedGroups = 0
       this._flush()
       return
@@ -934,15 +947,19 @@ export class COGeoParquetLayer<
     // one for as long as a read takes. What the two views share keeps its entry untouched.
     const keys = planKeys(plan)
     this.state.plannedGroups = keys.size
-    retainKeys(rowGroups, keys)
-    this._flush()
+    if (!changingColumns) {
+      retainKeys(rowGroups, keys)
+      this._flush()
+    }
 
     // ONE consumer loop for both read paths -- the source yields the same per-row-group shape
     // whether the plan came from a manifest or is the plain path's whole file -- so
     // the generation check, the insert-never-replace rule, the progress callback and the
     // frame-coalesced flush below are the same code either way.
+    const columns = props.columns ?? (this.state.owned ? [] : undefined)
     const arrivals = source.readRowGroups(plan, {
       simplify,
+      ...(columns === undefined ? {} : { columns }),
       signal: controller.signal
     })
     try {
@@ -958,17 +975,19 @@ export class COGeoParquetLayer<
         // Per ARRIVAL, not per flush: this is the only progress signal that moves while a
         // view loads, and coalescing it to the frame (as the repaint is) would make it a
         // worse progress bar for no saving -- it is a callback, not a re-render.
-        const { verticesDecoded, verticesDrawn } = this._heldTotals()
-        props.onRowGroup?.({
-          level: item.level,
-          group: item.group,
-          rows: item.rows,
-          arrived: rowGroups.size,
-          planned: this.state.plannedGroups,
-          verticesDecoded,
-          verticesDrawn
-        })
-        this._scheduleFlush(generation)
+        if (props.onRowGroup) {
+          const { verticesDecoded, verticesDrawn } = this._heldTotals(rowGroups)
+          props.onRowGroup({
+            level: item.level,
+            group: item.group,
+            rows: item.rows,
+            arrived: rowGroups.size,
+            planned: this.state.plannedGroups,
+            verticesDecoded,
+            verticesDrawn
+          })
+        }
+        if (!changingColumns) this._scheduleFlush(generation)
       }
     } catch (e) {
       // A shared read can fail with ForeignAbortError while this plan is still live.
@@ -978,6 +997,17 @@ export class COGeoParquetLayer<
       return
     }
     if (generation !== this.state.generation) return // superseded by a newer view change
+    if (changingColumns) {
+      if (!sameColumns(props.columns, this._live.props.columns)) return
+      // A concurrent re-thin only updates the old batches that were on screen.
+      if (this.state.simplify && simplify !== this.state.simplify) {
+        for (const [key, item] of rowGroups) {
+          rowGroups.set(key, source.rebuild(item, this.state.simplify))
+        }
+      }
+      this.state.rowGroups = rowGroups
+      this.state.drawnColumns = props.columns
+    }
     // Draw the final frame's arrivals now rather than one frame later, so `onLodLoad` never
     // reports a view as loaded while part of it is still waiting on a scheduled flush.
     this._flush()
@@ -1011,7 +1041,7 @@ export class COGeoParquetLayer<
 
   /** What the row groups currently held add up to -- the figures both progress callbacks
    *  report, summed here once so the two cannot disagree. */
-  private _heldTotals(): {
+  private _heldTotals(rowGroups = this.state.rowGroups): {
     features: number
     verticesDecoded: number
     verticesDrawn: number
@@ -1019,7 +1049,7 @@ export class COGeoParquetLayer<
     let features = 0
     let verticesDecoded = 0
     let verticesDrawn = 0
-    for (const held of this.state.rowGroups.values()) {
+    for (const held of rowGroups.values()) {
       features += held.rows
       verticesDecoded += held.verticesDecoded
       verticesDrawn += held.verticesDrawn
@@ -1059,6 +1089,10 @@ export class COGeoParquetLayer<
   renderLayers(): Layer | null | LayersList {
     const rowGroups = this.state.rowGroups
     if (rowGroups.size === 0) return null
+    if (this.state.kind === 'manifest' &&
+      !sameColumns(this.props.columns, this.state.drawnColumns)) {
+      return this.getSubLayers()
+    }
     const sublayer = this.props.sublayer
     // One sublayer per ROW GROUP, id'd by its stable `L{level}:{group}` key: that is what
     // lets deck.gl diff the list across plans (unchanged ids keep their sublayer and its

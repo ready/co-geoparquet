@@ -1,11 +1,14 @@
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 
+import { parquetMetadata } from 'hyparquet'
+
 import {
   familyForRecordBatch,
   UnsupportedGeoParquetError
 } from '../src/layerSupport.js'
 import { ObjectChangedError } from '../src/net.js'
+import { chunkSpans } from '../src/parquetReader.js'
 import { rowToFeature } from '../src/rowToFeature.js'
 import {
   COGeoParquetSourceClosedError,
@@ -90,6 +93,12 @@ const attrs = {
   'attrs.gpqm': path.join(FIXTURES, 'attrs.gpqm')
 }
 
+async function collect(items: AsyncIterable<DrawableRowGroup>): Promise<DrawableRowGroup[]> {
+  const groups: DrawableRowGroup[] = []
+  for await (const group of items) groups.push(group)
+  return groups
+}
+
 describe('COGeoParquetSource on a co-geoparquet artifact', () => {
   it('opens from the manifest footer and reads each row group in one range request', async () => {
     const server = bucket(attrs)
@@ -153,6 +162,73 @@ describe('COGeoParquetSource on a co-geoparquet artifact', () => {
     ]))
     expect(server.seen).toHaveLength(requests)
     expect(server.seen.filter((request) => request.url.endsWith('.gpqm'))).toHaveLength(1)
+  })
+
+  it('reads only newly projected chunks and reuses cached geometry', async () => {
+    const server = bucket(attrs)
+    const { source, groups, explained } = await readAll(`${HOST}attrs.parquet`, {
+      fetch: server.fetchImpl,
+      columns: ['class']
+    })
+    const seen = server.seen.length
+    const metadata = parquetMetadata(Uint8Array.from(readFileSync(attrs['attrs.parquet'])).buffer)
+    const heightSpans = metadata.row_groups.flatMap((_, index) =>
+      chunkSpans(metadata, index, ['height'], 0).map(([start, end]) => `bytes=${start}-${end - 1}`)
+    )
+    const heights = await collect(source.readRowGroups(explained.viewPlan, {
+      ...explained,
+      columns: ['height']
+    }))
+    const requests = server.seen.slice(seen)
+    expect(requests).toHaveLength(groups.length)
+    expect(heightSpans).toEqual(expect.arrayContaining(requests.map((r) => r.range)))
+    for (const item of heights) {
+      const before = groups.find(({ level, group }) => level === item.level && group === item.group)
+      expect(item.part?.x).toBe(before?.part?.x)
+      expect(item.batch.getChild('height')?.get(0)).toEqual(expect.any(Number))
+      expect(item.batch.getChild('class')).toBeNull()
+    }
+    const after = server.seen.length
+    const both = await collect(source.readRowGroups(explained.viewPlan, {
+      columns: ['class', 'height'],
+      simplify: explained.simplify
+    }))
+    expect(both[0].batch.getChild('class')?.get(0)).toEqual(expect.any(String))
+    expect(server.seen).toHaveLength(after)
+    expect(source.getTelemetry().cachedRowGroups).toBe(groups.length)
+    await source.close()
+    expect(source.getTelemetry().cacheBytes).toBe(0)
+  })
+
+  it('keeps disjoint column reads in the same cache and reads a full footer once', async () => {
+    const server = bucket(attrs)
+    const { source, explained, groups } = await readAll(`${HOST}attrs.parquet`, {
+      fetch: server.fetchImpl,
+      manifestUrl: `${HOST}attrs.gpqm`
+    })
+    const plan = explained.viewPlan
+    const afterGeometry = server.seen.length
+    await Promise.all([
+      collect(source.readRowGroups(plan, { columns: ['class'] })),
+      collect(source.readRowGroups(plan, { columns: ['height'] }))
+    ])
+    expect(server.seen).toHaveLength(afterGeometry + 2 * groups.length)
+    const beforeFooter = server.seen.length
+    const reads = await Promise.all([
+      collect(source.readRowGroups(plan, { columns: 'all' })),
+      collect(source.readRowGroups(plan, { columns: 'all' }))
+    ])
+    expect(reads[0][0].batch.getChild('class')?.get(0)).toEqual(expect.any(String))
+    expect(reads[1][0].batch.getChild('height')?.get(0)).toEqual(expect.any(Number))
+    expect(source.getTelemetry().footerBytes).toBeGreaterThan(0)
+    const afterFooter = server.seen.length
+    expect(afterFooter).toBeGreaterThan(beforeFooter)
+    const footerRanges = server.seen.slice(beforeFooter).map((request) => request.range)
+    expect(new Set(footerRanges).size).toBe(footerRanges.length)
+    await collect(source.readRowGroups(plan, { columns: 'all' }))
+    expect(server.seen).toHaveLength(afterFooter)
+    expect(server.seen.filter((request) => request.url.endsWith('.gpqm'))).toHaveLength(1)
+    await source.close()
   })
 
   it('thins vertex_err geometry by zoom and rebuilds it without refetching', async () => {

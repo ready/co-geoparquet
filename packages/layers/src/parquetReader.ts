@@ -109,6 +109,12 @@ export interface ParquetReady {
 
 export interface ParquetFetcher extends COGeoParquetFetcher {
   readonly ready: Promise<ParquetReady>
+  projectRowGroups(columns: readonly string[] | 'all'): RowGroupFetcher
+}
+
+interface Projection {
+  readonly metadata: FileMetaData
+  readonly attributes: readonly string[]
 }
 
 interface Opened {
@@ -117,7 +123,7 @@ interface Opened {
   readonly file: RangeFile
   /** Row offset of each row group -> its index. */
   readonly byRowOffset: ReadonlyMap<number, number>
-  readonly readColumns: readonly string[]
+  readonly attributes: readonly string[]
   readonly vertexErrColumn: string | null
   readonly unknown: readonly string[]
   readonly compressors: Compressors
@@ -149,6 +155,7 @@ export function createParquetFetcher(
   const fetchFn: FetchLike = fetchImpl ?? defaultFetch
   let footerBytes = 0
   let footerSource: GeometrySource = plain ? 'plain' : 'footer'
+  let fullMetadata: Promise<FileMetaData> | undefined
 
   const opened = (async (): Promise<Opened> => {
     const choice: FooterChoice = plain
@@ -224,12 +231,11 @@ export function createParquetFetcher(
         : null
     // `lod_level` is the level the row group was found in, so it is never read; the plain
     // path's synthetic batches add their own.
-    const skip = new Set([geometryColumn, 'lod_level', VERTEX_ERR_COLUMN])
-    const attributes = plain || attributeColumns === 'all'
-      ? topLevel
-          .filter((e) => !skip.has(e.name) && isScalarColumn(e))
-          .map((e) => e.name)
-      : [...new Set(attributeColumns)].filter((name) => !skip.has(name))
+    const attributes = resolveAttributes(
+      topLevel,
+      geometryColumn,
+      plain ? 'all' : attributeColumns
+    )
     const unknown = attributes.filter((name) => !fileColumns.has(name))
 
     const rowGroupRows = metadata.row_groups.map((g) => Number(g.num_rows))
@@ -260,11 +266,7 @@ export function createParquetFetcher(
       metadata,
       file,
       byRowOffset,
-      readColumns: [
-        geometryColumn,
-        ...(vertexErrColumn === null ? [] : [vertexErrColumn]),
-        ...attributes
-      ],
+      attributes,
       vertexErrColumn,
       unknown,
       compressors: await compressorsFor(metadata)
@@ -274,22 +276,26 @@ export function createParquetFetcher(
     /* reported to whoever awaits `ready` or reads */
   })
 
-  const fetchRowGroup: RowGroupFetcher = async ({
-    level,
-    start,
-    end,
-    signal
-  }) => {
+  const fetchRowGroup = async (
+    { level, start, end, signal }: Parameters<RowGroupFetcher>[0],
+    projection?: Projection
+  ): Promise<FeatureBatch> => {
     const open = await opened
-    if (open.unknown.length > 0) {
+    if (projection === undefined && open.unknown.length > 0) {
       throw new Error(
         `co-geoparquet reader: column${open.unknown.length === 1 ? '' : 's'} ` +
           `${open.unknown.map((n) => JSON.stringify(n)).join(', ')} not in ${parquetUrl}`
       )
     }
+    const metadata = projection?.metadata ?? open.metadata
+    const geometry = open.ready.geometryColumn
+    const vertexErr = open.vertexErrColumn
+    const attributes = projection?.attributes ?? open.attributes
     const key = `${level}:${start}:${end}`
     const cached = cache.get(key)
-    if (cached) return cached
+    if (cached && missingAttributes(cached, attributes).length === 0) {
+      return projectBatch(cached, attributes)
+    }
     const index = open.byRowOffset.get(start)
     if (index === undefined || open.ready.rowGroupRows[index] !== end - start) {
       throw new Error(
@@ -302,16 +308,22 @@ export function createParquetFetcher(
       return await gate(async () => {
         // Checked at ISSUE time: a read whose plan was superseded while queued is never issued.
         if (link.signal.aborted) throw abortError()
+        const existing = cache.get(key) ?? cached
+        const columns = existing
+          ? missingAttributes(existing, attributes)
+          : [geometry, ...(vertexErr === null ? [] : [vertexErr]), ...attributes]
+        if (existing && columns.length === 0) return projectBatch(existing, attributes)
         stats.inflight += 1
         stats.peakInflight = Math.max(stats.peakInflight, stats.inflight)
         try {
-          const spans = chunkSpans(open.metadata, index, open.readColumns)
+          // On a cache hit, avoid fetching geometry in a gap between attribute chunks.
+          const spans = chunkSpans(metadata, index, columns, existing ? 0 : undefined)
           const file = await open.file.prefetch(spans, link.signal)
           let rows: unknown[][] | undefined
           await parquetRead({
             file,
-            metadata: open.metadata,
-            columns: [...open.readColumns],
+            metadata,
+            columns,
             rowStart: start,
             rowEnd: end,
             compressors: open.compressors,
@@ -320,20 +332,38 @@ export function createParquetFetcher(
             }
           })
           if (link.signal.aborted) throw abortError()
-          if (rows === undefined) {
+          const decodedRows = rows
+          if (decodedRows === undefined || decodedRows.length !== end - start) {
             throw new Error(
-              `co-geoparquet reader: no rows decoded for level ${level} rows [${start}, ${end})`
+              `co-geoparquet reader: expected ${end - start} rows, decoded ${decodedRows?.length ?? 0} for level ${level} rows [${start}, ${end})`
             )
           }
-          const batch = rowsToFeatureBatch(rows, open.ready.depth, {
-            columns: open.readColumns,
-            level,
-            geometryColumn: open.ready.geometryColumn,
-            vertexErrColumn: open.vertexErrColumn
-          })
+          const decoded = existing === undefined
+            ? rowsToFeatureBatch(decodedRows, open.ready.depth, {
+                columns,
+                level,
+                geometryColumn: geometry,
+                vertexErrColumn: vertexErr
+              })
+            : {
+                ...existing,
+                attributes: new Map(
+                  columns.map((name, i) => [name, decodedRows.map((row) => row[i])])
+                )
+              }
+          const latest = cache.get(key) ?? existing
+          const batch = latest === undefined
+            ? decoded
+            : {
+                ...latest,
+                attributes: new Map([
+                  ...(latest.attributes ?? []),
+                  ...(decoded.attributes ?? [])
+                ])
+              }
           stats.completed += 1
           cache.put(key, batch)
-          return batch
+          return projectBatch(batch, attributes)
         } catch (e) {
           if (link.signal.aborted || isAbort(e)) {
             stats.aborted += 1
@@ -350,8 +380,52 @@ export function createParquetFetcher(
     }
   }
 
+  const resolveProjection = async (
+    columns: readonly string[] | 'all'
+  ): Promise<Projection> => {
+    const open = await opened
+    const geometry = open.ready.geometryColumn
+    let metadata = open.metadata
+    if (
+      open.ready.source === 'manifest' &&
+      manifest !== null &&
+      !chooseFooter(manifest, columns, false).fromManifest
+    ) {
+      fullMetadata ??= parquetMetadataAsync({
+        byteLength: open.file.byteLength,
+        slice: async (start, end) => {
+          const bytes = await open.file.read(start, end ?? open.file.byteLength, own.signal)
+          footerBytes += bytes.byteLength
+          return bytes
+        }
+      }).catch((error: unknown) => {
+        fullMetadata = undefined
+        throw error
+      })
+      metadata = await fullMetadata
+    }
+    const schema = parquetSchema(metadata).children.map(({ element }) => element)
+    const attributes = resolveAttributes(schema, geometry, columns)
+    for (const name of attributes) {
+      const field = schema.find((column) => column.name === name)
+      if (!field || !isScalarColumn(field)) {
+        throw new Error(
+          `co-geoparquet reader: ${JSON.stringify(name)} is not a scalar attribute column`
+        )
+      }
+    }
+    return { metadata, attributes }
+  }
+
   return {
     fetchRowGroup,
+    projectRowGroups(columns) {
+      let projection: Promise<Projection> | undefined
+      return async (run) => {
+        projection ??= resolveProjection(columns)
+        return fetchRowGroup(run, await projection)
+      }
+    },
     ready: opened.then((o) => o.ready),
     schema: async () => parquetColumns((await opened).metadata),
     stats: (): COGeoParquetFetchStats => ({
@@ -369,6 +443,35 @@ export function createParquetFetcher(
       own.abort()
       cache.clear()
     }
+  }
+}
+
+function resolveAttributes(
+  schema: readonly SchemaElement[],
+  geometry: string,
+  columns: readonly string[] | 'all'
+): string[] {
+  const skip = new Set([geometry, 'lod_level', VERTEX_ERR_COLUMN])
+  return (columns === 'all'
+    ? schema.filter(isScalarColumn).map((column) => column.name)
+    : [...new Set(columns)]
+  ).filter((name) => !skip.has(name))
+}
+
+function missingAttributes(batch: FeatureBatch, attributes: readonly string[]): string[] {
+  return attributes.filter((name) => !batch.attributes?.has(name))
+}
+
+function projectBatch(batch: FeatureBatch, attributes: readonly string[]): FeatureBatch {
+  const current = [...(batch.attributes?.keys() ?? [])]
+  if (current.length === attributes.length && current.every((name, i) => name === attributes[i])) {
+    return batch
+  }
+  return {
+    ...batch,
+    attributes: attributes.length === 0
+      ? undefined
+      : new Map(attributes.map((name) => [name, batch.attributes!.get(name)!]))
   }
 }
 
@@ -698,7 +801,8 @@ export function rowsToFeatureBatch(
 export function chunkSpans(
   metadata: FileMetaData,
   index: number,
-  columns: readonly string[]
+  columns: readonly string[],
+  gapBytes = COALESCE_GAP_BYTES
 ): [number, number][] {
   const wanted = new Set(columns)
   const ranges: [number, number][] = []
@@ -712,7 +816,7 @@ export function chunkSpans(
   const merged: [number, number][] = []
   for (const range of ranges) {
     const last = merged[merged.length - 1]
-    if (last !== undefined && range[0] - last[1] <= COALESCE_GAP_BYTES)
+    if (last !== undefined && range[0] - last[1] <= gapBytes)
       last[1] = Math.max(last[1], range[1])
     else merged.push([range[0], range[1]])
   }

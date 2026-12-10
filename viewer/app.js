@@ -92,7 +92,7 @@ const DATASETS = {
     manifest: "./data/tx.gpqm",
   },
   lines: { label: "Lines", manifest: "./data/lines.gpqm" },
-  buildings: { label: "Buildings with attributes", manifest: "./data/attrs.gpqm", columns: "all" },
+  buildings: { label: "Buildings with attributes", manifest: "./data/attrs.gpqm" },
   thinning: { label: "Polygons with vertex thinning", manifest: "./data/polygons_verr_lod.gpqm" },
   multipoint: { label: "MultiPoint", manifest: "../packages/layers/test/fixtures/multipoint.gpqm" },
   multiline: { label: "MultiLineString", manifest: "../packages/layers/test/fixtures/multilinestring.gpqm" },
@@ -483,9 +483,7 @@ const state = {
   /** The companion Parquet's top-level columns, from `dataSource.getColumns()` -- `null` until the
    *  attribute panel asks for them, because asking reads the footer. */
   schemaColumns: null,
-  /** Attribute column currently colouring the map, or `null` for `lod_level`. Also what the
-   *  layer is asked to CARRY (`columns: [colorColumn]`), which is why changing it gives the
-   *  layer a new id: the source reads different columns. */
+  /** Attribute column requested for colouring, or `null` for `lod_level`. */
   colorColumn: null,
   /** `[min, max]` observed so far for a numeric `colorColumn`, widened as row groups
    *  arrive. A viewer never holds the whole column -- only the row groups the current view
@@ -495,10 +493,7 @@ const state = {
   domainKey: "",
   /** Row-group keys already folded into `domain`, so a repaint does not rescan them. */
   domainSeen: new Set(),
-  /** Whether the camera has been framed on the current dataset. `fitToArtifact` must fire
-   *  once per DATASET, not once per source: picking an attribute column rebuilds the layer
-   *  (and therefore its source), and yanking the camera back to the whole state because
-   *  the user chose a colour would be maddening. */
+  /** Whether the camera has been framed on the current dataset. */
   fitted: null,
 };
 
@@ -771,26 +766,8 @@ function cogpLayer() {
   const projectedColumn = ds.columns === "all" || state.source === "plain" ? null : state.colorColumn;
   return [
     new COGeoParquetLayer({
-      // The chosen attribute column is part of the id, deliberately. `columns` decides how
-      // the layer's source READS -- with the manifest's trimmed footer when every column is
-      // one the manifest describes, or with the file's own footer otherwise -- and the layer settles
-      // that once, when it initializes. A new id is how deck.gl is told to start over, and
-      // it is the same thing a dataset switch does.
-      //
-      // `missingManifest` joins the id for a `.parquet` dataset for exactly the same
-      // reason: the layer probes for the manifest once, when it initializes, so flipping the
-      // toggle has to re-open the layer or it would change nothing. It is left OUT of the id
-      // for a `.gpqm` dataset, where it is pinned to "error" (a manifest the user named must
-      // exist), so it never changes and including it would throw away a loaded artifact on
-      // an irrelevant click.
-      // ...EXCEPT on a plain read, where it deliberately is not. A manifest-less file is
-      // read as its whole TABLE -- every column comes along, because there is nothing to
-      // select from and no footer step to pay for -- so choosing a colour column needs no
-      // different read, and tearing the layer down for one would re-download the entire
-      // file to show data it already holds. `state.source` only becomes `"plain"` after the
-      // first `ready`, by which point `loadDataset` has already reset `colorColumn` to
-      // null, so this pins the component at its initial value rather than changing it.
-      id: `co-geoparquet-${state.datasetId}-${projectedColumn ?? "geometry"}` +
+      // Changing the missing-manifest policy reopens a directly loaded Parquet source.
+      id: `co-geoparquet-${state.datasetId}` +
         (ds.parquet ? `-${state.missingManifest}` : ""),
       source: sourceUrlOf(ds),
       manifestUrl: ds.manifest ?? null,
@@ -810,7 +787,7 @@ function cogpLayer() {
       // Thinning is a RENDER-side prop, not a read-side one: the layer reads the column
       // whenever the artifact advertises it, and it rides inside the geometry's own byte
       // range -- so changing this rebuilds the Arrow batches the layer already holds and
-      // never refetches. Hence it is absent from the id above, unlike `columns`.
+      // never refetches.
       simplify: state.simplify,
       // The viewer's own 180ms feel, rather than the layer's more conservative 200ms
       // default -- this is the number the "zoom hard and watch `inflight`" reproduction in
@@ -1016,18 +993,7 @@ function renderAttrButtons() {
       state.domainKey = column ? `${column}:pending` : "";
       state.domainSeen = new Set();
       renderAttrButtons();
-      // On the MANIFEST path a new layer id (see `cogpLayer`) tears the old layer down and
-      // opens a source that reads the new column set -- a re-plan and a refetch, which is
-      // the honest cost of asking for another column when only the footer says where its
-      // chunks are.
-      //
-      // On the PLAIN path the id deliberately does not change, because the batches on
-      // screen already carry every column. Nothing about the layer's props moves, then, so
-      // a bare `repaint()` would leave `renderLayers` un-re-run and the map showing the old
-      // colours -- so the `sublayer` factory is rebuilt, exactly as the layer-type buttons
-      // do it: a new function OBJECT is a changed prop, and the row groups are recoloured
-      // from the Arrow they already hold with no request at all.
-      if (state.source === "plain") sublayerFactory = buildSublayerFactory();
+      sublayerFactory = buildSublayerFactory();
       repaint();
     };
   }
