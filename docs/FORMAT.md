@@ -175,13 +175,14 @@ A reader that wants certainty can check the companion Parquet's coordinate colum
 
 Every artifact is valid GeoParquet, in one of two encodings
 (`co_geoparquet.build(..., encoding=...)`, `BuildConfig.encoding`, `--encoding`; default
-`"geoarrow"`). The manifest, LOD ladder and byte ranges are the same either way.
+`"geoarrow"`). Both encodings use the same manifest layout and LOD ladder. Byte offsets and
+lengths describe the chosen encoding.
 
-- **`"geoarrow"`** (default): GeoArrow-native geometry in lon/lat degrees,
-  `geometry: struct<x: double, y: double>` for points and nested lists of that struct for
-  lines and polygons. On point artifacts the `x` and `y` leaves use Parquet's
-  `BYTE_STREAM_SPLIT` encoding; geometry artifacts do not use it.
-- **`"wkb"`**: `geometry: binary`, standard WKB, for tools that read only WKB geometry.
+- **`"geoarrow"`** (default) stores longitude and latitude in a `struct<x: double, y: double>`
+  for points and in nested lists of that struct for lines, polygons, and multipart geometries.
+  The writer applies Parquet's lossless `BYTE_STREAM_SPLIT` encoding to the float64 coordinate
+  leaves in all six native encodings.
+- **`"wkb"`** stores standard WKB in a binary `geometry` column for tools that read WKB geometry.
 
 Alongside the geometry, the file carries:
 
@@ -212,14 +213,15 @@ struct as an ordinary column.
 | DuckDB 1.5.5 + `spatial` only | geometry arrives as `STRUCT(x, y)` | reads as geometry |
 | GDAL 3.12.4 | rows read; `geometry` is listed as a plain field | reads as geometry |
 
-GDAL's result is the driver's support for native encodings, not this writer: a file
-geopandas writes with `geometry_encoding="geoarrow"` behaves the same.
-`packages/write/tests/test_third_party_readers.py` checks each row of this table.
+GDAL 3.12.4 also treats native geometry written by GeoPandas as a plain field.
+`packages/write/tests/test_third_party_readers.py` checks the readers in the table, including
+exact geometry round trips for all six 2D native encodings with GeoPandas and DuckDB's
+`duck_geoarrow` extension. The tests also read native coordinate columns with pandas and
+decode them with `geoarrow-pyarrow`. The writer's dev extra installs GeoPandas. The tests skip
+`duck_geoarrow` and GDAL when unavailable and run the GDAL check in a child process.
 
-`@ready.net/co-geoparquet-layers` reads **`"geoarrow"` only**: `assertRenderableEncoding`
-refuses a `"wkb"` header, since the layers have no WKB decoder. Build with
-`--encoding wkb` when the artifact must open in whatever tool a consumer already has, and
-GeoArrow for anything those layers will draw.
+`@ready.net/co-geoparquet-layers` reads **`"geoarrow"` only**. `assertRenderableEncoding`
+rejects a `"wkb"` manifest. Use `--encoding wkb` for consumers that require WKB geometry.
 
 ### One geometry span, both encodings
 

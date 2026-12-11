@@ -29,8 +29,7 @@ from ..core.hilbert import ORDER
 from ..columns import (COGP_HILBERT, COGP_LAT, COGP_LON, COGP_X, COGP_Y, HILBERT_COLUMN,
                        LEVEL_COLUMN, NULL_LEVEL, RESERVED_PREFIX)
 from ..io.reader import GeoParquetReader
-from ..io.writer import (WKB_WRITE_OPTS, check_geometry_column_free, check_lod_column_free,
-                         geo_metadata, geoarrow_write_opts)
+from ..io.writer import check_geometry_column_free, check_lod_column_free, geo_metadata
 from .builder import ArtifactBuilder, SortedInput, rows_in
 
 
@@ -244,12 +243,6 @@ class PointBuilder(ArtifactBuilder):
 
     def _geometry(self, chunk, run):
         return _to_output_chunk(chunk, run.bbox, self.config.encoding)
-
-    def _write_options(self, schema):
-        # Read off the written schema rather than spelled: pyarrow ignores an unmatched
-        # column path silently.
-        return (geoarrow_write_opts(schema) if self.config.encoding == "geoarrow"
-                else WKB_WRITE_OPTS)
 
     def _header(self, run, groups, spans):
         cfg = self.config
