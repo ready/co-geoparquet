@@ -331,7 +331,7 @@ def _spatial_area_levels(con, budgets, cost, alpha, *, compare=None):
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE _cogp_remaining AS
         SELECT feature_index, cx, cy, {cost} AS cost,
-               floor(ln(nullif(lod_input, 0)) / ln(1.05)) AS area_band,
+               CASE WHEN lod_input > 0 THEN floor(ln(lod_input) / ln(1.05)) END AS area_band,
                hash(cx, cy) AS tie
         FROM _cogp_features WHERE renderable;
         CREATE OR REPLACE TEMP TABLE _cogp_grid_lv(feature_index BIGINT, level INTEGER);

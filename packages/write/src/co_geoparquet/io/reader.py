@@ -246,6 +246,8 @@ class GeoParquetReader:
 
     def sidecar(self, *, selector="area", class_column=None):
         """One small row per feature - see `io/reader.py`'s module docstring."""
+        if selector == "auto":
+            selector = lod.default_selector(self.geom_type)
         return feature_metadata(self.connection, self.path,
                                 self.geometry_column, selector=selector,
                                 class_column=class_column)

@@ -342,6 +342,35 @@ def test_the_stroke_selector_caps_vertex_err_and_records_level_codes(tmp_path):
 
 
 
+def test_auto_sidecar_uses_the_same_line_strokes_as_a_direct_scan(tmp_path):
+    from shapely import LineString, to_wkb
+
+    lines = [LineString([(i / 100, 0), ((i + 1) / 100, 0)]) for i in range(3)]
+    lines.append(LineString([(0.1, 0), (0.1001, 0)]))
+    src = _write_geoparquet(tmp_path / "lines.parquet", [to_wkb(line) for line in lines])
+    options = dict(selector="auto", level_bytes=32, oversize_span=None)
+    direct = assign_levels(src, **options)
+    with GeoParquetReader(src) as reader:
+        sidecar = reader.sidecar(selector="auto")
+    reused = assign_levels(sidecar=sidecar, **options)
+
+    assert direct["lod_level"].to_pylist() == [0, 0, 0, 1]
+    assert reused.equals(direct, check_metadata=True)
+
+
+@pytest.mark.parametrize("selector", ["area-grid", "area-density"])
+def test_grid_selectors_rank_negative_area_after_positive_area(tmp_path, selector):
+    from shapely import Polygon, box, to_wkb
+
+    # The malformed feature has a hole larger than its shell and a finite, negative area.
+    malformed = Polygon(box(0, 0, 0.1, 0.1).exterior.coords,
+                        [box(0, 0, 0.2, 0.2).exterior.coords])
+    src = _write_geoparquet(tmp_path / "negative-area.parquet",
+                            [to_wkb(box(0, 0, 1, 1)), to_wkb(malformed)])
+    levels = _levels(_cfg(tmp_path, selector=selector, level_bytes=80, oversize_span=None), src)
+    assert levels[0] == 0 < levels[1]
+
+
 def test_spatial_area_selectors_spread_first_picks_before_weighting_density(tmp_path):
     from shapely import Polygon, to_wkb
 

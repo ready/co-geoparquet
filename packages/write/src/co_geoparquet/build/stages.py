@@ -97,6 +97,10 @@ def assign_levels(src=None, *, selector=None, geometry_column=None, class_column
               targets=targets, level_bytes=level_bytes, level_ratio=level_ratio,
               oversize_span=oversize_span)
     if sidecar is not None:
+        # The reader resolves auto for lines before scanning. Only a stroke sidecar
+        # carries endpoint columns, so reuse the same selector without reopening the source.
+        if selector == "auto" and "end_0" in sidecar.column_names:
+            kw["selector"] = "stroke"
         con = lod.prepare(connect(threads=threads, memory_limit=memory_limit,
                                   spatial=True))
         try:
