@@ -39,7 +39,7 @@ pub(super) struct Feature {
     pub area: f64,
     pub length: f64,
     pub stroke_length: f64,
-    pub ends: Option<[[i64; 2]; 4]>,
+    pub ends: Option<[[u32; 2]; 4]>,
     pub renderable: bool,
 }
 
@@ -71,7 +71,10 @@ impl Feature {
         let ends = match geometry {
             Geometry::LineString(s) if renderable && s.0.len() >= 2 => {
                 let last = s.0.len() - 1;
-                Some([s.0[0], s.0[1], s.0[last - 1], s.0[last]].map(quantize))
+                Some(
+                    [s.0[0], s.0[1], s.0[last - 1], s.0[last]]
+                        .map(|point| quantize(point).map(|axis| axis as u32)),
+                )
             }
             _ => None,
         };
@@ -88,26 +91,33 @@ impl Feature {
         }
     }
 
+    pub fn output_bytes(&self) -> i64 {
+        (self.vertices * super::lod::BYTES_PER_VERTEX) as i64
+    }
+
     pub fn hilbert(&self) -> i64 {
         if !self.renderable {
             return -1;
         }
-        let [mut x, mut y] = self.center;
-        let mut distance = 0;
-        for bit in (0..31).rev() {
-            let rx = (x >> bit) & 1;
-            let ry = (y >> bit) & 1;
-            distance += ((3 * rx) ^ ry) << (2 * bit);
-            if ry == 0 {
-                (x, y) = if rx == 0 {
-                    (y, x)
-                } else {
-                    (SCALE - y, SCALE - x)
-                };
-            }
-        }
-        distance
+        hilbert(self.center)
     }
+}
+
+pub(super) fn hilbert([mut x, mut y]: [i64; 2]) -> i64 {
+    let mut distance = 0;
+    for bit in (0..31).rev() {
+        let rx = (x >> bit) & 1;
+        let ry = (y >> bit) & 1;
+        distance += ((3 * rx) ^ ry) << (2 * bit);
+        if ry == 0 {
+            (x, y) = if rx == 0 {
+                (y, x)
+            } else {
+                (SCALE - y, SCALE - x)
+            };
+        }
+    }
+    distance
 }
 
 pub(super) fn finite(Coord { x, y }: Coord) -> bool {

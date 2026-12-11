@@ -1,0 +1,81 @@
+name: Rust writer artifact
+
+on:
+  workflow_dispatch:
+  push:
+    paths: &writer_paths
+      - .github/workflows/rust-writer.yml
+      - packages/write/Cargo.toml
+      - packages/write/Cargo.lock
+      - packages/write/Dockerfile
+      - packages/write/LICENSE
+      - packages/write/rust/**
+      - packages/write/tests/native_cli.rs
+      - packages/write/tests/data/buildings_la_sample.parquet
+  pull_request:
+    paths: *writer_paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-writer-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARTIFACT: co-geoparquet-linux-${{ matrix.arch }}
+      PLATFORM: linux/${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Test and build the native CLI on Debian Bookworm
+        run: |
+          mkdir -p "$RUNNER_TEMP/package"
+          docker run --rm --platform "$PLATFORM" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/src,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/package,target=/output" \
+            --env CARGO_TARGET_DIR=/tmp/co-geoparquet-build \
+            --workdir /src/packages/write \
+            rust:1.97-bookworm sh -ec '
+              cargo test --locked --release
+              cargo build --locked --release --bin co-geoparquet
+              install -m 755 "$CARGO_TARGET_DIR/release/co-geoparquet" /output/co-geoparquet
+            '
+
+      - name: Package the CLI and Docker build context
+        run: |
+          install -m 644 packages/write/Dockerfile packages/write/LICENSE "$RUNNER_TEMP/package/"
+          tar -czf "$RUNNER_TEMP/$ARTIFACT.tar.gz" -C "$RUNNER_TEMP/package" co-geoparquet Dockerfile LICENSE
+
+      - name: Build and smoke-test Docker from the archive
+        run: |
+          docker build --platform "$PLATFORM" -t "$ARTIFACT:smoke" - < "$RUNNER_TEMP/$ARTIFACT.tar.gz"
+          mkdir -p "$RUNNER_TEMP/smoke"
+          docker run --rm --platform "$PLATFORM" --user "$(id -u):$(id -g)" \
+            --mount "type=bind,source=$GITHUB_WORKSPACE/packages/write/tests/data,target=/input,readonly" \
+            --mount "type=bind,source=$RUNNER_TEMP/smoke,target=/output" \
+            "$ARTIFACT:smoke" build /input/buildings_la_sample.parquet /output/buildings.parquet
+          test -s "$RUNNER_TEMP/smoke/buildings.parquet"
+          test -s "$RUNNER_TEMP/smoke/buildings.gpqm"
+
+      - name: Upload Rust writer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ runner.temp }}/${{ env.ARTIFACT }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0

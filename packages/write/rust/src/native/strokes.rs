@@ -1,17 +1,18 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::path::Path;
 
 use anyhow::Result;
 
 use super::{
     BuildOptions, coverage,
-    input::Input,
-    lod::{budgets, class_ranks, cost},
+    lod::{SelectionSource, budgets, class_ranks, cost},
     spatial::{Feature, error_code},
+    spill::Sorter,
 };
 
 pub(super) fn select(
-    input: &Input,
+    input: SelectionSource<'_>,
     features: &[Feature],
     renderable: &[usize],
     classes: Option<&[String]>,
@@ -19,7 +20,11 @@ pub(super) fn select(
     line_geometry: bool,
 ) -> Result<(Vec<usize>, Vec<u8>, Option<usize>)> {
     let mut components = Components::new(features.len());
-    join_ends(features, classes, &mut components);
+    if let Some(dir) = input.scratch {
+        join_spilled_ends(dir, features, classes, &mut components)?;
+    } else {
+        join_ends(features, classes, &mut components);
+    }
     let parents = (0..features.len())
         .map(|i| components.root(i))
         .collect::<Vec<_>>();
@@ -82,7 +87,7 @@ pub(super) fn select(
             spent += spend(stroke);
         }
         let (cuts, overview_cut) = coverage::cuts(
-            input,
+            input.scan,
             features,
             renderable,
             &parents,
@@ -117,47 +122,108 @@ struct End {
 
 fn join_ends(features: &[Feature], classes: Option<&[String]>, components: &mut Components) {
     let mut nodes: HashMap<_, Vec<_>> = HashMap::new();
-    for (row, feature) in features.iter().enumerate() {
-        let Some([a, near_a, near_b, b]) = feature.ends else {
-            continue;
-        };
-        for (side, (node, to)) in [(a, near_a), (b, near_b)].into_iter().enumerate() {
-            let dx = (to[0] - node[0]) as f64;
-            let dy = (to[1] - node[1]) as f64;
-            let norm = (dx * dx + dy * dy).sqrt();
-            if norm > 0.0 {
-                nodes.entry(node).or_default().push(End {
-                    row,
-                    side,
-                    ux: dx / norm,
-                    uy: dy / norm,
-                });
+    for (node, end) in endpoints(features) {
+        nodes.entry(node).or_default().push(end);
+    }
+    for mut ends in nodes.into_values() {
+        ends.sort_unstable_by_key(|end| (end.side, end.row));
+        join_node(&ends, classes, components);
+    }
+}
+
+fn join_spilled_ends(
+    dir: &Path,
+    features: &[Feature],
+    classes: Option<&[String]>,
+    components: &mut Components,
+) -> Result<()> {
+    let mut sorter = Sorter::new(dir);
+    for ([x, y], end) in endpoints(features) {
+        sorter.push([
+            x as u64,
+            y as u64,
+            end.side as u64,
+            end.row as u64,
+            end.ux.to_bits(),
+            end.uy.to_bits(),
+        ])?;
+    }
+    let sorted = sorter.finish()?;
+    let mut reader = sorted.reader()?;
+    let mut node = [0, 0];
+    let mut ends = Vec::new();
+    while let Some([x, y, side, row, ux, uy]) = reader.next()? {
+        if node != [x, y] {
+            join_node(&ends, classes, components);
+            ends.clear();
+            node = [x, y];
+        }
+        ends.push(End {
+            row: row as usize,
+            side: side as usize,
+            ux: f64::from_bits(ux),
+            uy: f64::from_bits(uy),
+        });
+    }
+    join_node(&ends, classes, components);
+    Ok(())
+}
+
+fn endpoints(features: &[Feature]) -> impl Iterator<Item = ([u32; 2], End)> + '_ {
+    features
+        .iter()
+        .enumerate()
+        .filter_map(|(row, feature)| {
+            feature
+                .ends
+                .map(|[a, near_a, near_b, b]| (row, [(a, near_a), (b, near_b)]))
+        })
+        .flat_map(|(row, ends)| {
+            ends.into_iter()
+                .enumerate()
+                .filter_map(move |(side, (node, to))| {
+                    let dx = f64::from(to[0]) - f64::from(node[0]);
+                    let dy = f64::from(to[1]) - f64::from(node[1]);
+                    let norm = (dx * dx + dy * dy).sqrt();
+                    (norm > 0.0).then(|| {
+                        (
+                            node,
+                            End {
+                                row,
+                                side,
+                                ux: dx / norm,
+                                uy: dy / norm,
+                            },
+                        )
+                    })
+                })
+        })
+}
+
+fn join_node(ends: &[End], classes: Option<&[String]>, components: &mut Components) {
+    if ends.len() < 2 {
+        return;
+    }
+    let mut pairs = Vec::new();
+    for (i, a) in ends.iter().enumerate() {
+        for (j, b) in ends.iter().enumerate().skip(i + 1) {
+            if a.row == b.row || classes.is_some_and(|c| c[a.row] != c[b.row]) {
+                continue;
+            }
+            let dot = (a.ux * b.ux + a.uy * b.uy).clamp(-1.0, 1.0);
+            let angle = 180.0 - dot.acos().to_degrees();
+            if angle <= 45.0 {
+                pairs.push((angle, i, j));
             }
         }
     }
-    for mut ends in nodes.into_values() {
-        ends.sort_unstable_by_key(|e| (e.side, e.row));
-        let mut pairs = Vec::new();
-        for (i, a) in ends.iter().enumerate() {
-            for (j, b) in ends.iter().enumerate().skip(i + 1) {
-                if a.row == b.row || classes.is_some_and(|c| c[a.row] != c[b.row]) {
-                    continue;
-                }
-                let dot = (a.ux * b.ux + a.uy * b.uy).clamp(-1.0, 1.0);
-                let angle = 180.0 - dot.acos().to_degrees();
-                if angle <= 45.0 {
-                    pairs.push((angle, i, j));
-                }
-            }
-        }
-        pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
-        let mut used = vec![false; ends.len()];
-        for (_, i, j) in pairs {
-            if !used[i] && !used[j] {
-                used[i] = true;
-                used[j] = true;
-                components.join(ends[i].row, ends[j].row);
-            }
+    pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    let mut used = vec![false; ends.len()];
+    for (_, i, j) in pairs {
+        if !used[i] && !used[j] {
+            used[i] = true;
+            used[j] = true;
+            components.join(ends[i].row, ends[j].row);
         }
     }
 }

@@ -6,7 +6,7 @@ use anyhow::Result;
 
 use super::{
     geometry::paths,
-    input::Input,
+    input::GeometryScan,
     spatial::{Bounds, Feature, quantize},
 };
 
@@ -74,7 +74,7 @@ impl View {
 }
 
 pub(super) fn cuts(
-    input: &Input,
+    input: &dyn GeometryScan,
     features: &[Feature],
     valid: &[usize],
     parents: &[usize],
@@ -83,26 +83,24 @@ pub(super) fn cuts(
     oversize: i64,
 ) -> Result<(Vec<usize>, usize)> {
     let mut views = views(features, valid);
-    for &i in valid {
-        if let Some(geometry) = input.geometry_at(i)? {
-            let rank = if features[i].extent > oversize {
-                0
-            } else {
-                ordinal[parents[i]]
-            };
-            for path in paths(&geometry) {
-                let mut points = path.iter().copied().map(quantize);
-                if let Some(mut a) = points.next() {
-                    for b in points {
-                        for view in &mut views {
-                            view.paint(a, b, rank);
-                        }
-                        a = b;
+    input.scan(valid, &mut |i, geometry| {
+        let rank = if features[i].extent > oversize {
+            0
+        } else {
+            ordinal[parents[i]]
+        };
+        for path in paths(&geometry) {
+            let mut points = path.iter().copied().map(quantize);
+            if let Some(mut a) = points.next() {
+                for b in points {
+                    for view in &mut views {
+                        view.paint(a, b, rank);
                     }
+                    a = b;
                 }
             }
         }
-    }
+    })?;
     let hits = views.into_iter().map(View::hits).collect::<Vec<_>>();
     Ok(boundaries(&hits, *range.start(), *range.end()))
 }

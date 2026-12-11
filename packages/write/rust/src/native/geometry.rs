@@ -359,6 +359,7 @@ impl NativeArray {
         self.present.push(geometry.is_some());
         match geometry {
             Some(Geometry::Point(p)) => self.extend([p.0]),
+            None if self.offsets.is_empty() => self.extend([Coord { x: 0.0, y: 0.0 }]),
             Some(Geometry::MultiPoint(p)) => self.extend(p.0.iter().map(|p| p.0)),
             Some(Geometry::LineString(s)) => self.ring(&s.0, 0),
             Some(Geometry::MultiLineString(lines)) => {

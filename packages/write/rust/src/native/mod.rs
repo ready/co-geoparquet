@@ -6,6 +6,8 @@ mod line_grid;
 mod lod;
 mod manifest;
 mod spatial;
+mod spill;
+mod stream;
 mod strokes;
 
 use std::num::NonZeroUsize;
@@ -87,6 +89,9 @@ pub struct BuildOptions {
     pub alpha: f64,
     #[arg(long, default_value = "100000", visible_alias = "batch-rows")]
     pub batch_size: NonZeroUsize,
+    /// Read geometry in batches and sort the output on disk.
+    #[arg(long, visible_alias = "stream-points")]
+    pub stream: bool,
 }
 
 fn parse_level_bytes(value: &str) -> Result<usize, String> {
@@ -131,6 +136,9 @@ pub fn build(
         (0.0..=1.0).contains(&options.alpha),
         "alpha must be between 0 and 1"
     );
+    if options.stream {
+        return stream::build(source, parquet, manifest_path, options);
+    }
     let input = Input::open(source, options.batch_size.get())?;
     let (kind, features) = measure(&input)?;
     let is_point = kind == Kind::Point;
@@ -143,7 +151,7 @@ pub fn build(
         "vertex_err is unavailable for MultiPoint"
     );
     let attributes = input.attribute_indices(options.lod_column, vertex_err)?;
-    let classes = if options.selector == Selector::Class || !options.class_order.is_empty() {
+    let classes = if needs_classes(options) {
         Some(read_classes(&input)?)
     } else {
         None
@@ -154,7 +162,16 @@ pub fn build(
         ..options.clone()
     };
     let options = &native_options;
-    let selection = lod::select(&input, &features, kind, classes.as_deref(), options)?;
+    let selection = lod::select(
+        lod::SelectionSource {
+            scan: &input,
+            scratch: None,
+        },
+        &features,
+        kind,
+        classes.as_deref(),
+        options,
+    )?;
 
     PreparedArtifact {
         input: &input,
@@ -186,19 +203,10 @@ fn measure(input: &Input) -> Result<(Kind, Vec<Feature>)> {
     for batch in &input.batches {
         let column = batch.column(input.geometry);
         for i in 0..batch.num_rows() {
-            let feature = if let Some(geometry) = input
+            let geometry = input
                 .decode(column, i)
-                .with_context(|| format!("decode geometry at input row {}", features.len()))?
-            {
-                let kind = Kind::of(&geometry)?;
-                family = Some(match family {
-                    Some(family) => family.merge(kind)?,
-                    None => kind,
-                });
-                Feature::measure(&geometry, kind)
-            } else {
-                Feature::default()
-            };
+                .with_context(|| format!("decode geometry at input row {}", features.len()))?;
+            let feature = measure_feature(&mut family, geometry)?;
             features.push(feature);
         }
     }
@@ -208,6 +216,35 @@ fn measure(input: &Input) -> Result<(Kind, Vec<Feature>)> {
     ))
 }
 
+fn measure_feature(
+    family: &mut Option<Kind>,
+    geometry: Option<geo_types::Geometry>,
+) -> Result<Feature> {
+    let Some(geometry) = geometry else {
+        return Ok(Feature::default());
+    };
+    let kind = Kind::of(&geometry)?;
+    *family = Some(match *family {
+        Some(family) => family.merge(kind)?,
+        None => kind,
+    });
+    Ok(Feature::measure(&geometry, kind))
+}
+
+fn needs_classes(options: &BuildOptions) -> bool {
+    options.selector == Selector::Class || !options.class_order.is_empty()
+}
+
+fn append_classes(column: &arrow_array::ArrayRef, classes: &mut Vec<String>) -> Result<()> {
+    let values = arrow_cast::cast(column, &DataType::Utf8)?;
+    let values = values
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .context("invalid class column")?;
+    classes.extend(values.iter().map(|v| v.unwrap_or("None").to_owned()));
+    Ok(())
+}
+
 fn read_classes(input: &Input) -> Result<Vec<String>> {
     let index = input
         .schema
@@ -215,12 +252,7 @@ fn read_classes(input: &Input) -> Result<Vec<String>> {
         .context("input requires a class column")?;
     let mut classes = Vec::with_capacity(input.rows);
     for batch in &input.batches {
-        let values = arrow_cast::cast(batch.column(index), &DataType::Utf8)?;
-        let values = values
-            .as_any()
-            .downcast_ref::<StringArray>()
-            .context("invalid class column")?;
-        classes.extend(values.iter().map(|v| v.unwrap_or("None").to_owned()));
+        append_classes(batch.column(index), &mut classes)?;
     }
     Ok(classes)
 }

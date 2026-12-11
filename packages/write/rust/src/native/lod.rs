@@ -1,11 +1,12 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use anyhow::{Result, ensure};
 
 use super::{
     BuildOptions, Selector,
     geometry::Kind,
-    input::Input,
+    input::GeometryScan,
     spatial::{Bounds, Feature, NULL_LEVEL},
     strokes,
 };
@@ -26,8 +27,13 @@ pub(super) enum LevelDetail {
     AdaptiveLine { overview: usize },
 }
 
+pub(super) struct SelectionSource<'a> {
+    pub scan: &'a dyn GeometryScan,
+    pub scratch: Option<&'a Path>,
+}
+
 pub(super) fn select(
-    input: &Input,
+    input: SelectionSource<'_>,
     features: &[Feature],
     kind: Kind,
     classes: Option<&[String]>,
@@ -503,7 +509,7 @@ fn points(features: &[Feature], options: &BuildOptions) -> Result<Levels> {
     })
 }
 
-fn coordinate_hash([x, y]: [i64; 2]) -> u64 {
+pub(super) fn coordinate_hash([x, y]: [i64; 2]) -> u64 {
     let mut z = (((x as u64) << 32) ^ y as u64).wrapping_add(11400714819323198485);
     z = (z ^ (z >> 30)).wrapping_mul(13787848793156543929);
     z = (z ^ (z >> 27)).wrapping_mul(10723151780598845931);
@@ -515,7 +521,7 @@ fn hash_half(value: u64) -> u64 {
     (value ^ (value >> 32)).wrapping_mul(0xd6e8feb86659fd93)
 }
 
-fn hash_grid(value: u64) -> u64 {
+pub(super) fn hash_grid(value: u64) -> u64 {
     let value = hash_half(hash_half(value));
     value ^ (value >> 32)
 }

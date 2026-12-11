@@ -4,7 +4,11 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::SchemaRef;
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use geo_types::Geometry;
+use parquet::arrow::{
+    ProjectionMask,
+    arrow_reader::{ParquetRecordBatchReader, ParquetRecordBatchReaderBuilder},
+};
 use serde_json::Value;
 
 use super::geometry::{self, Kind};
@@ -18,8 +22,14 @@ pub(super) struct Input {
     pub rows: usize,
 }
 
-impl Input {
-    pub fn open(path: &Path, batch_size: usize) -> Result<Self> {
+pub(super) struct Source {
+    pub schema: SchemaRef,
+    pub geometry: usize,
+    pub native: Option<Kind>,
+}
+
+impl Source {
+    pub fn open(path: &Path) -> Result<(Self, ParquetRecordBatchReaderBuilder<File>)> {
         let reader = ParquetRecordBatchReaderBuilder::try_new(
             File::open(path).with_context(|| format!("open input {}", path.display()))?,
         )?;
@@ -56,6 +66,58 @@ impl Input {
                     .with_context(|| format!("unsupported geometry encoding {encoding}"))?,
             );
         }
+        Ok((
+            Self {
+                schema,
+                geometry: primary,
+                native,
+            },
+            reader,
+        ))
+    }
+
+    pub fn reopen(&self, path: &Path) -> Result<ParquetRecordBatchReaderBuilder<File>> {
+        let (source, reader) = Self::open(path)?;
+        ensure!(
+            source.schema == self.schema
+                && source.geometry == self.geometry
+                && source.native == self.native,
+            "input schema changed between writer passes"
+        );
+        Ok(reader)
+    }
+
+    pub fn project(
+        reader: ParquetRecordBatchReaderBuilder<File>,
+        column: usize,
+        rows: usize,
+    ) -> Result<ParquetRecordBatchReader> {
+        let projection = ProjectionMask::roots(reader.parquet_schema(), [column]);
+        Ok(reader
+            .with_projection(projection)
+            .with_batch_size(rows)
+            .build()?)
+    }
+
+    pub fn decode(&self, array: &ArrayRef, offset: usize) -> Result<Option<geo_types::Geometry>> {
+        geometry::read(array.as_ref(), offset, self.native)
+    }
+
+    pub fn attribute_indices(&self, lod_column: bool, vertex_err: bool) -> Result<Vec<usize>> {
+        attribute_indices(&self.schema, self.geometry, lod_column, vertex_err)
+    }
+}
+
+impl Input {
+    pub fn open(path: &Path, batch_size: usize) -> Result<Self> {
+        let (
+            Source {
+                schema,
+                geometry,
+                native,
+            },
+            reader,
+        ) = Source::open(path)?;
         let mut batches = Vec::new();
         let mut starts = Vec::new();
         let mut rows = 0;
@@ -71,7 +133,7 @@ impl Input {
         Ok(Self {
             schema,
             batches,
-            geometry: primary,
+            geometry,
             native,
             starts,
             rows,
@@ -93,23 +155,83 @@ impl Input {
     }
 
     pub fn attribute_indices(&self, lod_column: bool, vertex_err: bool) -> Result<Vec<usize>> {
-        let mut attributes = Vec::new();
-        for (index, field) in self.schema.fields().iter().enumerate() {
-            if index == self.geometry {
-                continue;
-            }
-            let name = field.name();
-            if name == "geometry"
-                || (name == "lod_level" && lod_column)
-                || (name == "vertex_err" && vertex_err)
-                || name.starts_with("__cogp_")
-            {
-                bail!("input column {name:?} collides with a writer column");
-            }
-            attributes.push(index);
-        }
-        Ok(attributes)
+        attribute_indices(&self.schema, self.geometry, lod_column, vertex_err)
     }
+}
+
+/// Supplies geometries in source row order for stroke coverage.
+pub(super) trait GeometryScan {
+    fn scan(&self, rows: &[usize], visit: &mut dyn FnMut(usize, Geometry)) -> Result<()>;
+}
+
+impl GeometryScan for Input {
+    fn scan(&self, rows: &[usize], visit: &mut dyn FnMut(usize, Geometry)) -> Result<()> {
+        for &row in rows {
+            if let Some(geometry) = self.geometry_at(row)? {
+                visit(row, geometry);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(super) struct BatchGeometryScan<'a> {
+    pub source: &'a Source,
+    pub path: &'a Path,
+    pub batch_size: usize,
+}
+
+impl GeometryScan for BatchGeometryScan<'_> {
+    fn scan(&self, rows: &[usize], visit: &mut dyn FnMut(usize, Geometry)) -> Result<()> {
+        let reader = self.source.reopen(self.path)?;
+        let mut start = 0;
+        let mut rows = rows;
+        for batch in Source::project(reader, self.source.geometry, self.batch_size)? {
+            let batch = batch?;
+            let end = start + batch.num_rows();
+            let len = rows.partition_point(|&row| row < end);
+            for &row in &rows[..len] {
+                let geometry = self
+                    .source
+                    .decode(batch.column(0), row - start)?
+                    .with_context(|| {
+                        format!("input geometry changed at row {row} between writer passes")
+                    })?;
+                visit(row, geometry);
+            }
+            rows = &rows[len..];
+            start = end;
+            if rows.is_empty() {
+                break;
+            }
+        }
+        ensure!(rows.is_empty(), "input rows changed between writer passes");
+        Ok(())
+    }
+}
+
+fn attribute_indices(
+    schema: &SchemaRef,
+    geometry: usize,
+    lod_column: bool,
+    vertex_err: bool,
+) -> Result<Vec<usize>> {
+    let mut attributes = Vec::new();
+    for (index, field) in schema.fields().iter().enumerate() {
+        if index == geometry {
+            continue;
+        }
+        let name = field.name();
+        if name == "geometry"
+            || (name == "lod_level" && lod_column)
+            || (name == "vertex_err" && vertex_err)
+            || name.starts_with("__cogp_")
+        {
+            bail!("input column {name:?} collides with a writer column");
+        }
+        attributes.push(index);
+    }
+    Ok(attributes)
 }
 
 fn supported_crs(crs: &Value) -> bool {

@@ -9,8 +9,8 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, builder::BinaryBuilder};
 use arrow_schema::{DataType, Field, Schema};
 use base64::Engine;
 use flate2::read::GzDecoder;
-use geo_types::{Geometry, LineString, Point, Polygon};
-use parquet::arrow::ArrowWriter;
+use geo_types::{Geometry, LineString, MultiPolygon, Point, Polygon};
+use parquet::arrow::{ArrowWriter, arrow_reader::ParquetRecordBatchReaderBuilder};
 use parquet::basic::Compression;
 use parquet::file::metadata::ParquetMetaDataReader;
 use parquet::file::properties::WriterProperties;
@@ -70,6 +70,114 @@ fn cli_builds_points_lines_and_polygons_without_a_runtime_on_path() -> Result<()
             assert_eq!(columns, ["id", "vertex_err", "geometry"]);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn streaming_points_preserve_rows_and_manifest_across_spill_runs() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let input = directory.path().join("points.parquet");
+    let points = (0..156).map(|index| {
+        let x = f64::from(index % 13) / 15.0;
+        let y = f64::from(index % 9) / 17.0;
+        (index % 11 != 0).then(|| Point::new(x, y).into())
+    });
+    write_source(&input, points)?;
+
+    assert_stream_parity(&input, &directory, &["--encoding", "geoarrow"])?;
+    assert_stream_parity(
+        &input,
+        &directory,
+        &["--encoding", "wkb", "--targets", "12,56,101"],
+    )?;
+    Ok(())
+}
+
+#[test]
+fn streaming_geometry_preserves_strokes_polygons_and_vertex_errors() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let lines = directory.path().join("lines.parquet");
+    let paths = (0..160).map(|row| {
+        let x = f64::from(row % 10) / 10.0;
+        let y = f64::from(row / 10) / 10.0;
+        let end = f64::from(row % 10 + 1) / 10.0;
+        Some(LineString::from(vec![(x, y), ((x + end) / 2.0, y + 0.001), (end, y)]).into())
+    });
+    write_source(&lines, paths.chain([None]))?;
+    assert_stream_parity(
+        &lines,
+        &directory,
+        &[
+            "--level-bytes",
+            "640",
+            "--target-bytes",
+            "100",
+            "--vertex-err",
+        ],
+    )?;
+
+    let polygons = directory.path().join("polygons.parquet");
+    let shapes = (0..160).map(|row| {
+        let x = f64::from(row % 20) / 21.0;
+        let y = f64::from(row / 20) / 10.0;
+        let a = (x, y);
+        let b = (x + 0.005, y);
+        let c = (x + 0.005, y + f64::from(row + 1) / 3000.0);
+        let polygon = Polygon::new(LineString::from(vec![a, b, c, a]), vec![]);
+        Some(if row % 3 == 0 {
+            MultiPolygon(vec![polygon]).into()
+        } else {
+            polygon.into()
+        })
+    });
+    write_source(&polygons, shapes.chain([None]))?;
+    assert_stream_parity(
+        &polygons,
+        &directory,
+        &[
+            "--encoding",
+            "wkb",
+            "--selector",
+            "area-density",
+            "--level-bytes",
+            "640",
+            "--target-bytes",
+            "100",
+            "--vertex-err",
+        ],
+    )?;
+    Ok(())
+}
+
+fn assert_stream_parity(input: &Path, directory: &tempfile::TempDir, flags: &[&str]) -> Result<()> {
+    let mut outputs = Vec::new();
+    let mut headers = Vec::new();
+    for streaming in [false, true] {
+        let out = tempfile::tempdir_in(directory.path())?;
+        let parquet = out.path().join("output.parquet");
+        let mut command = build_command(input, &parquet);
+        command.args(["--row-group-size", "5", "--batch-rows", "7", "--lod-column"]);
+        command.args(flags);
+        if streaming {
+            command.arg("--stream");
+        }
+        let built = command.output()?;
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        headers.push(manifest_header(&parquet.with_extension("gpqm"))?);
+        let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(&parquet)?)?;
+        outputs.push(
+            reader
+                .with_batch_size(7)
+                .build()?
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
+    assert_eq!(outputs[0], outputs[1]);
+    assert_eq!(headers[0], headers[1]);
     Ok(())
 }
 
