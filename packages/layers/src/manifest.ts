@@ -242,6 +242,17 @@ export interface ManifestHeader {
    * answers `undefined` for anything malformed rather than failing the decode.
    */
   readonly level_codes?: readonly (readonly [number, number])[]
+  readonly level_bytes?: number | null
+  readonly level_ratio?: number | null
+  /** Adaptive line ladder. Vertex counts are cumulative in stroke-priority order. */
+  readonly line_lod?: {
+    readonly overview_level: number
+    readonly cumulative_vertices: readonly number[]
+    readonly vertex_grid?: {
+      readonly size: number
+      readonly counts: readonly (readonly number[])[]
+    }
+  }
   readonly [key: string]: unknown
 }
 

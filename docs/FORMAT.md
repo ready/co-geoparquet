@@ -66,8 +66,9 @@ Keys written by `co-geoparquet` 0.2:
 | `features` | Features written. One row per feature, so always equal to `rows`; kept as a distinct key so a consumer never has to assume that | geometry only |
 | `renderable_features` | Features with renderable geometry, i.e. `>= 2` finite vertices | geometry only |
 | `target_bytes` | Geometry-byte budget that closes a row group early (the vertex path's row groups are byte-bounded as well as row-bounded) | geometry only |
-| `level_bytes` | Cumulative geometry-byte budget for LOD level 0 — level L holds features up to `level_bytes * level_ratio**L` of accumulated raw geometry (16 B/vertex). `null` means the older count-based ladder (a fraction of the feature count by area, or whole classes) was used instead | geometry only |
-| `level_ratio` | Factor between consecutive levels' `level_bytes` budgets | geometry only |
+| `level_bytes` | Raw geometry-byte budget for L0 (16 bytes per vertex). With a fixed ratio, cumulative budgets grow as `level_bytes * level_ratio**L`. A count-based ladder records `null`. | geometry only |
+| `level_ratio` | Fixed growth factor, or `null` for the adaptive line ladder. | geometry only |
+| `line_lod` | Optional overview level, cumulative vertex counts, and optional local vertex grid. See [Adaptive line overview](#adaptive-line-overview). | adaptive stroke-ranked lines |
 
 What that ladder produces, measured on the published artifacts (`docs/MEASUREMENTS.md`
 §2): **LOD level 0 is 8 row groups and 1.6–1.9 MB of geometry** on every geometry-grain
@@ -824,6 +825,36 @@ in the JSON header. `targets []` is the empty ladder: 5,000 points is under the 
 (`level_bytes / 16` = 131,072), so one level holds everything and there is nothing to cut. `geom 70+60,574` is `byte_offset_geom + byte_length_geom` — one span
 over both coordinate leaves — and `values 5,000` is `num_values`, equal to `row_count`
 because each point contributes one coordinate.
+
+## Adaptive line overview
+
+The optional JSON header member `line_lod` describes a vertex budget for cumulative
+line levels. It adds no per-row-group arrays to `header.fields`. GPQM3 layout 0.2,
+the companion Parquet schema, and the existing row-group addressing apply.
+
+| Member | Wire value |
+|---|---|
+| `overview_level` | Zero-based integer index into the manifest layers. |
+| `cumulative_vertices` | One strictly increasing, positive, JavaScript-safe integer per layer. Each counts all renderable vertices through that level. The entry at `overview_level` is the vertex budget. |
+| `vertex_grid` | Optional object with `size` equal to 16, 32, or 64, and `counts` containing one array per layer in manifest order. Each array has exactly `size × size` nonnegative safe integers and counts vertices in that layer alone. Its sum equals the increase in `cumulative_vertices` from the preceding layer (starting from zero). |
+
+Cells are row-major from northwest to southeast across the header bbox. A cell
+at column `x`, row `y` occupies index `y * size + x`. Quantize both the artifact
+and viewport bounds to the order-31 Web Mercator grid. On each axis, use the
+half-open interval from the inclusive minimum to one past the inclusive maximum.
+Divide the artifact interval into `size` equal parts.
+
+For each level, sum its cell counts weighted by the fraction of each cell inside
+the viewport. Admit the finest prefix whose cumulative estimate is within the
+vertex budget, always allowing L0. The row budget and optional stroke-code limit
+can stop the plan earlier. With a valid policy and an absent or malformed grid,
+estimate the visible count from `cumulative_vertices` times the viewport width
+and height fractions of the projected artifact bounds, each capped at one.
+An absent or malformed base policy, or an unavailable bbox, leaves level selection
+to the ordinary row and stroke-code limits.
+
+The writer sets `level_ratio` to JSON `null` for this ladder. Readers that ignore
+`line_lod` can decode the same complete artifact.
 
 ## Array encoding
 
