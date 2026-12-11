@@ -46,3 +46,24 @@ def test_decoded_layers_match_the_fixture(name):
 def test_header_round_trips(name):
     doc, m = _case(name)
     assert m.header == doc["header"]
+
+
+def test_line_policy_round_trips_with_its_layer_vertex_counts(tmp_path):
+    doc, manifest = _case("line_adaptive")
+    path = tmp_path / "roundtrip.gpqm"
+    manifest.write(path)
+    decoded = Manifest.read(path)
+    assert decoded.header == doc["header"]
+    policy = decoded.header["line_lod"]
+    grid = policy["vertex_grid"]
+    assert decoded.header["level_ratio"] is None
+    assert 0 <= policy["overview_level"] < len(decoded.layers)
+    assert grid["size"] in (16, 32, 64)
+    total = 0
+    for layer, cells, expected in zip(decoded.layers, grid["counts"],
+                                      policy["cumulative_vertices"], strict=True):
+        assert len(cells) == grid["size"] ** 2
+        assert all(isinstance(n, int) and n >= 0 for n in cells)
+        assert sum(cells) == sum(layer.num_values)
+        total += sum(cells)
+        assert total == expected

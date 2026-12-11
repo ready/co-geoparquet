@@ -188,8 +188,21 @@ def _polygon_vertex_err(work, name):
                       level_bytes=POLYGON_LEVEL_BYTES, vertex_err=True)
 
 
+def _adaptive_lines(work, name):
+    from shapely import LineString, to_wkb
+
+    # Two equally wide regions with different line densities exercise local budgeting.
+    lines = [LineString([(x, i / count), (x + 0.4, i / count)])
+             for x, count in [(0, 16), (0.6, 6)] for i in range(count)]
+    src = _write_geoparquet(work / "lines_src.parquet", [to_wkb(line) for line in lines])
+    return co_geoparquet.build(src, work / f"{name}.parquet", row_group_size=16,
+                               level_bytes=96, oversize_span=None)
+
+
 #: name -> (builder, one-line description of what this fixture is here to pin down)
 FIXTURES = {
+    "line_adaptive": (_adaptive_lines, "Whole-stroke LODs with an overview vertex ceiling "
+                                       "and a per-level viewport vertex grid."),
     "points_geoarrow": (_points_geoarrow,
                         "PointPipeline, default encoding: manifest 0.2's one "
                         "geometry span over the adjacent x/y leaves (the base field set), "
@@ -251,6 +264,13 @@ def generate(names=None):
             builder(work, name)
             manifest = work / f"{name}.gpqm"
             doc = _expected_doc(manifest, name, description)
+            if name == "line_adaptive":
+                doc["views"] = [
+                    {"bbox": [0, 0, 1, 0.9375], "budget": 60000, "level": 4},
+                    {"bbox": [-0.1, -0.1, 0.49, 1.1], "budget": 60000, "level": 4},
+                    {"bbox": [0.51, -0.1, 1.1, 1.1], "budget": 60000, "level": 9},
+                    {"bbox": [0, 0, 1, 0.9375], "budget": 1, "level": 0},
+                ]
             shutil.copyfile(manifest, FIXTURES_DIR / f"{name}.gpqm")
         (EXPECTED_DIR / f"{name}.json").write_text(json.dumps(doc, indent=2) + "\n")
         print(f"{name}: {len(doc['layers'])} layers, "

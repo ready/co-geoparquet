@@ -26,7 +26,7 @@ import { gunzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 
-import { decodeManifest, requireField } from "../src/index.js";
+import { decodeManifest, requireField, planView } from "../src/index.js";
 import type { Manifest, ManifestFieldArray } from "../src/index.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -40,6 +40,7 @@ interface ExpectedLayer {
 }
 
 interface ExpectedFixture {
+  readonly views?: readonly { bbox: readonly [number, number, number, number]; budget: number; level: number }[];
   readonly header: Record<string, unknown>;
   readonly layers: readonly ExpectedLayer[];
 }
@@ -96,6 +97,12 @@ test("conformance: the fixture directory is not empty", () => {
 });
 
 for (const { name, manifest, expected, expectedHilbertStart } of CASES) {
+  for (const view of expected.views ?? []) {
+    test(`conformance [${name}]: viewport ${view.bbox} at row budget ${view.budget}`, () => {
+      assert.equal(planView(manifest, view.bbox, view.budget).level, view.level);
+    });
+  }
+
   test(`conformance [${name}]: magic and layer count match the fixture`, () => {
     assert.equal(manifest.magic, "GPQM3");
     assert.equal(manifest.layers.length, expected.layers.length);
