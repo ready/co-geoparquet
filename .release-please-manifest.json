@@ -1,4 +1,4 @@
 {
-  "packages/layers": "0.3.0",
-  "packages/write": "0.3.2"
+  "packages/layers": "2.0.0-beta.0",
+  "packages/write": "0.4.0"
 }
