@@ -2,6 +2,7 @@ mod artifact;
 mod coverage;
 mod geometry;
 mod input;
+mod line_grid;
 mod lod;
 mod manifest;
 mod spatial;

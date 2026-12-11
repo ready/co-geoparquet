@@ -17,7 +17,8 @@ use super::{
     BuildOptions, BuildResult, Encoding, Selector,
     geometry::{self, Kind},
     input::Input,
-    lod::{self, Levels},
+    line_grid::LineVertexGrid,
+    lod::{self, LevelDetail, Levels},
     manifest::{self, Group},
     spatial::{Bounds, Feature, NULL_LEVEL},
 };
@@ -56,6 +57,8 @@ impl PreparedArtifact<'_> {
                 .filter_map(|f| f.bounds),
         )
         .map_or([0.0; 4], |b| b.0);
+        let mut line_grid = matches!(selection.detail, LevelDetail::AdaptiveLine { .. })
+            .then(|| LineVertexGrid::new(Bounds(bounds)));
         let hilbert = features.iter().map(Feature::hilbert).collect::<Vec<_>>();
         let mut order = (0..features.len()).collect::<Vec<_>>();
         order.sort_unstable_by_key(|&i| (selection.levels[i], hilbert[i], i));
@@ -94,6 +97,12 @@ impl PreparedArtifact<'_> {
                 .iter()
                 .map(|&i| input.geometry_at(i))
                 .collect::<Result<Vec<_>>>()?;
+            let level = levels[start];
+            if let Some(grid) = &mut line_grid
+                && level != NULL_LEVEL
+            {
+                grid.add(level, geometries.iter().flatten());
+            }
             let mut columns: Vec<ArrayRef> = Vec::new();
             let mut fields = attributes
                 .iter()
@@ -144,7 +153,7 @@ impl PreparedArtifact<'_> {
             };
             writer.write_group(&[RecordBatch::try_new(schema, columns)?])?;
             groups.push(Group {
-                level: levels[start],
+                level,
                 hilbert_start: hilbert[rows[0]],
                 hilbert_end: hilbert[rows[rows.len() - 1]],
                 start,
@@ -210,11 +219,14 @@ impl PreparedArtifact<'_> {
                 header["level_codes"] = json!(ranges.into_values().collect::<Vec<_>>());
             }
         }
-        if let Value::Object(detail) = selection.detail {
-            header
-                .as_object_mut()
-                .expect("header is a JSON object")
-                .extend(detail);
+        match selection.detail {
+            LevelDetail::None => {}
+            LevelDetail::PointTargets(targets) => header["targets"] = json!(targets),
+            LevelDetail::AdaptiveLine { overview } => {
+                let grid = line_grid.context("adaptive line ladder has no vertex grid")?;
+                header["line_lod"] = grid.policy(overview);
+                header["level_ratio"] = Value::Null;
+            }
         }
         let levels = manifest::write(
             &staged_manifest,

@@ -2,7 +2,6 @@ use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use anyhow::Result;
-use serde_json::{Value, json};
 
 use super::{
     BuildOptions, coverage,
@@ -17,7 +16,8 @@ pub(super) fn select(
     renderable: &[usize],
     classes: Option<&[String]>,
     options: &BuildOptions,
-) -> Result<(Vec<usize>, Vec<u8>, Value)> {
+    line_geometry: bool,
+) -> Result<(Vec<usize>, Vec<u8>, Option<usize>)> {
     let mut components = Components::new(features.len());
     join_ends(features, classes, &mut components);
     let parents = (0..features.len())
@@ -57,10 +57,11 @@ pub(super) fn select(
         }
     };
     let total = ranked.iter().map(|&i| spend(i)).sum();
-    let mut detail = json!({});
+    let mut overview = None;
     let budget = match options.level_bytes {
         Some(bytes)
-            if total > bytes
+            if line_geometry
+                && total > bytes
                 && options.feature_levels.is_none()
                 && options.level_ratio.is_none() =>
         {
@@ -80,7 +81,7 @@ pub(super) fn select(
             }
             spent += spend(stroke);
         }
-        let (cuts, overview) = coverage::cuts(
+        let (cuts, overview_cut) = coverage::cuts(
             input,
             features,
             renderable,
@@ -92,32 +93,7 @@ pub(super) fn select(
         for &i in &ranked {
             stroke_level[i] = cuts.partition_point(|end| *end < ordinal[i]);
         }
-        let mut counts = vec![0; cuts.len()];
-        for &i in renderable {
-            let l = if features[i].extent > options.oversize_span {
-                0
-            } else {
-                stroke_level[parents[i]]
-            };
-            counts[l] += features[i].vertices;
-        }
-        let overview_level = counts[..=overview]
-            .iter()
-            .filter(|&&count| count > 0)
-            .count()
-            .saturating_sub(1);
-        let mut total = 0;
-        let cumulative = counts
-            .into_iter()
-            .filter(|&n| n > 0)
-            .map(|n| {
-                total += n;
-                total
-            })
-            .collect::<Vec<_>>();
-        detail["level_ratio"] = Value::Null;
-        detail["line_lod"] =
-            json!({"overview_level": overview_level, "cumulative_vertices": cumulative});
+        overview = Some(overview_cut);
     } else {
         let budgets = budgets(ranked.len(), total, options);
         let mut spent = 0;
@@ -128,7 +104,7 @@ pub(super) fn select(
     }
     let levels = parents.iter().map(|&i| stroke_level[i]).collect();
     let caps = parents.iter().map(|&i| code(i)).collect();
-    Ok((levels, caps, detail))
+    Ok((levels, caps, overview))
 }
 
 #[derive(Clone, Copy)]

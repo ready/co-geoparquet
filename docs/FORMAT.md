@@ -562,10 +562,17 @@ A stroke-ranked line artifact may carry `line_lod` with a zero-based
 `overview_level` and `cumulative_vertices`, one strictly increasing positive
 vertex count per manifest level. Counts include all renderable rows through
 that level. The recommended full-extent ceiling is the cumulative count at
-`overview_level`. For a smaller view, divide it by the product of the view's
-width and height fractions of the dataset's Web Mercator bounds, each capped at
-one. Select only levels within the ceiling, subject to the ordinary row and
-stroke-code constraints. Readers can ignore this optional hint and read the
+`overview_level`. An optional `vertex_grid` contains `size` (16, 32, or 64) and
+`counts`, one flattened row-major array of `size × size` nonnegative integer counts per
+manifest level. Rows run north to south and columns west to east across the header bbox.
+Each array counts that level alone. Its sum equals the increment in `cumulative_vertices`.
+Both axes use the inclusive order-31 projected bounds, with span `max - min + 1`.
+
+For a viewport, sum counts through each level, weighting each cell by its fraction
+inside the view. Admit the finest prefix within the vertex ceiling, always allowing
+L0. Without a valid grid, estimate the visible count by multiplying the cumulative
+count by the viewport width and height fractions of the dataset's projected bounds,
+each capped at one. The ordinary row and stroke-code constraints also apply. Readers can ignore this optional hint and read the
 same complete geometry. The writer sets `level_ratio` to null for this ladder.
 
 ## Array encoding

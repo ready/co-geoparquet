@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io::Read;
+use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
@@ -32,34 +33,10 @@ fn cli_builds_points_lines_and_polygons_without_a_runtime_on_path() -> Result<()
         let input = directory.path().join(format!("{kind}-in.parquet"));
         let parquet = directory.path().join(format!("{kind}.parquet"));
         let manifest = parquet.with_extension("gpqm");
-        let mut geometry = BinaryBuilder::new();
-        let mut bytes = Vec::new();
-        wkb::writer::write_geometry(&mut bytes, &shape, &Default::default())?;
-        geometry.append_value(&bytes);
-        geometry.append_value(&bytes);
-        let columns: Vec<ArrayRef> = vec![
-            Arc::new(Int64Array::from(vec![10, 20])),
-            Arc::new(geometry.finish()),
-        ];
-        let schema = Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, true),
-            Field::new("geometry", DataType::Binary, true),
-        ]));
-        let props = WriterProperties::builder()
-            .set_compression(Compression::SNAPPY)
-            .build();
-        let mut writer = ArrowWriter::try_new(File::create(&input)?, schema.clone(), Some(props))?;
-        writer.write(&RecordBatch::try_new(schema, columns)?)?;
-        writer.close()?;
+        write_source(&input, [Some(shape.clone()), Some(shape)])?;
 
-        let mut command = Command::new(env!("CARGO_BIN_EXE_co-geoparquet"));
-        command
-            .env_clear()
-            .env("PATH", "")
-            .arg("build")
-            .arg(&input)
-            .arg(&parquet)
-            .args(["--row-group-size", "1", "--lod-column"]);
+        let mut command = build_command(&input, &parquet);
+        command.args(["--row-group-size", "1", "--lod-column"]);
         if kind != "Point" {
             command.arg("--vertex-err");
         }
@@ -73,14 +50,7 @@ fn cli_builds_points_lines_and_polygons_without_a_runtime_on_path() -> Result<()
         let file = SerializedFileReader::new(File::open(&parquet)?)?;
         assert_eq!(file.metadata().num_row_groups(), 2);
         assert_eq!(file.metadata().file_metadata().num_rows(), 2);
-        let mut sidecar = GzDecoder::new(File::open(manifest)?);
-        let mut prefix = [0; 12];
-        sidecar.read_exact(&mut prefix)?;
-        assert_eq!(&prefix[..8], b"GPQM3\0\0\0");
-        let size = u32::from_le_bytes(prefix[8..].try_into()?);
-        let mut header = vec![0; size as usize];
-        sidecar.read_exact(&mut header)?;
-        let header: Value = serde_json::from_slice(&header)?;
+        let header = manifest_header(&manifest)?;
         assert_eq!(header["geometry_types"][0], kind);
         assert_eq!(header["attributes"][0]["name"], "id");
         let footer =
@@ -101,4 +71,119 @@ fn cli_builds_points_lines_and_polygons_without_a_runtime_on_path() -> Result<()
         }
     }
     Ok(())
+}
+
+#[test]
+fn adaptive_line_grid_counts_emitted_vertices_for_both_encodings() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let input = directory.path().join("network.parquet");
+    let lines = (0..100).flat_map(|row| {
+        let y = f64::from(row) / 100.0;
+        [0.0, 0.5].map(move |x| Some(LineString::from(vec![(x, y), (x + 0.5, y)]).into()))
+    });
+    write_source(&input, lines.chain([None]))?;
+    let mut headers = Vec::new();
+    for encoding in ["geoarrow", "wkb"] {
+        let parquet = directory.path().join(format!("{encoding}.parquet"));
+        let output = build_command(&input, &parquet)
+            .args([
+                "--level-bytes",
+                "640",
+                "--oversize-span",
+                "2147483647",
+                "--row-group-size",
+                "17",
+                "--encoding",
+                encoding,
+            ])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        headers.push(manifest_header(&parquet.with_extension("gpqm"))?);
+    }
+    let policy = &headers[0]["line_lod"];
+    assert_eq!(policy, &headers[1]["line_lod"]);
+    let cumulative = policy["cumulative_vertices"].as_array().unwrap();
+    assert!(cumulative.len() > 2);
+    let size = policy["vertex_grid"]["size"].as_u64().unwrap();
+    assert!([16, 32, 64].contains(&size));
+    let counts = policy["vertex_grid"]["counts"].as_array().unwrap();
+    assert_eq!(counts.len(), cumulative.len());
+    let mut total = 0;
+    for (level, expected) in counts.iter().zip(cumulative) {
+        let cells = level.as_array().unwrap();
+        assert_eq!(cells.len(), (size * size) as usize);
+        total += cells.iter().map(|cell| cell.as_u64().unwrap()).sum::<u64>();
+        assert_eq!(Some(total), expected.as_u64());
+    }
+    assert_eq!(total, 400);
+
+    let fixed = directory.path().join("fixed.parquet");
+    let output = build_command(&input, &fixed)
+        .args(["--level-bytes", "640", "--level-ratio", "4"])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        manifest_header(&fixed.with_extension("gpqm"))?
+            .get("line_lod")
+            .is_none()
+    );
+    Ok(())
+}
+
+fn write_source(path: &Path, shapes: impl IntoIterator<Item = Option<Geometry>>) -> Result<()> {
+    let mut geometry = BinaryBuilder::new();
+    let mut bytes = Vec::new();
+    let mut ids = Vec::new();
+    for (i, shape) in shapes.into_iter().enumerate() {
+        ids.push(i as i64);
+        if let Some(shape) = shape {
+            bytes.clear();
+            wkb::writer::write_geometry(&mut bytes, &shape, &Default::default())?;
+            geometry.append_value(&bytes);
+        } else {
+            geometry.append_null();
+        }
+    }
+    let columns: Vec<ArrayRef> = vec![Arc::new(Int64Array::from(ids)), Arc::new(geometry.finish())];
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("geometry", DataType::Binary, true),
+    ]));
+    let props = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .build();
+    let mut writer = ArrowWriter::try_new(File::create(path)?, schema.clone(), Some(props))?;
+    writer.write(&RecordBatch::try_new(schema, columns)?)?;
+    writer.close()?;
+    Ok(())
+}
+
+fn build_command(input: &Path, parquet: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_co-geoparquet"));
+    command
+        .env_clear()
+        .env("PATH", "")
+        .arg("build")
+        .arg(input)
+        .arg(parquet);
+    command
+}
+
+fn manifest_header(path: &Path) -> Result<Value> {
+    let mut sidecar = GzDecoder::new(File::open(path)?);
+    let mut prefix = [0; 12];
+    sidecar.read_exact(&mut prefix)?;
+    assert_eq!(&prefix[..8], b"GPQM3\0\0\0");
+    let size = u32::from_le_bytes(prefix[8..].try_into()?);
+    let mut header = vec![0; size as usize];
+    sidecar.read_exact(&mut header)?;
+    Ok(serde_json::from_slice(&header)?)
 }

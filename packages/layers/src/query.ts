@@ -5,6 +5,7 @@
 
 import type { HilbertRange, HilbertRangesOptions } from "./hilbert.js";
 import { hilbertRanges } from "./hilbert.js";
+import { gridLevelLimit } from "./line-grid.js";
 import { lonlatToXY, SCALE } from "./mercator.js";
 import type { Manifest, ManifestLayer } from "./manifest.js";
 import { levelCodes, requireField } from "./manifest.js";
@@ -167,7 +168,7 @@ function dilationBucket(layer: ManifestLayer, i: number): number {
   return 2 ** Math.ceil(Math.log2(raw));
 }
 
-function lineLevelLimit(manifest: Manifest, width: number, height: number): number {
+function lineLevelLimit(manifest: Manifest, x0: number, y0: number, x1: number, y1: number): number {
   const { line_lod: policy, bbox } = manifest.header;
   const last = manifest.layers.length - 1;
   if (!policy || !Array.isArray(bbox) || bbox.length !== 4 || !bbox.every(Number.isFinite)) return last;
@@ -178,8 +179,11 @@ function lineLevelLimit(manifest: Manifest, width: number, height: number): numb
 
   const [west, south] = lonlatToXY(bbox[0]!, bbox[1]!);
   const [east, north] = lonlatToXY(bbox[2]!, bbox[3]!);
-  const fraction = Math.min(1, (width + 1) / (Math.abs(east - west) + 1)) *
-                   Math.min(1, (height + 1) / (Math.abs(north - south) + 1));
+  const width = Math.abs(east - west) + 1, height = Math.abs(south - north) + 1;
+  const gridLimit = gridLevelLimit(policy, (x0 - west) / width, (y0 - north) / height,
+                                   (x1 + 1 - west) / width, (y1 + 1 - north) / height);
+  if (gridLimit !== undefined) return gridLimit;
+  const fraction = Math.min(1, (x1 - x0 + 1) / width) * Math.min(1, (y1 - y0 + 1) / height);
   const limit = counts[overview]! / fraction;
   const next = counts.findIndex((count) => count > limit);
   return next < 0 ? last : next - 1;
@@ -232,7 +236,7 @@ export function planView(
   let cumRows = 0;
   const picked: PlannedLevel[] = [];
 
-  const lastLevel = lineLevelLimit(manifest, bx1 - bx0, by1 - by0);
+  const lastLevel = lineLevelLimit(manifest, bx0, by0, bx1, by1);
   for (let L = 0; L <= lastLevel; L++) {
     // Non-null: L is bounded by manifest.layers.length in the loop condition.
     const layer = manifest.layers[L]!;

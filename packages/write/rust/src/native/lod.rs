@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Result, ensure};
-use serde_json::{Value, json};
 
 use super::{
     BuildOptions, Selector,
@@ -18,7 +17,13 @@ pub(super) const DEFAULT_RATIO: usize = 4;
 pub(super) struct Levels {
     pub levels: Vec<u8>,
     pub caps: Vec<u8>,
-    pub detail: Value,
+    pub detail: LevelDetail,
+}
+
+pub(super) enum LevelDetail {
+    None,
+    PointTargets(Vec<usize>),
+    AdaptiveLine { overview: usize },
 }
 
 pub(super) fn select(
@@ -42,7 +47,18 @@ pub(super) fn select(
         .filter_map(|(i, f)| f.renderable.then_some(i))
         .collect::<Vec<_>>();
     let (mut assigned, caps, detail) = if selector == Selector::Stroke {
-        strokes::select(input, features, &valid, classes, options)?
+        let (assigned, caps, overview) = strokes::select(
+            input,
+            features,
+            &valid,
+            classes,
+            options,
+            matches!(kind, Kind::LineString | Kind::MultiLineString),
+        )?;
+        let detail = overview.map_or(LevelDetail::None, |overview| LevelDetail::AdaptiveLine {
+            overview,
+        });
+        (assigned, caps, detail)
     } else {
         let budgets = budgets(
             features.len(),
@@ -74,7 +90,7 @@ pub(super) fn select(
                     .map(|r| r.map_or(levels, |r| (r / per).min(levels)))
                     .collect()
             };
-            (selected, vec![255; features.len()], json!({}))
+            (selected, vec![255; features.len()], LevelDetail::None)
         } else {
             if options.level_bytes.is_none() && matches!(selector, Selector::Auto | Selector::Area)
             {
@@ -105,7 +121,7 @@ pub(super) fn select(
                 }
                 _ => area,
             };
-            (levels, vec![255; features.len()], json!({}))
+            (levels, vec![255; features.len()], LevelDetail::None)
         }
     };
 
@@ -370,7 +386,7 @@ fn points(features: &[Feature], options: &BuildOptions) -> Result<Levels> {
         return Ok(Levels {
             levels,
             caps: vec![],
-            detail: json!({"targets": options.targets.as_deref().unwrap_or_default()}),
+            detail: LevelDetail::PointTargets(options.targets.clone().unwrap_or_default()),
         });
     };
     let total = remaining.len();
@@ -483,7 +499,7 @@ fn points(features: &[Feature], options: &BuildOptions) -> Result<Levels> {
     Ok(Levels {
         levels,
         caps: vec![],
-        detail: json!({"targets": targets}),
+        detail: LevelDetail::PointTargets(targets),
     })
 }
 
