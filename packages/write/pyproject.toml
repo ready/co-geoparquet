@@ -34,12 +34,14 @@ dev = ["pytest>=9", "shapely>=2.1", "geopandas>=1.1"]
 co-geoparquet = "co_geoparquet.cli:main"
 
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
 
-[tool.setuptools.packages.find]
-where = ["src"]
-include = ["co_geoparquet*"]
+[tool.maturin]
+python-source = "src"
+module-name = "co_geoparquet._writer"
+features = ["python"]
+locked = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

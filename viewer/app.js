@@ -22,30 +22,27 @@
  *   - deck.gl, as ONE prebuilt bundle re-exported by `./deck-shim.js`. Per-package CDN
  *     builds each bring their own @deck.gl/core and luma.gl and fail with "Shader module
  *     name collision";
- *   - `@geoarrow/deck.gl-geoarrow`, `apache-arrow` and `@loaders.gl/*` from esm.sh, all on
- *     one `apache-arrow` URL so GeoArrow's `instanceof` checks see the same classes. A
- *     second copy fails silently.
+ *   - `apache-arrow` and `@loaders.gl/*` from esm.sh, all on one `apache-arrow` URL so the
+ *     batches the package builds and the ones loaders.gl decodes share classes.
  */
-import { COGeoParquetLayer } from "../packages/layers/dist/src/layers.js";
+import {
+  COGeoParquetLayer, NativePathLayer, NativePointLayer, NativePolygonLayer, NativeSolidPolygonLayer,
+} from "../packages/layers/dist/src/layers.js";
+// The package's own geometry flattening (not part of its public entry), reused by the Trips
+// layer below, which needs per-vertex timestamps the native path layer does not build.
+import { flatten } from "../packages/layers/dist/src/native-geometry.js";
 
 // Bare specifiers: index.html's import map sends `@deck.gl/*` to ./deck-shim.js (the one
-// deck.gl bundle) and GeoArrow to esm.sh with deck.gl and arrow external. See above.
+// deck.gl bundle). See above.
 import { Deck, WebMercatorViewport } from "@deck.gl/core";
 import { PathLayer, ScatterplotLayer, TextLayer, SolidPolygonLayer } from "@deck.gl/layers";
-import { MVTLayer } from "@deck.gl/geo-layers";
-import {
-  GeoArrowScatterplotLayer,
-  GeoArrowPathLayer,
-  GeoArrowPolygonLayer,
-  GeoArrowSolidPolygonLayer,
-  GeoArrowHeatmapLayer,
-  GeoArrowColumnLayer,
-  GeoArrowPointCloudLayer,
-} from "@geoarrow/deck.gl-geoarrow";
+import { MVTLayer, TripsLayer } from "@deck.gl/geo-layers";
+import { ColumnLayer, PointCloudLayer } from "@deck.gl/layers";
+import { HeatmapLayer } from "@deck.gl/aggregation-layers";
 
 // Two more independently-deletable, decoupled panels, ported from the reference viewer's
 // `manifest-inspector.js` / `hilbert-overlay.js` (see those files' own docstrings for what
-// changed in the port). Neither imports anything deck.gl/GeoArrow-specific except the three
+// changed in the port). Neither imports anything deck.gl-specific except the three
 // plain layer classes `hilbertLayers` draws with -- passed in below, not read off a global.
 import { ManifestInspector, rowGroupChainHTML } from "./manifest-inspector.js";
 import { hilbertLayers } from "./hilbert-overlay.js";
@@ -143,18 +140,11 @@ const REMOTE_ID = "remote";
 // -- exactly the axis the task asks not to hardcode (no polygon layer offered for point
 // data, etc).
 //
-// Arc / Trips / Geohash (also shipped by @geoarrow/deck.gl-geoarrow) are deliberately
-// NOT offered for any family here: Arc needs source+target position columns, Trips needs
-// per-vertex timestamps, and Geohash needs a geohash-string column -- none of which
-// co-geoparquet's manifest/Parquet schema produces (docs/FORMAT.md "Output encoding": `geometry` +
-// `lod_level` only). Offering them would mean fabricating data to feed them, not
-// "deriving what's sensible from the data actually loaded".
+// Arc and Geohash are not offered: Arc needs source+target position columns and Geohash a
+// geohash-string column, neither of which these artifacts carry. Trips is offered for
+// lines with timestamps made up from distance along each line (see `tripsLayer`), as a
+// demo of an animated layer over the same LOD plan.
 //
-// GeoArrowTextLayer is also omitted: unlike every other accessor here (a plain callback,
-// `{index, data} => value`), its `getText` prop is typed as a literal
-// `arrow.Data<arrow.Utf8>` -- a materialized Arrow Utf8 column, not an accessor function.
-// Wiring it would mean building that column by hand (Utf8 offset + UTF-8 byte buffers)
-// purely for this demo; skipped as out of scope, noted here rather than silently dropped.
 // Ordinal, coarsest first, and monotonic in lightness so the levels read in order rather
 // than as six unrelated hues: pale sand for L0 (the level every view fetches, so the one
 // that should carry) down through ember to madder, then two blues for the deep levels only a
@@ -204,14 +194,42 @@ const CATEGORY_COLORS = [
 // be mistaken for each other.
 const RAMP = [[244, 238, 222], [233, 197, 124], [216, 140, 70], [178, 80, 45], [124, 42, 32]];
 
-/** FNV-1a, so a category's colour is stable across row groups, sessions and reloads --
- *  which a "first seen wins" counter would not be, since row groups arrive in network
- *  order. */
-function categoryColor(value) {
+/** A value's preferred palette slot: FNV-1a of the value, so a category's colour does
+ *  not depend on the order row groups arrive in -- which a plain "first seen wins" counter
+ *  would. */
+function categorySlot(value) {
   const s = String(value);
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) h = Math.imul(h ^ s.charCodeAt(i), 16777619);
-  return CATEGORY_COLORS[Math.abs(h) % CATEGORY_COLORS.length];
+  return Math.abs(h) % CATEGORY_COLORS.length;
+}
+
+/**
+ * Give a newly seen category a palette slot. Hashing alone put two of eight values on one
+ * colour often enough to matter ("residential" and "commercial" both hash to slot 5), so a
+ * value whose preferred slot is already held by another value takes the next free one.
+ * The first eight values of a column are therefore always told apart; a value whose slot
+ * was free keeps its hashed colour, so colours only differ between sessions for values that
+ * collided. Past eight values, new ones fall back to the hash and share colours, and the
+ * legend says so. Returns `true` when the legend needs redrawing.
+ */
+function noteCategory(value) {
+  const key = String(value);
+  if (state.categories.has(key)) return false;
+  if (state.categories.size >= CATEGORY_COLORS.length) {
+    if (state.categoryOverflow) return false;
+    state.categoryOverflow = true;
+    return true;
+  }
+  const taken = new Set(state.categories.values());
+  let slot = categorySlot(key);
+  while (taken.has(slot)) slot = (slot + 1) % CATEGORY_COLORS.length;
+  state.categories.set(key, slot);
+  return true;
+}
+
+function categoryColor(value) {
+  return CATEGORY_COLORS[state.categories.get(String(value)) ?? categorySlot(value)];
 }
 
 function rampColor(t) {
@@ -278,12 +296,90 @@ function lodElevation({ index, data }) {
 // re-upload of geometry already on the GPU. (This file used to mint those ids itself, via
 // an `rgLayerId(kind, level, group)` helper; the kind was never needed for identity, only
 // the row group was.)
+/** Text label for a point: the colour column's value when one is chosen, else its LOD level. */
+function labelText({ index, data }) {
+  if (state.colorColumn) {
+    const value = data.data.getChild(state.colorColumn)?.get(index);
+    return value === null || value === undefined ? "" : String(value);
+  }
+  return `L${lodOf({ index, data })}`;
+}
+
+/** Trips clock: every line runs from its start to its end over `TRIP_PERIOD` units. */
+const TRIP_PERIOD = 100;
+const TRIP_TRAIL = 25;
+let tripsTime = 0;
+let tripsTicking = false;
+
+/** Per-vertex timestamps (0..TRIP_PERIOD by distance along each line), cached per batch. */
+const tripTimestamps = new WeakMap();
+function timestampsFor(flat) {
+  let ts = tripTimestamps.get(flat.batch);
+  if (ts) return ts;
+  const pos = flat.positions;
+  const starts = flat.startIndices;
+  ts = new Float32Array(pos.length / 2);
+  for (let p = 0; p < flat.length; p++) {
+    const a = starts[p];
+    const b = starts[p + 1];
+    let total = 0;
+    for (let v = a + 1; v < b; v++) total += Math.hypot(pos[2 * v] - pos[2 * v - 2], pos[2 * v + 1] - pos[2 * v - 1]);
+    let run = 0;
+    ts[a] = 0;
+    for (let v = a + 1; v < b; v++) {
+      run += Math.hypot(pos[2 * v] - pos[2 * v - 2], pos[2 * v + 1] - pos[2 * v - 1]);
+      ts[v] = total > 0 ? (TRIP_PERIOD * run) / total : 0;
+    }
+  }
+  tripTimestamps.set(flat.batch, ts);
+  return ts;
+}
+
+/**
+ * deck.gl's TripsLayer over one row group of lines. Not a native layer: TripsLayer needs a
+ * timestamp per vertex, which these artifacts do not carry, so each line is timed by
+ * distance along it. The clock advances in `tickTrips`, which rebuilds the sublayers each
+ * frame -- the costly part of this layer.
+ */
+function tripsLayer(props) {
+  const flat = flatten(props.data);
+  const toRow = flat.toRow;
+  const batch = props.data;
+  return new TripsLayer({
+    id: props.id, updateTriggers: props.updateTriggers,
+    data: {
+      length: flat.length, startIndices: flat.startIndices,
+      attributes: { getPath: { value: flat.positions, size: 2 }, getTimestamps: { value: timestampsFor(flat), size: 1 } },
+    },
+    _pathType: "open",
+    currentTime: tripsTime, trailLength: TRIP_TRAIL, fadeTrail: true,
+    getColor: (_, { index }) => lodColor({ index: toRow ? toRow[index] : index, data: { data: batch } }),
+    getWidth: 3, widthUnits: "pixels", widthMinPixels: 2, capRounded: true, jointRounded: true,
+  });
+}
+
+/** Advance the Trips clock while Trips is the chosen layer; stops on its own otherwise. */
+function tickTrips() {
+  if (tripsTicking) return;
+  tripsTicking = true;
+  let last = performance.now();
+  const frame = (now) => {
+    if (state.layerId !== "trips" || state.family !== "LineString") { tripsTicking = false; return; }
+    tripsTime = (tripsTime + ((now - last) / 1000) * 20) % (TRIP_PERIOD + TRIP_TRAIL);
+    last = now;
+    sublayerFactory = buildSublayerFactory();
+    repaint();
+    requestAnimationFrame(frame);
+  };
+  requestAnimationFrame(frame);
+}
+
 function buildLayerRegistry() {
   const registry = {
     Point: [
       {
         id: "scatterplot", label: "Scatterplot",
-        build: (props) => new GeoArrowScatterplotLayer({
+        build: (props) => new NativePointLayer({
           ...props, pickable: true, opacity: 0.7,
           getFillColor: lodColor, radiusUnits: "pixels", getRadius: 2,
           radiusMinPixels: 1, radiusMaxPixels: 5,
@@ -297,45 +393,55 @@ function buildLayerRegistry() {
         // arrival into one batch) gives up either first pixels or the identity-stable
         // `data` prop that keeps a pan off the upload path, for a demo layer.
         id: "heatmap", label: "Heatmap",
-        build: (props) => new GeoArrowHeatmapLayer({
-          ...props, radiusPixels: 40, intensity: 1, threshold: 0.02,
+        build: (props) => new NativePointLayer({
+          ...props, layer: HeatmapLayer, radiusPixels: 40, intensity: 1, threshold: 0.02,
         }),
       },
       {
         id: "column", label: "Columns",
-        build: (props) => new GeoArrowColumnLayer({
-          ...props, pickable: true,
+        build: (props) => new NativePointLayer({
+          ...props, layer: ColumnLayer, pickable: true,
           diskResolution: 6, radius: 18, extruded: true,
           getElevation: lodElevation, getFillColor: lodColor,
         }),
       },
       {
         id: "pointcloud", label: "Point cloud",
-        build: (props) => new GeoArrowPointCloudLayer({
-          ...props, pickable: true, pointSize: 3, getColor: lodColor,
+        build: (props) => new NativePointLayer({
+          ...props, layer: PointCloudLayer, pickable: true, pointSize: 3, getColor: lodColor,
+        }),
+      },
+      {
+        id: "text", label: "Text",
+        build: (props) => new NativePointLayer({
+          ...props, layer: TextLayer, pickable: true,
+          getText: labelText, getColor: lodColor, getSize: 11, sizeUnits: "pixels",
+          fontFamily: "system-ui, sans-serif", outlineWidth: 2, outlineColor: [17, 20, 26, 255],
+          fontSettings: { sdf: true },
         }),
       },
     ],
     LineString: [
       {
         id: "path", label: "Lines",
-        build: (props) => new GeoArrowPathLayer({
+        build: (props) => new NativePathLayer({
           ...props, pickable: true,
           getColor: lodColor, getWidth: 2, widthUnits: "pixels", widthMinPixels: 1,
         }),
       },
+      { id: "trips", label: "Trips", build: tripsLayer },
     ],
     Polygon: [
       {
         id: "polygon", label: "Outline",
-        build: (props) => new GeoArrowPolygonLayer({
+        build: (props) => new NativePolygonLayer({
           ...props, pickable: true, stroked: true, filled: false,
           getLineColor: lodColor, getLineWidth: 1, lineWidthUnits: "pixels", lineWidthMinPixels: 1,
         }),
       },
       {
         id: "solid", label: "Filled",
-        build: (props) => new GeoArrowSolidPolygonLayer({
+        build: (props) => new NativeSolidPolygonLayer({
           ...props, pickable: true, filled: true, getFillColor: lodColor,
         }),
       },
@@ -395,6 +501,8 @@ function fitToArtifact(bbox) {
 
 const state = {
   datasetId: null,
+  /** What `loadDataset` last opened (entry, file, mode), so a no-op re-open is skipped. */
+  loadedKey: null,
   /** From `onPlan` -- the layer fetches and decodes the manifest, this file just observes
    *  the one it used, which is what the inspector and the Hilbert overlay read. */
   manifest: null,
@@ -412,6 +520,9 @@ const state = {
   family: null,
   layerId: null,
   budget: 5000,
+  /** The layer's `keepPreviousView`: keep the previous level drawn until the new one has
+   *  loaded. `?keep=0` presets it off. */
+  keepPrevious: new URLSearchParams(location.search).get("keep") !== "0",
   // `?basemap=none` so a leak can be bisected without clicking: the basemap is a deck.gl
   // tile layer whose cache this app does not own, and heap growth with `none` selected
   // would rule it out. Anything else is the vector basemap.
@@ -419,7 +530,7 @@ const state = {
   /**
    * What to do when a pasted `.parquet` URL has no manifest beside it -- the layer's
    * `missingManifest` prop. This demo defaults to `"plain"` (the layer itself defaults to
-   * `"error"`): a pasted `.parquet` link renders through the GeoArrow layers rather than failing. The cost is that `"plain"`
+   * `"error"`): a pasted `.parquet` link renders through the same layers rather than failing. The cost is that `"plain"`
    * downloads the entire file, which for the artifacts this format exists to serve is
    * gigabytes; the layer warns with the real size, and the HUD's "offsets from" row says
    * `plain (whole file, <size>)`.
@@ -482,6 +593,10 @@ const state = {
   domainKey: "",
   /** Row-group keys already folded into `domain`, so a repaint does not rescan them. */
   domainSeen: new Set(),
+  /** Palette slot of each category value seen so far for a string `colorColumn` (see
+   *  `noteCategory`), and whether more distinct values were seen than there are slots. */
+  categories: new Map(),
+  categoryOverflow: false,
   /** Whether the camera has been framed on the current dataset. `fitToArtifact` must fire
    *  once per DATASET, not once per source: picking an attribute column rebuilds the layer
    *  (and therefore its source), and yanking the camera back to the whole state because
@@ -677,6 +792,7 @@ function buildSublayerFactory() {
     const defs = LAYER_REGISTRY[family] ?? [];
     const chosen = defs.find((d) => d.id === state.layerId) ?? defs[0];
     if (!chosen) return null;
+    if (chosen.id === "trips") tickTrips();
     noteDomain(props.id, props.data);
     // `updateTriggers` on the colour accessor, keyed by the column AND the numeric domain:
     // deck.gl caches generated attributes per sublayer, so without this a row group drawn
@@ -684,8 +800,8 @@ function buildSublayerFactory() {
     // ones. Colouring by `lod_level` has a constant key, so it costs nothing there.
     // The chosen layer type goes into the id. deck.gl matches sublayers by id alone and hands
     // a new layer the old one's state, so switching from outline to filled under the same
-    // `L{level}:{group}` id gave GeoArrowSolidPolygonLayer the outline layer's state: it was
-    // never initialized, never triangulated its data, and drew nothing.
+    // `L{level}:{group}` id gave the filled layer the outline layer's state: it was never
+    // initialized, never triangulated its data, and drew nothing.
     return chosen.build({
       ...props,
       id: `${props.id}-${chosen.id}`,
@@ -711,15 +827,28 @@ function noteDomain(id, batch) {
   if (!column) return;
   let [lo, hi] = state.domain ?? [Infinity, -Infinity];
   let numeric = false;
+  const counts = new Map();
   for (let i = 0; i < column.length; i++) {
     const value = column.get(i);
-    if (typeof value !== "number" && typeof value !== "bigint") continue;
+    if (value === null || value === undefined) continue;
+    if (typeof value !== "number" && typeof value !== "bigint") {
+      const key = String(value);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      continue;
+    }
     const n = Number(value);
     if (!Number.isFinite(n)) continue;
     numeric = true;
     if (n < lo) lo = n;
     if (n > hi) hi = n;
   }
+  // Most frequent first, so the values that cover most of the map get the free slots. A
+  // slot is never reassigned, so row groups already drawn keep their colours.
+  let newCategory = false;
+  for (const [value] of [...counts].sort((a, b) => b[1] - a[1])) {
+    if (noteCategory(value)) newCategory = true;
+  }
+  if (newCategory) renderAttrLegend();
   if (!numeric) return;
   state.domain = [lo, hi];
   const key = `${state.colorColumn}:${lo}:${hi}`;
@@ -792,6 +921,7 @@ function cogpLayer() {
       // devserver.mjs was tuned against.
       debounceMs: 180,
       sublayer: sublayerFactory,
+      keepPreviousView: state.keepPrevious,
       onPlan: onPlan,
       onRowGroup: onRowGroup,
       onLodLoad: onLodLoad,
@@ -867,6 +997,8 @@ function onSource(dataSource) {
   state.domain = null;
   state.domainKey = state.colorColumn ? `${state.colorColumn}:pending` : "";
   state.domainSeen = new Set();
+  state.categories = new Map();
+  state.categoryOverflow = false;
   dataSource.getMetadata({ formatSpecificMetadata: true }).then(({ formatSpecificMetadata }) => {
     const { bbox, byteLength, etag, source, footerReason } = formatSpecificMetadata;
     // A stale `ready` from a dataset that has since been switched away from must not move
@@ -982,6 +1114,8 @@ function renderAttrButtons() {
       state.domain = null;
       state.domainKey = column ? `${column}:pending` : "";
       state.domainSeen = new Set();
+      state.categories = new Map();
+      state.categoryOverflow = false;
       renderAttrButtons();
       // On the MANIFEST path a new layer id (see `cogpLayer`) tears the old layer down and
       // opens a source that reads the new column set -- a re-plan and a refetch, which is
@@ -995,6 +1129,13 @@ function renderAttrButtons() {
       // do it: a new function OBJECT is a changed prop, and the row groups are recoloured
       // from the Arrow they already hold with no request at all.
       if (state.source === "plain") sublayerFactory = buildSublayerFactory();
+      else {
+        // The replaced layer's counts no longer describe anything on screen; the new
+        // layer's `onPlan`/`onRowGroup` fill them in.
+        state.arrived = 0;
+        state.plannedGroups = 0;
+        updateProgress();
+      }
       repaint();
     };
   }
@@ -1018,10 +1159,13 @@ function renderAttrLegend() {
       `<span>${escapeHtml(state.colorColumn)}, range seen so far</span>`;
     return;
   }
+  const swatch = (c) => `<i style="background:rgb(${c[0]},${c[1]},${c[2]})"></i>`;
+  const values = [...state.categories].sort(([a], [b]) => a.localeCompare(b));
   el.innerHTML =
-    `<span>${escapeHtml(state.colorColumn)}, one colour per value</span>` +
-    CATEGORY_COLORS.map((c) => `<span><i style="background:rgb(${c[0]},${c[1]},${c[2]})"></i></span>`).join("") +
-    `<span><i style="background:rgb(${NO_VALUE_COLOR.join(",")})"></i> No value</span>`;
+    `<span>${escapeHtml(state.colorColumn)}${state.categoryOverflow ? ", most common values" : ""}</span>` +
+    values.map(([v, slot]) => `<span>${swatch(CATEGORY_COLORS[slot])} ${escapeHtml(v)}</span>`).join("") +
+    (state.categoryOverflow ? `<span>Other values share these colours</span>` : "") +
+    `<span>${swatch(NO_VALUE_COLOR)} No value</span>`;
 }
 
 /** The layer's `onError`, plus the one failure worth rewording: `MissingManifestError`
@@ -1280,7 +1424,14 @@ function updateHud({ level, features }) {
  * fresh one that opens the new artifact.
  */
 function loadDataset(id) {
-  if (!DATASETS[id]) return;
+  const ds = DATASETS[id];
+  if (!ds) return;
+  // Re-opening exactly what is open (same entry, same file, same missing-manifest mode)
+  // would reset the HUD while deck.gl keeps the layer as it is -- same id, same props -- so
+  // nothing would ever refill it. Nothing to do.
+  const key = `${id}|${sourceUrlOf(ds)}|${ds.parquet ? state.missingManifest : ""}`;
+  if (key === state.loadedKey) return;
+  state.loadedKey = key;
   $("err").textContent = "";
   state.datasetId = id;
   markDatasetButtons();
@@ -1315,6 +1466,8 @@ function loadDataset(id) {
   state.domain = null;
   state.domainKey = "";
   state.domainSeen = new Set();
+  state.categories = new Map();
+  state.categoryOverflow = false;
   state.fitted = null;
   inspector.reset();
   showChain();
@@ -1543,6 +1696,32 @@ for (const b of document.querySelectorAll("#basemaps button")) {
   };
 }
 
+/** Internals > Between levels: whether the previous level stays drawn while the next
+ *  loads. Re-renders what is held; never refetches. The URL is updated so a reload (or a
+ *  shared link) keeps the choice. */
+function markKeepButtons() {
+  for (const b of document.querySelectorAll("#between-levels button[data-keep]")) {
+    b.classList.toggle("sel", (b.dataset.keep === "1") === state.keepPrevious);
+  }
+}
+function setUrlParam(name, value) {
+  const url = new URL(location.href);
+  if (value === null) url.searchParams.delete(name);
+  else url.searchParams.set(name, value);
+  history.replaceState(null, "", url);
+}
+for (const b of document.querySelectorAll("#between-levels button[data-keep]")) {
+  b.onclick = () => {
+    const keep = b.dataset.keep === "1";
+    if (keep === state.keepPrevious) return;
+    state.keepPrevious = keep;
+    setUrlParam("keep", keep ? null : "0");
+    markKeepButtons();
+    repaint();
+  };
+}
+markKeepButtons();
+
 /** The `missing manifest` toggle. Only consulted for a `.parquet` dataset, and changing it
  *  re-opens the layer (its id carries the mode -- see `cogpLayer`), which is the whole point:
  *  the probe and the decision happen once, when the layer initializes. */
@@ -1704,10 +1883,16 @@ window.__cogpZoom = async (deltaZoom, opts = {}) => {
   };
   deckInstance.setProps({ initialViewState: currentViewState });
   repaint();
-  await new Promise((resolve) => {
-    const timer = setTimeout(resolve, opts.timeoutMs ?? 30_000);
-    loadWaiters.push(() => { clearTimeout(timer); resolve(); });
-  });
+  if (state.source === "plain") {
+    // A plain read holds the whole file and never re-plans, so no load follows a zoom:
+    // waiting for one would only run out the timeout. One frame is enough to draw it.
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  } else {
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, opts.timeoutMs ?? 30_000);
+      loadWaiters.push(() => { clearTimeout(timer); resolve(); });
+    });
+  }
   return { zoom: currentViewState.zoom, ...window.__cogpDiag() };
 };
 

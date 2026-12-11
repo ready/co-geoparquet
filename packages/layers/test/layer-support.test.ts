@@ -8,9 +8,8 @@
  * (MultiPolygon) matters most: real LA building footprints are this shape, and an
  * earlier attempt at this project's geometry handling only handled depths 1-2.
  *
- * `layers.ts` itself is NOT imported here (see its module docstring): importing it pulls
- * in `@geoarrow/deck.gl-geoarrow`'s compiled output, whose `dist/layers/a5-layer.js` is
- * broken under plain Node ESM. `layer-support.ts` has no such import, so it is safe to
+ * `layers.ts` itself is NOT imported here (see its module docstring): it imports deck.gl
+ * and needs a real `Deck` to run. `layer-support.ts` has no such import, so it is safe to
  * exercise directly under `node --test`.
  */
 import { test } from "node:test";
@@ -155,10 +154,9 @@ test("familyForRecordBatch: all SIX GeoArrow extension names map to a sublayer f
   // These two are what a PLAIN GeoParquet can carry and co-geoparquet never writes: `multipoint`
   // nests exactly as deeply as `linestring` and `multilinestring` as deeply as `polygon`,
   // so depth alone cannot tell them apart -- and drawing a bag of points as a path is a
-  // wrong picture rather than an error. `@geoarrow/deck.gl-geoarrow` handles all six (its
-  // Scatterplot layer looks for POINT then MULTIPOINT, its Path layer LINESTRING then
-  // MULTILINESTRING, and so on), so the family is what decides which of its layers to
-  // build.
+  // wrong picture rather than an error. The native layers handle all six (the point layer
+  // draws POINT and MULTIPOINT, the path layer LINESTRING and MULTILINESTRING, and so on),
+  // so the family is what decides which layer to build.
   const tagged = (name: string) => ({
     schema: { fields: [{ name: "geometry", metadata: new Map([["ARROW:extension:name", name]]) }] },
   } as unknown as Parameters<typeof familyForRecordBatch>[0]);
@@ -212,7 +210,7 @@ test("assertRenderableEncoding: encoding 'wkb' throws, naming 'wkb' and the fix"
     (err: unknown) => {
       assert.ok(err instanceof Error);
       assert.match(err.message, /"wkb"/);
-      assert.match(err.message, /no WKB support/);
+      assert.match(err.message, /do not decode WKB/);
       assert.match(err.message, /--encoding geoarrow/);
       return true;
     },
@@ -401,4 +399,6 @@ test("removedLayerPropsNotice names each removed prop and its replacement", () =
   }
   assert.match(all, /`onFetcher` was removed; use `onSource`/);
   assert.match(all, /getMetadata\(\)`\/`getColumns\(\)`\/`getTelemetry\(\)`\/`close\(\)/);
+  // `renderer` picked between GeoArrow's layers and the native ones; only native is left.
+  assert.match(removedLayerPropsNotice({ renderer: "geoarrow" })!, /`renderer` was removed; use the built-in native layers/);
 });

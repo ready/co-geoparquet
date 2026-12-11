@@ -158,13 +158,13 @@ class GeometryConfig(BuildConfig):
     no `tolerances` or chunking threshold to configure.
 
     `level_bytes`/`level_ratio` are the LOD ladder's cumulative geometry-byte
-    budgets: level L holds features up to `level_bytes * level_ratio**L` of
+    budgets for fixed-ratio spacing. With the default stroke selector and no explicit
+    ratio or level count, measured screen coverage sets the levels after L0.
+    With a fixed ratio, level L holds features up to `level_bytes * level_ratio**L` of
     accumulated raw geometry (16 B/vertex), and `n_feature_levels` of them are
     budgeted before one remainder level - by default (`None`) as many as it takes
     for the last budget to hold the whole input. This is what bounds first paint, since
-    the reader always fetches all of level 0 - see `lod.py` and
-    docs/MEASUREMENTS.md section 2, which records what the ladder produces on the
-    published artifacts.
+    the reader always fetches all of level 0 - see `lod.py`.
     `level_bytes=None` restores the count-based ladder (a fraction of the feature
     count by area, or whole classes), which is what anyone who needs unpunctured
     road classes wants.
@@ -179,14 +179,14 @@ class GeometryConfig(BuildConfig):
     """
     n_feature_levels: int | None = None
     oversize_span: int = 2**31 // 64
-    #: `None` picks by geometry family: `"stroke"` for lines, `"area"` for polygons
+    #: `None` picks by geometry family: `"stroke"` for lines, `"auto"` for polygons
     #: (`lod.default_selector`).
     selector: str | None = None
     class_order: tuple[str, ...] | None = None
     target_bytes: int = 262_144
     batch_size: int = 100_000
     level_bytes: int | None = lod.LEVEL_BYTES
-    level_ratio: int = lod.LEVEL_RATIO
+    level_ratio: int | None = None
 
 
 class GeometryPipeline(_Pipeline):

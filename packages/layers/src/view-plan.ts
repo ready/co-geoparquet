@@ -35,7 +35,7 @@ import { isAbort } from "./net.js";
 import { arrivals } from "./arrivals.js";
 import type { ViewPlan } from "./query.js";
 import type { FeatureBatch, GeometryDepth, VertexListKind } from "./geoarrow.js";
-import { buildRecordBatch, concatFeatureBatches, selectLevel, simplifyBatch } from "./geoarrow.js";
+import { buildRecordBatch, concatFeatureBatches, emptyRowCount, selectLevel, simplifyBatch } from "./geoarrow.js";
 import type { RecordBatch } from "apache-arrow";
 
 /** Fetch and decode ONE row group's rows (`[start, end)` in file row order) at a given
@@ -142,7 +142,11 @@ export interface DrawableRowGroup {
   readonly verticesDecoded: number;
   /** Vertices `batch` actually carries -- equal to {@link verticesDecoded} whenever nothing
    *  was thinned (no `vertex_err` column, or a threshold nothing fell below). */
-  readonly verticesDrawn: number;
+  readonly verticesDrawn: number;  /** Of {@link rows}, how many thinning emptied: lines a `vertex_err.feature_cap` artifact
+   *  hides below the threshold (see {@link SimplifyOptions.hideGuard}). Their rows stay in
+   *  `batch`, with no vertices, so row indices do not shift; they are just not drawn.
+   *  Omitted means 0. */
+  readonly rowsHidden?: number;
 }
 
 /** A {@link DrawableRowGroup} that carries its decoded columns -- what every
@@ -217,6 +221,9 @@ export function buildRowGroupBatch(
     part,
     verticesDecoded: part.x.length,
     verticesDrawn: thinned.x.length,
+    // `simplifyBatch` returns its input when it changed nothing, so the scan runs only when
+    // something was thinned.
+    rowsHidden: thinned === part ? 0 : emptyRowCount(thinned) - emptyRowCount(part),
   };
 }
 

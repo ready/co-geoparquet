@@ -15,15 +15,15 @@ co_geoparquet.build("buildings.parquet", "out.parquet", row_group_size=5000)
 
 `co_geoparquet.build(src, out_parquet, out_manifest=None, **options)` returns a `BuildResult`
 (`rows`, `features`, `levels`, `parquet_bytes`, `manifest_bytes`, `seconds`). The manifest
-path defaults to the output path with its suffix replaced by `.gpqm`. **Every keyword is
-also a CLI flag**, and the tables below list both.
+path defaults to the output path with its suffix replaced by `.gpqm`. Every keyword is
+also a CLI flag; the tables below list both.
 
 ## Input requirements
 
-The input must already be **GeoParquet in lon/lat degrees** (OGC:CRS84 / EPSG:4326), with
-its geometry in either WKB or a GeoArrow encoding (a GeoArrow input is read through a
-temporary WKB copy; see [No intermediate files](#the-parquet)). `co-geoparquet` reads the file's `geo` metadata
-and rejects a declared CRS it cannot use:
+The input must be **GeoParquet in lon/lat degrees** (OGC:CRS84 / EPSG:4326), with its
+geometry in WKB or a GeoArrow encoding. For GeoArrow input, the build reads a
+[temporary WKB copy](#temporary-files). The build reads the file's `geo` metadata and
+rejects a declared CRS it cannot use:
 
 ```
 co-geoparquet: error: input CRS {'id': {'authority': 'EPSG', 'code': 3857}} is not supported:
@@ -31,8 +31,7 @@ co-geoparquet assumes lon/lat degrees (OGC:CRS84 / EPSG:4326). Reproject before 
 e.g. in DuckDB: ST_Transform(geom, 'EPSG:3857', 'EPSG:4326').
 ```
 
-Converting from another format is the caller's job. From DuckDB, with the `spatial`
-extension loaded:
+Converting from another format is up to you. In DuckDB, with the `spatial` extension loaded:
 
 ```sql
 -- from lon/lat columns to a GeoParquet file co-geoparquet can read:
@@ -45,9 +44,8 @@ COPY (SELECT * REPLACE (ST_Transform(geometry, 'EPSG:3857', 'EPSG:4326') AS geom
   TO 'cities.parquet' (FORMAT parquet);
 ```
 
-Passthrough columns called `lon`, `lat`, `x` or `y` are fine to keep. The build carries its
-own coordinates under reserved `__cogp_`-prefixed names, so they cannot collide with
-anything your input calls its columns.
+Your columns can have any name, including `lon`, `lat`, `x` or `y`: the build uses reserved
+`__cogp_`-prefixed names for its own working columns.
 
 ## Options
 
@@ -60,69 +58,73 @@ anything your input calls its columns.
 | `--lod-column` | `lod_column=True` | off | Also write the per-row `lod_level` column |
 | `--attribute-offsets A,B\|none` | `attribute_offsets=` | every eligible column | Which passthrough columns the manifest addresses, so a reader can fetch them without the Parquet footer. See below |
 | `--threads N` / `--memory-limit SIZE` | `threads=` / `memory_limit=` | `10` / `24GB` | DuckDB tuning |
+| `--spill-dir DIR` | `spill_dir=` | DuckDB's temp directory | Where DuckDB spills its sort to disk |
 
 ### Points
 
 | CLI | Python | Default | What it does |
 |---|---|---|---|
-| `--targets N,N,...` | `targets=` | derived from the row count | Cumulative row-count budget per LOD level |
+| `--targets N,N,...` | `targets=` | derived from occupied overview cells | Cumulative row-count budget per LOD level |
 | `--alpha F` | `alpha=` | `0.6` | Density/rank blend for LOD assignment, 0..1 |
-| `--batch-rows N` / `--spill-dir DIR` | `batch_rows=` / `spill_dir=` | `200000` / system temp | Rows per read batch / where the sort spills to disk |
+| `--batch-rows N` | `batch_rows=` | `200000` | Rows per read batch |
 
-The ladder is derived from the input's row count rather than fixed, by
-`co_geoparquet.lod.Ladder().point_targets(n_features)`. For a 10M-point input it comes out as
-`[131072, 524288, 2097152, 8388608]`, with everything left over landing in one remainder
-level. Those numbers are not arbitrary, and they are not tuned to any particular dataset.
-They follow from two choices:
+The default point overview fits the renderable extent in Web Mercator into a reference
+viewport of 1100 × 820 CSS pixels. The grid starts at the northwest corner of the
+projected bounds, with square cells one marker diameter (4 px) across.
+L0 keeps one original point in 90% of occupied cells, rounded up, subject to the 2 MiB
+raw-coordinate ceiling (131,072 points). Coordinate hashes choose representatives;
+a hash of the cell ID spreads the retained cells across the extent. Empty space costs
+no points. Actual coverage on a map depends on its camera and marker size.
 
-- **How many features you are willing to draw at once.** 131,072 is the first rung, because
-  at the coarsest view the whole of level 0 is on screen. It is the same level-0 budget the
-  geometry pipeline cuts by, converted to a count: `level_bytes / 16`, a point being two
-  float64. This is a rendering limit, not a property of your data.
-- **How fast detail grows per level.** ×4 per rung (`--level-ratio`), because one zoom step
-  doubles linear scale and so quadruples area.
-
-The level count then follows rather than being chosen: enough rungs for the top one to
-reach the dataset. An input at or below the first rung gets `[]` — one level holds
-everything, and a ladder over a file that fits on screen whole is four levels of ceremony.
-Pass `--targets` when your rendering budget differs from 131,072; the shape of the ladder
-should not otherwise need changing.
+Cumulative targets grow ×4 from this measured L0 count. Later levels use the spatial
+density quota and the final level includes every remaining point. For example, an
+overview with 10,000 occupied cells yields cumulative targets of 9,000, 36,000,
+144,000 and so on, stopping before the renderable count. Passing explicit `--targets`
+uses those counts and the density quota from the first level.
 
 ### Lines and polygons
 
 | CLI | Python | Default | What it does |
 |---|---|---|---|
-| `--selector {area,class,stroke}` | `selector=` | by geometry | Which feature is more important: the bigger one (`area`), the one in a more important class (`class`), or the longer continuous road (`stroke`). Unset, lines get `stroke` and polygons get `area`. See below |
+| `--selector {auto,area,area-grid,area-density,class,stroke}` | `selector=` | by geometry | How features are ranked. Unset, lines get `stroke` and polygons get `auto`. See below |
 | `--class-order A,B,C` | `class_order=` | — | Class names coarsest first; required with `--selector=class` |
-| `--level-bytes N` | `level_bytes=` | `2097152` | How many bytes of geometry level 0 may hold, so how big the first paint is. See below |
-| `--level-ratio N` | `level_ratio=` | `4` | How much bigger each level's budget is than the one before it |
-| `--feature-levels N` | `n_feature_levels=` | `4` | How many budgeted levels there are before the remainder level |
-| `--target-bytes N` | `target_bytes=` | `262144` | How big one row group may get. Nothing to do with `--level-bytes` |
-| `--vertex-err` | `vertex_err=True` | off | Also write the per-vertex `vertex_err` column — see [Vertex importance](/BLG_TREE) |
+| `--level-bytes N` | `level_bytes=` | `2097152` | Geometry bytes level 0 may hold, which sets the size of the first paint. `0` or `none` selects a count-based ladder |
+| `--level-ratio N` | `level_ratio=` | coverage for strokes, 4 otherwise | Sets a fixed factor between cumulative byte budgets |
+| `--feature-levels N` | `n_feature_levels=` | as many as needed | Budgeted levels before the remainder level (4 with `--level-bytes none`) |
+| `--target-bytes N` | `target_bytes=` | `262144` | How big one row group may get. Unrelated to `--level-bytes` |
+| `--vertex-err` | `vertex_err=True` | off | Also write the per-vertex `vertex_err` column. See [Vertex importance](/BLG_TREE) |
 | `--batch-size N` | `batch_size=` | `100000` | Rows per read batch |
 
 #### How a feature ends up on a level
 
-Every feature is **ranked**, then the ranking is **cut** into levels. The two flags do those
-two jobs.
+Every feature is **ranked**, then the ranking is **cut** into levels.
 
-`--selector` decides the ranking. Leave it unset and the build picks from the file's
-geometry: `stroke` for LineString/MultiLineString, `area` for Polygon/MultiPolygon. Points
-always use the density quota above and take no selector.
+`--selector` sets the ranking. Points always use the density quota above and take no
+selector.
 
-- **`area`** ranks by the area of the feature, largest first. It suits discrete shapes that
-  differ in size, such as buildings or parcels: at a coarse zoom you want the big ones.
-- **`class`** ranks by a `class` column, in the order you give with `--class-order`, then by
-  length within a class. It suits a network, where importance is a category rather than a
-  size: motorways before residential streets, whatever their length.
-- **`stroke`** chains segments that continue each other straight through their junctions
-  into strokes (no class column needed), ranks strokes by length, and puts every segment of
-  a stroke in the same level, so a road is drawn whole or not at all. With `--vertex-err`
+- **`auto`** (polygon default) compares the first level against the full extent and
+  the occupied cells of a 64 × 64 grid of feature centers. It switches to spatial
+  sampling if bbox coverage below 90% improves by at least 10 percentage points, or
+  occupied-cell coverage improves by at least 20 points. Both measures must stay
+  within two points of their original coverage or improve, and the new selection
+  must retain at least 95% of the original summed footprint. The footprint comparison
+  weights the existing longitude/latitude polygon areas by the cosine of each
+  feature's bbox-midpoint latitude. This is an approximation for regional data.
+  The selected polygons keep their original geometry and attributes.
+- **`area-grid`** spreads picks across occupied cells and ranks area within each cell.
+  **`area-density`** gives more picks to denser cells after their first turn.
+- **`area`** ranks by area, largest first. Use it for discrete shapes of different sizes,
+  such as buildings or parcels.
+- **`class`** ranks by a column named `class`, in the order you give with `--class-order`,
+  then by length within a class. Use it for networks where importance is a category:
+  motorways before residential streets. Classes missing from `--class-order` go to the
+  finest level.
+- **`stroke`** chains segments that continue each other straight through junctions into
+  strokes (no class column needed), ranks strokes by length, and puts every segment of a
+  stroke in the same level, so a road is drawn whole or not at all. With `--vertex-err`
   each stroke's importance also caps its vertices' codes, and the header records each
   level's code range, so a reader hides strokes shorter than about 8 pixels and fetches only
   the levels a zoom needs (see [FORMAT](/FORMAT#feature-capped-codes-and-level-codes)).
-
-For a line input:
 
 ```sh
 co-geoparquet build roads.parquet roads.out.parquet --selector stroke --vertex-err
@@ -136,12 +138,8 @@ co_geoparquet.build("roads.parquet", "roads.out.parquet", selector="class",
                     class_order=("motorway", "trunk", "primary", "secondary"))
 ```
 
-`class` reads a column named `class`. Classes missing from `--class-order` go to the finest
-level.
-
-**Area is zero for lines.** `ST_Area` of a LineString is `0`, so ranking a line dataset by
-`area` gives every feature the same key and the ladder cuts it in source row order. Lines
-only get `area` if you ask for it, and the build warns when you do:
+Don't rank lines by `area`. A LineString has zero area, so every feature gets the same key
+and levels are cut in source row order. The build warns if you try:
 
 ```text
 co-geoparquet: warning: selector='area' on an input with no area (lines?): every feature
@@ -149,66 +147,55 @@ ranks the same, so levels are cut in source row order. Use selector='stroke' or 
 for lines.
 ```
 
-Rank lines with `stroke` or `class`. `class` is why its length tie-break exists: when
-a budget splits one class across two levels, the segments dropped from the coarser level are
-the short ones, which are sub-pixel at the zoom where that level is the finest thing drawn.
+`--level-bytes` sets the cut, in **bytes of geometry, not features**. Level 0 takes features
+down the ranking until it holds that many bytes. With fixed spacing, later budgets grow
+by `--level-ratio` until the file is covered. Bytes are used
+because the reader always fetches all of level 0 for the view, so level 0's byte size is the
+first paint. A feature count would give very different first paints for, say, buildings
+and road segments, which differ a lot in vertices per feature.
 
-Level 0 at the default 2 MiB budget, on Overture road segments (cells: occupied cells of a
-32×32 grid over the data; length: share of the dataset's total road length):
+By default the stroke selector measures how much linework each ranked stroke adds
+to a 1100 × 820 overview, using square 2 px cells in Web Mercator. The same pass
+tracks a 4× regional and 16× detail view centered on the most populated of 8 × 8
+bins of feature centers, and a second detail view in the most populated
+nonadjacent bin when available. Starting after L0, each level includes the
+largest complete prefix adding at most 15 percentage points of the occupied
+cells in each reference view. A stroke that alone exceeds the tolerance gets its
+own step. Actual transitions vary with camera, line width and feature filtering.
 
-| selector | LA, 682,066 lines (820 cells) | California, 5,219,738 lines (783 cells) |
-|---|---|---|
-| `area` | 19,929 lines · 34 cells · 2.7% | 17,585 lines · 8 cells · 0.2% |
-| `class` | 12,510 lines · 575 cells · 5.9% | 5,250 lines · 220 cells · 1.0% |
-| `stroke` | 14,161 lines · 607 cells · 5.5% | 3,231 lines · 305 cells · 1.0% |
+The writer also cuts a level at the last prefix within 60% overview coverage,
+with the byte-budgeted L0 as the minimum. The layers reader uses that level's
+cumulative vertex count as a viewport budget. As it writes row groups, the writer
+counts vertices once on a 64 × 64 grid over the dataset bounds. It compares
+16 × 16 and 32 × 32 rollups with exact vertex-budget level choices for windows
+across the extent and around dense areas at four scales. It stores the smallest
+matching grid, using 64 × 64 when both coarser grids disagree. The layers reader
+estimates the local count by weighting cells by their overlap with the viewport. The normal visible-row
+budget and optional stroke-code limit can stop earlier. Explicit
+`--level-ratio`, `--feature-levels` or count-based targets use the fixed ladder.
 
-These counts measure reach, not continuity. What `stroke` adds is that its level 0 is whole
-roads: ranking single segments, by any measure, keeps pieces of a road and drops others, and
-the coarse levels then draw as scattered dashes.
+`--target-bytes` closes a **row group**, the unit a reader fetches. It runs after levels are
+decided; the two settings do not affect each other.
 
-`--level-bytes` decides the cut, and it counts **bytes of geometry rather than features**.
-Level 0 takes features down the ranking until it has accumulated that many bytes. Each
-level after it gets `--level-ratio` times the budget of the one before, for
-`--feature-levels` levels; everything still unplaced lands in a final remainder level.
-
-Bytes rather than a feature count, because the reader always fetches the whole of level 0
-for whatever is on screen, so level 0's byte size **is** the first paint. A count is a poor
-proxy for it: a building averages around 25 vertices while a road segment averages 8, so
-"the largest one in every 256 features" produces wildly different first paints for the two.
-Counting bytes puts first paint at roughly the same size whatever the input, which is why
-the artifacts published from this repo all land at 1.6–1.9 MB. Set `--level-bytes 0` (or
-`level_bytes=None`) to get the older count-based ladder back.
-
-`--target-bytes` is a different budget that happens to be measured in the same unit. It
-closes a **row group**, which is the unit a reader fetches, and it runs after levels are
-already decided. Changing one does not affect the other.
-
-`--vertex-err` is ignored with a warning on a point input — a point has no chord to deviate
-from, so there is no vertex error to record.
+`--vertex-err` is ignored with a warning on a point input: a point has no vertex error.
 
 ### `--attribute-offsets`
 
 By default the manifest records the byte range of every eligible passthrough column, per row
 group, so a reader that colours by `class` never reads the Parquet footer. Without it, asking
-for a single attribute costs the whole footer at open, which on a large artifact is megabytes
-before the first pixel ([Attribute columns and styling](/guide/attributes#what-it-costs)).
+for any attribute costs the whole footer at open, which on a large artifact is megabytes
+([Attribute columns and styling](/guide/attributes#what-it-costs)).
 
-The cost is manifest size. Each addressed column adds two arrays of one value per row group.
-Measured on a four-column artifact, the manifest goes from 1,128 B with nothing addressed to
-1,341 B with one column and 1,852 B with all four — about a fifth larger per column. That is
-cheap for a handful of columns and not cheap for a wide input, where the manifest ends up
-driven by column count rather than by geometry. Narrow the set when that matters:
+The cost is manifest size: each addressed column grows the manifest by about a fifth. That is
+cheap for a few columns but not for a wide input. Narrow the set when it matters:
 
 ```sh
 co-geoparquet build in.parquet out.parquet --attribute-offsets class,height
 co-geoparquet build in.parquet out.parquet --attribute-offsets none
 ```
 
-Only flat columns are addressed. A nested column's Parquet value count is its leaf count
-rather than its row count, and the manifest carries no per-column value count to tell the two
-apart, so nested columns are skipped and stay on the footer path. `geometry`, `lod_level` and
-`vertex_err` are never addressed as attributes: the manifest already locates the first and
-last, and the layer index *is* the LOD level.
+Only flat columns are addressed; nested columns stay on the footer path. `geometry`,
+`lod_level` and `vertex_err` are never addressed as attributes.
 
 ## What gets written
 
@@ -216,65 +203,54 @@ Two files.
 
 ### The Parquet
 
-Valid **GeoParquet 1.1** — a `geometry` column plus `geo` file metadata — readable by any
-GeoParquet reader. With `--encoding geoarrow` (the default) it declares a native
-GeoParquet 1.1 encoding (`"encoding": "point"` for points, the matching nested GeoArrow
-encoding for lines and polygons); with `--encoding wkb` the column is WKB, which is the
-safer choice for readers that predate GeoParquet 1.1. One row per feature in both cases.
+Valid **GeoParquet 1.1**, readable by any GeoParquet reader, one row per feature. With
+`--encoding geoarrow` (the default) the geometry uses a native GeoArrow encoding (`point`
+for points, the matching nested encoding for lines and polygons). With `--encoding wkb` it
+is WKB, for readers that predate GeoParquet 1.1.
 
-::: warning `--encoding wkb` is not renderable by this repo's layer
-`COGeoParquetLayer` refuses a manifest declaring `encoding: "wkb"` outright, because
-`@geoarrow/deck.gl-geoarrow` has no WKB support anywhere — see
-[Errors](/guide/errors#two-plain-errors-worth-knowing). Build WKB for a consumer that
-needs it, and GeoArrow for anything you intend to draw with these layers.
+::: warning `--encoding wkb` is not renderable by this package's layer
+`COGeoParquetLayer` refuses a manifest declaring `encoding: "wkb"`: it has no WKB decoder
+(see [Errors](/guide/errors#two-plain-errors-worth-knowing)). Build GeoArrow for anything
+you intend to draw with these layers.
 :::
 
-Your own columns are carried through unchanged, and **co-geoparquet adds no column of its own**: the
-LOD level a row was assigned lives in the manifest, since its layer index *is* the level
-and a row group never straddles one. Pass `--lod-column` if you want it written anyway,
-for LOD filtering in a plain GeoParquet reader:
+Your columns are carried through unchanged, and by default no column is added. The LOD
+level of a row is its manifest layer index, and a row group never spans two levels. Pass
+`--lod-column` to write it anyway, for LOD filtering in a plain GeoParquet reader:
 
 ```sql
 SELECT * FROM 'cities.co-geoparquet.parquet' WHERE lod_level <= 1
 ```
 
-It costs ~0.16% of a point artifact's bytes (47,483,050 B without it, 47,558,256 B with,
-on a 5M-point artifact) and changes nothing else — same rows, same order, same row groups,
-same manifest but for the offsets the extra column chunk shifts, plus a `lod_column: true`
-header key recording that it is there.
+It adds a small amount to the file and changes nothing else, apart from a `lod_column: true`
+header key and the byte offsets the extra column shifts.
 
 `--vertex-err` is the other opt-in column, for lines and polygons: one `list<uint8>` per
 row holding each vertex's Douglas–Peucker importance, written immediately before `geometry`
-so one range still fetches both. Off by default — ~1.2 B/vertex compressed, +10.4% on a
-100k LA-buildings artifact. [Vertex importance (BLG-tree)](/BLG_TREE) explains the
-structure; [FORMAT](/FORMAT#vertex-err-per-vertex-douglas–peucker-importance) specifies the
-encoding.
+so one range fetches both. It costs about 1.2 B per vertex compressed.
+[Vertex importance (BLG-tree)](/BLG_TREE) explains it;
+[FORMAT](/FORMAT#vertex-err-per-vertex-douglas–peucker-importance) specifies the encoding.
 
-::: tip No intermediate files
-A build writes the two files above and nothing else, failed or not. A point input is
-quantized and Hilbert-indexed by DuckDB as it is read, rather than staged as a copy first
-(which was 4.5 GB for the Overture US points), and DuckDB spills its sort to its own
-temporary directory (`--spill-dir`), which it cleans up itself.
+#### Temporary files
 
-The one exception is a GeoArrow-encoded input. DuckDB cannot read a GeoArrow column as
-`GEOMETRY`, so the build first streams the input, one row group at a time, into a WKB copy
-under `--spill-dir` (or the system temp directory) and reads that. The copy is removed when
-the build ends, failed or not. It costs one pass over the input, recorded as
-`BuildResult.stages["wkb_input"]` (not counted in `seconds`): 45 ms for 200,000 points and
-73 ms for 200,000 polygons. A WKB input is read as it is.
-:::
+DuckDB spills its sort to a temporary directory (`--spill-dir`) and cleans it up. The
+build reads WKB input directly. For GeoArrow input, it converts one row group at a time
+into a temporary WKB copy under `--spill-dir` or the system temporary directory. The copy
+is removed when the build ends, even if it fails. The conversion takes one pass over the
+input. `BuildResult.stages["wkb_input"]` records the conversion time separately from
+`BuildResult.seconds`.
 
 ### The manifest
 
-`<output>.gpqm`: a gzipped sidecar, **5.6 KB to 139.7 KB** for the artifacts here. Read it
-with `co-geoparquet inspect`:
+`<output>.gpqm` is a small gzipped sidecar. Read it with
+`co-geoparquet inspect`:
 
 ```sh
 .venv/bin/co-geoparquet inspect out.gpqm [--rows N]
 ```
 
-which prints the header keys and, per LOD layer, each row group's Hilbert start, row
-range, geometry byte span and value count (`--rows` row groups per layer, 8 by default):
+It prints the header keys and, per LOD layer, each row group's Hilbert start, row range,
+geometry byte span and value count (`--rows` row groups per layer, 8 by default):
 
 ```
 layers        4
@@ -299,6 +275,6 @@ header:
 
 ## Next
 
-- [How builds use memory](/guide/streaming) — why the marginal cost per feature falls as input grows, even as peak RSS rises with it.
-- [Cloud storage](/guide/cloud-storage) — Range, CORS, and ETag pinning.
+- [How builds use memory](/guide/streaming) — DuckDB settings for large inputs.
+- [Cloud storage](/guide/cloud-storage) — Range, CORS, and ETag checking.
 - [Format specification](/FORMAT) — what the writer is held to.

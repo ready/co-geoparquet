@@ -163,6 +163,18 @@
     </div>
   </details>
 
+  <details id="between-levels" class="group">
+    <summary>Zoom</summary>
+    <div class="field">
+      <span class="lbl"
+            data-tip="Keep the previous level drawn until the new level has loaded, instead of clearing it as soon as the new plan is known.">Between levels</span>
+      <div class="seg">
+        <button data-keep="1">Keep previous</button>
+        <button data-keep="0">Clear</button>
+      </div>
+    </div>
+  </details>
+
   <details id="loading" class="group">
     <summary>Missing manifest</summary>
     <div class="field" id="missing">
@@ -190,28 +202,29 @@
      when a pasted `.parquet` has no `.gpqm` beside it. A dynamic import is still resolved by
      the import map. There is no wasm binary to resolve.
 
+     `@math.gl/geometry/polygon` (earcut, from native-geometry.js) is a static import too,
+     used to triangulate filled polygons. It is pure JS with no deck.gl or luma.gl import, so its own esm.sh build is safe.
+
      LOAD-BEARING: there is exactly one deck.gl on this page. deck.gl's prebuilt bundle is
      loaded as a classic script just below, before any module runs, and every `@deck.gl/*`
      specifier maps to ./deck-shim.js, which re-exports `globalThis.deck`. Per-package esm.sh
      builds would each pull in their own @deck.gl/core and luma.gl, and every layer would fail
-     with "Shader module name collision". GeoArrow's layers are built with those packages
-     marked `?external=`, so they resolve through this map too.
+     with "Shader module name collision".
 
-     The same goes for `apache-arrow`: one URL, so the `RecordBatch` the package builds is
-     `instanceof` the classes @geoarrow/geoarrow-js checks against. A second copy would fail
-     SILENTLY. -->
+     The same goes for `apache-arrow`: one URL, so the `RecordBatch` the package builds and
+     the ones loaders.gl decodes share classes. A second copy can fail SILENTLY. -->
 <script src="https://cdn.jsdelivr.net/npm/deck.gl@10.0.0-alpha.3/dist.min.js"></script>
 <script type="importmap">
 {
   "imports": {
     "apache-arrow": "https://esm.sh/apache-arrow@21.2.0",
+    "@math.gl/geometry/polygon": "https://esm.sh/@math.gl/geometry@5.0.6/polygon",
     "@deck.gl/core": "./deck-shim.js",
     "@deck.gl/layers": "./deck-shim.js",
     "@deck.gl/geo-layers": "./deck-shim.js",
     "@deck.gl/aggregation-layers": "./deck-shim.js",
     "@deck.gl/extensions": "./deck-shim.js",
     "@deck.gl/mesh-layers": "./deck-shim.js",
-    "@geoarrow/deck.gl-geoarrow": "https://esm.sh/@geoarrow/deck.gl-geoarrow@0.4.2?external=@deck.gl/core,@deck.gl/layers,@deck.gl/geo-layers,@deck.gl/aggregation-layers,apache-arrow",
     "@loaders.gl/core/geoarrow": "https://esm.sh/@loaders.gl/core@5.0.5/geoarrow?deps=apache-arrow@21.2.0",
     "@loaders.gl/core/loader-utils": "https://esm.sh/@loaders.gl/core@5.0.5/loader-utils?deps=apache-arrow@21.2.0",
     "@loaders.gl/core/schema-utils": "https://esm.sh/@loaders.gl/core@5.0.5/schema-utils?deps=apache-arrow@21.2.0",

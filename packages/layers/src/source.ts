@@ -51,7 +51,7 @@ import type { Schema } from "@loaders.gl/core/schema";
 import { convertArrowToSchema } from "@loaders.gl/core/schema-utils";
 import { DataType, Field, RecordBatch, Schema as ArrowSchema, Struct, Table, makeData, vectorFromArray } from "apache-arrow";
 import type { Data } from "apache-arrow";
-import { createFetchStats } from "./net.js";
+import { createFetchStats, isAbort, pickWorkerOptions } from "./net.js";
 import type { FetchLike } from "./net.js";
 import {
   attributeFieldType,
@@ -66,12 +66,14 @@ import type { GeometryDepth } from "./geometry-types.js";
 // Type-only: erased at compile time, so `@loaders.gl/tables` is not loaded by importing this
 // module.
 import type { LoadersReady } from "./loaders-reader.js";
-import { readManifest } from "./io.js";
+import { decodeManifestResponse, readManifest } from "./io.js";
 import {
   DEFAULT_BUDGET,
   DEFAULT_MAX_RANGES,
   DEFAULT_SIMPLIFY,
+  MissingManifestError,
   assertRenderableEncoding,
+  companionManifestUrl,
   planParquetSource,
   plainManifest,
   plainModeNotice,
@@ -96,8 +98,18 @@ import { VERSION } from "./version.js";
 export { DEFAULT_BUDGET, DEFAULT_MAX_RANGES, DEFAULT_SIMPLIFY };
 
 /** Options for {@link COGeoParquetSource}: the standard `DataSourceOptions` (`core.fetch`,
- *  `core.onError`, ...) plus this source's own namespace. */
+ *  `core.onError`, ...) plus this source's own namespace.
+ *
+ *  `core.worker`, `core.reuseWorkers`, `core.maxConcurrency`, `core.maxMobileConcurrency`
+ *  and `parquet.workerUrl` go on to loaders.gl's `ParquetSource`, which decodes on a worker
+ *  by default. Pass `core: { worker: false }` to decode on the main thread, or
+ *  `parquet: { workerUrl }` to load the worker from a URL the app serves, when a bundler
+ *  has left loaders.gl's worker file out of the build. */
 export type COGeoParquetSourceOptions = DataSourceOptions & {
+  parquet?: {
+    /** URL of loaders.gl's Parquet decode worker (`@loaders.gl/tables/dist/parquet-source-worker.js`). */
+    workerUrl?: string;
+  };
   cogeoparquet?: {
     /** What to do when there is no `<name>.gpqm` beside the Parquet: read it as plain
      *  GeoParquet (`"plain"`, the default) or reject with `MissingManifestError`. */
@@ -473,13 +485,13 @@ export class COGeoParquetSource
       missingManifest = "plain", columns = [], concurrency, cacheBytes, footer, fileByteLength, etag,
     } = this.options.cogeoparquet ?? {};
     const fetchImpl = this.fetchLike;
+    const workers = pickWorkerOptions(this.options);
 
-    const planned = await planParquetSource(parquetUrl, { missingManifest, fetchImpl, signal });
+    const planned = await openCompanionManifest(parquetUrl, { missingManifest, fetchImpl, signal });
     this.throwIfClosed();
 
     if (planned.kind === "manifest") {
-      const manifest = await readManifest(planned.manifestUrl, { fetch: fetchImpl, signal });
-      this.throwIfClosed();
+      const { manifest } = planned;
       assertRenderableEncoding(manifest.header);
       const { createLoadersFetcher } = await import("./loaders-reader.js");
       this.throwIfClosed();
@@ -497,6 +509,7 @@ export class COGeoParquetSource
         // toggled later without re-opening.
         vertexErr: true,
         fetchImpl,
+        workers,
       });
       this.handle = fetcher;
       const ready = await settle(fetcher.ready, fetcher);
@@ -510,6 +523,7 @@ export class COGeoParquetSource
       parquetUrl,
       ...(concurrency === undefined ? {} : { concurrency }),
       fetchImpl,
+      workers,
     });
     this.handle = plain;
     const ready = await settle(plain.ready, plain);
@@ -603,6 +617,39 @@ export function createCOGeoParquetSource(
   coreApi?: CoreAPI,
 ): COGeoParquetSource {
   return new COGeoParquetSource(url, options, coreApi);
+}
+
+/**
+ * The companion manifest, or the plain-read decision when there is none -- in ONE request
+ * when the host answers plainly: a GET of the `.gpqm` either returns it (200) or says it is
+ * not there (403/404/410, the 403 being what S3 answers without public `ListBucket`). Only
+ * an answer that is neither (a 5xx, a refused or failed request) falls back to
+ * `planParquetSource`'s probe, which also asks HEAD, before reading the manifest.
+ */
+async function openCompanionManifest(
+  parquetUrl: string,
+  { missingManifest, fetchImpl, signal }: {
+    readonly missingManifest: MissingManifestMode;
+    readonly fetchImpl: FetchLike;
+    readonly signal: AbortSignal;
+  },
+): Promise<{ kind: "manifest"; manifest: Manifest; manifestUrl: string } | { kind: "plain" }> {
+  const manifestUrl = companionManifestUrl(parquetUrl);
+  let res: Awaited<ReturnType<FetchLike>> | undefined;
+  try {
+    res = await fetchImpl(manifestUrl, { cache: "no-cache", signal });
+  } catch (e) {
+    if (isAbort(e)) throw e;
+    res = undefined;
+  }
+  if (res?.ok) return { kind: "manifest", manifestUrl, manifest: await decodeManifestResponse(res) };
+  if (res !== undefined && (res.status === 403 || res.status === 404 || res.status === 410)) {
+    if (missingManifest === "plain") return { kind: "plain" };
+    throw new MissingManifestError(parquetUrl, manifestUrl, res.status);
+  }
+  const planned = await planParquetSource(parquetUrl, { missingManifest, fetchImpl, signal });
+  if (planned.kind === "plain") return { kind: "plain" };
+  return { kind: "manifest", manifestUrl, manifest: await readManifest(manifestUrl, { fetch: fetchImpl, signal }) };
 }
 
 /** The `SourceLoader` descriptor, for `createDataSource(url, [COGeoParquetSourceLoader])`. */

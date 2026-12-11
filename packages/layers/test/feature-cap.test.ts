@@ -326,3 +326,12 @@ test("la-lines-stroke: every feature's max code lies in its layer's level_codes 
     }
   }
 });
+
+test("buildRowGroupBatch: rowsHidden counts the lines thinning emptied, and only those", () => {
+  const batch = lines([[50, 10, 50], [90, 90]]);
+  assert.equal(buildRowGroupBatch(1, 0, batch, undefined, { qMin: 60, lists: "lines", hideGuard: 135 }).rowsHidden, 1);
+  // Nothing thinned: the same batch comes back and nothing is hidden.
+  assert.equal(buildRowGroupBatch(1, 0, batch, undefined, { qMin: 0, lists: "lines", hideGuard: 135 }).rowsHidden, 0);
+  // Thinned but no guard: lines are floored at their ends, never emptied.
+  assert.equal(buildRowGroupBatch(1, 0, batch, undefined, { qMin: 60, lists: "lines" }).rowsHidden, 0);
+});

@@ -1,16 +1,9 @@
 /**
  * Thin GeoArrow adapter.
  *
- * `@geoarrow/deck.gl-geoarrow` (peer dependency; see package.json) already knows how to
- * turn a GeoArrow Point/LineString/Polygon/MultiPolygon Arrow column into deck.gl
- * primitives -- including converting our separated (`struct<x,y>`) coordinate encoding
- * to the interleaved form deck.gl actually draws with (see that package's
- * `utils/utils.ts: convertStructToFixedSizeList`, confirmed by reading its compiled
- * source: `isGeomSeparate`/`convertStructToFixedSizeList` explicitly handle
- * `Struct<{x,y}>` coordinates, not just `FixedSizeList`). So this module does NOT
- * reimplement geometry parsing or drawing.
- *
- * What it IS responsible for is the part no generic GeoArrow-consuming layer can know:
+ * Drawing is not done here: `native-geometry.ts` turns the batches this module builds into
+ * the flat buffers deck.gl's own layers draw (`deck-native.ts`). What this module IS
+ * responsible for is the part no generic GeoArrow consumer can know:
  *
  *   1. Building the nested `apache-arrow` `Data`/`RecordBatch` of the correct shape from
  *      flat coordinate + offset arrays, at whichever depth docs/FORMAT.md's "Output
@@ -22,24 +15,6 @@
  * from a decoded row range of the `geometry` column -- deliberately not a loaders.gl or
  * Arrow type, so this module needs no Parquet reader of its own. See `view-plan.ts` for the
  * piece that stitches this together with `query.ts`'s `planView`.
- *
- * ## A type/runtime mismatch in `@geoarrow/geoarrow-js` worth flagging
- *
- * `@geoarrow/geoarrow-js`'s TS types (`ga.data.PointData` etc.) declare `Point = Coord =
- * InterleavedCoord = FixedSizeList<Float>` -- i.e. the TYPES only admit the interleaved
- * coordinate encoding. But its RUNTIME `isPoint`/`isLineString`/`isPolygon` checks (read
- * from the compiled `dist/geoarrow.cjs`) explicitly accept `Struct` (separated) coords
- * too, matching children named among `x`/`y`/`z`/`m`. Our `struct<x,y>` output is
- * therefore runtime-valid GeoArrow that the library's own TS types cannot express: a
- * `Data<Struct<{x,y}>>` does not structurally satisfy `ga.data.PointData` and cannot be
- * passed to a `getPosition?: ga.data.PointData | ga.data.MultiPointData` prop without a
- * cast. This module's own exported functions return the precise `Data<Struct<...>>` /
- * `Data<List<...>>` types rather than lying via `ga.data.*`; callers handing a built
- * geometry column to an explicit `getPosition`/`getPath`/`getPolygon` accessor need a
- * cast at that seam (documented at the call site in `layers.ts`). Auto-inference (not
- * passing those accessors at all, letting the layer find the `geometry` column itself)
- * does not hit this mismatch, since it works off `ARROW:extension:name` field metadata,
- * not the narrower static type.
  */
 import type { DataType } from "apache-arrow";
 import {
@@ -453,6 +428,21 @@ export function vertexListKindFor(
   return vertexListKindFromTypes(types) ?? (depth >= 2 ? "rings" : "lines");
 }
 
+/** Rows of `batch` whose geometry has no vertex at all -- for a point batch (no offsets),
+ *  always 0. What {@link simplifyBatch} emptied is this count after minus before. */
+export function emptyRowCount(batch: FeatureBatch): number {
+  const offsets = batch.offsets;
+  if (offsets.length === 0) return 0;
+  let empty = 0;
+  for (let r = 0; r < batch.lodLevel.length; r++) {
+    let s = r;
+    let e = r + 1;
+    for (const o of offsets) { s = o[s]!; e = o[e]!; }
+    if (e <= s) empty += 1;
+  }
+  return empty;
+}
+
 /**
  * Thin a batch's geometry to the Douglas-Peucker vertex set at threshold `qMin`, rebuilding
  * the vertex offsets level -- WITHOUT ever removing a feature from the batch (a hidden line,
@@ -666,9 +656,8 @@ function wrapList<T extends DataType>(child: Data<T>, offsets: Int32Array, name:
   return makeData({ type: new List(field), length: offsets.length - 1, valueOffsets: offsets, child });
 }
 
-/** Point (depth 0): a bare `struct<x,y>`, one per feature. Structurally a valid GeoArrow
- *  Point per `@geoarrow/geoarrow-js`'s runtime `isPoint` check (see module docstring for
- *  why the return type is the precise `Struct` type rather than `ga.data.PointData`). */
+/** Point (depth 0): a bare `struct<x,y>` (GeoArrow's separated coordinates), one per
+ *  feature. */
 export function buildPointGeometry(x: Float64Array, y: Float64Array): Data<VertexStruct> {
   return vertexStructData(x, y);
 }
@@ -787,11 +776,9 @@ export function attributeFieldType(name: string, sample: unknown): DataType {
 
 /**
  * Build an `apache-arrow` `RecordBatch` (`lod_level`, `geometry`, then any attribute
- * columns the batch carries) from a {@link FeatureBatch}, ready to hand to a
- * `@geoarrow/deck.gl-geoarrow` layer's `data` prop. The `geometry` field carries
- * `ARROW:extension:name` metadata so a layer that does not receive an explicit
- * `getPosition`/`getPath`/`getPolygon` accessor can find it by auto-inference (see module
- * docstring).
+ * columns the batch carries) from a {@link FeatureBatch}, ready to hand to a native layer's
+ * `data` prop. The `geometry` field carries `ARROW:extension:name` metadata, which is how
+ * `native-geometry.ts` and `familyForRecordBatch` find it and read its geometry type.
  *
  * Attribute fields are `nullable: true` regardless of what the Parquet said: a column
  * carried through this pipeline has been row-filtered and concatenated, and the honest

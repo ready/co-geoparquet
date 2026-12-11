@@ -8,12 +8,11 @@
  * just built), so the interesting case is the plain path: `plain.ts` reads arbitrary
  * third-party GeoParquet, where a column tagged `geoarrow.multipolygon` over a
  * Polygon-shaped Arrow type is a file someone else wrote wrong. Un-caught, that reaches
- * `@geoarrow/deck.gl-geoarrow` as a nesting level it does not expect and draws garbage or
- * throws from inside the layer, where the message names nothing a user can act on.
+ * the polygon layer as a nesting level it does not expect and draws garbage or throws from
+ * inside the layer, where the message names nothing a user can act on.
  *
- * `layers.ts` is not imported here for the usual reason (see its docstring): it pulls in
- * `@geoarrow/deck.gl-geoarrow`, whose `dist/layers/a5-layer.js` is broken under plain Node
- * ESM. `layer-support.ts` and `@loaders.gl/geoarrow` both import cleanly, so this runs
+ * `layers.ts` is not imported here for the usual reason (see its docstring): it imports
+ * deck.gl and needs a real `Deck`. `layer-support.ts` and `@loaders.gl/geoarrow` both import cleanly, so this runs
  * directly under `node --test`.
  */
 import { test } from "node:test";

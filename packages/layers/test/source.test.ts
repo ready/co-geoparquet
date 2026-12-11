@@ -121,13 +121,39 @@ test("missingManifest error: a manifest-less file rejects with MissingManifestEr
   await assert.rejects(() => source.getMetadata(), MissingManifestError);
 });
 
-fixtureTest(["tx.parquet", "tx.gpqm"], VIEWER_FIXTURES, "single probe under parallel calls", async () => {
+fixtureTest(["tx.parquet", "tx.gpqm"], VIEWER_FIXTURES, "one manifest request under parallel calls, and no probe", async () => {
   const server = txServer();
   const source = createCOGeoParquetSource("https://host/tx.parquet", { core: { fetch: asCoreFetch(server.fetch) } });
   await Promise.all([source.getMetadata(), source.getSchema(), source.getMetadata()]);
   const probes = server.manifest.requests.filter((r) => r.method === "HEAD" || r.range === "bytes=0-0");
-  assert.equal(probes.length, 1, `one companion probe: ${JSON.stringify(server.manifest.requests)}`);
-  assert.equal(server.manifest.requests.length, 2, "one probe and one manifest read");
+  assert.equal(probes.length, 0, `no companion probe: ${JSON.stringify(server.manifest.requests)}`);
+  assert.equal(server.manifest.requests.length, 1, "one manifest read, which also answers whether it exists");
+  await source.close();
+});
+
+test("a 403 on the manifest means no manifest: missingManifest error rejects with MissingManifestError", async () => {
+  const forbidden: FetchLike = () => Promise.resolve(new Response(null, { status: 403 })) as never;
+  const source = createCOGeoParquetSource("https://host/plain_demo.parquet", {
+    core: { fetch: asCoreFetch(routedFetch({ "plain_demo.gpqm": forbidden })), onError: () => {} },
+    cogeoparquet: { missingManifest: "error" },
+  });
+  const error = await source.getMetadata().then(() => null, (e: unknown) => e);
+  assert.ok(error instanceof MissingManifestError, String(error));
+  assert.equal(error.status, 403);
+});
+
+fixtureTest(["tx.parquet", "tx.gpqm"], VIEWER_FIXTURES, "a 5xx on the manifest GET falls back to the probe, then reads it", async () => {
+  const server = txServer();
+  let first = true;
+  const flaky: FetchLike = (url, init) => {
+    if (first) { first = false; return Promise.resolve(new Response(null, { status: 503 })) as never; }
+    return server.manifest.impl(url, init);
+  };
+  const source = createCOGeoParquetSource("https://host/tx.parquet", {
+    core: { fetch: asCoreFetch(routedFetch({ "tx.parquet": server.parquet.impl, "tx.gpqm": flaky })) },
+  });
+  const metadata = await source.getMetadata({ formatSpecificMetadata: true });
+  assert.equal(metadata.formatSpecificMetadata?.["source"], "manifest");
   await source.close();
 });
 

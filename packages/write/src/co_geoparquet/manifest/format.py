@@ -21,11 +21,13 @@ Three classes carry the whole format:
 """
 import gzip
 import json
-import os
 import struct
 from dataclasses import dataclass
 
 import numpy as np
+import pyarrow as pa
+
+from .._writer import write_manifest
 
 
 class FieldSet:
@@ -361,15 +363,8 @@ class Manifest:
     def write(self, path, fields=None):
         """Serialise to `path`. Returns the file size in bytes.
 
-        Gzipped with `mtime=0` through a plain file object, deliberately: `gzip.open`
-        stamps the current clock into the 4-byte MTIME field and sets FNAME to the
-        output filename, so two manifests with identical content used to differ raw -
-        and differ in SIZE, since gzip compresses two different filename strings to
-        two different lengths. That churned every conformance fixture on every
-        regeneration and made byte-identity tests flake across a second boundary
-        (`tests/test_manifest_02.py`). With neither field carried, identical
-        content is identical bytes, whatever the file is called and whenever it is
-        written.
+        The native writer uses a zero gzip timestamp and omits the filename so
+        identical content produces identical bytes across output paths.
         """
         # When the caller does not say, believe the manifest over the default. A
         # geometry manifest carries `max_extent`; a fixed default would mean a plain
@@ -379,19 +374,10 @@ class Manifest:
         if fields is None:
             fields = self.fields or FieldSet.base()
         header = dict(self.header)
-        header["fields"] = [n for n, _ in fields]
+        names = [name for name, _ in fields]
+        header["fields"] = names
         hdr = json.dumps(header, separators=(",", ":")).encode()
-        buf = [self.MAGIC, struct.pack("<I", len(hdr)), hdr]
-        for layer in self.layers:
-            buf.append(struct.pack("<I", len(layer.row_count)))
-            for arr in [layer.hilbert_start] + [layer.array(n) for n, _ in fields]:
-                enc = Varints.encode(arr)
-                buf.append(struct.pack("<I", len(enc)))
-                buf.append(enc)
-        # filename="" as well as mtime=0: GzipFile otherwise takes the name off the
-        # file object it was handed, which puts it right back in the FNAME field.
-        with open(path, "wb") as raw:
-            with gzip.GzipFile(filename="", fileobj=raw, mode="wb",
-                               compresslevel=9, mtime=0) as fh:
-                fh.write(b"".join(buf))
-        return os.path.getsize(path)
+        layers = ([pa.array(layer.hilbert_start, type=pa.int64())] +
+                  [pa.array(layer.array(name), type=pa.int64()) for name in names]
+                  for layer in self.layers)
+        return write_manifest(path, hdr, len(names), layers)

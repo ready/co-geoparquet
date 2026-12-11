@@ -2,14 +2,13 @@
  * Pure-logic tests for `geoarrow.ts`: building nested Arrow `Data` at every documented
  * geometry depth (0 Point .. 3 MultiPolygon), `lod_level` filtering, and concatenation of
  * fetched row runs. Structural validity is checked against `@geoarrow/geoarrow-js`'s own
- * `isPoint`/`isLineString`/`isPolygon`/`isMultiPolygon` -- the same functions
- * `@geoarrow/deck.gl-geoarrow`'s layers use internally -- rather than a home-grown check,
- * so a passing test means the real consumer would recognize the geometry too.
+ * `isPoint`/`isLineString`/`isPolygon`/`isMultiPolygon` (a dev dependency, used only here)
+ * rather than a home-grown check, so a passing test means other GeoArrow consumers would
+ * recognize the geometry too.
  *
  * `isPoint`/`isLineString`/etc. take a bare `type: DataType` parameter (not the narrower
- * `ga.data.PointData` etc.), so calling them on our `Struct`-based (separated coordinate)
- * geometry types does not hit the type/runtime mismatch documented in `geoarrow.ts`'s
- * module docstring.
+ * `ga.data.PointData` etc.), so they accept our `Struct`-based (separated coordinate)
+ * geometry types, which geoarrow-js's static types do not express.
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";

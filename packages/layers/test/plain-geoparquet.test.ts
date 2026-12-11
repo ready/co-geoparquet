@@ -28,8 +28,7 @@
  * make them).
  *
  * `layers.ts` itself is not imported here, for the reason its own docstring gives
- * (`@geoarrow/deck.gl-geoarrow`'s compiled ESM does not load under plain Node), which is
- * why the probe/decision logic lives in `layer-support.ts` as a function the layer calls
+ * (a deck.gl layer needs a real `Deck` to run), which is why the probe/decision logic lives in `layer-support.ts` as a function the layer calls
  * rather than inline in `_open`.
  */
 import { test } from "node:test";

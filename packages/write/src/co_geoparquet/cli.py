@@ -116,7 +116,7 @@ def _add_build_args(sub):
         help="[lines/polygons] byte budget per row group before it closes (default: 262144)")
     sub.add_argument(
         "--selector", choices=SELECTOR_NAMES, default=None,
-        help="[lines/polygons] feature LOD selector (default: stroke for lines, area for "
+        help="[lines/polygons] feature LOD selector (default: stroke for lines, auto for "
              "polygons)")
     sub.add_argument(
         "--class-order", type=_csv_strs, default=None, dest="class_order", metavar="A,B,C",
@@ -131,13 +131,13 @@ def _add_build_args(sub):
     sub.add_argument(
         "--level-bytes", default=None, dest="level_bytes", metavar="N",
         help="[lines/polygons] cumulative geometry-byte budget for LOD level 0, the "
-             "first paint a reader always fetches; each level above gets "
-             "--level-ratio times more (default: 2097152). 0 or 'none' selects the "
+             "first paint a reader always fetches "
+             "(default: 2097152). 0 or 'none' selects the "
              "older count-based ladder instead")
     sub.add_argument(
         "--level-ratio", type=int, default=None, dest="level_ratio", metavar="N",
         help="[lines/polygons] factor between consecutive LOD levels' byte budgets "
-             "(default: 4)")
+             "(default: coverage-based for strokes, 4 otherwise)")
     sub.add_argument(
         "--attribute-offsets", default=None, dest="attribute_offsets", metavar="A,B|none",
         help="passthrough columns whose byte ranges the manifest addresses, "
@@ -150,7 +150,7 @@ def _add_build_args(sub):
     sub.add_argument(
         "--targets", type=_csv_ints, default=None, metavar="N,N,...",
         help="[points] comma-separated cumulative row-count ladder for LOD levels, "
-             "e.g. 1000,5000,20000 (default: a built-in ladder)")
+             "e.g. 1000,5000,20000 (default: derived from occupied overview cells)")
     sub.add_argument(
         "--alpha", type=float, default=None, metavar="F",
         help="[points] density/rank blend for LOD assignment, 0..1 (default: 0.6)")

@@ -8,11 +8,10 @@
  * can take the footer from the manifest instead of the file); none of that applies here, because with no manifest there is nothing to plan FROM. What is
  * left is what every other deck.gl / loaders.gl app already does:
  *
- *     @loaders.gl/tables ParquetSource -> Arrow record batches -> @geoarrow/deck.gl-geoarrow
+ *     @loaders.gl/tables ParquetSource -> Arrow record batches -> deck.gl layers
  *
  * so that is what this module is: a thin adapter from `ParquetSource` to the
- * {@link PlainSource} contract `source.ts` drives, not a Parquet reader of its own. When
- * deck.gl publishes its own `GeoArrowLayer`, these same batches go to it unchanged.
+ * {@link PlainSource} contract `source.ts` drives, not a Parquet reader of its own.
  *
  * ## What this path has, and what it does not
  *
@@ -61,8 +60,8 @@ import { convertSchemaToArrow } from "@loaders.gl/core/schema-utils";
 import { ParquetLoader } from "@loaders.gl/tables/parquet";
 import type { ParquetSource, ParquetSourceMetadata } from "@loaders.gl/tables/parquet";
 
-import { DEFAULT_CONCURRENCY, limiter } from "./net.js";
-import type { FetchLike, FetchStats } from "./net.js";
+import { DEFAULT_CONCURRENCY, limiter, parquetSourceOptions, trimOverlongRanges } from "./net.js";
+import type { FetchLike, FetchStats, LoaderWorkerOptions } from "./net.js";
 import { createFetchStats, objectChanged } from "./net.js";
 import { UnsupportedGeoParquetError, assertGeoArrowLayout } from "./layer-support.js";
 import type { COGeoParquetColumn, COGeoParquetFetchStats, ReaderHandle } from "./layer-support.js";
@@ -98,7 +97,7 @@ export interface PlainGeometry {
  *   - no readable `geo` metadata at all: the file may not be GeoParquet in any sense;
  *   - a `geo` encoding that is not one of the six GeoArrow ones -- in practice `wkb`, which
  *     is GeoParquet's own DEFAULT and therefore what most files in the wild carry.
- *     `@geoarrow/deck.gl-geoarrow` has no WKB support anywhere in its stack (see
+ *     These layers have no WKB decoder (see
  *     `layer-support.ts`'s `assertRenderableEncoding` for the same finding on the manifest
  *     side), so this is a hard no rather than a slow path.
  *
@@ -171,6 +170,8 @@ export interface PlainSourceOptions {
   /** Every request goes through it (`ParquetSource`'s `core.fetch`): inject it for auth
    *  headers or a proxy. Defaults to the global `fetch`. */
   readonly fetchImpl?: FetchLike;
+  /** Where `ParquetSource` decodes: `core.worker`, `parquet.workerUrl` (see `net.ts`). */
+  readonly workers?: LoaderWorkerOptions;
 }
 
 /** Number of COORDINATES a geometry column holds, by descending its list levels to the
@@ -188,9 +189,8 @@ function coordCount(data: Data): number {
 /**
  * The same batch with `ARROW:extension:name` on its geometry field.
  *
- * `@geoarrow/deck.gl-geoarrow`'s auto-inference finds a geometry column by exactly that tag
- * (`utils/utils.ts: findGeometryColumnIndex`); untagged, every sublayer would draw nothing
- * and say nothing about why. loaders.gl 5.0.3+ already tags the column from the file's `geo`
+ * `native-geometry.ts` and `familyForRecordBatch` find the geometry column by exactly that
+ * tag; untagged, no sublayer could draw it. loaders.gl 5.0.3+ already tags the column from the file's `geo`
  * metadata, so this is usually a no-op rewrite -- kept so the tag always matches what
  * {@link plainGeometry} decided, and so a reader that hands back an untagged column (as
  * parquet-wasm 0.6, the previous reader, did) still draws.
@@ -265,7 +265,7 @@ function isAbort(e: unknown, signal: AbortSignal | undefined): boolean {
  * `"plain"`. This subpath stays for one more release.
  */
 export function openPlainParquet(options: PlainSourceOptions): PlainSource {
-  const { parquetUrl, concurrency = DEFAULT_CONCURRENCY, fetchImpl } = options;
+  const { parquetUrl, concurrency = DEFAULT_CONCURRENCY, fetchImpl, workers } = options;
 
   const stats: FetchStats = createFetchStats(null);
   const gate = limiter(concurrency);
@@ -275,7 +275,7 @@ export function openPlainParquet(options: PlainSourceOptions): PlainSource {
   const closing = new AbortController();
 
   // Every request ParquetSource makes, counted on its way through.
-  const base = (fetchImpl ?? (globalThis.fetch as unknown as FetchLike)) as unknown as typeof fetch;
+  const base = trimOverlongRanges((fetchImpl ?? (globalThis.fetch as unknown as FetchLike)) as unknown as typeof fetch);
   const counted: typeof fetch = async (input, init) => {
     stats.requests += 1;
     const response = await base(input, init);
@@ -290,9 +290,8 @@ export function openPlainParquet(options: PlainSourceOptions): PlainSource {
     geometry: PlainGeometry;
     schema: Schema;
   }> => {
-    const source = await createDataSource(parquetUrl, [ParquetLoader], {
-      core: { fetch: counted },
-    }) as unknown as ParquetSource;
+    const source = await createDataSource(
+      parquetUrl, [ParquetLoader], parquetSourceOptions(counted, workers) as never) as unknown as ParquetSource;
     if (disposed) {
       await source.close();
       throw new Error("plain: the source was disposed before it finished opening");

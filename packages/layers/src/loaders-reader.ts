@@ -49,8 +49,8 @@ import { convertSchemaToArrow } from "@loaders.gl/core/schema-utils";
 import { ParquetLoader } from "@loaders.gl/tables/parquet";
 import type { ParquetSource, ParquetSourceMetadata } from "@loaders.gl/tables/parquet";
 
-import { DEFAULT_CONCURRENCY, abortError, createFetchStats, isAbort, limiter, objectChanged } from "./net.js";
-import type { FetchLike, FetchStats } from "./net.js";
+import { DEFAULT_CONCURRENCY, abortError, createFetchStats, isAbort, limiter, objectChanged, parquetSourceOptions, trimOverlongRanges } from "./net.js";
+import type { FetchLike, FetchStats, LoaderWorkerOptions } from "./net.js";
 import { CACHE_BYTE_BUDGET, createDecodeCache } from "./decode-cache.js";
 import { concatFeatureBatches } from "./geoarrow.js";
 import type { AttributeColumn, FeatureBatch, GeometryDepth } from "./geoarrow.js";
@@ -94,6 +94,8 @@ export interface LoadersFetcherOptions {
   readonly fileByteLength?: number;
   readonly etag?: string;
   readonly fetchImpl?: FetchLike;
+  /** Where `ParquetSource` decodes: `core.worker`, `parquet.workerUrl` (see `net.ts`). */
+  readonly workers?: LoaderWorkerOptions;
 }
 
 /** What {@link LoadersFetcher.ready} resolves to. */
@@ -131,12 +133,14 @@ export function createLoadersFetcher(options: LoadersFetcherOptions): LoadersFet
   const {
     parquetUrl, manifest, manifestUrl = null, columns: attributeColumns = [],
     concurrency = DEFAULT_CONCURRENCY, cacheBytes = CACHE_BYTE_BUDGET,
-    vertexErr: wantVertexErr = false, footer, fileByteLength, etag, fetchImpl,
+    vertexErr: wantVertexErr = false, footer, fileByteLength, etag, fetchImpl, workers,
   } = options;
 
   const stats: FetchStats = createFetchStats(null);
   const cache = createDecodeCache({ cacheBytes });
   const gate = limiter(concurrency);
+  /** Row-group reads in flight, shared by every plan that asks for the same row group. */
+  const inflight = new Map<string, SharedRead>();
   /** Aborted by {@link LoadersFetcher.dispose}; linked into every read's signal. */
   const own = new AbortController();
   let footerBytes = 0;
@@ -148,7 +152,7 @@ export function createLoadersFetcher(options: LoadersFetcherOptions): LoadersFet
    *  `bytes=0-0` read that learns the object's length and `ETag`) is not a footer read. */
   let opening = true;
 
-  const base = (fetchImpl ?? (globalThis.fetch as unknown as FetchLike)) as unknown as typeof fetch;
+  const base = trimOverlongRanges((fetchImpl ?? (globalThis.fetch as unknown as FetchLike)) as unknown as typeof fetch);
   const counted: typeof fetch = async (input, init) => {
     stats.requests += 1;
     const duringOpen = opening;
@@ -177,10 +181,7 @@ export function createLoadersFetcher(options: LoadersFetcherOptions): LoadersFet
       if (length !== undefined) parquet["fileByteLength"] = length;
       if (etag !== undefined) parquet["objectVersion"] = { etag };
     }
-    const sourceOptions = {
-      core: { fetch: counted },
-      ...(footerBuffer === undefined ? {} : { parquet }),
-    };
+    const sourceOptions = parquetSourceOptions(counted, workers, parquet);
     const source = await createDataSource(
       parquetUrl, [ParquetLoader], sourceOptions as never) as unknown as ParquetSource;
     if (own.signal.aborted) {
@@ -270,10 +271,81 @@ export function createLoadersFetcher(options: LoadersFetcherOptions): LoadersFet
         `loaders.gl reader: the manifest's level ${level} rows [${start}, ${end}) match no row ` +
           `group of ${parquetUrl}; the manifest does not describe this file`);
     }
+    // One read per row group however many plans ask for it. A camera move during a load
+    // aborts the old plan and starts the new one a few microtasks later; without sharing,
+    // every row group the two views have in common would be fetched again.
+    let shared = inflight.get(key);
+    if (shared === undefined) {
+      const controller = new AbortController();
+      const entry: SharedRead = {
+        controller, waiters: 0, timer: undefined,
+        promise: readOnce(open, group.index, key, level, start, end, controller.signal),
+      };
+      inflight.set(key, entry);
+      entry.promise.then(
+        () => { if (inflight.get(key) === entry) inflight.delete(key); },
+        () => { if (inflight.get(key) === entry) inflight.delete(key); },
+      );
+      shared = entry;
+    }
+    return joinShared(key, shared, signal);
+  };
+
+  /** Wait on a shared read for one caller; the read is cancelled once no caller wants it. */
+  function joinShared(key: string, entry: SharedRead, signal: AbortSignal | undefined): Promise<FeatureBatch> {
+    if (entry.timer !== undefined) { clearTimeout(entry.timer); entry.timer = undefined; }
+    entry.waiters += 1;
+    const leave = (): void => {
+      entry.waiters -= 1;
+      if (entry.waiters > 0) return;
+      // Not at once: the plan that supersedes this one asks for its row groups a few
+      // microtasks after the abort, and joins the read if it is still there.
+      entry.timer = setTimeout(() => {
+        entry.timer = undefined;
+        if (entry.waiters > 0) return;
+        if (inflight.get(key) === entry) inflight.delete(key);
+        entry.controller.abort();
+      }, 0);
+    };
+    return new Promise<FeatureBatch>((resolve, reject) => {
+      let done = false;
+      const onAbort = (): void => {
+        if (done) return;
+        done = true;
+        leave();
+        reject(abortError());
+      };
+      if (signal?.aborted) { onAbort(); return; }
+      signal?.addEventListener("abort", onAbort, { once: true });
+      entry.promise.then(
+        (batch) => {
+          if (done) return;
+          done = true;
+          signal?.removeEventListener("abort", onAbort);
+          entry.waiters -= 1;
+          resolve(batch);
+        },
+        (e: unknown) => {
+          if (done) return;
+          done = true;
+          signal?.removeEventListener("abort", onAbort);
+          entry.waiters -= 1;
+          reject(e);
+        },
+      );
+    });
+  }
+
+  /** The one read of a row group, behind the concurrency gate. */
+  async function readOnce(
+    open: Awaited<typeof opened>, rowGroup: number, key: string,
+    level: number, start: number, end: number, signal: AbortSignal,
+  ): Promise<FeatureBatch> {
     const link = linkAbort(signal, own.signal);
+    const group = { index: rowGroup };
     try {
       return await gate(async () => {
-        // Checked at ISSUE time: a read whose plan was superseded while queued is never issued.
+        // Checked at ISSUE time: a read no plan wants any more is never issued.
         if (link.signal.aborted) throw abortError();
         stats.inflight += 1;
         stats.peakInflight = Math.max(stats.peakInflight, stats.inflight);
@@ -313,7 +385,7 @@ export function createLoadersFetcher(options: LoadersFetcherOptions): LoadersFet
     } finally {
       link.unlink();
     }
-  };
+  }
 
   return {
     fetchRowGroup,
@@ -337,6 +409,14 @@ export function createLoadersFetcher(options: LoadersFetcherOptions): LoadersFet
       opened.then((o) => o.source.close(), () => undefined).catch(() => undefined);
     },
   };
+}
+
+/** A row-group read shared by the plans waiting on it. */
+interface SharedRead {
+  readonly promise: Promise<FeatureBatch>;
+  readonly controller: AbortController;
+  waiters: number;
+  timer: ReturnType<typeof setTimeout> | undefined;
 }
 
 /** The supplied footer as an `ArrayBuffer`: copied from a view, or fetched from a URL. */

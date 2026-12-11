@@ -2,26 +2,19 @@
 title: Conformance fixtures
 ---
 
-<!--
-Included, not copied: `conformance/README.md` sits next to the fixtures it describes and is
-what a contributor adding one reads. A second copy here would be a second thing to keep
-true.
--->
 <!--@include: ../../conformance/README.md-->
 
 ## Where this fits
 
-The manifest format is the contract between the two implementations —
-`packages/write` (Python) and `packages/layers` (TypeScript) — and these fixtures are what
-keeps that contract from drifting. [FORMAT](/FORMAT) specifies it normatively; the
-fixtures are the same specification as bytes.
+The manifest format is the contract between `packages/write` and `packages/layers`.
+[FORMAT](/FORMAT) specifies it; the fixtures are the same specification as bytes.
 
 Run both suites:
 
 ```sh
-.venv/bin/python -m pytest packages/write            # 460 passed, 6 skipped
-cd packages/layers && npm install && npm run build && npm test   # 345 tests
+.venv/bin/python -m pytest packages/write
+cd packages/layers && npm install && npm run build && npm test
 ```
 
-The fixtures live in [`conformance/`](https://github.com/ready/co-geoparquet/tree/master/conformance)
-in the repo, alongside `generate.py`, which produces them.
+The fixtures and `generate.py` live in
+[`conformance/`](https://github.com/ready/co-geoparquet/tree/master/conformance).

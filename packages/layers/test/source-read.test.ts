@@ -218,9 +218,12 @@ fixtureTest(["tx.parquet", "tx.gpqm"], VIEWER_FIXTURES, "abort mid-read rejects 
   const first = await iterator.next();
   assert.equal(first.done, false);
   controller.abort();
-  const atAbort = rowGroupRequests(server);
   const error = await iterator.next().then(() => null, (e: unknown) => e);
   assert.ok(isPlanAborted(error), `rejects as an abort: ${String(error)}`);
+  // A read already under way is cancelled one macrotask after its last waiter leaves, so a
+  // plan that supersedes this one can join it instead of fetching it again.
+  await sleep(5);
+  const atAbort = rowGroupRequests(server);
   await sleep(50);
   assert.equal(rowGroupRequests(server), atAbort, "no row-group request starts after the abort");
   assert.ok(atAbort < planned, "the abort cut the plan short");

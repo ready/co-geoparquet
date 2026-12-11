@@ -32,6 +32,11 @@ export async function readManifest(
     ? await fetch(url, signal === undefined ? { cache: "no-cache" } : { cache: "no-cache", signal })
     : await fetchImpl(url, { cache: "no-cache", signal });
   if (!res.ok) throw new Error(`manifest ${res.status}`);
+  return decodeManifestResponse(res);
+}
+
+/** Decode a `.gpqm` from the body of a successful response. */
+export async function decodeManifestResponse(res: { arrayBuffer(): Promise<ArrayBuffer> }): Promise<Manifest> {
   const gzipped = await res.arrayBuffer();
   const raw = await new Response(
     new Blob([gzipped]).stream().pipeThrough(new DecompressionStream("gzip")),

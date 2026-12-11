@@ -1,5 +1,5 @@
 """The line/polygon LOD ladder is cut by cumulative geometry BYTES, not by
-feature counts (docs/MEASUREMENTS.md section 2).
+feature counts.
 
 The reader always fetches all of level 0 for whatever is on screen, so L0's byte
 size IS the first paint. The count ladder chose L0 as a fraction of the feature
@@ -219,10 +219,10 @@ def test_level_bytes_none_restores_the_count_ladder(
     assert np.array_equal(lv, want)
 
 
-def test_defaults_are_two_mebibytes_and_ratio_four(tmp_path):
+def test_default_l0_is_two_mebibytes_with_geometry_specific_spacing(tmp_path):
     cfg = _cfg(tmp_path)
     assert cfg.level_bytes == lod.LEVEL_BYTES == 2 * 2**20
-    assert cfg.level_ratio == lod.LEVEL_RATIO == 4
+    assert cfg.level_ratio is None
 
 
 def test_the_header_records_how_the_ladder_was_cut(
@@ -340,3 +340,138 @@ def test_the_stroke_selector_caps_vertex_err_and_records_level_codes(tmp_path):
     assert maxes[:1] != maxes[1:2] and len(set(maxes[1:])) == 1, (
         "the three chained segments share one stroke code; the lone one has its own")
 
+
+
+def test_auto_sidecar_uses_the_same_line_strokes_as_a_direct_scan(tmp_path):
+    from shapely import LineString, to_wkb
+
+    lines = [LineString([(i / 100, 0), ((i + 1) / 100, 0)]) for i in range(3)]
+    lines.append(LineString([(0.1, 0), (0.1001, 0)]))
+    src = _write_geoparquet(tmp_path / "lines.parquet", [to_wkb(line) for line in lines])
+    options = dict(selector="auto", level_bytes=32, oversize_span=None)
+    direct = assign_levels(src, **options)
+    with GeoParquetReader(src) as reader:
+        sidecar = reader.sidecar(selector="auto")
+    reused = assign_levels(sidecar=sidecar, **options)
+
+    assert direct["lod_level"].to_pylist() == [0, 0, 0, 1]
+    assert reused.equals(direct, check_metadata=True)
+
+
+@pytest.mark.parametrize("selector", ["area-grid", "area-density"])
+def test_grid_selectors_rank_negative_area_after_positive_area(tmp_path, selector):
+    from shapely import Polygon, box, to_wkb
+
+    # The malformed feature has a hole larger than its shell and a finite, negative area.
+    malformed = Polygon(box(0, 0, 0.1, 0.1).exterior.coords,
+                        [box(0, 0, 0.2, 0.2).exterior.coords])
+    src = _write_geoparquet(tmp_path / "negative-area.parquet",
+                            [to_wkb(box(0, 0, 1, 1)), to_wkb(malformed)])
+    levels = _levels(_cfg(tmp_path, selector=selector, level_bytes=80, oversize_span=None), src)
+    assert levels[0] == 0 < levels[1]
+
+
+def test_spatial_area_selectors_spread_first_picks_before_weighting_density(tmp_path):
+    from shapely import Polygon, to_wkb
+
+    polygons = []
+    populations = [64, 16, 8, 8]
+    for cell, population in enumerate(populations):
+        for i in range(population):
+            cx = -118 + cell % 2 * 0.2 + i * 0.00001
+            cy = 34 + cell // 2 * 0.2
+            radius = 0.0001 * (1 + cell + i / population)
+            polygons.append(to_wkb(Polygon(_ring(cx, cy, radius, 4))))
+    path = _write_geoparquet(tmp_path / "four-clusters.parquet", polygons)
+    picks = {}
+    for selector in ("area-grid", "area-density"):
+        levels = _levels(_cfg(tmp_path, selector=selector, level_bytes=16 * 5 * 16), path)
+        groups = np.split(levels, np.cumsum(populations)[:-1])
+        picks[selector] = [int((g == 0).sum()) for g in groups]
+        assert sum(picks[selector]) == 16
+        assert min(picks[selector]) >= 1
+    assert picks["area-grid"] == [4, 4, 4, 4]
+    assert picks["area-density"][0] > picks["area-density"][-1]
+
+
+@pytest.mark.parametrize("count_ladder", [False, True])
+def test_automatic_polygon_lod_spreads_equal_footprints(tmp_path, count_ladder):
+    from shapely import box, to_wkb
+
+    # Source-order ties would put an entire overview along the west edge.
+    polygons = [to_wkb(box(x, y, x + 0.125, y + 0.125))
+                for x in np.arange(32) * 0.125 for y in np.arange(32) * 0.125]
+    src = _write_geoparquet(tmp_path / "grid.parquet", polygons)
+    options = dict(level_bytes=None, n_feature_levels=1) if count_ladder else dict(level_bytes=80 * 32)
+    def levels(selector):
+        return _levels(_cfg(tmp_path, selector=selector, **options), src)
+
+    default = levels(None)
+    assert not np.array_equal(default, levels("area"))
+    np.testing.assert_array_equal(default, levels("area-grid"))
+
+
+def test_auto_keeps_the_large_buildings_and_reuses_area_prefix(tmp_path):
+    from shapely import Polygon, box, to_wkb
+
+    # Small buildings span the map. Large footprints of varying costs cluster in the west.
+    big = [to_wkb(Polygon(_ring(-118.5 + i * 0.001, 34, .003, 8 + i % 4))) for i in range(60)]
+    small = [to_wkb(box(-118.3 + i * .002, 34 + j * .002,
+                        -118.2999 + i * .002, 34.0001 + j * .002))
+             for i in range(20) for j in range(20)]
+    src = _write_geoparquet(tmp_path / "footprints.parquet", big + small)
+    cfg = dict(level_bytes=3057, oversize_span=None)
+    result = _levels(_cfg(tmp_path, selector=None, **cfg), src)
+    np.testing.assert_array_equal(result, _levels(_cfg(tmp_path, selector="area", **cfg), src))
+    assert not np.array_equal(result, _levels(_cfg(tmp_path, selector="area-grid", **cfg), src))
+
+
+def test_auto_checks_the_interior_when_corner_features_fill_the_bbox(tmp_path):
+    from shapely import box, to_wkb
+
+    centers = [(0, 0), (0, 15), (15, 0), (15, 15)]
+    centers += [(0, 0)] * 128
+    centers += [(x, y) for x in range(16) for y in range(16)]
+    geom = [to_wkb(box(x, y, x + 0.125, y + 0.125)) for x, y in centers]
+    src = _write_geoparquet(tmp_path / "corners.parquet", geom)
+
+    def overview(selector):
+        cfg = _cfg(tmp_path, selector=selector, level_bytes=80 * 128)
+        return np.flatnonzero(_levels(cfg, src) == 0)
+
+    area, auto = overview("area"), overview(None)
+    assert set(range(4)).issubset(area)
+    assert len({centers[i] for i in auto}) > 4 * len({centers[i] for i in area})
+    np.testing.assert_array_equal(auto, overview("area-grid"))
+
+
+def test_default_line_coverage_cuts_whole_strokes_and_keeps_the_same_l0(tmp_path):
+    from shapely import LineString, to_wkb
+
+    rows = [to_wkb(LineString([(x, i / 100), (x + 0.5, i / 100)]))
+            for i in range(100) for x in (0, 0.5)]
+    src = _write_geoparquet(tmp_path / "network.parquet", rows)
+    cfg = _cfg(tmp_path, level_bytes=640, oversize_span=None)
+    GeometryPipeline(cfg).build(src)
+    manifest = Manifest.read(cfg.out_manifest)
+    policy = manifest.header["line_lod"]
+    assert policy["cumulative_vertices"] == np.cumsum(
+        [sum(layer.num_values) for layer in manifest.layers]).tolist()
+    assert 0 < policy["overview_level"] < len(manifest.layers) - 1
+    levels = _levels(cfg, src)
+    np.testing.assert_array_equal(levels[::2], levels[1::2])
+    fixed = _cfg(tmp_path, level_bytes=640, level_ratio=4, oversize_span=None)
+    old_levels = _levels(fixed, src)
+    np.testing.assert_array_equal(levels == 0, old_levels == 0)
+    assert len(np.unique(levels)) > len(np.unique(old_levels))
+    GeometryPipeline(fixed).build(src)
+    assert "line_lod" not in Manifest.read(fixed.out_manifest).header
+
+
+def test_line_jump_larger_than_tolerance_gets_its_own_level():
+    from co_geoparquet.line_coverage import boundaries
+
+    hits = np.array([1] * 20 + [2] * 40 + [3] * 20 + [4] * 10 + [5] * 10)
+    ends, overview = boundaries([hits], 1, 5)
+    assert ends == [1, 2, 3, 4, 5]
+    assert ends[overview] == 2

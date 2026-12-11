@@ -1,10 +1,8 @@
 # Errors
 
-`onError` receives **real failures** — an unfetchable manifest, an artifact these layers
-cannot render, an unresolvable companion Parquet, a read failure mid-plan.
-
-A superseded plan's cancelled reads are *not* reported; they are expected, and a viewer
-that surfaced them would flash an error on every pan.
+`onError` receives real failures: an unfetchable manifest, an artifact these layers cannot
+render, an unresolvable Parquet, a read failure mid-plan. Reads cancelled because a newer
+plan replaced them are expected and not reported.
 
 ```js
 new COGeoParquetLayer({
@@ -21,18 +19,14 @@ new COGeoParquetLayer({
 })
 ```
 
-::: warning Leave `onError` unset and failures get loud but unpresentable
-A failure during the manifest/fetcher open is re-thrown as an unhandled rejection, and one
-during a load propagates out of the async load. Both are visible in a console and hard for
-an app to do anything with.
+::: warning Set `onError`
+Without it, a failure while opening the source becomes an unhandled rejection, and one
+during a load propagates out of the async load. Both reach the console but not your app.
 :::
 
 ## Three named errors
 
-All three are exported from the **main barrel** (`@ready.net/co-geoparquet-layers`), and that placement is
-deliberate: an app that offers the user a way forward has to be able to *name* the error to
-offer it, and naming it must not cost a `@geoarrow/deck.gl-geoarrow` dependency — which
-importing `layers.js` would.
+All three are exported from the main entry, so naming them does not require deck.gl:
 
 ```js
 import {
@@ -44,77 +38,63 @@ import {
 
 ### `ObjectChangedError`
 
-The artifact was overwritten on the server mid-session, so ranges already read belong to
-the previous version and **retrying cannot help**. The app should say "artifact changed,
-reload".
+The artifact was overwritten on the server mid-session, so ranges already read belong to the
+old version and **retrying cannot help**. Tell the user to reload.
 
-This is the failure [ETag checking](/guide/cloud-storage#etag-checking) exists to convert:
-without it the same overwrite is a *torn read* that decodes to garbage rather than raising
-anything. Publishing under [versioned keys](/guide/cloud-storage#versioned-keys) is how you
-make it unreachable. A manifest whose embedded `footer` does not match the Parquet it names
-(the Parquet was rebuilt, the manifest was not) raises it too.
-
-::: info The plain path too
-The [plain GeoParquet path](/guide/plain-geoparquet) reads through the same `HttpFile`, so a
-manifest-less file replaced mid-read raises it as well, when the host exposes an `ETag`.
-:::
+[ETag checking](/guide/cloud-storage#etag-checking) is what turns such an overwrite into this
+error instead of a torn read; publishing under
+[versioned keys](/guide/cloud-storage#versioned-keys) prevents it. A manifest whose embedded
+`footer` does not match its Parquet (the Parquet was rebuilt, the manifest was not) raises it
+too. The [plain path](/guide/plain-geoparquet) raises it as well when the host exposes an
+`ETag`.
 
 ### `MissingManifestError`
 
 A `.parquet` URL with no `.gpqm` beside it, under `missingManifest: "error"`. Not raised by
-default — `"plain"`, the default, renders the file whole instead.
+default.
 
-It carries `parquetUrl`, the `manifestUrl` that was probed (the companion `<name>.gpqm`), and the HTTP `status` the probe
-answered with (`403` gets its own wording, since on most hosts that is a permissions or CORS
-problem rather than a missing file). The two ways forward are dropping back to the default
+It carries `parquetUrl`, the `manifestUrl` it asked for and the HTTP `status` it got (`403` gets
+its own wording, since it usually means a permissions or CORS problem). The fixes: use
 `missingManifest: "plain"` to [render the file whole](/guide/plain-geoparquet), or
-[building an artifact](/guide/creating-artifacts).
+[build an artifact](/guide/creating-artifacts).
 
 ### `UnsupportedGeoParquetError`
 
-The file's own GeoParquet `geo` metadata says its geometry is WKB, or says nothing at all.
-These layers render GeoArrow-native geometry only — `geoarrow.point` through
-`geoarrow.multipolygon`; `@geoarrow/deck.gl-geoarrow` has no WKB support anywhere.
+The file's GeoParquet `geo` metadata says its geometry is WKB, or is missing. These layers
+draw GeoArrow-native geometry only (`geoarrow.point` through `geoarrow.multipolygon`) and
+have no WKB decoder.
 
-It carries `parquetUrl` and `encoding` (`null` when the file declared none — a distinct
-problem, since the file may not be GeoParquet in any sense, and it gets its own message).
-
-Raised on the plain path **before anything is fetched**, so a large unrenderable file costs
-a metadata read rather than a download. All six GeoArrow encodings are accepted there,
-including `multipoint` and `multilinestring`, which a co-geoparquet artifact never carries. The fix
-in both cases:
+It carries `parquetUrl` and `encoding` (`null` when the file declared none, which gets its
+own message). It is raised on the plain path **before anything is fetched**. The fix in both
+cases:
 
 ```sh
 .venv/bin/co-geoparquet build input.parquet output.parquet --encoding geoarrow
 ```
 
-## Two plain `Error`s worth knowing
+## A plain `Error` worth knowing {#two-plain-errors-worth-knowing}
 
-Neither carries a `name` to switch on, so both are matched by message; both are raised
-before any row group is fetched.
-
-**An artifact these layers cannot draw.** A manifest header declaring `encoding: "wkb"` is
-refused, for the same reason `UnsupportedGeoParquetError` refuses a WKB file. A header with
-no `encoding` key at all is refused as the legacy quantized `x: int32, y: int32` layout,
-which the format's backward-compatibility rule assigns that meaning — but only after the
-header's own `parquet_schema` has been consulted, when it carries one: that key is the
-geometry column's Parquet schema, so a group element there is GeoArrow and a `BYTE_ARRAY`
-leaf is WKB, whichever way the `encoding` key went missing.
+**A manifest these layers cannot draw.** It has no `name` to switch on, so match it by
+message; it is raised before any row group is fetched. A manifest header declaring
+`encoding: "wkb"` is refused. A header with no `encoding` key is read as the legacy quantized
+`x: int32, y: int32` layout, per the format's backward-compatibility rule, unless the
+header's `parquet_schema` says otherwise: a group element there means GeoArrow, a
+`BYTE_ARRAY` leaf means WKB (refused).
 
 ## What is not an error
 
-| Situation | What actually happens |
+| Situation | What happens |
 |---|---|
 | A pan supersedes a plan | The in-flight reads are aborted. Not reported |
-| `simplify` set on an artifact with no `vertex_err` column | Silent no-op |
-| `simplify` set on the [plain path](/guide/plain-geoparquet) | Silent no-op, pinned at `qMin: 0` — no manifest declares the column's quantisation, so it is not read at all ([FORMAT](/FORMAT#reader-recipe)) |
-| `columns` set on the plain path | Ignored — the table *is* the file, so every column comes along anyway |
+| `simplify` on an artifact with no `vertex_err` column | Silent no-op |
+| `simplify` on the [plain path](/guide/plain-geoparquet) | Silent no-op, `qMin: 0` ([FORMAT](/FORMAT#reader-recipe)) |
+| `columns` on the plain path | Ignored; every column comes along anyway |
 | A row group selects zero rows after `lod_level` filtering | An empty batch, drawn as nothing |
-| `sublayer` returns `null` | Nothing is drawn, and the fetch/decode path keeps running — which is how you isolate a memory leak |
+| `sublayer` returns `null` | Nothing is drawn; fetching and decoding continue |
 
 ## Diagnosing
 
-`onSource` gives you the source the errors came from:
+`onSource` gives you the source:
 
 ```js
 onSource: async (source) => {
@@ -125,15 +105,10 @@ onSource: async (source) => {
 }
 ```
 
-`footerReason` is the useful one when a read is slower than it should be: it is
-`null` when no footer was read, and otherwise **names the missing manifest header key** --
-i.e. what a rebuild with the current writer would fix.
+`footerReason` explains a slow open: it is `null` when no footer was read, and otherwise
+says why (the manifest has no `footer` key, or lacks a column you asked for). On the plain path, `source` is `"plain"`, `footerReason` says the file has no manifest
+and is read whole, and `footerBytes` is `0`.
 
-On the plain path the same call answers with `source: "plain"`, `etag: null` (the read is
-unpinned), `footerReason` a sentence saying the file has no manifest and is being read
-whole, and `getTelemetry()` reports `footerBytes: 0` with no decode cache -- loaders.gl's
-`ParquetSource` reads the file's metadata itself, where this package cannot count the bytes.
-
-In the [demo viewer](/viewer), `__cogpDiag()` in the console dumps the same counters:
-plans issued, in-flight and peak in-flight reads, requests, `coalescedSpans`, and whether
-offsets came from the manifest, the footer, or a plain manifest-less read.
+In the [demo viewer](/viewer), `__cogpDiag()` in the console prints the same counters: plans
+issued, in-flight and peak in-flight reads, requests, `coalescedSpans`, and whether offsets
+came from the manifest, the footer or a plain read.
