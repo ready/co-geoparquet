@@ -51,7 +51,7 @@ def test_hilbert_column_is_not_published(tmp_path, ingested):
 
 def test_geometry_columns_use_byte_stream_split(tmp_path, ingested):
     """GeoArrow output encodes geometry.x/geometry.y with BYTE_STREAM_SPLIT
-    (see io/writer.py's geoarrow_write_opts()), not the compact int32 columns'
+    (see rust/src/parquet_file.rs), not the compact int32 columns'
     DELTA_BINARY_PACKED — compact was removed."""
     _build(tmp_path, ingested)
     md = pq.ParquetFile(str(tmp_path / "A.parquet")).metadata

@@ -23,6 +23,26 @@ pip install co-geoparquet
 
 Requires Python 3.12 or later.
 
+## Rust writer comparison
+
+The standalone Rust CLI reads WKB or GeoArrow input, assigns LOD and Hilbert
+order, and writes both Parquet and GPQM3. Its runtime consists of the native
+binary and system libraries. Build it in `packages/write` with Rust and a C
+toolchain for Zstandard.
+
+```sh
+cargo build --release --locked --bin co-geoparquet
+time target/release/co-geoparquet build /absolute/path/to/input.parquet /tmp/rust.parquet
+```
+
+Use the Python CLI on `feat/deck-native-lines-polygons` with the same input and
+options to compare decoded rows, LOD levels, row-group counts, and sizes. Each
+GPQM records byte ranges for its own Parquet file. Encoders can produce different
+bytes for the same rows.
+
+The native CLI currently holds the input batches and sort index in memory. The
+Python baseline uses DuckDB's spill-to-disk sort for inputs larger than memory.
+
 ## Use
 
 ```sh

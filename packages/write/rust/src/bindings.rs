@@ -1,0 +1,132 @@
+use std::io;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+
+use arrow_array::types::{ArrowPrimitiveType, Int64Type, UInt8Type};
+use arrow_array::{Array, PrimitiveArray};
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::prelude::*;
+use pyo3::types::PyAnyMethods;
+use pyo3_arrow::{PyArray, PyTable};
+
+use crate::output_file::OutputFile;
+use crate::parquet_file::{CODEC, GeometryEncoding, ParquetArtifactWriter, WriteError};
+use crate::row_groups::GroupBoundaries;
+use crate::sidecar::ManifestWriter;
+
+#[pyclass(module = "co_geoparquet._writer")]
+struct RowGroupBoundaries(GroupBoundaries);
+
+#[pymethods]
+impl RowGroupBoundaries {
+    #[new]
+    fn new(max_rows: NonZeroUsize, target_bytes: Option<i64>) -> Self {
+        Self(GroupBoundaries::new(max_rows, target_bytes))
+    }
+
+    fn push(
+        &mut self,
+        py: Python<'_>,
+        levels: PyArray,
+        byte_sizes: Option<PyArray>,
+    ) -> PyResult<Vec<usize>> {
+        let levels = primitive_values::<UInt8Type>(&levels)?;
+        let byte_sizes = byte_sizes
+            .as_ref()
+            .map(primitive_values::<Int64Type>)
+            .transpose()?;
+        py.detach(|| self.0.push(levels, byte_sizes))
+            .map_err(|error| PyValueError::new_err(error.to_string()))
+    }
+
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+}
+
+fn primitive_values<T: ArrowPrimitiveType>(array: &PyArray) -> PyResult<&[T::Native]> {
+    array
+        .array()
+        .as_any()
+        .downcast_ref::<PrimitiveArray<T>>()
+        .filter(|array| array.null_count() == 0)
+        .map(|array| array.values().as_ref())
+        .ok_or_else(|| PyValueError::new_err(format!("expected a non-null {} array", T::DATA_TYPE)))
+}
+
+#[pyfunction]
+fn write_parquet(
+    py: Python<'_>,
+    path: PathBuf,
+    encoding: &str,
+    groups: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    let encoding = match encoding {
+        "geoarrow" => GeometryEncoding::GeoArrow,
+        "wkb" => GeometryEncoding::Wkb,
+        _ => return Err(PyValueError::new_err("expected geoarrow or wkb encoding")),
+    };
+    let mut writer = None;
+    for group in groups.try_iter()? {
+        let (batches, schema) = group?.extract::<PyTable>()?.into_inner();
+        py.detach(|| {
+            let writer = match &mut writer {
+                Some(writer) => writer,
+                None => writer.insert(ParquetArtifactWriter::new(&path, schema.clone(), encoding)?),
+            };
+            writer.write_group(&batches)
+        })
+        .map_err(parquet_error)?;
+    }
+
+    let writer = writer
+        .ok_or_else(|| PyValueError::new_err("no rows to write: the input stream was empty"))?;
+    py.detach(|| writer.finish()).map_err(parquet_error)
+}
+
+#[pyfunction]
+fn write_manifest(
+    py: Python<'_>,
+    path: PathBuf,
+    header: &[u8],
+    field_count: usize,
+    layers: &Bound<'_, PyAny>,
+) -> PyResult<u64> {
+    let (output, mut writer) = py.detach(|| -> io::Result<_> {
+        let output = OutputFile::new(&path)?;
+        let writer = ManifestWriter::new(output.reopen()?, header, field_count)?;
+        Ok((output, writer))
+    })?;
+
+    for layer in layers.try_iter()? {
+        let arrays = layer?.extract::<Vec<PyArray>>()?;
+        let values = arrays
+            .iter()
+            .map(primitive_values::<Int64Type>)
+            .collect::<PyResult<Vec<_>>>()?;
+        py.detach(|| writer.write_layer(&values))?;
+    }
+
+    py.detach(|| {
+        writer.finish()?;
+        output.publish()
+    })
+    .map_err(Into::into)
+}
+
+fn parquet_error(error: WriteError) -> PyErr {
+    match error {
+        WriteError::Io(error) => error.into(),
+        WriteError::Parquet(error) => PyRuntimeError::new_err(error.to_string()),
+        error => PyValueError::new_err(error.to_string()),
+    }
+}
+
+#[pymodule]
+fn _writer(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add("PARQUET_CODEC", CODEC)?;
+    module.add_class::<RowGroupBoundaries>()?;
+    module.add_function(wrap_pyfunction!(write_parquet, module)?)?;
+    module.add_function(wrap_pyfunction!(write_manifest, module)?)?;
+    Ok(())
+}

@@ -1,0 +1,3 @@
+/target/
+/src/co_geoparquet/_writer*.so
+/src/co_geoparquet/_writer*.pyd

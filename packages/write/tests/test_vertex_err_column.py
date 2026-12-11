@@ -364,6 +364,10 @@ class TestOffByDefault:
         file_header_keys = {"parquet_bytes", "footer"}
         layout_header = {key: value for key, value in built.header.items()
                          if key not in file_header_keys}
+        # PyArrow emitted REQUIRED on the schema root. Arrow Rust omits
+        # repetition there. All column repetition annotations still agree.
+        for header in (layout_header, shipped.header):
+            header["parquet_schema"][0].pop("repetition_type", None)
         assert layout_header == shipped.header
 
         # The legacy fixture uses plain coordinate pages. The new encoding
