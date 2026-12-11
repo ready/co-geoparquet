@@ -1,6 +1,6 @@
 {
   "name": "@ready.net/co-geoparquet-layers",
-  "version": "0.3.0",
+  "version": "2.0.0-beta.0",
   "description": "Cloud-optimized GeoParquet: manifest decode, viewport query planning, deck.gl layer",
   "repository": {
     "type": "git",
