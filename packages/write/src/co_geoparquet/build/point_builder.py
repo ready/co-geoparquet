@@ -130,16 +130,14 @@ def _point_levels(con, rel, targets, alpha):
     """Assign every renderable row its level (`lod.density_levels`, into
     `_cogp_point_lv(pos, lod_level)`), keyed by its row position.
 
-    Returns the renderable and unrenderable row counts, the level count, and the lon/lat
-    bbox of the renderable rows - from the SOURCE coordinates, so it bounds what is
-    actually written rather than the grid the index was built on. GeoParquet 1.1 requires
-    that bbox in the `geo` metadata.
+    Returns renderable and unrenderable counts, the source lon/lat bbox of the renderable
+    rows for GeoParquet metadata, and the cumulative targets for the manifest.
     """
     con.execute(f"""
         CREATE OR REPLACE TEMP VIEW _cogp_pts AS
         SELECT _pos AS pos, {COGP_X} AS x, {COGP_Y} AS y FROM ({rel}) WHERE _ok
     """)
-    lod.density_levels(con, "_cogp_pts", targets, alpha=alpha)
+    targets = lod.density_levels(con, "_cogp_pts", targets, alpha=alpha)
     n_good, n_null, a, b, c, d = con.sql(f"""
         SELECT count(*) FILTER (WHERE _ok), count(*) FILTER (WHERE NOT _ok),
                min({COGP_LON}) FILTER (WHERE _ok), min({COGP_LAT}) FILTER (WHERE _ok),
@@ -147,7 +145,7 @@ def _point_levels(con, rel, targets, alpha):
         FROM ({rel})
     """).fetchall()[0]
     bbox = [float(v) for v in (a, b, c, d)] if n_good else [0.0, 0.0, 0.0, 0.0]
-    return int(n_good), int(n_null), bbox
+    return int(n_good), int(n_null), bbox, targets
 
 
 def _sort(con, rel):
@@ -225,17 +223,11 @@ class PointBuilder(ArtifactBuilder):
                      if r[0] not in ("_pos", "_ok")]
             check_geometry_column_free(names)
             check_lod_column_free(names, cfg.lod_column)
-            n_rows = con.sql(f"SELECT count(*) FROM ({rel})").fetchall()[0][0]
-            if n_rows == 0:
-                # Before level assignment and the bbox, rather than left to surface as
-                # something that says nothing about the input. Same message the geometry
-                # build gives.
-                raise ValueError("no rows to write: the input stream was empty")
-            targets = (list(cfg.targets) if cfg.targets is not None
-                       else lod.point_targets(n_rows))
             if cfg.spill_dir:
                 con.execute(f"SET temp_directory='{cfg.spill_dir}';")
-            n_good, n_null, bbox = _point_levels(con, rel, targets, cfg.alpha)
+            n_good, n_null, bbox, targets = _point_levels(con, rel, cfg.targets, cfg.alpha)
+            if not (n_good or n_null):
+                raise ValueError("no rows to write: the input stream was empty")
             rows = _closing(_sort(con, rel).to_arrow_reader(cfg.batch_rows))
             batches = _batches_with_actionable_overflow(rows, cfg.batch_rows)
             yield SortedInput(

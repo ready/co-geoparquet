@@ -79,6 +79,24 @@ def test_higher_alpha_gives_the_dense_region_a_bigger_share(clustered, point_lev
     assert share[0.4] < share[0.6] < share[1.0], share
 
 
+@pytest.mark.parametrize("cap, expected", [(131072, 90), (60, 60)])
+def test_automatic_overview_uses_one_point_per_cell_up_to_coverage_or_cap(
+        point_levels, monkeypatch, cap, expected):
+    monkeypatch.setattr(lod, "LEVEL_BYTES", cap * lod.BYTES_PER_VERTEX)
+    # The dense end of this line has 100 times as many rows per visible cell.
+    x = np.repeat(np.arange(100) * 10_000, [100] * 10 + [1] * 90)
+    levels = point_levels(x, np.zeros_like(x), None)
+    assert np.count_nonzero(levels == 0) == len(np.unique(x[levels == 0])) == expected
+    assert np.count_nonzero(levels <= 1) == expected * 4
+
+
+def test_colocated_points_need_only_one_overview_marker(point_levels):
+    coords = np.full(500, 12345)
+    levels = point_levels(coords, coords, None)
+    assert (levels == 0).sum() == 1
+    assert np.bincount(levels).cumsum().tolist() == [1, 4, 16, 64, 256, 500]
+
+
 def test_point_targets_grow_by_the_ratio():
     t = lod.point_targets(20_000_000, level_bytes=2 * 2**20, ratio=4)
     assert t == [131_072, 524_288, 2_097_152, 8_388_608]

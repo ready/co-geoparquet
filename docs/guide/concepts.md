@@ -33,15 +33,16 @@ screen would exceed its `budget`.
 
 Features are assigned differently by geometry:
 
-- **Points** get a cumulative row-count ladder, blended with density (`--targets`,
-  `--alpha`). It is derived from the row count: `[131072, 524288, 2097152, 8388608]` for a
-  10M-point input, with the rest in one remainder level.
+- **Points** get a cumulative row-count ladder. The default L0 covers 90% of occupied
+  marker-sized cells in a reference overview. Subsequent targets grow fourfold and use a
+  density-weighted spatial quota. Explicit `--targets` use the density quota from L0.
 - **Lines and polygons** get a *byte* budget: `--level-bytes` (2 MiB by default) is the raw
   geometry budget for level 0, and each level above gets `--level-ratio` (4x) more. Which
   features are coarse is decided by area, a class column, or whole strokes for lines
   (`--selector`).
 
-Budgeting level 0 in bytes keeps first paint about the same size whatever the input. The
+The geometry-byte ceiling bounds the size of the first level for points. Lines and
+polygons can also promote an oversized feature needed across viewports. The
 final level is the remainder: everything the budgeted levels did not take. On a large input
 that is most of the data, and only a deep zoom reaches it.
 

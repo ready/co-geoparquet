@@ -550,8 +550,7 @@ supplied footer to the `.gpqm` beside each given Parquet file.
        end        hilbert_start 918,056,136,625,595,138  <- sentinel
 
 `inspect` summarises `parquet_schema` to its leaf columns. `targets []` is the empty
-ladder: 5,000 points is under the first rung (`level_bytes / 16` = 131,072), so one level
-holds everything. `geom 70+60,574` is `byte_offset_geom + byte_length_geom`, one span over
+ladder. All 5,000 points in this example belong to one level. `geom 70+60,574` is `byte_offset_geom + byte_length_geom`, one span over
 both coordinate leaves, and `values 5,000` is `num_values`, equal to `row_count` because
 each point contributes one coordinate.
 

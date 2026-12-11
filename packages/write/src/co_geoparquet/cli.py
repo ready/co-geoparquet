@@ -116,7 +116,7 @@ def _add_build_args(sub):
         help="[lines/polygons] byte budget per row group before it closes (default: 262144)")
     sub.add_argument(
         "--selector", choices=SELECTOR_NAMES, default=None,
-        help="[lines/polygons] feature LOD selector (default: stroke for lines, area for "
+        help="[lines/polygons] feature LOD selector (default: stroke for lines, auto for "
              "polygons)")
     sub.add_argument(
         "--class-order", type=_csv_strs, default=None, dest="class_order", metavar="A,B,C",
@@ -150,7 +150,7 @@ def _add_build_args(sub):
     sub.add_argument(
         "--targets", type=_csv_ints, default=None, metavar="N,N,...",
         help="[points] comma-separated cumulative row-count ladder for LOD levels, "
-             "e.g. 1000,5000,20000 (default: a built-in ladder)")
+             "e.g. 1000,5000,20000 (default: derived from occupied overview cells)")
     sub.add_argument(
         "--alpha", type=float, default=None, metavar="F",
         help="[points] density/rank blend for LOD assignment, 0..1 (default: 0.6)")

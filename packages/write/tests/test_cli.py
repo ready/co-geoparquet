@@ -167,10 +167,10 @@ def _write_lines(path, n=200, seed=5):
     return path
 
 
-def test_build_without_selector_picks_stroke_for_lines_and_area_for_polygons(
+def test_build_without_selector_picks_stroke_for_lines_and_auto_for_polygons(
         polygons_src, tmp_path, capsys):
     """No --selector: lines get whole strokes (visible as the header's level_codes, which
-    only the stroke selector writes), polygons get area, and neither warns."""
+    only the stroke selector writes), polygons get automatic area selection, and neither warns."""
     from co_geoparquet.manifest.format import Manifest
     lines_src = _write_lines(tmp_path / "lines.parquet")
 
@@ -184,7 +184,7 @@ def test_build_without_selector_picks_stroke_for_lines_and_area_for_polygons(
 
 @pytest.mark.parametrize("geom_type, expected", [
     ("LineString", "stroke"), ("MultiLineString", "stroke"),
-    ("Polygon", "area"), ("MultiPolygon", "area")])
+    ("Polygon", "auto"), ("MultiPolygon", "auto")])
 def test_default_selector_by_geometry_family(geom_type, expected):
     from co_geoparquet.lod import default_selector
     assert default_selector(geom_type) == expected

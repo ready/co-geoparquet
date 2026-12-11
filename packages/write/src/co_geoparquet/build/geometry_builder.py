@@ -104,7 +104,8 @@ class GeometryBuilder(ArtifactBuilder):
         try:
             check_lod_column_free(reader.schema.names, cfg.lod_column)
             check_vertex_err_free(reader.schema.names, cfg.vertex_err)
-            selector = cfg.selector or lod.default_selector(reader.geom_type)
+            selector = (lod.default_selector(reader.geom_type) if cfg.selector in (None, "auto")
+                        else cfg.selector)
             bbox, has_multi = scan_features(reader, selector, self.class_column)
             codes = rank(reader.connection, "_cogp_features", selector=selector,
                          n_levels=cfg.n_feature_levels, class_order=cfg.class_order,

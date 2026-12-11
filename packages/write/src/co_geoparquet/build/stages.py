@@ -77,7 +77,7 @@ def assign_levels(src=None, *, selector=None, geometry_column=None, class_column
     class selector - there is no default taxonomy - and makes the stroke selector rank
     by class first, which needs `class_column` in the source. `oversize_span`
     forces any feature whose quantized extent exceeds it to level 0. `selector=None`
-    picks by geometry family: `"stroke"` for lines, `"area"` for polygons.
+    picks by geometry family: `"stroke"` for lines, `"auto"` for polygons.
     """
     if selector is None and sidecar is not None:
         raise ValueError("assign_levels: pass the selector the sidecar was built for")
@@ -110,7 +110,7 @@ def assign_levels(src=None, *, selector=None, geometry_column=None, class_column
                               memory_limit=memory_limit) as r:
             return assign_levels(reader=r, class_column=class_column, threads=threads,
                                  memory_limit=memory_limit, **kw)
-    if kw["selector"] is None:
+    if kw["selector"] in (None, "auto"):
         kw["selector"] = lod.default_selector(reader.geom_type)
     scan_features(reader, kw["selector"], class_column)
     con = reader.connection

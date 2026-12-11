@@ -177,7 +177,7 @@ class GeometryConfig(BuildConfig):
     """
     n_feature_levels: int | None = None
     oversize_span: int = 2**31 // 64
-    #: `None` picks by geometry family: `"stroke"` for lines, `"area"` for polygons
+    #: `None` picks by geometry family: `"stroke"` for lines, `"auto"` for polygons
     #: (`lod.default_selector`).
     selector: str | None = None
     class_order: tuple[str, ...] | None = None

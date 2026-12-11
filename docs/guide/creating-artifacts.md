@@ -64,22 +64,29 @@ Your columns can have any name, including `lon`, `lat`, `x` or `y`: the build us
 
 | CLI | Python | Default | What it does |
 |---|---|---|---|
-| `--targets N,N,...` | `targets=` | derived from the row count | Cumulative row-count budget per LOD level |
+| `--targets N,N,...` | `targets=` | derived from occupied overview cells | Cumulative row-count budget per LOD level |
 | `--alpha F` | `alpha=` | `0.6` | Density/rank blend for LOD assignment, 0..1 |
 | `--batch-rows N` | `batch_rows=` | `200000` | Rows per read batch |
 
-The default ladder starts at 131,072 points (the 2 MiB level-0 byte budget that lines and
-polygons use, at 16 bytes per point) and grows ×4 per level, because one zoom step
-quadruples the visible area. Rungs are added until one reaches the row count; the rest goes
-into a final remainder level. A 10M-point input gets `[131072, 524288, 2097152, 8388608]`.
-An input of 131,072 points or fewer gets `[]`: one level holds everything. Pass `--targets`
-if you want a different level-0 size.
+The default point overview fits the renderable extent in Web Mercator into a reference
+viewport of 1100 × 820 CSS pixels. The grid starts at the northwest corner of the
+projected bounds, with square cells one marker diameter (4 px) across.
+L0 keeps one original point in 90% of occupied cells, rounded up, subject to the 2 MiB
+raw-coordinate ceiling (131,072 points). Coordinate hashes choose representatives;
+a hash of the cell ID spreads the retained cells across the extent. Empty space costs
+no points. Actual coverage on a map depends on its camera and marker size.
+
+Cumulative targets grow ×4 from this measured L0 count. Later levels use the spatial
+density quota and the final level includes every remaining point. For example, an
+overview with 10,000 occupied cells yields cumulative targets of 9,000, 36,000,
+144,000 and so on, stopping before the renderable count. Passing explicit `--targets`
+uses those counts and the density quota from the first level.
 
 ### Lines and polygons
 
 | CLI | Python | Default | What it does |
 |---|---|---|---|
-| `--selector {area,class,stroke}` | `selector=` | by geometry | How features are ranked. Unset, lines get `stroke` and polygons get `area`. See below |
+| `--selector {auto,area,area-grid,area-density,class,stroke}` | `selector=` | by geometry | How features are ranked. Unset, lines get `stroke` and polygons get `auto`. See below |
 | `--class-order A,B,C` | `class_order=` | — | Class names coarsest first; required with `--selector=class` |
 | `--level-bytes N` | `level_bytes=` | `2097152` | Geometry bytes level 0 may hold, which sets the size of the first paint. `0` or `none` selects a count-based ladder |
 | `--level-ratio N` | `level_ratio=` | `4` | How much bigger each level's budget is than the one before it |
@@ -95,6 +102,17 @@ Every feature is **ranked**, then the ranking is **cut** into levels.
 `--selector` sets the ranking. Points always use the density quota above and take no
 selector.
 
+- **`auto`** (polygon default) compares the first level against the full extent and
+  the occupied cells of a 64 × 64 grid of feature centers. It switches to spatial
+  sampling if bbox coverage below 90% improves by at least 10 percentage points, or
+  occupied-cell coverage improves by at least 20 points. Both measures must stay
+  within two points of their original coverage or improve, and the new selection
+  must retain at least 95% of the original summed footprint. The footprint comparison
+  weights the existing longitude/latitude polygon areas by the cosine of each
+  feature's bbox-midpoint latitude. This is an approximation for regional data.
+  The selected polygons keep their original geometry and attributes.
+- **`area-grid`** spreads picks across occupied cells and ranks area within each cell.
+  **`area-density`** gives more picks to denser cells after their first turn.
 - **`area`** ranks by area, largest first. Use it for discrete shapes of different sizes,
   such as buildings or parcels.
 - **`class`** ranks by a column named `class`, in the order you give with `--class-order`,
