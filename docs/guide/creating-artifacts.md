@@ -21,8 +21,9 @@ also a CLI flag; the tables below list both.
 ## Input requirements
 
 The input must be **GeoParquet in lon/lat degrees** (OGC:CRS84 / EPSG:4326), with its
-geometry in WKB or a GeoArrow encoding. The build reads the file's `geo` metadata and
-rejects a CRS it cannot use:
+geometry in WKB or a GeoArrow encoding. For GeoArrow input, the build reads a
+[temporary WKB copy](#temporary-files). The build reads the file's `geo` metadata and
+rejects a declared CRS it cannot use:
 
 ```
 co-geoparquet: error: input CRS {'id': {'authority': 'EPSG', 'code': 3857}} is not supported:
@@ -192,8 +193,14 @@ so one range fetches both. It costs about 1.2 B per vertex compressed.
 [Vertex importance (BLG-tree)](/BLG_TREE) explains it;
 [FORMAT](/FORMAT#vertex-err-per-vertex-douglas–peucker-importance) specifies the encoding.
 
-A build writes only these two files, whether it succeeds or fails. DuckDB spills its sort to
-its own temporary directory (`--spill-dir`) and cleans it up.
+#### Temporary files
+
+DuckDB spills its sort to a temporary directory (`--spill-dir`) and cleans it up. The
+build reads WKB input directly. For GeoArrow input, it converts one row group at a time
+into a temporary WKB copy under `--spill-dir` or the system temporary directory. The copy
+is removed when the build ends, even if it fails. The conversion takes one pass over the
+input. `BuildResult.stages["wkb_input"]` records the conversion time separately from
+`BuildResult.seconds`.
 
 ### The manifest
 

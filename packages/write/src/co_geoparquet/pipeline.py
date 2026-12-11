@@ -17,6 +17,7 @@ from pathlib import Path
 from .build import GeometryBuilder, PointBuilder
 from .io.reader import GeoParquetReader
 from .columns import VERTEX_ERR_COLUMN
+from .io.wkb_input import wkb_input
 from .io.writer import VALID_ENCODINGS
 from . import lod
 
@@ -220,10 +221,18 @@ def build(src, out_parquet, out_manifest=None, *, encoding="geoarrow", **kw):
     # the pipeline's own connections downstream.
     threads = kw.get("threads", BuildConfig.threads)
     memory_limit = kw.get("memory_limit", BuildConfig.memory_limit)
-    with GeoParquetReader(src, threads=threads, memory_limit=memory_limit) as reader:
-        depth = reader.depth
-        cls = PointConfig if depth == 0 else GeometryConfig
-        pipe = PointPipeline if depth == 0 else GeometryPipeline
-        cfg = cls(out_parquet=out_parquet, out_manifest=out_manifest,
-                  encoding=encoding, **kw)
-        return pipe(cfg).build(reader)
+    # Every read below decodes WKB; a GeoArrow-encoded input is read through a
+    # temporary WKB copy (io/wkb_input.py), removed when the build ends.
+    t0 = time.perf_counter()
+    with wkb_input(src, spill_dir=kw.get("spill_dir")) as wkb_src:
+        prep = time.perf_counter() - t0
+        with GeoParquetReader(wkb_src, threads=threads, memory_limit=memory_limit) as reader:
+            depth = reader.depth
+            cls = PointConfig if depth == 0 else GeometryConfig
+            pipe = PointPipeline if depth == 0 else GeometryPipeline
+            cfg = cls(out_parquet=out_parquet, out_manifest=out_manifest,
+                      encoding=encoding, **kw)
+            result = pipe(cfg).build(reader)
+    if wkb_src != Path(src):
+        result.stages["wkb_input"] = prep
+    return result
