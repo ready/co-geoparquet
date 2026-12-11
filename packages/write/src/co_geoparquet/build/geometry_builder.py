@@ -13,9 +13,11 @@ import pyarrow as pa
 
 from .. import lod
 from ..core.hilbert import ORDER
+from ..line_grid import LineVertexGrid
 from ..io.geometry import GeoArrowGeometry
 from ..io.reader import GeoParquetReader
-from ..columns import BYTES_COLUMN, HILBERT_COLUMN, STROKE_CODE_COLUMN, VERTEX_ERR_COLUMN
+from ..columns import (BYTES_COLUMN, HILBERT_COLUMN, LEVEL_COLUMN, NULL_LEVEL,
+                       STROKE_CODE_COLUMN, VERTEX_ERR_COLUMN)
 from ..io.writer import (VERTEX_ERR_HEADER, check_lod_column_free, check_vertex_err_free,
                          geo_metadata)
 from .builder import ArtifactBuilder, SortedInput, renderable_rows, rows_in
@@ -120,7 +122,8 @@ class GeometryBuilder(ArtifactBuilder):
                 yield SortedInput(
                     batches=batches, bbox=bbox,
                     info={"geom_col": reader.geometry_column, "promote_multi": has_multi,
-                          "level_codes": codes, "line_lod": line_info})
+                          "level_codes": codes, "line_lod": line_info,
+                          "vertex_grid": LineVertexGrid(bbox) if line_info else None})
             finally:
                 batches.close()
                 reader.connection.execute("DROP TABLE IF EXISTS _cogp_lut")
@@ -140,6 +143,14 @@ class GeometryBuilder(ArtifactBuilder):
                 f"the same stream decoded as {run.geometry_type!r}; a GeoParquet "
                 "geometry column must be one consistent type end to end")
         return table
+
+    def _output(self, chunk, run):
+        grid = run.info.get("vertex_grid")
+        if grid is not None:
+            level = chunk[LEVEL_COLUMN][0].as_py()
+            if level != NULL_LEVEL:
+                grid.add(level, chunk["geometry"])
+        return super()._output(chunk, run)
 
     def _geometry(self, chunk, run):
         """The decoded nested geometry as written: as is for GeoArrow, re-encoded as
@@ -167,7 +178,9 @@ class GeometryBuilder(ArtifactBuilder):
                 "rows": rows, "features": rows,
                 "renderable_features": renderable_rows(groups)}
         if run.info.get("line_lod"):
-            head.update(level_ratio=None, line_lod=run.info["line_lod"])
+            policy = run.info["line_lod"]
+            grid = run.info["vertex_grid"].select(policy["overview_level"])
+            head.update(level_ratio=None, line_lod={**policy, "vertex_grid": grid})
         # The stroke selector's per-level code ranges go with `vertex_err`, which they
         # cap: `feature_cap` tells a reader no vertex outranks its stroke.
         middle = {**({VERTEX_ERR_COLUMN: VERTEX_ERR_HEADER} if cfg.vertex_err else {}),

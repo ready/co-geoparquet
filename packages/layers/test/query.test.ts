@@ -12,6 +12,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { gunzipSync } from "node:zlib";
 
+import { gridLevelLimit } from "../src/line-grid.js";
 import { decodeManifest, planView, coveredFraction, rowGroupsForRanges, hilbertRanges, SCALE } from "../src/index.js";
 
 const STATEWIDE = path.join(
@@ -76,4 +77,26 @@ test("adaptive lines respect the overview at full extent and unlock detail on zo
   const invalid = { ...line, header: { ...line.header,
     line_lod: { overview_level: 1, cumulative_vertices: [100] } } };
   assert.deepEqual(planView(invalid, bbox, Infinity), planView(manifest, bbox, Infinity));
+});
+
+test("line grid budgets fractional edge cells independently of equally sized sparse views", () => {
+  const counts = [100, 100, 120].map((n) => [n, ...new Array<number>(255).fill(0)]);
+  const policy = { overview_level: 0, cumulative_vertices: [100, 200, 320],
+                   vertex_grid: { size: 16, counts } };
+  assert.equal(gridLevelLimit(policy, 0, 0, 1 / 16, 1 / 16), 0);
+  assert.equal(gridLevelLimit(policy, 0.5 / 16, 0, 1 / 16, 1 / 16), 1);
+  assert.equal(gridLevelLimit(policy, 0.5 / 16, 0.5 / 16, 1 / 16, 1 / 16), 2);
+  assert.equal(gridLevelLimit(policy, 0.5, 0.5, 0.5 + 1 / 16, 0.5 + 1 / 16), 2);
+  assert.equal(gridLevelLimit(policy, -1, -1, 2, 2), 0);
+});
+
+test("a malformed local grid preserves the existing area-based line policy", () => {
+  const bbox = VIEWS.statewide!;
+  const cumulative_vertices = manifest.layers.map((_, i) => 100 * (i + 1));
+  const policy = { overview_level: 1, cumulative_vertices };
+  const old = { ...manifest, header: { ...manifest.header, bbox, line_lod: policy } };
+  const invalid = { ...old, header: { ...old.header, line_lod: {
+    ...policy, vertex_grid: { size: 16, counts: cumulative_vertices.map(() => new Array<number>(256).fill(0)) },
+  } } };
+  assert.deepEqual(planView(invalid, bbox, Infinity), planView(old, bbox, Infinity));
 });

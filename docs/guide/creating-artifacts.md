@@ -165,8 +165,12 @@ own step. Actual transitions vary with camera, line width and feature filtering.
 
 The writer also cuts a level at the last prefix within 60% overview coverage,
 with the byte-budgeted L0 as the minimum. The layers reader uses that level's
-cumulative vertex count at full extent. Zooming into half the projected width
-and height allows four times as many cumulative vertices. The normal visible-row
+cumulative vertex count as a viewport budget. As it writes row groups, the writer
+counts vertices once on a 64 × 64 grid over the dataset bounds. It compares
+16 × 16 and 32 × 32 rollups with exact vertex-budget level choices for windows
+across the extent and around dense areas at four scales. It stores the smallest
+matching grid, using 64 × 64 when both coarser grids disagree. The layers reader
+estimates the local count by weighting cells by their overlap with the viewport. The normal visible-row
 budget and optional stroke-code limit can stop earlier. Explicit
 `--level-ratio`, `--feature-levels` or count-based targets use the fixed ladder.
 

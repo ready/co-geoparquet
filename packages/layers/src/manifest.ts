@@ -243,6 +243,10 @@ export interface ManifestHeader {
   readonly line_lod?: {
     readonly overview_level: number;
     readonly cumulative_vertices: readonly number[];
+    readonly vertex_grid?: {
+      readonly size: number;
+      readonly counts: readonly (readonly number[])[];
+    };
   };
   readonly [key: string]: unknown;
 }
