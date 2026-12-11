@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v1.2.0...co-geoparquet-layers-v1.3.0) (2026-12-11)
+
+
+### Features
+
+* **layers:** add adaptive line LOD planning ([#58](https://github.com/ready/co-geoparquet/issues/58)) ([7899116](https://github.com/ready/co-geoparquet/commit/789911680b356b99c3131c125342bc41e1e4fa4c))
+
 ## [1.2.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v1.1.0...co-geoparquet-layers-v1.2.0) (2026-12-10)
 
 
