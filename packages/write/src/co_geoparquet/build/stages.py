@@ -58,7 +58,7 @@ def _level_codes_of(lut):
 def assign_levels(src=None, *, selector=None, geometry_column=None, class_column=None,
                    sidecar=None, reader=None, n_levels=None, ratio=4, targets=None,
                    class_order=None, level_bytes=lod.LEVEL_BYTES,
-                   level_ratio=lod.LEVEL_RATIO, oversize_span=DEFAULT_OVERSIZE_SPAN,
+                   level_ratio=None, oversize_span=DEFAULT_OVERSIZE_SPAN,
                    threads=10, memory_limit="24GB"):
     """Stage 2: one row per feature - `feature_index`, `lod_level` (uint8), `hilbert`
     (int64), plus the stroke code for the stroke selector - in source order. The rules
@@ -116,7 +116,8 @@ def assign_levels(src=None, *, selector=None, geometry_column=None, class_column
                                  memory_limit=memory_limit, **kw)
     if kw["selector"] in (None, "auto"):
         kw["selector"] = lod.default_selector(reader.geom_type)
-    scan_features(reader, kw["selector"], class_column)
+    scan_features(reader, kw["selector"], class_column,
+                  line_paths=level_bytes is not None and level_ratio is None and n_levels is None)
     con = reader.connection
     try:
         _warn_if_area_needed(con, "_cogp_features", kw["selector"])
@@ -125,7 +126,7 @@ def assign_levels(src=None, *, selector=None, geometry_column=None, class_column
         con.execute("DROP TABLE IF EXISTS _cogp_lut; DROP TABLE IF EXISTS _cogp_features")
 
 
-def scan_features(reader, selector, class_column=None):
+def scan_features(reader, selector, class_column=None, *, line_paths=True):
     """Stage 1: `_cogp_features` on `reader`'s connection - one row per feature
     (`lod.features_sql`) - and from the same scan the file's lon/lat bbox and whether any
     feature is multi-part, as `(bbox, has_multi)`. The bbox goes in the `geo` metadata,
@@ -134,7 +135,7 @@ def scan_features(reader, selector, class_column=None):
     con = lod.prepare(reader.connection)
     con.execute("CREATE OR REPLACE TEMP TABLE _cogp_features AS "
                 + lod.features_sql(reader.path, reader.geometry_column, selector,
-                                   class_column))
+                                   class_column, line_paths=line_paths))
     x0, y0, x1, y1, multi = con.sql(
         "SELECT min(lon_min), min(lat_min), max(lon_max), max(lat_max), bool_or(multi) "
         "FROM _cogp_features").fetchall()[0]
@@ -205,7 +206,7 @@ def stream_sorted(src, lut, *, con=None, geometry_column=None, batch_size=100_00
 
 def spilling_sort(src, *, selector=None, geometry_column=None, class_column=None,
                    n_levels=None, ratio=4, targets=None, class_order=None,
-                   level_bytes=lod.LEVEL_BYTES, level_ratio=lod.LEVEL_RATIO,
+                   level_bytes=lod.LEVEL_BYTES, level_ratio=None,
                    oversize_span=DEFAULT_OVERSIZE_SPAN, threads=10,
                    sidecar_memory_limit="24GB", sort_memory_limit="8GB",
                    temp_directory=None, batch_size=100_000):

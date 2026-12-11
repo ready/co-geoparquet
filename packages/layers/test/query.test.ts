@@ -64,3 +64,16 @@ test("rowGroupsForRanges: returned indices are in range and ascending", () => {
     if (i > 0) assert.ok(idx[i]! > idx[i - 1]!, "indices should be strictly ascending");
   }
 });
+
+test("adaptive lines respect the overview at full extent and unlock detail on zoom", () => {
+  const bbox = VIEWS.statewide!;
+  const counts = manifest.layers.map((_, i) => 100 * (i + 1));
+  const line = { ...manifest, header: { ...manifest.header, bbox,
+    line_lod: { overview_level: 1, cumulative_vertices: counts } } };
+  assert.equal(planView(line, bbox, Infinity).level, 1);
+  assert.equal(planView(line, VIEWS.la_deep!, Infinity).level, manifest.layers.length - 1);
+  assert.equal(planView(line, bbox, 1).level, 0);
+  const invalid = { ...line, header: { ...line.header,
+    line_lod: { overview_level: 1, cumulative_vertices: [100] } } };
+  assert.deepEqual(planView(invalid, bbox, Infinity), planView(manifest, bbox, Infinity));
+});

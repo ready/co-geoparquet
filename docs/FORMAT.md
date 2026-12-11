@@ -556,6 +556,18 @@ ladder. All 5,000 points in this example belong to one level. `geom 70+60,574` i
 both coordinate leaves, and `values 5,000` is `num_values`, equal to `row_count` because
 each point contributes one coordinate.
 
+## Adaptive line overview
+
+A stroke-ranked line artifact may carry `line_lod` with a zero-based
+`overview_level` and `cumulative_vertices`, one strictly increasing positive
+vertex count per manifest level. Counts include all renderable rows through
+that level. The recommended full-extent ceiling is the cumulative count at
+`overview_level`. For a smaller view, divide it by the product of the view's
+width and height fractions of the dataset's Web Mercator bounds, each capped at
+one. Select only levels within the ceiling, subject to the ordinary row and
+stroke-code constraints. Readers can ignore this optional hint and read the
+same complete geometry. The writer sets `level_ratio` to null for this ladder.
+
 ## Array encoding
 
 Each array is delta-encoded, then zigzag-encoded, then written as LEB128 varints:

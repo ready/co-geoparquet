@@ -131,13 +131,13 @@ def _add_build_args(sub):
     sub.add_argument(
         "--level-bytes", default=None, dest="level_bytes", metavar="N",
         help="[lines/polygons] cumulative geometry-byte budget for LOD level 0, the "
-             "first paint a reader always fetches; each level above gets "
-             "--level-ratio times more (default: 2097152). 0 or 'none' selects the "
+             "first paint a reader always fetches "
+             "(default: 2097152). 0 or 'none' selects the "
              "older count-based ladder instead")
     sub.add_argument(
         "--level-ratio", type=int, default=None, dest="level_ratio", metavar="N",
         help="[lines/polygons] factor between consecutive LOD levels' byte budgets "
-             "(default: 4)")
+             "(default: coverage-based for strokes, 4 otherwise)")
     sub.add_argument(
         "--attribute-offsets", default=None, dest="attribute_offsets", metavar="A,B|none",
         help="passthrough columns whose byte ranges the manifest addresses, "

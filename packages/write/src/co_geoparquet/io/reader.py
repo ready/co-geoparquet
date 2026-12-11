@@ -146,7 +146,8 @@ def feature_metadata(con, src, geom_col, *, selector="area", class_column=None):
     """Stage 1: one small row per feature, in source order - `lod.features_sql`'s columns
     (`feature_index`, `lod_input`, `cx`, `cy`, `ext`, `renderable`, `npoints`, plus
     `length` for the class selector and `end_0`..`end_7` for the stroke selector), as an
-    Arrow table.
+    Arrow table. Stroke sidecars also carry `line_paths`, the parts and vertices used
+    to measure overview coverage. Older stroke sidecars use fixed-ratio spacing.
 
     The build itself never calls this - it keeps the same rows in a DuckDB table and
     ranks them there (`build/stages.py`'s `assign_levels`). This is the same

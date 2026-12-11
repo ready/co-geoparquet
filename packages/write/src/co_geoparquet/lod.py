@@ -18,6 +18,7 @@ was not already spent by the features ranked ahead of it - so each level oversho
 most one feature, on the coarse side, and level 0 is never empty. `level_bytes=None`
 selects the older count ladder instead (cumulative feature counts, `n // ratio**k`).
 Points use screen-cell coverage for the first level, subject to the same raw byte ceiling.
+Stroke builds with automatic spacing measure coverage after the first byte-budgeted level.
 
 The rankings, coarsest first:
 
@@ -41,6 +42,8 @@ import json
 from dataclasses import dataclass
 
 import pyarrow as pa
+
+from . import line_coverage
 
 from .columns import NULL_LEVEL, STROKE_CODE_COLUMN
 
@@ -175,7 +178,7 @@ def renderable_expr(geom):
             f"AND isfinite(ST_Area({geom})) AND isfinite(ST_Length({geom})))")
 
 
-def features_sql(src, geom_col, selector="area", class_column=None):
+def features_sql(src, geom_col, selector="area", class_column=None, *, line_paths=True):
     """Stage 1: one row per feature, in source order, as a SELECT over `src`.
 
     `feature_index` is the row's position in the file. `lon_min`..`lat_max` are its raw
@@ -218,6 +221,12 @@ def features_sql(src, geom_col, selector="area", class_column=None):
             ok = f"(isfinite({lon}) AND isfinite({lat}))"
             extra += (f", CASE WHEN {ok} THEN cogp_qx({lon}) ELSE -1 END AS end_{2 * k}"
                       f", CASE WHEN {ok} THEN cogp_qy({lat}) ELSE -1 END AS end_{2 * k + 1}")
+    carry_paths = selector == "stroke" and line_paths
+    if carry_paths:
+        extra += (", CASE ST_GeometryType(_g)::VARCHAR WHEN 'LINESTRING' THEN [_g::LINESTRING_2D] "
+                  "WHEN 'MULTILINESTRING' "
+                  "THEN list_transform(ST_Dump(_g), lambda part: part.geom::LINESTRING_2D) "
+                  "END AS line_paths")
     # An empty or null geometry's bbox corners are NULL: 0.0 keeps the arithmetic finite,
     # and such a row is unrenderable, so its cx/cy/ext are never used.
     corner = "CASE WHEN {f}({g}) IS NULL OR isnan({f}({g})) THEN 0.0 ELSE {f}({g}) END"
@@ -246,6 +255,7 @@ def features_sql(src, geom_col, selector="area", class_column=None):
                (x0 + x1) // 2 AS cx, (y_at_lat_min + y_at_lat_max) // 2 AS cy,
                greatest(x1 - x0, y_at_lat_min - y_at_lat_max) AS ext,
                renderable, npoints, lon_min, lat_min, lon_max, lat_max, multi
+               {", line_paths" if carry_paths else ""}
                {", length" if selector == "class" else ""}
                {"".join(f", end_{k}" for k in range(8)) if selector == "stroke" else ""}
                {", cls" if selector == "stroke" and class_column is not None else ""}
@@ -559,8 +569,8 @@ def assign(con, features, **kw):
 
 
 def assign_table(con, features, *, selector, class_order=None, n_levels=None, ratio=4,
-                 targets=None, level_bytes=LEVEL_BYTES, level_ratio=LEVEL_RATIO,
-                 oversize_span=None):
+                 targets=None, level_bytes=LEVEL_BYTES, level_ratio=None,
+                 oversize_span=None, line_info=None):
     """Stage 2: write `_cogp_lut` on `con` - one row per feature: `feature_index`,
     `lod_level` (uint8), `hilbert` (int64), `ext` (the quantized extent, for the
     manifest's `max_extent`), and for the stroke selector its stroke code. Returns the
@@ -592,7 +602,11 @@ def assign_table(con, features, *, selector, class_order=None, n_levels=None, ra
         raise ValueError(
             "selector='class' requires class_order: pass the class names in "
             "priority order, coarsest first. There is no default taxonomy.")
+    automatic_strokes = selector == "stroke" and level_ratio is None and n_levels is None
+    level_ratio = LEVEL_RATIO if level_ratio is None else level_ratio
     capped = level_bytes is not None
+    if capped and n_levels is None and level_ratio <= 1:
+        raise ValueError("level_ratio must exceed one for an automatic number of levels")
     if capped and int(level_bytes) <= 0:
         raise ValueError(
             f"level_bytes must be a positive byte budget, got {level_bytes!r}; "
@@ -645,6 +659,7 @@ def assign_table(con, features, *, selector, class_order=None, n_levels=None, ra
         """)
 
     stroke_code = join_code = ""
+    overview = None
     if selector in ("auto", *SPATIAL_AREA_SELECTORS):
         if capped:
             budgets = [level_bytes * level_ratio ** i for i in range(n_levels)]
@@ -707,10 +722,16 @@ def assign_table(con, features, *, selector, class_order=None, n_levels=None, ra
             JOIN _cogp_code c USING (feature_index)
             {"JOIN _cogp_rank r USING (feature_index)" if by_class else ""}
             WHERE f.renderable GROUP BY s.sid"""
-        n_strokes = con.sql(f"SELECT count(*) FROM ({ranked})").fetchall()[0][0]
         order = "srank, code DESC, slen DESC, feature_index"
-        cut(f"SELECT sid AS feature_index, cost, srank, code, slen FROM ({ranked})", order,
-            count_n=n_strokes, counts_as_budgets=True)
+        if (automatic_strokes and capped and total > level_bytes
+                and "line_paths" in con.table("_cogp_features").columns
+                and con.sql("SELECT bool_and(line_paths IS NOT NULL) FROM _cogp_features "
+                            "WHERE renderable").fetchall()[0][0]):
+            overview = line_coverage.assign_strokes(con, ranked, order, level_bytes, oversize_span)
+        else:
+            n_strokes = None if capped else con.sql(f"SELECT count(*) FROM ({ranked})").fetchall()[0][0]
+            cut(f"SELECT sid AS feature_index, cost, srank, code, slen FROM ({ranked})", order,
+                count_n=n_strokes, counts_as_budgets=True)
         # `_cogp_lv` is keyed by stroke here; spread it back over the stroke's members.
         # A stroke with no renderable member was never ranked: the remainder level.
         con.execute(f"""
@@ -738,6 +759,16 @@ def assign_table(con, features, *, selector, class_order=None, n_levels=None, ra
         SELECT lod_level, min({STROKE_CODE_COLUMN}), max({STROKE_CODE_COLUMN}) FROM _cogp_lut
         WHERE lod_level <> {NULL_LEVEL} GROUP BY lod_level ORDER BY lod_level
     """).fetchall() if selector == "stroke" else None
+    if overview is not None and line_info is not None:
+        counts = con.sql(f"""
+            SELECT lod_level, sum(npoints) FROM _cogp_lut JOIN _cogp_features USING (feature_index)
+            WHERE lod_level <> {NULL_LEVEL} GROUP BY lod_level ORDER BY lod_level
+        """).fetchall()
+        cumulative = []
+        for _, count in counts:
+            cumulative.append((cumulative[-1] if cumulative else 0) + count)
+        line_info.update(overview_level=sum(level <= overview for level, _ in counts) - 1,
+                         cumulative_vertices=cumulative)
     _drop_scratch(con, keep="_cogp_lut")
     return None if ranges is None else [[int(a), int(b)] for _, a, b in ranges]
 

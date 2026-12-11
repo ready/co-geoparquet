@@ -219,10 +219,10 @@ def test_level_bytes_none_restores_the_count_ladder(
     assert np.array_equal(lv, want)
 
 
-def test_defaults_are_two_mebibytes_and_ratio_four(tmp_path):
+def test_default_l0_is_two_mebibytes_with_geometry_specific_spacing(tmp_path):
     cfg = _cfg(tmp_path)
     assert cfg.level_bytes == lod.LEVEL_BYTES == 2 * 2**20
-    assert cfg.level_ratio == lod.LEVEL_RATIO == 4
+    assert cfg.level_ratio is None
 
 
 def test_the_header_records_how_the_ladder_was_cut(
@@ -443,3 +443,35 @@ def test_auto_checks_the_interior_when_corner_features_fill_the_bbox(tmp_path):
     assert set(range(4)).issubset(area)
     assert len({centers[i] for i in auto}) > 4 * len({centers[i] for i in area})
     np.testing.assert_array_equal(auto, overview("area-grid"))
+
+
+def test_default_line_coverage_cuts_whole_strokes_and_keeps_the_same_l0(tmp_path):
+    from shapely import LineString, to_wkb
+
+    rows = [to_wkb(LineString([(x, i / 100), (x + 0.5, i / 100)]))
+            for i in range(100) for x in (0, 0.5)]
+    src = _write_geoparquet(tmp_path / "network.parquet", rows)
+    cfg = _cfg(tmp_path, level_bytes=640, oversize_span=None)
+    GeometryPipeline(cfg).build(src)
+    manifest = Manifest.read(cfg.out_manifest)
+    policy = manifest.header["line_lod"]
+    assert policy["cumulative_vertices"] == np.cumsum(
+        [sum(layer.num_values) for layer in manifest.layers]).tolist()
+    assert 0 < policy["overview_level"] < len(manifest.layers) - 1
+    levels = _levels(cfg, src)
+    np.testing.assert_array_equal(levels[::2], levels[1::2])
+    fixed = _cfg(tmp_path, level_bytes=640, level_ratio=4, oversize_span=None)
+    old_levels = _levels(fixed, src)
+    np.testing.assert_array_equal(levels == 0, old_levels == 0)
+    assert len(np.unique(levels)) > len(np.unique(old_levels))
+    GeometryPipeline(fixed).build(src)
+    assert "line_lod" not in Manifest.read(fixed.out_manifest).header
+
+
+def test_line_jump_larger_than_tolerance_gets_its_own_level():
+    from co_geoparquet.line_coverage import boundaries
+
+    hits = np.array([1] * 20 + [2] * 40 + [3] * 20 + [4] * 10 + [5] * 10)
+    ends, overview = boundaries([hits], 1, 5)
+    assert ends == [1, 2, 3, 4, 5]
+    assert ends[overview] == 2

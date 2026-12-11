@@ -89,7 +89,7 @@ uses those counts and the density quota from the first level.
 | `--selector {auto,area,area-grid,area-density,class,stroke}` | `selector=` | by geometry | How features are ranked. Unset, lines get `stroke` and polygons get `auto`. See below |
 | `--class-order A,B,C` | `class_order=` | — | Class names coarsest first; required with `--selector=class` |
 | `--level-bytes N` | `level_bytes=` | `2097152` | Geometry bytes level 0 may hold, which sets the size of the first paint. `0` or `none` selects a count-based ladder |
-| `--level-ratio N` | `level_ratio=` | `4` | How much bigger each level's budget is than the one before it |
+| `--level-ratio N` | `level_ratio=` | coverage for strokes, 4 otherwise | Sets a fixed factor between cumulative byte budgets |
 | `--feature-levels N` | `n_feature_levels=` | as many as needed | Budgeted levels before the remainder level (4 with `--level-bytes none`) |
 | `--target-bytes N` | `target_bytes=` | `262144` | How big one row group may get. Unrelated to `--level-bytes` |
 | `--vertex-err` | `vertex_err=True` | off | Also write the per-vertex `vertex_err` column. See [Vertex importance](/BLG_TREE) |
@@ -148,11 +148,27 @@ for lines.
 ```
 
 `--level-bytes` sets the cut, in **bytes of geometry, not features**. Level 0 takes features
-down the ranking until it holds that many bytes. Each later level gets `--level-ratio` times
-the previous budget; whatever is left lands in a final remainder level. Bytes are used
+down the ranking until it holds that many bytes. With fixed spacing, later budgets grow
+by `--level-ratio` until the file is covered. Bytes are used
 because the reader always fetches all of level 0 for the view, so level 0's byte size is the
 first paint. A feature count would give very different first paints for, say, buildings
 and road segments, which differ a lot in vertices per feature.
+
+By default the stroke selector measures how much linework each ranked stroke adds
+to a 1100 × 820 overview, using square 2 px cells in Web Mercator. The same pass
+tracks a 4× regional and 16× detail view centered on the most populated of 8 × 8
+bins of feature centers, and a second detail view in the most populated
+nonadjacent bin when available. Starting after L0, each level includes the
+largest complete prefix adding at most 15 percentage points of the occupied
+cells in each reference view. A stroke that alone exceeds the tolerance gets its
+own step. Actual transitions vary with camera, line width and feature filtering.
+
+The writer also cuts a level at the last prefix within 60% overview coverage,
+with the byte-budgeted L0 as the minimum. The layers reader uses that level's
+cumulative vertex count at full extent. Zooming into half the projected width
+and height allows four times as many cumulative vertices. The normal visible-row
+budget and optional stroke-code limit can stop earlier. Explicit
+`--level-ratio`, `--feature-levels` or count-based targets use the fixed ladder.
 
 `--target-bytes` closes a **row group**, the unit a reader fetches. It runs after levels are
 decided; the two settings do not affect each other.

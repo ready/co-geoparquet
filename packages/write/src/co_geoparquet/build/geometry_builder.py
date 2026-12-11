@@ -97,7 +97,7 @@ class GeometryBuilder(ArtifactBuilder):
     def _sorted(self, src):
         """Stages 1-3 over `src` (a path or an open `GeoParquetReader`, left open), all on
         the reader's one connection: the per-feature table, its levels, and the spilling
-        sort - no per-feature array leaves DuckDB on the way."""
+        sort. Adaptive stroke spacing streams paths in batches to bounded coverage grids."""
         cfg = self.config
         reader = src if isinstance(src, GeoParquetReader) else GeoParquetReader(
             src, threads=cfg.threads, memory_limit=cfg.memory_limit)
@@ -106,18 +106,21 @@ class GeometryBuilder(ArtifactBuilder):
             check_vertex_err_free(reader.schema.names, cfg.vertex_err)
             selector = (lod.default_selector(reader.geom_type) if cfg.selector in (None, "auto")
                         else cfg.selector)
-            bbox, has_multi = scan_features(reader, selector, self.class_column)
+            line_info = {}
+            bbox, has_multi = scan_features(reader, selector, self.class_column,
+                                            line_paths=cfg.level_bytes is not None and
+                                            cfg.level_ratio is None and cfg.n_feature_levels is None)
             codes = rank(reader.connection, "_cogp_features", selector=selector,
                          n_levels=cfg.n_feature_levels, class_order=cfg.class_order,
                          level_bytes=cfg.level_bytes, level_ratio=cfg.level_ratio,
-                         oversize_span=cfg.oversize_span)
+                         oversize_span=cfg.oversize_span, line_info=line_info)
             batches = stream_sorted(reader.path, "_cogp_lut", con=reader.connection,
                                     batch_size=cfg.batch_size, temp_directory=cfg.spill_dir)
             try:
                 yield SortedInput(
                     batches=batches, bbox=bbox,
                     info={"geom_col": reader.geometry_column, "promote_multi": has_multi,
-                          "level_codes": codes})
+                          "level_codes": codes, "line_lod": line_info})
             finally:
                 batches.close()
                 reader.connection.execute("DROP TABLE IF EXISTS _cogp_lut")
@@ -159,9 +162,12 @@ class GeometryBuilder(ArtifactBuilder):
         codes = run.info["level_codes"]
         head = {"kind": "geometry", "version": "0.2", "order": ORDER,
                 "row_group_size": cfg.row_group_size, "target_bytes": cfg.target_bytes,
-                "level_bytes": cfg.level_bytes, "level_ratio": cfg.level_ratio,
+                "level_bytes": cfg.level_bytes,
+                "level_ratio": lod.LEVEL_RATIO if cfg.level_ratio is None else cfg.level_ratio,
                 "rows": rows, "features": rows,
                 "renderable_features": renderable_rows(groups)}
+        if run.info.get("line_lod"):
+            head.update(level_ratio=None, line_lod=run.info["line_lod"])
         # The stroke selector's per-level code ranges go with `vertex_err`, which they
         # cap: `feature_cap` tells a reader no vertex outranks its stroke.
         middle = {**({VERTEX_ERR_COLUMN: VERTEX_ERR_HEADER} if cfg.vertex_err else {}),
