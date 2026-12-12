@@ -13,9 +13,9 @@ closes. 16 B per vertex is `target_bytes`' own unit (262,144 B = 16,384 vertices
 """
 from dataclasses import dataclass
 
-import numpy as np
 import pyarrow as pa
 
+from .._writer import RowGroupBoundaries
 from ..columns import BYTES_COLUMN, LEVEL_COLUMN
 
 #: Same default as `GeometryConfig.target_bytes`.
@@ -34,30 +34,6 @@ class RowGroup:
     max_extent: int | None = None
 
 
-def find_take(level, byte_per_row, row_group_size, target_bytes, final):
-    """How many of the pending rows to close as the next row group, or `None` when
-    nothing yet forces a close and more rows may still extend it - unless `final`, when
-    whatever is pending is flushed.
-
-    Bytes close AT the row that crosses `target_bytes`, never later, so a row group is
-    never more than one feature's geometry over budget.
-    """
-    n = len(level)
-    forced = []
-    level_diff = np.flatnonzero(level != level[0])
-    if len(level_diff):
-        forced.append(int(level_diff[0]))
-    if target_bytes is not None:
-        over = np.flatnonzero(np.cumsum(byte_per_row) >= target_bytes)
-        if len(over):
-            forced.append(int(over[0]) + 1)
-    if n >= row_group_size:
-        forced.append(row_group_size)
-    if forced:
-        return min(forced)
-    return n if final else None
-
-
 class RowGroupCutter:
     """Cuts a stream of `(level, hilbert)`-sorted tables into row groups.
 
@@ -67,28 +43,34 @@ class RowGroupCutter:
     """
 
     def __init__(self, row_group_size, target_bytes=None):
-        self.row_group_size = row_group_size
         self.target_bytes = target_bytes
-        self._pending = None
+        self._boundaries = RowGroupBoundaries(row_group_size, target_bytes)
+        self._pending = []
 
     def push(self, table):
-        if table.num_rows:
-            self._pending = (table if self._pending is None
-                             else pa.concat_tables([self._pending, table]))
-            yield from self._cut(final=False)
+        if not table.num_rows:
+            return
+        levels = _column_array(table, LEVEL_COLUMN)
+        sizes = _column_array(table, BYTES_COLUMN) if self.target_bytes is not None else None
+        start = 0
+        for end in self._boundaries.push(levels, sizes):
+            if end > start:
+                self._pending.append(table.slice(start, end - start))
+            yield self._take_pending()
+            start = end
+        if start < table.num_rows:
+            self._pending.append(table.slice(start))
 
     def finish(self):
-        yield from self._cut(final=True)
+        self._boundaries.reset()
+        if self._pending:
+            yield self._take_pending()
 
-    def _cut(self, final):
-        while self._pending is not None and self._pending.num_rows:
-            t = self._pending
-            level = t.column(LEVEL_COLUMN).to_numpy(zero_copy_only=False)
-            size = (t.column(BYTES_COLUMN).to_numpy(zero_copy_only=False)
-                    if self.target_bytes is not None else None)
-            take = find_take(level, size, self.row_group_size, self.target_bytes, final)
-            if take is None:
-                return
-            yield t.slice(0, take)
-            self._pending = t.slice(take)
-        self._pending = None
+    def _take_pending(self):
+        tables, self._pending = self._pending, []
+        return tables[0] if len(tables) == 1 else pa.concat_tables(tables)
+
+
+def _column_array(table, name):
+    column = table.column(name)
+    return column.chunk(0) if column.num_chunks == 1 else column.combine_chunks()

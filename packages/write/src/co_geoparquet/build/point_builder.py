@@ -231,6 +231,7 @@ class PointBuilder(ArtifactBuilder):
             batches = _batches_with_actionable_overflow(rows, cfg.batch_rows)
             yield SortedInput(
                 batches=batches, bbox=bbox, geometry_type="Point",
+                source_schema=reader.schema, source_geometry=reader.geometry_column,
                 info={"targets": targets, "renderable": n_good, "null": n_null})
         finally:
             for gen in (batches, rows):

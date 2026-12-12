@@ -1,5 +1,55 @@
 # Changelog
 
+## [0.4.2](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.4.1...co-geoparquet-v0.4.2) (2026-12-12)
+
+
+### Features
+
+* **write:** preserve source metadata in generated artifacts ([#64](https://github.com/ready/co-geoparquet/issues/64)) ([7595699](https://github.com/ready/co-geoparquet/commit/7595699b2e5370530be5e5e863a6f30dad56ea57))
+
+## [0.4.1](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.4.0...co-geoparquet-v0.4.1) (2026-12-12)
+
+
+### Features
+
+* **ci:** add manual recovery publishing for tagged Python releases ([10bc856](https://github.com/ready/co-geoparquet/commit/10bc8567b8d5bc256772a6e8b3e3e1cd0951ca24))
+* **write:** expose the native Rust build to Python callers ([10bc856](https://github.com/ready/co-geoparquet/commit/10bc8567b8d5bc256772a6e8b3e3e1cd0951ca24))
+
+
+### Bug Fixes
+
+* **write:** package portable Python wheels with validated geometry I/O ([#62](https://github.com/ready/co-geoparquet/issues/62)) ([10bc856](https://github.com/ready/co-geoparquet/commit/10bc8567b8d5bc256772a6e8b3e3e1cd0951ca24))
+
+## [0.4.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.3.2...co-geoparquet-v0.4.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **layers:** the `renderer` prop is removed; the layer reports it through onError and otherwise ignores it. Drop @geoarrow/deck.gl-geoarrow and its npm `overrides` entry, and install @deck.gl/layers and @math.gl/geometry if the app does not already have them. A `sublayer` factory that builds GeoArrow layers keeps working if the app installs that package itself.
+
+### Features
+
+* **layers:** add keepPreviousView to keep the last level drawn while the next loads ([6d9340e](https://github.com/ready/co-geoparquet/commit/6d9340e576956a772543c4530363eb83adf18f06))
+* **lod:** add spatial polygon selectors and automatic selection ([6d9340e](https://github.com/ready/co-geoparquet/commit/6d9340e576956a772543c4530363eb83adf18f06))
+
+
+### Bug Fixes
+
+* **layers:** count lines hidden by feature_cap out of loaded features ([6d9340e](https://github.com/ready/co-geoparquet/commit/6d9340e576956a772543c4530363eb83adf18f06))
+* **layers:** trim over-long 206 range responses from dev servers ([6d9340e](https://github.com/ready/co-geoparquet/commit/6d9340e576956a772543c4530363eb83adf18f06))
+* **polygon-lod:** preserve measure names and cap overview bounds at 180/90 ([6d9340e](https://github.com/ready/co-geoparquet/commit/6d9340e576956a772543c4530363eb83adf18f06))
+* **viewer:** skip re-opening the loaded dataset and stop __cogpZoom hanging on plain reads ([6d9340e](https://github.com/ready/co-geoparquet/commit/6d9340e576956a772543c4530363eb83adf18f06))
+
+
+### Performance Improvements
+
+* **layers:** cut zoom-out frame time on large polygon views ([6d9340e](https://github.com/ready/co-geoparquet/commit/6d9340e576956a772543c4530363eb83adf18f06))
+
+
+### Documentation
+
+* **lines:** document adaptive line LOD behavior ([6d9340e](https://github.com/ready/co-geoparquet/commit/6d9340e576956a772543c4530363eb83adf18f06))
+
 ## [0.3.2](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.3.1...co-geoparquet-v0.3.2) (2026-12-10)
 
 

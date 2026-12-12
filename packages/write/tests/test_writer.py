@@ -10,10 +10,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+from co_geoparquet._writer import write_parquet
 from co_geoparquet.columns import NULL_LEVEL
-from co_geoparquet.manifest.spans import _column_span_single, column_spans, make_layer
-from co_geoparquet.io.writer import geoarrow_write_opts, WKB_WRITE_OPTS
+from co_geoparquet.manifest.footer import raw_footer
 from co_geoparquet.manifest.format import FieldSet
+from co_geoparquet.manifest.spans import _column_span_single, column_spans, make_layer
+from co_geoparquet.manifest.thrift import decode_struct
 
 
 def test_null_level_is_255():
@@ -21,47 +23,53 @@ def test_null_level_is_255():
 
 
 @pytest.mark.parametrize("depth", [0, 1, 2, 3])
-def test_geoarrow_opts_split_the_written_coordinate_leaves(tmp_path, depth):
-    """Check the footer because PyArrow silently ignores unmatched encoding paths."""
+def test_geoarrow_writer_splits_the_written_coordinate_leaves(tmp_path, depth):
     geometry_type = pa.struct([("x", pa.float64()), ("y", pa.float64())])
     value = {"x": -118.0, "y": 34.0}
     for _ in range(depth):
         geometry_type = pa.list_(pa.field("vertex", geometry_type))
         value = [value]
 
-    table = pa.table({"geom": pa.array([value], type=geometry_type), "x": [42.0]})
+    table = pa.table({"geometry": pa.array([value], type=geometry_type), "x": [42.0]})
     path = tmp_path / "coords.parquet"
-    pq.write_table(table, path, **geoarrow_write_opts(table.schema, geometry_column="geom"))
+    write_parquet(path, "geoarrow", [table])
 
     group = pq.read_metadata(path).row_group(0)
     leaves = {group.column(i).path_in_schema: group.column(i).encodings
               for i in range(group.num_columns)}
-    prefix = "geom" + ".list.element" * depth
+    prefix = "geometry" + ".list.element" * depth
     assert "BYTE_STREAM_SPLIT" in leaves[f"{prefix}.x"]
     assert "BYTE_STREAM_SPLIT" in leaves[f"{prefix}.y"]
     assert "BYTE_STREAM_SPLIT" not in leaves["x"]
 
 
-def test_geoarrow_opts_refuse_a_schema_with_no_coordinate_leaves():
-    """The failure pyarrow will not give you: an unmatched encoding key is ignored, so
-    this raises rather than writing a silently larger artifact."""
-    import pyarrow as pa
-    import pytest
+def test_geoarrow_writer_refuses_a_schema_without_both_coordinate_leaves(tmp_path):
+    path = tmp_path / "coords.parquet"
+    table = pa.table({"geometry": pa.array([{"x": 1.0}])})
     with pytest.raises(ValueError, match="BYTE_STREAM_SPLIT"):
-        geoarrow_write_opts(pa.schema([("geom", pa.struct([("x", pa.float64())]))]))
+        write_parquet(path, "geoarrow", [table])
+    assert not path.exists()
 
 
-def test_write_opts_carry_zstd_and_v2_pages_without_dictionary():
-    """Dictionary encoding OFF is a correctness requirement, not a size choice: a
-    dictionary page shifts `data_page_offset` away from the chunk start, which is what the
-    manifest's byte ranges address."""
-    import pyarrow as pa
-    geo = geoarrow_write_opts(pa.schema([("geometry",
-                                          pa.struct([("x", pa.float64()), ("y", pa.float64())]))]))
-    for opts in (WKB_WRITE_OPTS, geo):
-        assert opts["compression"] == "zstd"
-        assert opts["use_dictionary"] is False
-        assert opts["data_page_version"] == "2.0"
+@pytest.mark.parametrize("encoding,geom", [
+    ("wkb", pa.array([b"wkb"])),
+    ("geoarrow", pa.array([{"x": 1.0, "y": 2.0}])),
+])
+def test_writer_uses_zstd_and_v2_pages_without_dictionary(tmp_path, encoding, geom):
+    path = tmp_path / "data.parquet"
+    write_parquet(path, encoding, [pa.table({"geometry": geom})])
+    group = pq.read_metadata(path).row_group(0)
+    # The browser reader supports the original TYPE_ORDER union variant.
+    orders = decode_struct(raw_footer(path)).get(7)
+    assert all([field[0] for field in order.fields] == [1] for order in orders.values)
+    with path.open("rb") as source:
+        for i in range(group.num_columns):
+            column = group.column(i)
+            assert column.compression == "ZSTD"
+            assert column.dictionary_page_offset is None
+            source.seek(column.data_page_offset)
+            fields = decode_struct(source.read(column.total_compressed_size))
+            assert fields.get(1) == 3  # PageType.DATA_PAGE_V2
 
 
 def test_make_layer_dtypes_match_the_manifest_field_table():
@@ -118,8 +126,7 @@ def test_make_layer_rejects_a_missing_span_list():
 def _xy_file(path):
     tbl = pa.table({"x": pa.array(np.arange(100, dtype=np.int32)),
                     "y": pa.array(np.arange(100, dtype=np.int32))})
-    with pq.ParquetWriter(path, tbl.schema, **WKB_WRITE_OPTS) as w:
-        w.write_table(tbl, row_group_size=50)
+    write_parquet(path, "wkb", [tbl.slice(0, 50), tbl.slice(50)])
     return pq.ParquetFile(path).metadata
 
 

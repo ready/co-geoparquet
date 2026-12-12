@@ -1,0 +1,47 @@
+[package]
+name = "co-geoparquet-writer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+publish = false
+
+[lib]
+name = "_writer"
+path = "rust/src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+python = ["dep:pyo3", "dep:pyo3-arrow"]
+
+[dependencies]
+anyhow = "1"
+arrow-array = "59"
+arrow-buffer = "59"
+arrow-cast = "59"
+arrow-ipc = "59"
+arrow-schema = "59"
+arrow-select = "59"
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+geo-traits = { version = "0.3", features = ["geo-types"] }
+geo-types = "0.7"
+# 60 writes IEEE float column orders that the current loaders.gl reader cannot decode.
+parquet = { version = "59.1", default-features = false, features = [
+    "arrow", "experimental", "zstd", "snap", "brotli", "flate2-zlib-rs", "lz4",
+] }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py312"], optional = true }
+pyo3-arrow = { version = "0.20", default-features = false, optional = true }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+wkb = "0.9"
+
+[[bin]]
+name = "co-geoparquet"
+path = "rust/src/main.rs"
+
+[profile.release]
+# Stripping through rustc can misalign the Mach-O symbol table on Apple Silicon.
+strip = "none"

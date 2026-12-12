@@ -1,13 +1,9 @@
-"""What a written artifact must look like: its Parquet write options, its `geo` metadata,
-and the input columns it refuses to overwrite.
+"""GeoParquet metadata and the input columns the artifact writer refuses to overwrite."""
+import json
 
-`WKB_WRITE_OPTS` and `geoarrow_write_opts()` are the two Parquet write-option sets, defined
-once here so the two builders cannot drift apart on them. Column names live in
-`columns.py`; reading byte ranges back out of the written file, for the manifest, is
-`manifest/spans.py`.
-"""
 import pyarrow as pa
 
+from .._writer import carried_metadata, output_geo_metadata
 from ..columns import LOD_COLUMN, VERTEX_ERR_COLUMN
 
 
@@ -23,59 +19,9 @@ from ..columns import LOD_COLUMN, VERTEX_ERR_COLUMN
 #: which is what makes one tolerance mean the same thing at every latitude.
 VERTEX_ERR_HEADER = {"encoding": "log2x8", "units": "grid"}
 
-#: Shared Parquet write options for WKB and GeoArrow. A WKB artifact has one
-#: binary leaf, so there is no per-leaf `column_encoding` to set. `geoarrow_write_opts()`
-#: below adds BYTE_STREAM_SPLIT for the two float64 coordinate leaves. Defined once here
-#: rather than per builder, so the two builders can't drift apart on it.
-WKB_WRITE_OPTS = dict(compression="zstd", use_dictionary=False, data_page_version="2.0")
-
 #: The two geometry encodings this writer produces. Checked by every entry point, so it
 #: lives in one place rather than being re-spelled in four.
 VALID_ENCODINGS = ("geoarrow", "wkb")
-
-
-def geoarrow_write_opts(schema, geometry_column="geometry"):
-    """Write float64 coordinate leaves with BYTE_STREAM_SPLIT.
-
-    PyArrow silently ignores encoding options that use unmatched Parquet paths.
-    Derive the paths from the Arrow schema and use the compliant Parquet LIST layout.
-    """
-    leaves = _float_leaf_paths(schema, geometry_column)
-    if not leaves:
-        raise ValueError(
-            f"no float64 coordinate leaves under {geometry_column!r} in the schema "
-            f"about to be written: {schema.names}. BYTE_STREAM_SPLIT could not be "
-            "applied, and pyarrow would accept that silently - refusing instead.")
-    return dict(
-        WKB_WRITE_OPTS,
-        use_compliant_nested_type=True,
-        column_encoding={leaf: "BYTE_STREAM_SPLIT" for leaf in leaves},
-    )
-
-
-def _float_leaf_paths(schema, geometry_column):
-    """Return Parquet paths to float64 leaves under `geometry_column` in schema order."""
-    try:
-        field = schema.field(geometry_column)
-    except KeyError:
-        return []
-
-    out = []
-
-    def walk(f, path):
-        t = f.type
-        if pa.types.is_struct(t):
-            for i in range(t.num_fields):
-                walk(t.field(i), f"{path}.{t.field(i).name}")
-        elif pa.types.is_list(t) or pa.types.is_large_list(t):
-            # The compliant LIST layout always writes list.element, even when
-            # the Arrow value field has a different name.
-            walk(t.value_field, f"{path}.list.element")
-        elif pa.types.is_float64(t):
-            out.append(path)
-
-    walk(field, geometry_column)
-    return out
 
 
 def _check_column_free(names, column, flag):
@@ -174,3 +120,32 @@ def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
                 "encoding": encoding,
                 "geometry_types": list(geometry_types),
                 "bbox": list(bbox)}}}
+
+
+def conform_to_source(table, source_schema, source_geometry):
+    """A row group as written, made faithful to the source it came from.
+
+    `table` is a builder's output: its `geo` metadata holds only what the writer decides
+    (`encoding`, `geometry_types`, `bbox`). This applies the rules the native build uses
+    too (`rust/src/geo_metadata.rs`, through `_writer`), so the two writers cannot drift:
+
+    - `geo`: the source's, every other field copied as is - `crs` (absent stays absent),
+      `edges`, `orientation`, `epoch`, `covering`, and fields no GeoParquet version
+      defines yet.
+    - file metadata: every source key except the ones describing the source's own layout.
+    - attributes: each passthrough column takes its source field back - type and field
+      metadata. The DuckDB pass in between can return an equal value under another type:
+      a dictionary column as plain strings, a `timestamp[tz=UTC]` in the session's zone.
+      The cast restores the source's type without changing a value.
+    """
+    meta = source_schema.metadata or {}
+    own = json.loads(table.schema.metadata[b"geo"])["columns"]["geometry"]
+    source_geo = meta.get(b"geo")
+    geo = output_geo_metadata(source_geo.decode() if source_geo else None, source_geometry,
+                              own["encoding"], own["geometry_types"], own.get("bbox"))
+    carried = carried_metadata({k.decode(): v.decode() for k, v in meta.items()})
+
+    source_names = set(source_schema.names) - {source_geometry}
+    fields = [source_schema.field(f.name) if f.name in source_names else f
+              for f in table.schema]
+    return table.cast(pa.schema(fields)).replace_schema_metadata({**carried, "geo": geo})

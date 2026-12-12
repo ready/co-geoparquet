@@ -196,11 +196,16 @@ Alongside the geometry, the file carries:
 - `vertex_err: list<uint8>`, **only** on a line/polygon artifact built with
   `vertex_err=True` (`--vertex-err`; off by default). See "`vertex_err`" below.
 
-The file carries GeoParquet 1.1 `geo` file metadata: `version: "1.1.0"`,
-`primary_column: "geometry"`, and `columns.geometry.encoding` set to the lowercase family
-name (`"point"`, `"linestring"`, `"polygon"`, …) for GeoArrow or `"WKB"` for WKB
-(`io/writer.py`'s `geo_metadata`). There is no `crs` key: per the GeoParquet spec an
-absent `crs` means OGC:CRS84, which is what the pipeline produces.
+The file carries GeoParquet 1.1 `geo` file metadata, derived from the source's. The
+writer sets only what it changes: `version: "1.1.0"`, `primary_column: "geometry"`, and on
+`columns.geometry` the `encoding` (the lowercase family name - `"point"`, `"linestring"`,
+`"polygon"`, … - for GeoArrow, or `"WKB"`), `geometry_types` and `bbox`. Every other field
+is the source's, copied as is: `crs` (an absent key stays absent, meaning OGC:CRS84; `null`
+stays `null`), `edges`, `orientation`, `epoch`, `covering`, other geometry columns' entries,
+and any field a later GeoParquet version adds. The source's other file metadata keys are
+copied too, except `ARROW:schema` (regenerated) and `pandas` (it describes the source's
+column order and index). Attribute columns keep their source Arrow type and field metadata.
+Both writers apply these rules from one implementation, `rust/src/geo_metadata.rs`.
 
 ### What reads which encoding
 

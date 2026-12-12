@@ -28,9 +28,10 @@ from dataclasses import dataclass, field
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .._writer import PARQUET_CODEC, write_parquet
 from ..columns import (BYTES_COLUMN, EXTENT_COLUMN, HILBERT_COLUMN, LEVEL_COLUMN,
                        LOD_COLUMN, NULL_LEVEL)
-from ..io.writer import VALID_ENCODINGS, WKB_WRITE_OPTS, geoarrow_write_opts
+from ..io.writer import VALID_ENCODINGS, conform_to_source
 from ..manifest.format import FieldSet, Manifest
 from ..manifest.spans import ArtifactSpans, make_layer
 from .rowgroup import RowGroup, RowGroupCutter
@@ -46,10 +47,13 @@ class SortedInput:
     bbox, and whatever the builder's own hooks need later (`info`)."""
     batches: object
     bbox: list
+    #: The source's Arrow schema and geometry column: the output keeps its attribute
+    #: types, its file metadata and every `geo` field the writer does not decide
+    #: (`io.writer.conform_to_source`).
+    source_schema: pa.Schema
+    source_geometry: str
     geometry_type: str | None = None
     info: dict = field(default_factory=dict)
-    #: Set by the write: the Parquet compression codec it used.
-    codec: str | None = None
 
 
 class ArtifactBuilder:
@@ -97,11 +101,6 @@ class ArtifactBuilder:
     def writes_vertex_err(self):
         return False
 
-    def _write_options(self, schema):
-        if self.config.encoding == "geoarrow":
-            return geoarrow_write_opts(schema)
-        return WKB_WRITE_OPTS
-
     def _header(self, run, groups, spans):
         """The header's builder-specific keys, as `(head, middle)`: what comes before
         `parquet`, and what comes between `lod_column` and the attribute and footer-free
@@ -136,7 +135,7 @@ class ArtifactBuilder:
                   **({"lod_column": True} if cfg.lod_column else {}),
                   **middle,
                   **spans.attribute_header(),
-                  **spans.footer_free_header(run.bbox, [run.geometry_type], run.codec),
+                  **spans.footer_free_header(run.bbox, [run.geometry_type], PARQUET_CODEC),
                   # Last: by far the largest value, and the least interesting to a reader
                   # of the JSON.
                   **spans.supplied_footer_header()}
@@ -153,31 +152,28 @@ class ArtifactBuilder:
     def _write(self, run):
         """Cut the sorted batches into row groups and write them: one `RowGroup` each."""
         cutter = RowGroupCutter(self.config.row_group_size, self._target_bytes())
-        writer, groups, written = None, [], 0
+        groups = []
 
-        def chunks():
+        def prepared_groups():
             for batch in run.batches:
                 if batch.num_rows:
                     yield from cutter.push(self._prepare(pa.Table.from_batches([batch]), run))
             yield from cutter.finish()
 
-        for chunk in chunks():
-            hilbert = chunk.column(HILBERT_COLUMN).to_numpy(zero_copy_only=False)
-            extent = (int(chunk.column(EXTENT_COLUMN).to_numpy(zero_copy_only=False).max())
-                      if EXTENT_COLUMN in chunk.column_names else None)
-            level = int(chunk.column(LEVEL_COLUMN)[0].as_py())
-            out = self._output(chunk, run)
-            if writer is None:
-                options = self._write_options(out.schema)
-                run.codec = options["compression"]
-                writer = pq.ParquetWriter(self.out_parquet, out.schema, **options)
-            writer.write_table(out, row_group_size=len(out))
-            groups.append(RowGroup(level, int(hilbert[0]), int(hilbert[-1]),
-                                   written, len(out), extent))
-            written += len(out)
-        if writer is None:
-            raise ValueError("no rows to write: the input stream was empty")
-        writer.close()
+        def output_groups():
+            written = 0
+            for chunk in prepared_groups():
+                hilbert = chunk.column(HILBERT_COLUMN)
+                extent = (int(chunk.column(EXTENT_COLUMN).to_numpy(zero_copy_only=False).max())
+                          if EXTENT_COLUMN in chunk.column_names else None)
+                level = chunk.column(LEVEL_COLUMN)[0].as_py()
+                out = self._output(chunk, run)
+                groups.append(RowGroup(level, hilbert[0].as_py(), hilbert[-1].as_py(),
+                                       written, len(out), extent))
+                written += len(out)
+                yield out
+
+        write_parquet(self.out_parquet, self.config.encoding, output_groups())
         return groups
 
     def _output(self, chunk, run):
@@ -190,7 +186,8 @@ class ArtifactBuilder:
                                       for n in out.column_names])
         else:
             out = out.drop_columns([LEVEL_COLUMN])
-        return self._geometry(out, run)
+        return conform_to_source(self._geometry(out, run), run.source_schema,
+                                 run.source_geometry)
 
     def _layers(self, groups, spans):
         """One manifest layer per level, from its row groups. The NULL_LEVEL tail -
