@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.2](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.4.1...co-geoparquet-v0.4.2) (2026-12-12)
+
+
+### Features
+
+* **write:** preserve source metadata in generated artifacts ([#64](https://github.com/ready/co-geoparquet/issues/64)) ([7595699](https://github.com/ready/co-geoparquet/commit/7595699b2e5370530be5e5e863a6f30dad56ea57))
+
 ## [0.4.1](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.4.0...co-geoparquet-v0.4.1) (2026-12-12)
 
 
