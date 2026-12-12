@@ -13,7 +13,8 @@ use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet::schema::types::{SchemaDescriptor, Type};
 use serde_json::{Value, json};
 
-use crate::{output_file::OutputFile, sidecar::ManifestWriter};
+use crate::output_file::OutputFile;
+use crate::sidecar::{ManifestWriter, RawManifest};
 
 use super::spatial::NULL_LEVEL;
 
@@ -174,6 +175,64 @@ pub(super) fn write(
     Ok(levels)
 }
 
+/// Adds (or replaces) `parquet_bytes` and `footer` in the existing manifest at `manifest`,
+/// from the Parquet file `parquet` beside it, without rebuilding the artifact. Returns
+/// the new header. Only the JSON header changes: the magic and the layer stream are
+/// copied verbatim, so embedding twice gives the same bytes.
+pub fn embed_footer(parquet: &Path, manifest: &Path) -> Result<Value> {
+    let name = |path: &Path| path.file_name().unwrap_or_default().display().to_string();
+    ensure!(
+        parquet.is_file() && manifest.is_file(),
+        "need both {} and {}",
+        name(parquet),
+        name(manifest)
+    );
+    let mut raw = RawManifest::read(manifest)?;
+    let mut header: Value = serde_json::from_slice(&raw.header)
+        .with_context(|| format!("{}: header is not JSON", name(manifest)))?;
+    let object = header
+        .as_object_mut()
+        .with_context(|| format!("{}: header is not a JSON object", name(manifest)))?;
+
+    // The columns a build keeps in the footer (see `write` above), read back off the header.
+    let mut keep = HashSet::from(["geometry"]);
+    if object.get("vertex_err").is_some_and(truthy) {
+        keep.insert("vertex_err");
+    }
+    let attributes = object.get("attributes").and_then(Value::as_array);
+    keep.extend(
+        attributes
+            .into_iter()
+            .flatten()
+            .filter_map(|a| a.get("name").and_then(Value::as_str)),
+    );
+
+    let file = File::open(parquet)?;
+    let length = file.metadata()?.len();
+    let reader = SerializedFileReader::new(file)?;
+    let footer = trimmed_footer(reader.metadata(), &keep)?;
+    object.insert("parquet_bytes".into(), json!(length));
+    object.insert(
+        "footer".into(),
+        json!(base64::engine::general_purpose::STANDARD.encode(footer)),
+    );
+    raw.header = serde_json::to_vec(&header)?;
+    raw.write(manifest)?;
+    Ok(header)
+}
+
+/// Python's truthiness for a JSON value, the rule the Python pipeline used for header flags.
+fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
 fn geometry_span(rg: &RowGroupMetaData, leaves: &[usize]) -> Result<(u64, u64, i64)> {
     let first = rg.column(leaves[0]);
     let (offset, mut length) = first.byte_range();
@@ -242,11 +301,19 @@ fn trimmed_footer(metadata: &ParquetMetaData, keep: &HashSet<&str>) -> Result<Ve
                         .build()
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            RowGroupMetaData::builder(projected.clone())
+            // Copied as the file has them, like every field the trim does not clear, so
+            // the bytes match the Python pipeline's trim (`manifest/footer.py`).
+            let mut builder = RowGroupMetaData::builder(projected.clone())
                 .set_column_metadata(columns)
                 .set_num_rows(group.num_rows())
-                .set_total_byte_size(group.total_byte_size())
-                .build()
+                .set_total_byte_size(group.total_byte_size());
+            if let Some(offset) = group.file_offset() {
+                builder = builder.set_file_offset(offset);
+            }
+            if let Some(ordinal) = group.ordinal() {
+                builder = builder.set_ordinal(ordinal);
+            }
+            builder.build()
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let file = FileMetaData::new(

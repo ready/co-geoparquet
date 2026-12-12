@@ -75,6 +75,12 @@ jobs:
         run: python -m pytest -q
         working-directory: packages/write
 
+      # `uv.lock` records the package's own version; release-please bumps it with
+      # `pyproject.toml` (release-please-config.json). A lock that disagrees fails here.
+      - name: Check uv.lock
+        run: python -m pip install uv && uv lock --check
+        working-directory: packages/write
+
   # The wheel and sdist as PyPI would receive them (manylinux tag, twine check, installed
   # alone). Release builds every platform; a PR builds Linux x86_64 only.
   write-wheels:

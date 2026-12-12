@@ -10,6 +10,8 @@ mod spill;
 mod stream;
 mod strokes;
 
+pub use manifest::embed_footer;
+
 use std::num::NonZeroUsize;
 use std::path::Path;
 

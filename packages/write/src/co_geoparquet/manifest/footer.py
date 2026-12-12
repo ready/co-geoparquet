@@ -30,7 +30,6 @@ absent keys omitted, so a hyparquet-based reader can use the emitted list as a
 `FileMetaData.schema` verbatim.
 """
 import base64
-import gzip
 import json
 import os
 import struct
@@ -214,8 +213,9 @@ def geometry_leaf_paths(md, column="geometry"):
 _FMD_SCHEMA, _FMD_ROW_GROUPS, _FMD_KEY_VALUE, _FMD_COLUMN_ORDERS = 2, 4, 5, 7
 #: SchemaElement
 _SE_NAME, _SE_NUM_CHILDREN = 4, 5
-#: RowGroup: `sorting_columns` indexes the FULL file's leaves, so it cannot survive a trim.
-_RG_COLUMNS, _RG_SORTING_COLUMNS = 1, 4
+#: RowGroup: `sorting_columns` indexes the FULL file's leaves, so it cannot survive a trim;
+#: `total_compressed_size` is recomputed over the kept chunks.
+_RG_COLUMNS, _RG_SORTING_COLUMNS, _RG_TOTAL_COMPRESSED = 1, 4, 6
 #: ColumnChunk: `meta_data`, and the page-index locations a trimmed footer clears (the
 #: index stays in the file; a reader that wants it reads the file's own footer).
 _CC_META = 3
@@ -225,6 +225,7 @@ _CC_INDEX = (4, 5, 6, 7)
 #: `geospatial_statistics`. Statistics are most of a production footer's bytes, and a
 #: viewport reader never consults them: the manifest's Hilbert ranges do that job.
 _CMD_PATH = 3
+_CMD_TOTAL_COMPRESSED = 7
 _CMD_STATS = (12, 13, 14, 15, 16, 17)
 #: KeyValue
 _KV_KEY = 1
@@ -270,8 +271,10 @@ def trimmed_footer(path, keep):
 
     Kept, in file order: the root (its `num_children` rewritten) and the schema subtree of
     each column in `keep`; per row group, the column chunks of those columns' leaves, with
-    statistics, bloom-filter and page-index locations cleared; `column_orders` for those
-    leaves; the `geo` key-value entry. Everything a reader needs to locate and decode the
+    statistics, bloom-filter and page-index locations cleared, and the row group's
+    `total_compressed_size` summed over those chunks; `column_orders` for those leaves; the
+    `geo` key-value entry. The native writer trims the same way (`native/manifest.rs`), so
+    both produce the same bytes. Everything a reader needs to locate and decode the
     kept columns' pages -- offsets, sizes, `num_values`, codec, encodings -- is copied
     unchanged, as is each row group's own `num_rows`, so row-group order and row numbering
     match the file exactly. Every other field, including ones newer than this code, is
@@ -310,6 +313,9 @@ def trimmed_footer(path, keep):
         elif positions != kept_positions:
             raise ValueError(f"{os.path.basename(path)}: row groups disagree on column layout")
         chunks.values = [chunks.values[i] for i in positions]
+        if rg.get(_RG_TOTAL_COMPRESSED) is not None:
+            rg.set(_RG_TOTAL_COMPRESSED, sum(cc.get(_CC_META).get(_CMD_TOTAL_COMPRESSED)
+                                             for cc in chunks.values))
 
     orders = fmd.get(_FMD_COLUMN_ORDERS)
     if orders is not None and kept_positions is not None:
@@ -345,29 +351,13 @@ def embed_footer(parquet_path, manifest_path=None):
     """Add (or replace) `parquet_bytes` and `footer` in an existing manifest, from the
     Parquet beside it, without rebuilding the artifact. Returns the new header.
 
-    Only the JSON header changes: the magic and every layer's bytes are copied through
-    verbatim, and the result is gzipped the way `Manifest.write` does it (no MTIME, no
-    FNAME), so embedding twice is a no-op and nothing a reader already used moves.
+    The native writer does the work (`native::embed_footer`): only the JSON header
+    changes, the magic and every layer's bytes are copied through verbatim, and the
+    result is gzipped with no MTIME or FNAME, so embedding twice is a no-op.
     """
-    from .format import Manifest  # format.py imports nothing from here; kept local anyway
+    from .._writer import embed_footer as _embed
 
     parquet_path = str(parquet_path)
     if manifest_path is None:
         manifest_path = os.path.splitext(parquet_path)[0] + ".gpqm"
-    with gzip.open(manifest_path, "rb") as fh:
-        raw = fh.read()
-    if raw[:8] != Manifest.MAGIC:
-        raise ValueError(f"{os.path.basename(str(manifest_path))} is not a gpqm manifest")
-    (hdr_len,) = struct.unpack_from("<I", raw, 8)
-    header = json.loads(raw[12:12 + hdr_len])
-    rest = raw[12 + hdr_len:]
-    header.pop("parquet_bytes", None)
-    header.pop("footer", None)
-    header.update(footer_header(parquet_path, manifest_footer_columns(header)))
-    hdr = json.dumps(header, separators=(",", ":")).encode()
-    body = Manifest.MAGIC + struct.pack("<I", len(hdr)) + hdr + rest
-    with open(manifest_path, "wb") as out:
-        with gzip.GzipFile(filename="", fileobj=out, mode="wb", compresslevel=9,
-                           mtime=0) as fh:
-            fh.write(body)
-    return header
+    return json.loads(_embed(parquet_path, str(manifest_path)))
