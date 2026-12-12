@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.1](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.5.0...co-geoparquet-v0.5.1) (2026-12-12)
+
+
+### Features
+
+* **write:** add inspect and embed-footer to the native CLI ([649feae](https://github.com/ready/co-geoparquet/commit/649feae1628d21763ad324431381b62ba2c53ad3))
+
+
+### Bug Fixes
+
+* **release:** stop re-releasing layers as 2.0.0-beta.0 and bump uv.lock with each release ([649feae](https://github.com/ready/co-geoparquet/commit/649feae1628d21763ad324431381b62ba2c53ad3))
+* **write:** make Rust and Python writers produce identical artifacts ([649feae](https://github.com/ready/co-geoparquet/commit/649feae1628d21763ad324431381b62ba2c53ad3))
+
 ## [0.5.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.4.2...co-geoparquet-v0.5.0) (2026-12-12)
 
 
