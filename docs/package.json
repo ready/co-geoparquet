@@ -11,5 +11,10 @@
   "devDependencies": {
     "vitepress": "1.6.4"
   },
-  "license": "MIT"
+  "license": "MIT",
+  "overrides": {
+    "vite": "^6.4.4",
+    "esbuild": "^0.25.0",
+    "source-map-js": "^1.2.2"
+  }
 }
