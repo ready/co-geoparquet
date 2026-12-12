@@ -92,10 +92,17 @@ fn writer_options(
         .schema_root("schema")
         .convert(schema)?;
 
-    let metadata = schema
+    // Every key the caller put on the schema: the caller decides what the output carries
+    // (`geo_metadata::carried_metadata`). Sorted, so the footer bytes do not depend on
+    // HashMap order. `ARROW:schema` is the ArrowWriter's own.
+    let mut metadata: Vec<_> = schema
         .metadata()
-        .get("geo")
-        .map(|geo| vec![KeyValue::new("geo".to_owned(), Some(geo.clone()))]);
+        .iter()
+        .filter(|(key, _)| key.as_str() != "ARROW:schema")
+        .map(|(key, value)| KeyValue::new(key.clone(), Some(value.clone())))
+        .collect();
+    metadata.sort_by(|a, b| a.key.cmp(&b.key));
+    let metadata = (!metadata.is_empty()).then_some(metadata);
     let mut properties = WriterProperties::builder()
         .set_writer_version(WriterVersion::PARQUET_2_0)
         .set_compression(Compression::ZSTD(ZstdLevel::default()))

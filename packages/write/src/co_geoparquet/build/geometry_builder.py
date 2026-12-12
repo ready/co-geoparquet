@@ -118,7 +118,8 @@ class GeometryBuilder(ArtifactBuilder):
                                     batch_size=cfg.batch_size, temp_directory=cfg.spill_dir)
             try:
                 yield SortedInput(
-                    batches=batches, bbox=bbox,
+                    batches=batches, bbox=bbox, source_schema=reader.schema,
+                    source_geometry=reader.geometry_column,
                     info={"geom_col": reader.geometry_column, "promote_multi": has_multi,
                           "level_codes": codes, "line_lod": line_info})
             finally:

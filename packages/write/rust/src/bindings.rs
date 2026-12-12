@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::io;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
@@ -11,6 +12,7 @@ use pyo3_arrow::{PyArray, PyTable};
 
 use clap::Parser;
 
+use crate::geo_metadata;
 use crate::native::{self, BuildOptions};
 use crate::output_file::OutputFile;
 use crate::parquet_file::{CODEC, GeometryEncoding, ParquetArtifactWriter, WriteError};
@@ -144,6 +146,33 @@ fn native_build(
     Ok((result.rows, result.row_groups, result.levels))
 }
 
+/// The output's `geo` metadata as JSON: the source's (`source_geo`, JSON or `None`) with
+/// only the writer-owned fields replaced. See `geo_metadata::output_geo`.
+#[pyfunction]
+#[pyo3(signature = (source_geo, source_column, encoding, geometry_types, bbox = None))]
+fn output_geo_metadata(
+    source_geo: Option<&str>,
+    source_column: &str,
+    encoding: &str,
+    geometry_types: Vec<String>,
+    bbox: Option<[f64; 4]>,
+) -> PyResult<String> {
+    let source = source_geo
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|error| PyValueError::new_err(format!("source geo metadata: {error}")))?
+        .unwrap_or_default();
+    let types: Vec<&str> = geometry_types.iter().map(String::as_str).collect();
+    let geo = geo_metadata::output_geo(&source, source_column, encoding, &types, bbox);
+    Ok(geo.to_string())
+}
+
+/// The source file metadata the output keeps, as `{key: value}` strings.
+#[pyfunction]
+fn carried_metadata(source: HashMap<String, String>) -> HashMap<String, String> {
+    geo_metadata::carried_metadata(&source)
+}
+
 fn parquet_error(error: WriteError) -> PyErr {
     match error {
         WriteError::Io(error) => error.into(),
@@ -159,5 +188,7 @@ fn _writer(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(write_parquet, module)?)?;
     module.add_function(wrap_pyfunction!(write_manifest, module)?)?;
     module.add_function(wrap_pyfunction!(native_build, module)?)?;
+    module.add_function(wrap_pyfunction!(output_geo_metadata, module)?)?;
+    module.add_function(wrap_pyfunction!(carried_metadata, module)?)?;
     Ok(())
 }

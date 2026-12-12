@@ -31,7 +31,7 @@ import pyarrow.parquet as pq
 from .._writer import PARQUET_CODEC, write_parquet
 from ..columns import (BYTES_COLUMN, EXTENT_COLUMN, HILBERT_COLUMN, LEVEL_COLUMN,
                        LOD_COLUMN, NULL_LEVEL)
-from ..io.writer import VALID_ENCODINGS
+from ..io.writer import VALID_ENCODINGS, conform_to_source
 from ..manifest.format import FieldSet, Manifest
 from ..manifest.spans import ArtifactSpans, make_layer
 from .rowgroup import RowGroup, RowGroupCutter
@@ -47,6 +47,11 @@ class SortedInput:
     bbox, and whatever the builder's own hooks need later (`info`)."""
     batches: object
     bbox: list
+    #: The source's Arrow schema and geometry column: the output keeps its attribute
+    #: types, its file metadata and every `geo` field the writer does not decide
+    #: (`io.writer.conform_to_source`).
+    source_schema: pa.Schema
+    source_geometry: str
     geometry_type: str | None = None
     info: dict = field(default_factory=dict)
 
@@ -181,7 +186,8 @@ class ArtifactBuilder:
                                       for n in out.column_names])
         else:
             out = out.drop_columns([LEVEL_COLUMN])
-        return self._geometry(out, run)
+        return conform_to_source(self._geometry(out, run), run.source_schema,
+                                 run.source_geometry)
 
     def _layers(self, groups, spans):
         """One manifest layer per level, from its row groups. The NULL_LEVEL tail -

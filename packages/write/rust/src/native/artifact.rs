@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use crate::{
+    geo_metadata,
     parquet_file::{CODEC, ParquetArtifactWriter},
     row_groups::GroupBoundaries,
 };
@@ -49,6 +50,7 @@ impl PreparedArtifact<'_> {
             manifest_path,
             Layout {
                 source: &input.schema,
+                geometry_column: input.schema.field(input.geometry).name(),
                 attributes,
                 rows: input.rows,
                 renderable: features.iter().filter(|f| f.renderable).count(),
@@ -122,6 +124,8 @@ impl PreparedArtifact<'_> {
 
 pub(super) struct Layout<'a> {
     pub source: &'a Schema,
+    /// The source's geometry column: its `geo` entry becomes the output's.
+    pub geometry_column: &'a str,
     pub attributes: &'a [usize],
     pub rows: usize,
     pub renderable: usize,
@@ -152,6 +156,8 @@ pub(super) struct ArtifactWriter<'a> {
     fields: Vec<FieldRef>,
     names: Vec<String>,
     geo: String,
+    /// Source file metadata carried to the output (`geo_metadata::carried_metadata`).
+    metadata: HashMap<String, String>,
     writer: Option<(SchemaRef, ParquetArtifactWriter)>,
     groups: Vec<Group>,
     rows_written: usize,
@@ -168,6 +174,7 @@ impl<'a> ArtifactWriter<'a> {
         let staged_manifest = manifest_stage.path().join("manifest.gpqm");
         let Layout {
             source,
+            geometry_column,
             attributes,
             kind,
             bounds,
@@ -178,11 +185,20 @@ impl<'a> ArtifactWriter<'a> {
             Encoding::Geoarrow => kind.name().to_ascii_lowercase(),
             Encoding::Wkb => "WKB".into(),
         };
-        let geo = serde_json::to_string(&json!({
-            "version":"1.1.0", "primary_column":"geometry", "columns":{"geometry":{
-                "encoding": geo_encoding, "geometry_types": [kind.name()], "bbox": bounds,
-            }},
-        }))?;
+        let source_geo = source
+            .metadata()
+            .get("geo")
+            .map(|geo| serde_json::from_str::<Value>(geo))
+            .transpose()?
+            .unwrap_or_default();
+        let geo = serde_json::to_string(&geo_metadata::output_geo(
+            &source_geo,
+            geometry_column,
+            &geo_encoding,
+            &[kind.name()],
+            Some(*bounds),
+        ))?;
+        let metadata = geo_metadata::carried_metadata(source.metadata());
         let names = attributes
             .iter()
             .filter_map(|&i| {
@@ -223,6 +239,7 @@ impl<'a> ArtifactWriter<'a> {
             fields,
             names,
             geo,
+            metadata,
             writer: None,
             groups: Vec::new(),
             rows_written: 0,
@@ -279,10 +296,9 @@ impl<'a> ArtifactWriter<'a> {
                     geometry.data_type().clone(),
                     true,
                 )));
-                let schema = Arc::new(Schema::new_with_metadata(
-                    fields,
-                    HashMap::from([("geo".to_owned(), self.geo.clone())]),
-                ));
+                let mut metadata = self.metadata.clone();
+                metadata.insert("geo".to_owned(), self.geo.clone());
+                let schema = Arc::new(Schema::new_with_metadata(fields, metadata));
                 let writer =
                     ParquetArtifactWriter::new(&self.staged_parquet, schema.clone(), encoding)?;
                 self.writer.insert((schema, writer))

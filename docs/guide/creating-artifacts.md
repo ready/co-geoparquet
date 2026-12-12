@@ -31,6 +31,10 @@ co-geoparquet assumes lon/lat degrees (OGC:CRS84 / EPSG:4326). Reproject before 
 e.g. in DuckDB: ST_Transform(geom, 'EPSG:3857', 'EPSG:4326').
 ```
 
+The output keeps the source's CRS declaration and its other `geo` fields as written, along
+with every attribute column's type and the file's custom metadata. See
+[the format](/FORMAT) for exactly what the writer sets.
+
 Converting from another format is up to you. In DuckDB, with the `spatial` extension loaded:
 
 ```sql

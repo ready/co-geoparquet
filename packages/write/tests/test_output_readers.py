@@ -15,6 +15,7 @@ import json
 import geopandas
 import numpy as np
 import pyarrow as pa
+import pyarrow.compute  # noqa: F401  (pa.compute)
 import pyarrow.parquet as pq
 import pytest
 import shapely
@@ -73,15 +74,69 @@ def _geometries(kind):
     return out
 
 
+#: The source's GeoParquet column metadata, beyond what the writer itself decides
+#: (`encoding`, `geometry_types`, `bbox`). Everything here must reach the output unchanged,
+#: including keys no GeoParquet version defines yet: the writer passes them through rather
+#: than knowing them, so a spec revision needs no writer change.
+SOURCE_COLUMN_META = {
+    "crs": None,                              # filled with EPSG:4326 PROJJSON below
+    "edges": "planar",
+    "orientation": "counterclockwise",
+    "epoch": 2021.5,
+    "covering": {"bbox": {"xmin": ["bbox", "xmin"], "ymin": ["bbox", "ymin"],
+                          "xmax": ["bbox", "xmax"], "ymax": ["bbox", "ymax"]}},
+    "x-future-column-field": {"nested": [1, 2, 3]},
+}
+SOURCE_FILE_META = {"x-future-file-field": "kept"}
+SOURCE_SCHEMA_META = {b"x-custom": b"kept as written"}
+
+
+def _crs():
+    import pyproj
+    return pyproj.CRS.from_epsg(4326).to_json_dict()
+
+
+def _attributes(geometries):
+    """Typed attribute columns, with nulls, that must reach the output unchanged."""
+    n = len(geometries)
+    nulls = [i % 7 == 0 for i in range(n)]
+    bounds = shapely.bounds(np.asarray(geometries, dtype=object))
+    return {
+        "name": pa.array([f"f{i}" for i in range(n)]),
+        "i32": pa.array([None if z else i for i, z in enumerate(nulls)], pa.int32()),
+        "i64": pa.array([i * 10**12 for i in range(n)], pa.int64()),
+        "f64": pa.array([None if z else i / 3 for i, z in enumerate(nulls)], pa.float64()),
+        "label": pa.array([None if z else f"label {i % 5}" for i, z in enumerate(nulls)]),
+        "flag": pa.array([i % 2 == 0 for i in range(n)], pa.bool_()),
+        "seen": pa.array([None if z else 1_600_000_000_000_000 + i
+                          for i, z in enumerate(nulls)], pa.timestamp("us", tz="UTC")),
+        "day": pa.array([18000 + i for i in range(n)], pa.date32()),
+        "tags": pa.array([None if z else [i, i + 1] for i, z in enumerate(nulls)],
+                         pa.list_(pa.int16())),
+        "props": pa.array([{"a": i, "b": str(i)} for i in range(n)],
+                          pa.struct([("a", pa.int64()), ("b", pa.string())])),
+        "kind": pa.array([["x", "y", "z"][i % 3] for i in range(n)]).dictionary_encode(),
+        "bbox": pa.StructArray.from_arrays(
+            [pa.array(bounds[:, j], pa.float64()) for j in range(4)],
+            names=["xmin", "ymin", "xmax", "ymax"]),
+    }
+
+
 def _source(path, geometries):
-    """A plain GeoParquet 1.1 input: WKB geometry, `geo` metadata, one attribute."""
+    """A GeoParquet 1.1 input: WKB geometry, full `geo` metadata, typed attributes."""
     geometry_type = geometries[0].geom_type
     wkb = pa.array(shapely.to_wkb(np.asarray(geometries, dtype=object)), type=pa.binary())
-    geo = {"version": "1.1.0", "primary_column": "geometry",
-           "columns": {"geometry": {"encoding": "WKB", "crs": None,
-                                    "geometry_types": [geometry_type]}}}
-    table = pa.table({"geometry": wkb, "name": [f"f{i}" for i in range(len(geometries))]})
-    pq.write_table(table.replace_schema_metadata({b"geo": json.dumps(geo).encode()}), path)
+    column = {"encoding": "WKB", "geometry_types": [geometry_type],
+              **SOURCE_COLUMN_META, "crs": _crs()}
+    geo = {"version": "1.1.0", "primary_column": "geometry", **SOURCE_FILE_META,
+           "columns": {"geometry": column}}
+    table = pa.table({"geometry": wkb, **_attributes(geometries)})
+    schema = table.schema.set(
+        table.schema.get_field_index("label"),
+        table.schema.field("label").with_metadata({b"description": b"field metadata"}))
+    table = table.cast(schema)
+    pq.write_table(table.replace_schema_metadata(
+        {b"geo": json.dumps(geo).encode(), **SOURCE_SCHEMA_META}), path)
 
 
 def _build_python(source, parquet, manifest, encoding):
@@ -120,7 +175,7 @@ def artifact(request, sources, tmp_path_factory):
     tmp = tmp_path_factory.mktemp(f"{writer}_{kind}_{encoding}")
     parquet, manifest = tmp / "out.parquet", tmp / "out.gpqm"
     WRITERS[writer](source, parquet, manifest, encoding)
-    return {"parquet": parquet, "manifest": manifest, "kind": kind,
+    return {"parquet": parquet, "manifest": manifest, "kind": kind, "source": source,
             "encoding": encoding, "expected": expected}
 
 
@@ -156,9 +211,50 @@ def test_output_is_well_formed_geoparquet(artifact):
     assert artifact["manifest"].stat().st_size > 0
 
 
+def test_source_geo_metadata_is_carried_through(artifact):
+    """Only the fields the writer decides (`version`, `encoding`, `geometry_types`, `bbox`)
+    differ from the source; every other `geo` field, known or not, is copied as is."""
+    owned = {"encoding", "geometry_types", "bbox"}
+    source = json.loads(pq.read_schema(artifact["source"]).metadata[b"geo"])
+    output = json.loads(pq.read_schema(artifact["parquet"]).metadata[b"geo"])
+    assert {k: v for k, v in output.items() if k not in ("version", "columns")} == \
+        {k: v for k, v in source.items() if k not in ("version", "columns")}
+    src_col = source["columns"]["geometry"]
+    out_col = output["columns"]["geometry"]
+    assert {k: v for k, v in out_col.items() if k not in owned} == \
+        {k: v for k, v in src_col.items() if k not in owned}
+
+
+def test_source_file_metadata_is_carried_through(artifact):
+    metadata = pq.read_schema(artifact["parquet"]).metadata
+    for key, value in SOURCE_SCHEMA_META.items():
+        assert metadata.get(key) == value, key
+
+
+def test_attributes_are_unchanged(artifact):
+    """Every source column other than the geometry reaches the output with the same Arrow
+    type, field metadata and values, feature for feature."""
+    source = pq.read_table(artifact["source"]).drop_columns(["geometry"])
+    output = pq.read_table(artifact["parquet"]).select(source.column_names)
+    for field in source.schema:
+        assert output.schema.field(field.name).equals(field, check_metadata=True), field.name
+    # Values compared decoded: a dictionary's own layout (which values, in what order) is
+    # an encoding detail no reader sees; its type is already checked above.
+    source, output = _decoded(source.sort_by("name")), _decoded(output.sort_by("name"))
+    for name in source.column_names:
+        assert output[name].equals(source[name]), f"{name} values differ"
+
+
+def _decoded(table):
+    return table.cast(pa.schema(
+        [f.with_type(f.type.value_type) if pa.types.is_dictionary(f.type) else f
+         for f in table.schema]))
+
+
 def test_geopandas_reads_back_the_source_geometry(artifact):
     gdf = geopandas.read_parquet(artifact["parquet"])
     assert gdf.geometry.name == "geometry"
+    assert gdf.crs is not None and gdf.crs.equals("EPSG:4326")
     _assert_same_features(artifact["expected"], gdf["name"], gdf.geometry)
 
 

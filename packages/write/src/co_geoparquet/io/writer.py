@@ -1,4 +1,9 @@
 """GeoParquet metadata and the input columns the artifact writer refuses to overwrite."""
+import json
+
+import pyarrow as pa
+
+from .._writer import carried_metadata, output_geo_metadata
 from ..columns import LOD_COLUMN, VERTEX_ERR_COLUMN
 
 
@@ -115,3 +120,32 @@ def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
                 "encoding": encoding,
                 "geometry_types": list(geometry_types),
                 "bbox": list(bbox)}}}
+
+
+def conform_to_source(table, source_schema, source_geometry):
+    """A row group as written, made faithful to the source it came from.
+
+    `table` is a builder's output: its `geo` metadata holds only what the writer decides
+    (`encoding`, `geometry_types`, `bbox`). This applies the rules the native build uses
+    too (`rust/src/geo_metadata.rs`, through `_writer`), so the two writers cannot drift:
+
+    - `geo`: the source's, every other field copied as is - `crs` (absent stays absent),
+      `edges`, `orientation`, `epoch`, `covering`, and fields no GeoParquet version
+      defines yet.
+    - file metadata: every source key except the ones describing the source's own layout.
+    - attributes: each passthrough column takes its source field back - type and field
+      metadata. The DuckDB pass in between can return an equal value under another type:
+      a dictionary column as plain strings, a `timestamp[tz=UTC]` in the session's zone.
+      The cast restores the source's type without changing a value.
+    """
+    meta = source_schema.metadata or {}
+    own = json.loads(table.schema.metadata[b"geo"])["columns"]["geometry"]
+    source_geo = meta.get(b"geo")
+    geo = output_geo_metadata(source_geo.decode() if source_geo else None, source_geometry,
+                              own["encoding"], own["geometry_types"], own.get("bbox"))
+    carried = carried_metadata({k.decode(): v.decode() for k, v in meta.items()})
+
+    source_names = set(source_schema.names) - {source_geometry}
+    fields = [source_schema.field(f.name) if f.name in source_names else f
+              for f in table.schema]
+    return table.cast(pa.schema(fields)).replace_schema_metadata({**carried, "geo": geo})
