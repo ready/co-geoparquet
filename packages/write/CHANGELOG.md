@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.4.1](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.4.0...co-geoparquet-v0.4.1) (2026-12-12)
+
+
+### Features
+
+* **ci:** add manual recovery publishing for tagged Python releases ([10bc856](https://github.com/ready/co-geoparquet/commit/10bc8567b8d5bc256772a6e8b3e3e1cd0951ca24))
+* **write:** expose the native Rust build to Python callers ([10bc856](https://github.com/ready/co-geoparquet/commit/10bc8567b8d5bc256772a6e8b3e3e1cd0951ca24))
+
+
+### Bug Fixes
+
+* **write:** package portable Python wheels with validated geometry I/O ([#62](https://github.com/ready/co-geoparquet/issues/62)) ([10bc856](https://github.com/ready/co-geoparquet/commit/10bc8567b8d5bc256772a6e8b3e3e1cd0951ca24))
+
 ## [0.4.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-v0.3.2...co-geoparquet-v0.4.0) (2026-12-11)
 
 
