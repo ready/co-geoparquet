@@ -13,6 +13,14 @@ name: release
 on:
   push:
     branches: [master]
+  # Re-publishes an existing co-geoparquet tag to PyPI (e.g. after a failed publish), without
+  # release-please. Only the Python jobs run.
+  workflow_dispatch:
+    inputs:
+      python_tag:
+        description: Existing co-geoparquet tag to publish, e.g. co-geoparquet-v0.4.0
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -24,6 +32,7 @@ concurrency:
 
 jobs:
   release-please:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     outputs:
       layers_release: ${{ steps.rp.outputs['packages/layers--release_created'] }}
@@ -85,26 +94,34 @@ jobs:
         run: npm publish --tag next
         working-directory: packages/layers
 
-  # Publishes to pypi.org through PyPI trusted publishing: the `co-geoparquet` project's
-  # publisher settings on pypi.org trust THIS workflow file in ready/co-geoparquet, running
-  # in the `pypi` environment, and the publish action trades the job's OIDC token
-  # (`id-token: write`) for a short-lived upload token. No PyPI token is stored here.
-  # Renaming this file or the environment breaks publishing until the publisher is updated.
-  # The same wheel and sdist are attached to the GitHub Release first.
-  publish-python:
+  # Which co-geoparquet tag, if any, this run publishes: the one release-please just created,
+  # or the tag given to a manual run.
+  python-release:
     needs: release-please
-    if: needs.release-please.outputs.write_release == 'true'
+    if: >-
+      always() && (github.event_name == 'workflow_dispatch'
+      || needs.release-please.outputs.write_release == 'true')
     runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/project/co-geoparquet/
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - id: tag
+        env:
+          TAG: ${{ inputs.python_tag || needs.release-please.outputs.write_tag }}
+        run: |
+          [[ "$TAG" == co-geoparquet-v* ]] || { echo "::error::not a co-geoparquet tag: $TAG"; exit 1; }
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  # A release with a failing test is not published; fix forward and cut a patch release.
+  test-python:
+    needs: python-release
+    runs-on: ubuntu-latest
     permissions:
-      contents: write
-      id-token: write
+      contents: read
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release-please.outputs.write_tag }}
+          ref: ${{ needs.python-release.outputs.tag }}
 
       - uses: actions/setup-python@v5
         with:
@@ -113,29 +130,53 @@ jobs:
 
       - name: Install
         run: |
-          python -m pip install --upgrade pip build twine
+          python -m pip install --upgrade pip
           python -m pip install -e "packages/write[dev]"
 
-      # A release with a failing test is not published; fix forward and cut a patch release.
       - name: Test
         run: python -m pytest -q
         working-directory: packages/write
 
-      - name: Build wheel and sdist
-        run: |
-          python -m build --outdir dist
-          twine check --strict dist/*
-        working-directory: packages/write
+  wheels-python:
+    needs: python-release
+    uses: ./.github/workflows/python-wheels.yml
+    with:
+      ref: ${{ needs.python-release.outputs.tag }}
+      all-platforms: true
+
+  # Publishes to pypi.org through PyPI trusted publishing: the `co-geoparquet` project's
+  # publisher settings on pypi.org trust THIS workflow file in ready/co-geoparquet, running
+  # in the `pypi` environment, and the publish action trades the job's OIDC token
+  # (`id-token: write`) for a short-lived upload token. No PyPI token is stored here.
+  # Renaming this file or the environment breaks publishing until the publisher is updated.
+  # Trusted publishing must run in this workflow, not in the reusable one that builds.
+  # The same wheels and sdist are attached to the GitHub Release first.
+  publish-python:
+    needs: [python-release, test-python, wheels-python]
+    if: always() && needs.test-python.result == 'success' && needs.wheels-python.result == 'success'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/co-geoparquet/
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       # Before the PyPI step: that step writes attestation files into dist/, which do not
-      # belong on the release.
+      # belong on the release. `--clobber` replaces same-named files only; a stale asset with
+      # another name (such as a rejected `linux_x86_64` wheel) has to be deleted by hand.
       - name: Attach to the release
-        run: gh release upload "$TAG" packages/write/dist/* --clobber
+        run: gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.release-please.outputs.write_tag }}
+          TAG: ${{ needs.python-release.outputs.tag }}
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: packages/write/dist/
+          packages-dir: dist/
