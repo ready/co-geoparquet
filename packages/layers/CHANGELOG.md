@@ -1,59 +1,5 @@
 # Changelog
 
-## [2.0.0-beta.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v2.0.0-beta.0...co-geoparquet-layers-v2.0.0-beta.0) (2026-12-12)
-
-
-### ⚠ BREAKING CHANGES
-
-* **layers:** draw every geometry with deck.gl's own layers, ([#43](https://github.com/ready/co-geoparquet/issues/43))
-* **layers:** the `renderer` prop is removed; the layer reports it through onError and otherwise ignores it. Drop @geoarrow/deck.gl-geoarrow and its npm `overrides` entry, and install @deck.gl/layers and @math.gl/geometry if the app does not already have them. A `sublayer` factory that builds GeoArrow layers keeps working if the app installs that package itself.
-
-### Features
-
-* **layers:** add keepPreviousView to keep the last level drawn while the next loads ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-* **layers:** draw every geometry with deck.gl's own layers, ([#43](https://github.com/ready/co-geoparquet/issues/43)) ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-* **lod:** add spatial polygon selectors and automatic selection ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-
-
-### Bug Fixes
-
-* **layers:** count lines hidden by feature_cap out of loaded features ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-* **layers:** trim over-long 206 range responses from dev servers ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-* **polygon-lod:** preserve measure names and cap overview bounds at 180/90 ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-* **viewer:** skip re-opening the loaded dataset and stop __cogpZoom hanging on plain reads ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-
-
-### Performance Improvements
-
-* **layers:** cut zoom-out frame time on large polygon views ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-
-## [2.0.0-beta.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v2.0.0-beta.0...co-geoparquet-layers-v2.0.0-beta.0) (2026-12-12)
-
-
-### ⚠ BREAKING CHANGES
-
-* **layers:** draw every geometry with deck.gl's own layers, ([#43](https://github.com/ready/co-geoparquet/issues/43))
-* **layers:** the `renderer` prop is removed; the layer reports it through onError and otherwise ignores it. Drop @geoarrow/deck.gl-geoarrow and its npm `overrides` entry, and install @deck.gl/layers and @math.gl/geometry if the app does not already have them. A `sublayer` factory that builds GeoArrow layers keeps working if the app installs that package itself.
-
-### Features
-
-* **layers:** add keepPreviousView to keep the last level drawn while the next loads ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-* **layers:** draw every geometry with deck.gl's own layers, ([#43](https://github.com/ready/co-geoparquet/issues/43)) ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-* **lod:** add spatial polygon selectors and automatic selection ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-
-
-### Bug Fixes
-
-* **layers:** count lines hidden by feature_cap out of loaded features ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-* **layers:** trim over-long 206 range responses from dev servers ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-* **polygon-lod:** preserve measure names and cap overview bounds at 180/90 ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-* **viewer:** skip re-opening the loaded dataset and stop __cogpZoom hanging on plain reads ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-
-
-### Performance Improvements
-
-* **layers:** cut zoom-out frame time on large polygon views ([3f920bd](https://github.com/ready/co-geoparquet/commit/3f920bd4e0d5ee9edf35aec797566d9b001af677))
-
 ## [2.0.0-beta.0](https://github.com/ready/co-geoparquet/compare/co-geoparquet-layers-v0.3.0...co-geoparquet-layers-v2.0.0-beta.0) (2026-12-11)
 
 
