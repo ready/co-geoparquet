@@ -122,6 +122,20 @@ def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
                 "bbox": list(bbox)}}}
 
 
+def _element_named(t):
+    """`t` with every list child field named `element`, Arrow's default.
+
+    GeoArrow's list nesting carries child names (`rings`, `vertices`, ...) that depend on
+    which decoder built the array; they reach the file only through the `ARROW:schema`
+    entry, not the Parquet schema. One fixed name keeps a build's bytes independent of
+    the decode path, and equal to the native writer's, which uses Arrow's default.
+    """
+    if pa.types.is_list(t):
+        child = t.value_field
+        return pa.list_(child.with_name("element").with_type(_element_named(child.type)))
+    return t
+
+
 def conform_to_source(table, source_schema, source_geometry):
     """A row group as written, made faithful to the source it came from.
 
@@ -146,6 +160,8 @@ def conform_to_source(table, source_schema, source_geometry):
     carried = carried_metadata({k.decode(): v.decode() for k, v in meta.items()})
 
     source_names = set(source_schema.names) - {source_geometry}
-    fields = [source_schema.field(f.name) if f.name in source_names else f
+    fields = [source_schema.field(f.name) if f.name in source_names
+              else f.with_type(_element_named(f.type)) if f.name == "geometry"
+              else f
               for f in table.schema]
     return table.cast(pa.schema(fields)).replace_schema_metadata({**carried, "geo": geo})

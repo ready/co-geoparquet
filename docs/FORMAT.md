@@ -137,7 +137,8 @@ group; otherwise `ParquetSource` makes one one-byte request to learn it. The siz
 tie the footer to the bytes it describes: a replaced object fails as a stale footer
 instead of being decoded against old offsets.
 
-The trim (`manifest/footer.py`'s `trimmed_footer`):
+The trim (`manifest/footer.py`'s `trimmed_footer`, and the same rules in the native
+writer's `native/manifest.rs`; both produce the same bytes):
 
 - **Schema:** the root, with `num_children` rewritten, plus the top-level subtrees of the
   geometry column, `vertex_err` when present, and every column named in `attributes`.
@@ -147,7 +148,8 @@ The trim (`manifest/footer.py`'s `trimmed_footer`):
   (offsets, sizes, `num_values`, codec, encodings, the row group's `num_rows`) is copied
   unchanged. Cleared: `statistics`, `encoding_stats`, `size_statistics`,
   `geospatial_statistics`, the bloom-filter location, the column/offset index locations,
-  and `sorting_columns` (it indexes the full file's leaves).
+  and `sorting_columns` (it indexes the full file's leaves). Each row group's
+  `total_compressed_size` is the sum over its kept column chunks.
 - **`column_orders`:** trimmed to the kept leaves.
 - **Key-value metadata:** `geo` only. `ARROW:schema` is dropped, since it would name
   columns the trimmed footer no longer has.

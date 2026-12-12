@@ -7,9 +7,9 @@ Both subcommands are thin shells. `build` does argument parsing and reporting
 only; every option maps straight onto a `BuildConfig`/`PointConfig`/
 `GeometryConfig` field (see `pipeline.py`) and is forwarded, unmodified, into
 `co_geoparquet.build()` — which already knows how to pick PointPipeline vs
-GeometryPipeline, validate the config, and run it. `inspect` reads a `.gpqm` via
-`co_geoparquet.manifest.format.Manifest.read` and formats what is already there; it
-computes nothing new.
+GeometryPipeline, validate the config, and run it. `inspect` and `embed-footer`
+call the native writer (`_writer.inspect_manifest`, `_writer.embed_footer`), the same
+code the Rust `co-geoparquet` binary runs, so both print the same text.
 
 Option coverage, against the dataclass fields in `pipeline.py`:
 
@@ -42,14 +42,13 @@ duplicate that check, only formats the message (see `main`).
 """
 import argparse
 import base64
-import gzip
 import sys
 import warnings
 from pathlib import Path
 
+from ._writer import inspect_manifest
 from .lod import SELECTOR_NAMES
 from .manifest.footer import embed_footer
-from .manifest.format import Manifest
 from .pipeline import build as _build
 
 _EXPECTED_ERRORS = (FileNotFoundError, ValueError, TypeError)
@@ -273,89 +272,11 @@ def _cmd_build(args, out=None):
     return 0
 
 
-def _format_str(fmt_bytes):
-    if fmt_bytes == Manifest.MAGIC:
-        return "GPQM3 (delta+varint)"
-    return repr(fmt_bytes)
-
-
 def _cmd_inspect(args, out=None):
     out = sys.stdout if out is None else out
     if not args.manifest.exists():
         raise FileNotFoundError(f"manifest file not found: {args.manifest}")
-
-    with gzip.open(args.manifest, "rb") as fh:
-        magic = fh.read(8)
-    m = Manifest.read(args.manifest)
-    disk_bytes = args.manifest.stat().st_size
-    total_rows = sum(int(l.row_count.sum()) for l in m.layers)
-
-    print(f"file          {args.manifest}", file=out)
-    print(f"format        {_format_str(magic)}", file=out)
-    print(f"on disk       {disk_bytes:,} B gzipped", file=out)
-    print(f"layers        {len(m.layers)}", file=out)
-    print(f"row groups    {sum(len(l.row_count) for l in m.layers):,}", file=out)
-    print(f"total rows    {total_rows:,}", file=out)
-    print(f"encoding      {m.header.get('encoding', 'geoarrow')}", file=out)
-    print(file=out)
-
-    print("header:", file=out)
-    for k, v in m.header.items():
-        # `parquet_schema` is a list of a dozen-odd thrift schema elements - the
-        # one header value that is structural rather than scalar. Summarised to
-        # its leaf columns, which is what a reader actually looks at; the raw
-        # list would bury every other key.
-        if k == "parquet_schema" and isinstance(v, list):
-            leaves = ", ".join(f"{e.get('name')} {e.get('type')}"
-                               for e in v if e.get("type"))
-            v = f"{len(v)} elements, leaves: {leaves}"
-        # `footer` is kilobytes to megabytes of base64: its decoded size is the news.
-        if k == "footer" and isinstance(v, str):
-            v = f"{len(base64.b64decode(v)):,} B trimmed Parquet footer (base64)"
-        print(f"  {k:<18} {v}", file=out)
-    print(file=out)
-
-    for li, layer in enumerate(m.layers):
-        n = len(layer.row_count)
-        rows = int(layer.row_count.sum())
-        row_start_end = (int(layer.row_start[0]), int(layer.row_start[-1] + layer.row_count[-1]))
-        # 0.2 writes one span for both encodings, so the layer arrays no longer
-        # tell them apart - the header's `encoding` key does.
-        kind = m.header.get("encoding", "geoarrow")
-        extras = []
-        if layer.has_num_values():
-            extras.append("num_values")
-        if layer.has_extent():
-            extras.append("dilated-extent")
-        if layer.has_verr():
-            extras.append("vertex-err")
-        extras_str = f", {'/'.join(extras)}" if extras else ""
-        print(f"-- layer L{li}: {n} row groups, {rows:,} rows "
-              f"(rows {row_start_end[0]:,}..{row_start_end[1]:,}, {kind}{extras_str})", file=out)
-        show = list(range(min(args.rows, n)))
-        if n > args.rows:
-            show.append(n - 1)
-        prev = None
-        for i in show:
-            if prev is not None and i != prev + 1:
-                print(f"   ...  ({i - prev - 1} row groups omitted)", file=out)
-            off, length = int(layer.byte_offset_geom[i]), int(layer.byte_length_geom[i])
-            nv = (f"  values {int(layer.num_values[i]):>8,}"
-                  if layer.has_num_values() else "")
-            # Printed as the range it addresses, since that is how a reader uses
-            # it: the vertex_err chunk ends where the geometry span begins.
-            vr = (f"  verr {off - int(layer.byte_length_verr[i]):,}"
-                  f"+{int(layer.byte_length_verr[i]):,}"
-                  if layer.has_verr() else "")
-            print(f"   rg {i:>5}  hilbert_start {int(layer.hilbert_start[i]):>20,}  "
-                  f"row_start {int(layer.row_start[i]):>10,}  "
-                  f"rows {int(layer.row_count[i]):>8,}  "
-                  f"geom {off:,}+{length:,}{nv}{vr}", file=out)
-            prev = i
-        print(f"   end        hilbert_start {int(layer.hilbert_start[-1]):>20,}  <- sentinel",
-              file=out)
-        print(file=out)
-
+    print(inspect_manifest(args.manifest, args.rows), end="", file=out)
     return 0
 
 

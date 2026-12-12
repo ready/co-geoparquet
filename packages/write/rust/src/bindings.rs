@@ -12,12 +12,12 @@ use pyo3_arrow::{PyArray, PyTable};
 
 use clap::Parser;
 
-use crate::geo_metadata;
 use crate::native::{self, BuildOptions};
 use crate::output_file::OutputFile;
 use crate::parquet_file::{CODEC, GeometryEncoding, ParquetArtifactWriter, WriteError};
 use crate::row_groups::GroupBoundaries;
 use crate::sidecar::ManifestWriter;
+use crate::{geo_metadata, inspect};
 
 #[pyclass(module = "co_geoparquet._writer")]
 struct RowGroupBoundaries(GroupBoundaries);
@@ -146,6 +146,24 @@ fn native_build(
     Ok((result.rows, result.row_groups, result.levels))
 }
 
+/// `co-geoparquet inspect`'s summary of the manifest at `path`.
+#[pyfunction]
+#[pyo3(signature = (path, rows = 8))]
+fn inspect_manifest(py: Python<'_>, path: PathBuf, rows: usize) -> PyResult<String> {
+    py.detach(|| inspect::inspect(&path, rows))
+        .map_err(|error| PyValueError::new_err(format!("{error:#}")))
+}
+
+/// Adds (or replaces) the supplied-footer keys in the manifest beside `parquet`. Returns
+/// the new header as JSON. See `native::embed_footer`.
+#[pyfunction]
+fn embed_footer(py: Python<'_>, parquet: PathBuf, manifest: PathBuf) -> PyResult<String> {
+    let header = py
+        .detach(|| native::embed_footer(&parquet, &manifest))
+        .map_err(|error| PyValueError::new_err(format!("{error:#}")))?;
+    Ok(header.to_string())
+}
+
 /// The output's `geo` metadata as JSON: the source's (`source_geo`, JSON or `None`) with
 /// only the writer-owned fields replaced. See `geo_metadata::output_geo`.
 #[pyfunction]
@@ -190,5 +208,7 @@ fn _writer(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(native_build, module)?)?;
     module.add_function(wrap_pyfunction!(output_geo_metadata, module)?)?;
     module.add_function(wrap_pyfunction!(carried_metadata, module)?)?;
+    module.add_function(wrap_pyfunction!(inspect_manifest, module)?)?;
+    module.add_function(wrap_pyfunction!(embed_footer, module)?)?;
     Ok(())
 }
