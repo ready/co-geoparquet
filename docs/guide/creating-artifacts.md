@@ -22,8 +22,10 @@ also a CLI flag; the tables below list both.
 
 The input must be **GeoParquet in lon/lat degrees** (OGC:CRS84 / EPSG:4326), with its
 geometry in WKB or a GeoArrow encoding. For GeoArrow input, the build reads a
-[temporary WKB copy](#temporary-files). The build reads the file's `geo` metadata and
-rejects a declared CRS it cannot use:
+[temporary WKB copy](#temporary-files). GeoParquet 2.0 input works too: a WKB column with
+Parquet's own GEOMETRY or GEOGRAPHY type, with or without `geo` metadata. The build
+checks the CRS in the file's `geo` metadata and on that column type, and rejects one it
+cannot use:
 
 ```
 co-geoparquet: error: input CRS {'id': {'authority': 'EPSG', 'code': 3857}} is not supported:
@@ -31,7 +33,8 @@ co-geoparquet assumes lon/lat degrees (OGC:CRS84 / EPSG:4326). Reproject before 
 e.g. in DuckDB: ST_Transform(geom, 'EPSG:3857', 'EPSG:4326').
 ```
 
-The output keeps the source's CRS declaration and its other `geo` fields as written, along
+A GEOGRAPHY column's edge algorithm becomes the output's `edges` (`"spherical"` by
+default). The output keeps the source's CRS declaration and its other `geo` fields as written, along
 with every attribute column's type and the file's custom metadata. See
 [the format](/FORMAT) for exactly what the writer sets.
 

@@ -52,6 +52,8 @@ class SortedInput:
     #: (`io.writer.conform_to_source`).
     source_schema: pa.Schema
     source_geometry: str
+    #: `GeoParquetReader.source_geo`: the source's `geo` JSON, completed from Parquet.
+    source_geo: str
     geometry_type: str | None = None
     info: dict = field(default_factory=dict)
 
@@ -187,7 +189,7 @@ class ArtifactBuilder:
         else:
             out = out.drop_columns([LEVEL_COLUMN])
         return conform_to_source(self._geometry(out, run), run.source_schema,
-                                 run.source_geometry)
+                                 run.source_geometry, run.source_geo)
 
     def _layers(self, groups, spans):
         """One manifest layer per level, from its row groups. The NULL_LEVEL tail -

@@ -167,6 +167,20 @@ fn output_geo_metadata(
     Ok(geo.to_string())
 }
 
+/// The source's `geo` metadata for `column` as JSON (`"null"` when it has none), completed
+/// from the Parquet geospatial logical type and checked. See `geo_metadata::source_geo`.
+#[pyfunction]
+fn source_geo_metadata(py: Python<'_>, path: PathBuf, column: &str) -> PyResult<String> {
+    let geo = py.detach(|| -> Result<_, String> {
+        let file = std::fs::File::open(&path).map_err(|error| error.to_string())?;
+        let reader = parquet::file::reader::SerializedFileReader::new(file)
+            .map_err(|error| error.to_string())?;
+        geo_metadata::source_geo(parquet::file::reader::FileReader::metadata(&reader), column)
+    });
+    geo.map(|geo| geo.to_string())
+        .map_err(PyValueError::new_err)
+}
+
 /// The source file metadata the output keeps, as `{key: value}` strings.
 #[pyfunction]
 fn carried_metadata(source: HashMap<String, String>) -> HashMap<String, String> {
@@ -190,5 +204,6 @@ fn _writer(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(native_build, module)?)?;
     module.add_function(wrap_pyfunction!(output_geo_metadata, module)?)?;
     module.add_function(wrap_pyfunction!(carried_metadata, module)?)?;
+    module.add_function(wrap_pyfunction!(source_geo_metadata, module)?)?;
     Ok(())
 }

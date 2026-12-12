@@ -34,6 +34,7 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from .. import lod
+from .._writer import source_geo_metadata
 from .duckdb import connect as _connect
 from .geometry import GeoArrowGeometry
 
@@ -190,6 +191,10 @@ class GeoParquetReader:
             self.schema.names, self.schema.metadata, geometry_column,
             wkb_fallback=True)
         _check_crs(self.schema.metadata, self.geometry_column)
+        #: The source's `geo` metadata as the writer reads it: completed from the Parquet
+        #: GEOMETRY/GEOGRAPHY logical type (GeoParquet 2.0), whose CRS this also checks.
+        #: The same rules as the native build (`rust/src/geo_metadata.rs`).
+        self.source_geo = source_geo_metadata(str(path), self.geometry_column)
 
     @property
     def connection(self):

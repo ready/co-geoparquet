@@ -119,7 +119,7 @@ class GeometryBuilder(ArtifactBuilder):
             try:
                 yield SortedInput(
                     batches=batches, bbox=bbox, source_schema=reader.schema,
-                    source_geometry=reader.geometry_column,
+                    source_geometry=reader.geometry_column, source_geo=reader.source_geo,
                     info={"geom_col": reader.geometry_column, "promote_multi": has_multi,
                           "level_codes": codes, "line_lod": line_info})
             finally:

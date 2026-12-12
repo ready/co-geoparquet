@@ -237,7 +237,7 @@ def features_sql(src, geom_col, selector="area", class_column=None, *, line_path
     return f"""
         WITH s AS (
             SELECT file_row_number AS feature_index, * EXCLUDE (file_row_number),
-                   ST_GeomFromWKB("{geom_col}") AS {g}
+                   ST_GeomFromWKB("{geom_col}"::BLOB) AS {g}
             FROM read_parquet('{src}', file_row_number = true)
         ), q AS (
             SELECT feature_index, {lod_input} AS lod_input,

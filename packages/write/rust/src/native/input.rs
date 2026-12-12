@@ -18,6 +18,7 @@ pub(super) struct Input {
     pub batches: Vec<RecordBatch>,
     pub geometry: usize,
     pub native: Option<Kind>,
+    pub geo: Value,
     pub starts: Vec<usize>,
     pub rows: usize,
 }
@@ -26,6 +27,8 @@ pub(super) struct Source {
     pub schema: SchemaRef,
     pub geometry: usize,
     pub native: Option<Kind>,
+    /// The source's `geo` metadata, completed and checked (`geo_metadata::source_geo`).
+    pub geo: Value,
 }
 
 impl Source {
@@ -48,14 +51,9 @@ impl Source {
             .or_else(|| schema.index_of("wkb").ok())
             .context("no GeoParquet geometry column found")?;
         let name = schema.field(primary).name();
+        let geo =
+            crate::geo_metadata::source_geo(reader.metadata(), name).map_err(anyhow::Error::msg)?;
         let metadata = &geo["columns"][name];
-        let crs = &metadata["crs"];
-        if !crs.is_null() {
-            ensure!(
-                supported_crs(crs),
-                "input CRS is not supported: expected OGC:CRS84 or EPSG:4326"
-            );
-        }
         let mut native = None;
         if let Some(encoding) = metadata["encoding"]
             .as_str()
@@ -71,6 +69,7 @@ impl Source {
                 schema,
                 geometry: primary,
                 native,
+                geo,
             },
             reader,
         ))
@@ -115,6 +114,7 @@ impl Input {
                 schema,
                 geometry,
                 native,
+                geo,
             },
             reader,
         ) = Source::open(path)?;
@@ -135,6 +135,7 @@ impl Input {
             batches,
             geometry,
             native,
+            geo,
             starts,
             rows,
         })
@@ -232,23 +233,4 @@ fn attribute_indices(
         attributes.push(index);
     }
     Ok(attributes)
-}
-
-fn supported_crs(crs: &Value) -> bool {
-    if let Some(crs) = crs.as_str() {
-        return ["CRS84", "4326"].iter().any(|marker| crs.contains(marker));
-    }
-    if crs["type"] == "ProjectedCRS" {
-        return false;
-    }
-    if let Some(id) = crs["id"].as_object() {
-        let authority = id.get("authority").and_then(Value::as_str);
-        let code = id.get("code").unwrap_or(&Value::Null);
-        return match authority {
-            Some("OGC") => code == "CRS84",
-            Some("EPSG") => code == "4326" || code == 4326,
-            _ => false,
-        };
-    }
-    crs["type"] == "GeographicCRS" && crs["name"].as_str().is_some_and(|s| s.contains("WGS 84"))
 }

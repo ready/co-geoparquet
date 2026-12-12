@@ -46,7 +46,7 @@ def _check_source(reader):
     path = str(reader.path).replace("'", "''")
     other = reader.connection.sql(f"""
         SELECT count(*) FROM read_parquet('{path}')
-        WHERE ST_GeometryType(ST_GeomFromWKB("{reader.geometry_column}"))::VARCHAR <> 'POINT'
+        WHERE ST_GeometryType(ST_GeomFromWKB("{reader.geometry_column}"::BLOB))::VARCHAR <> 'POINT'
     """).fetchall()[0][0]
     if other:
         # An artifact is one family by construction: the manifest declares one geometry
@@ -103,7 +103,7 @@ class PointSource:
 
     def sql(self):
         src = str(self.path).replace("'", "''")
-        g = f'ST_GeomFromWKB("{self.geometry_column}")'
+        g = f'ST_GeomFromWKB("{self.geometry_column}"::BLOB)'
         return f"""
             WITH s AS (
                 SELECT file_row_number AS _pos,
@@ -232,6 +232,7 @@ class PointBuilder(ArtifactBuilder):
             yield SortedInput(
                 batches=batches, bbox=bbox, geometry_type="Point",
                 source_schema=reader.schema, source_geometry=reader.geometry_column,
+                source_geo=reader.source_geo,
                 info={"targets": targets, "renderable": n_good, "null": n_null})
         finally:
             for gen in (batches, rows):

@@ -92,6 +92,7 @@ pub(super) fn build(
         Layout {
             source: &source.schema,
             geometry_column: source.schema.field(source.geometry).name(),
+            source_geo: &source.geo,
             attributes: &attributes,
             rows: stats.rows,
             renderable: stats.renderable,

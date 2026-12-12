@@ -8,9 +8,16 @@
 //! stays `null`), `edges`, `orientation`, `epoch`, `covering`, other geometry columns, and
 //! any field a later GeoParquet version adds. Supporting a new spec field therefore needs
 //! no change here unless the writer starts changing what that field describes.
+//!
+//! The source side is [`source_geo`]: the source's `geo` metadata, completed from what the
+//! Parquet file itself declares about the geometry column (GeoParquet 2.0 puts the CRS and,
+//! for GEOGRAPHY, the edge algorithm on the column's logical type, and a file may carry
+//! only that), and checked for a CRS the writer cannot use.
 
 use std::collections::HashMap;
 
+use parquet::basic::LogicalType;
+use parquet::file::metadata::ParquetMetaData;
 use serde_json::{Map, Value, json};
 
 /// The GeoParquet version the output conforms to. It describes the file the writer
@@ -56,6 +63,118 @@ pub fn output_geo(
     out.insert("primary_column".into(), json!(GEOMETRY_COLUMN));
     out.insert("columns".into(), Value::Object(columns));
     Value::Object(out)
+}
+
+/// The source's `geo` value for `column`, as the writer should read it.
+///
+/// Starts from the file's `geo` metadata (`Value::Null` when it has none). When the column
+/// has the Parquet GEOMETRY or GEOGRAPHY logical type, its CRS is checked like a `geo`
+/// one, and a GEOGRAPHY column's edge algorithm becomes `edges` unless `geo` already says.
+/// A logical-type CRS is not copied into `geo`: GeoParquet 1.1 requires PROJJSON there, and
+/// the only CRSs accepted - OGC:CRS84 and EPSG:4326 - mean what an absent `crs` means.
+///
+/// Errors when either declares a CRS other than OGC:CRS84 / EPSG:4326: the writer assumes
+/// lon/lat degrees and would otherwise mislabel projected coordinates.
+pub fn source_geo(metadata: &ParquetMetaData, column: &str) -> Result<Value, String> {
+    let file = metadata.file_metadata();
+    let kv: HashMap<&str, &str> = file
+        .key_value_metadata()
+        .into_iter()
+        .flatten()
+        .filter_map(|kv| Some((kv.key.as_str(), kv.value.as_deref()?)))
+        .collect();
+    let mut geo = match kv.get("geo") {
+        Some(raw) => serde_json::from_str::<Value>(raw)
+            .map_err(|error| format!("source geo metadata is not JSON: {error}"))?,
+        None => Value::Null,
+    };
+    check_crs(&geo["columns"][column]["crs"])?;
+
+    let logical = file
+        .schema_descr()
+        .columns()
+        .iter()
+        .find(|leaf| leaf.path().parts() == [column])
+        .and_then(|leaf| leaf.logical_type_ref());
+    let (crs, edges) = match logical {
+        Some(LogicalType::Geometry(t)) => (t.crs.clone(), None),
+        Some(LogicalType::Geography(t)) => {
+            let edges = t.algorithm().map(|a| a.to_string().to_ascii_lowercase());
+            (t.crs.clone(), edges)
+        }
+        _ => return Ok(geo),
+    };
+    if let Some(crs) = crs.filter(|crs| !crs.is_empty()) {
+        check_crs(&resolve_parquet_crs(&crs, &kv)?)?;
+    }
+    if let Some(edges) = edges {
+        if !geo.is_object() {
+            geo = json!({});
+        }
+        let columns = geo
+            .as_object_mut()
+            .and_then(|geo| {
+                geo.entry("columns")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+            })
+            .ok_or("source geo `columns` is not an object")?;
+        let entry = columns
+            .entry(column)
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or("source geo column entry is not an object")?;
+        entry.entry("edges").or_insert(json!(edges));
+    }
+    Ok(geo)
+}
+
+/// A Parquet logical-type CRS as JSON: `projjson:<key>` names a file metadata entry holding
+/// PROJJSON, inline PROJJSON is parsed, and any other form (`OGC:CRS84`, `EPSG:4326`,
+/// `srid:4326`) stays a string.
+fn resolve_parquet_crs(crs: &str, kv: &HashMap<&str, &str>) -> Result<Value, String> {
+    if let Some(key) = crs.strip_prefix("projjson:") {
+        let raw = kv
+            .get(key)
+            .ok_or_else(|| format!("source CRS {crs:?} names a missing metadata key"))?;
+        return serde_json::from_str(raw).map_err(|error| format!("source CRS {crs:?}: {error}"));
+    }
+    if crs.trim_start().starts_with('{') {
+        return serde_json::from_str(crs).map_err(|error| format!("source CRS: {error}"));
+    }
+    Ok(Value::String(crs.to_owned()))
+}
+
+fn check_crs(crs: &Value) -> Result<(), String> {
+    if crs.is_null() || crs_supported(crs) {
+        return Ok(());
+    }
+    Err(format!(
+        "input CRS {crs} is not supported: co-geoparquet assumes lon/lat degrees \
+         (OGC:CRS84 / EPSG:4326). Reproject before building, e.g. in DuckDB: \
+         ST_Transform(geom, 'EPSG:3857', 'EPSG:4326')."
+    ))
+}
+
+/// Whether a declared CRS is OGC:CRS84 or EPSG:4326: a string naming either, or PROJJSON
+/// whose own identity is one of them.
+pub fn crs_supported(crs: &Value) -> bool {
+    if let Some(crs) = crs.as_str() {
+        return ["CRS84", "4326"].iter().any(|marker| crs.contains(marker));
+    }
+    if crs["type"] == "ProjectedCRS" {
+        return false;
+    }
+    if let Some(id) = crs["id"].as_object() {
+        let authority = id.get("authority").and_then(Value::as_str);
+        let code = id.get("code").unwrap_or(&Value::Null);
+        return match authority {
+            Some("OGC") => code == "CRS84",
+            Some("EPSG") => code == "4326" || code == 4326,
+            _ => false,
+        };
+    }
+    crs["type"] == "GeographicCRS" && crs["name"].as_str().is_some_and(|s| s.contains("WGS 84"))
 }
 
 /// The source file metadata the output keeps: every key except [`NOT_CARRIED`].
@@ -112,6 +231,25 @@ mod tests {
             out["columns"]["geometry"]["bbox"],
             json!([0.0, 1.0, 2.0, 3.0])
         );
+    }
+
+    #[test]
+    fn resolves_every_parquet_crs_form() {
+        let kv = HashMap::from([("crs_key", r#"{"type":"ProjectedCRS","name":"WebMercator"}"#)]);
+        let resolved = resolve_parquet_crs("projjson:crs_key", &kv).unwrap();
+        assert_eq!(resolved["type"], "ProjectedCRS");
+        assert!(check_crs(&resolved).is_err());
+        assert!(resolve_parquet_crs("projjson:missing", &kv).is_err());
+
+        for accepted in ["OGC:CRS84", "EPSG:4326", "srid:4326"] {
+            assert!(
+                check_crs(&resolve_parquet_crs(accepted, &kv).unwrap()).is_ok(),
+                "{accepted}"
+            );
+        }
+        let inline = r#"{"type":"GeographicCRS","id":{"authority":"EPSG","code":4326}}"#;
+        assert!(check_crs(&resolve_parquet_crs(inline, &kv).unwrap()).is_ok());
+        assert!(check_crs(&resolve_parquet_crs("EPSG:3857", &kv).unwrap()).is_err());
     }
 
     #[test]

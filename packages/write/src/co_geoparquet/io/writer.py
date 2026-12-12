@@ -122,11 +122,12 @@ def geo_metadata(bbox, encoding="point", geometry_types=("Point",)):
                 "bbox": list(bbox)}}}
 
 
-def conform_to_source(table, source_schema, source_geometry):
+def conform_to_source(table, source_schema, source_geometry, source_geo):
     """A row group as written, made faithful to the source it came from.
 
     `table` is a builder's output: its `geo` metadata holds only what the writer decides
-    (`encoding`, `geometry_types`, `bbox`). This applies the rules the native build uses
+    (`encoding`, `geometry_types`, `bbox`). `source_geo` is `GeoParquetReader.source_geo`: the
+    source's `geo` JSON, already completed from the Parquet logical type and checked. This applies the rules the native build uses
     too (`rust/src/geo_metadata.rs`, through `_writer`), so the two writers cannot drift:
 
     - `geo`: the source's, every other field copied as is - `crs` (absent stays absent),
@@ -140,8 +141,7 @@ def conform_to_source(table, source_schema, source_geometry):
     """
     meta = source_schema.metadata or {}
     own = json.loads(table.schema.metadata[b"geo"])["columns"]["geometry"]
-    source_geo = meta.get(b"geo")
-    geo = output_geo_metadata(source_geo.decode() if source_geo else None, source_geometry,
+    geo = output_geo_metadata(source_geo, source_geometry,
                               own["encoding"], own["geometry_types"], own.get("bbox"))
     carried = carried_metadata({k.decode(): v.decode() for k, v in meta.items()})
 

@@ -51,6 +51,7 @@ impl PreparedArtifact<'_> {
             Layout {
                 source: &input.schema,
                 geometry_column: input.schema.field(input.geometry).name(),
+                source_geo: &input.geo,
                 attributes,
                 rows: input.rows,
                 renderable: features.iter().filter(|f| f.renderable).count(),
@@ -126,6 +127,8 @@ pub(super) struct Layout<'a> {
     pub source: &'a Schema,
     /// The source's geometry column: its `geo` entry becomes the output's.
     pub geometry_column: &'a str,
+    /// The source's `geo` metadata, completed and checked (`geo_metadata::source_geo`).
+    pub source_geo: &'a Value,
     pub attributes: &'a [usize],
     pub rows: usize,
     pub renderable: usize,
@@ -175,6 +178,7 @@ impl<'a> ArtifactWriter<'a> {
         let Layout {
             source,
             geometry_column,
+            source_geo,
             attributes,
             kind,
             bounds,
@@ -185,14 +189,8 @@ impl<'a> ArtifactWriter<'a> {
             Encoding::Geoarrow => kind.name().to_ascii_lowercase(),
             Encoding::Wkb => "WKB".into(),
         };
-        let source_geo = source
-            .metadata()
-            .get("geo")
-            .map(|geo| serde_json::from_str::<Value>(geo))
-            .transpose()?
-            .unwrap_or_default();
         let geo = serde_json::to_string(&geo_metadata::output_geo(
-            &source_geo,
+            source_geo,
             geometry_column,
             &geo_encoding,
             &[kind.name()],

@@ -2,7 +2,10 @@
 
 Every read of the source decodes WKB: `GeoParquetReader.depth` and the geometry
 builder's batches go through `GeoArrowGeometry.from_wkb`, and the DuckDB scans
-(`lod.features_sql`, `build/point_builder.py`) call `ST_GeomFromWKB`. DuckDB
+(`lod.features_sql`, `build/point_builder.py`) call `ST_GeomFromWKB(col::BLOB)`: the
+cast is a no-op on a plain WKB column and turns a column with the Parquet GEOMETRY or
+GEOGRAPHY logical type (GeoParquet 2.0), which DuckDB always reads as GEOMETRY, back into
+its WKB, so both forms take the same path without a copy. DuckDB
 cannot read a GeoArrow-encoded column as GEOMETRY at all (DuckDB 2.0.1: "Unimplemented
 type for cast (STRUCT(x DOUBLE, y DOUBLE)[][] -> GEOMETRY)"), so the SQL scans
 cannot take one either.

@@ -97,6 +97,7 @@ pub(super) fn build(
     let layout = Layout {
         source: &source.schema,
         geometry_column: source.schema.field(source.geometry).name(),
+        source_geo: &source.geo,
         attributes: &attributes,
         rows: features.len(),
         renderable: features.iter().filter(|feature| feature.renderable).count(),
