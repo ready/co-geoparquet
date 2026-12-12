@@ -9,6 +9,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyAnyMethods;
 use pyo3_arrow::{PyArray, PyTable};
 
+use clap::Parser;
+
+use crate::native::{self, BuildOptions};
 use crate::output_file::OutputFile;
 use crate::parquet_file::{CODEC, GeometryEncoding, ParquetArtifactWriter, WriteError};
 use crate::row_groups::GroupBoundaries;
@@ -114,6 +117,33 @@ fn write_manifest(
     .map_err(Into::into)
 }
 
+/// Parses `--flag value` options exactly as the Rust CLI's `build` does, so the Python
+/// wrapper and the binary accept the same options with the same defaults.
+#[derive(Parser)]
+#[command(no_binary_name = true)]
+struct NativeBuildArgs {
+    #[command(flatten)]
+    options: BuildOptions,
+}
+
+/// Runs the native Rust build. Returns `(rows, row_groups, levels)`.
+#[pyfunction]
+#[pyo3(signature = (source, parquet, manifest, args = Vec::new()))]
+fn native_build(
+    py: Python<'_>,
+    source: PathBuf,
+    parquet: PathBuf,
+    manifest: PathBuf,
+    args: Vec<String>,
+) -> PyResult<(usize, usize, usize)> {
+    let NativeBuildArgs { options } = NativeBuildArgs::try_parse_from(args)
+        .map_err(|error| PyValueError::new_err(error.render().to_string()))?;
+    let result = py
+        .detach(|| native::build(&source, &parquet, &manifest, &options))
+        .map_err(|error| PyRuntimeError::new_err(format!("{error:#}")))?;
+    Ok((result.rows, result.row_groups, result.levels))
+}
+
 fn parquet_error(error: WriteError) -> PyErr {
     match error {
         WriteError::Io(error) => error.into(),
@@ -128,5 +158,6 @@ fn _writer(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<RowGroupBoundaries>()?;
     module.add_function(wrap_pyfunction!(write_parquet, module)?)?;
     module.add_function(wrap_pyfunction!(write_manifest, module)?)?;
+    module.add_function(wrap_pyfunction!(native_build, module)?)?;
     Ok(())
 }

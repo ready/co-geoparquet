@@ -1,0 +1,128 @@
+# Builds the co-geoparquet wheels and sdist. Called by `ci.yml` (Linux x86_64 only, on every
+# pull request) and by `release-please.yml` (every platform, before publishing).
+#
+# The package holds a compiled Rust extension (`co_geoparquet._writer`), so a wheel is
+# platform-specific. PyPI accepts Linux wheels only with a `manylinux`/`musllinux` tag, which a
+# plain `python -m build` on the runner does not produce (it tags `linux_x86_64`); maturin's
+# manylinux container does. The extension uses the stable ABI (pyo3 `abi3-py312`), so one wheel
+# per platform serves every CPython >= 3.12.
+#
+# Artifacts: `wheels-<platform>` for each wheel and `sdist`. The caller downloads them with
+# `pattern: wheels-*` and `sdist`, merged into one directory.
+name: python-wheels
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref to build. Empty builds the caller's ref.
+        type: string
+        default: ""
+      all-platforms:
+        description: Build every platform; otherwise Linux x86_64 only.
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    name: wheel (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - { platform: linux-x86_64, runner: ubuntu-latest, target: x86_64, manylinux: "2_28", always: true }
+          - { platform: linux-aarch64, runner: ubuntu-24.04-arm, target: aarch64, manylinux: "2_28" }
+          - { platform: macos-arm64, runner: macos-14, target: aarch64-apple-darwin }
+          # Cross-compiled on Apple Silicon, so it is built but not smoke-tested.
+          - { platform: macos-x86_64, runner: macos-14, target: x86_64-apple-darwin, cross: true }
+          - { platform: windows-x64, runner: windows-latest, target: x64 }
+    steps:
+      - name: Skip unless requested
+        id: gate
+        shell: bash
+        run: echo "build=${{ inputs.all-platforms || matrix.always == true }}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        if: steps.gate.outputs.build == 'true'
+        with:
+          ref: ${{ inputs.ref }}
+
+      - uses: actions/setup-python@v5
+        if: steps.gate.outputs.build == 'true'
+        with:
+          python-version: "3.12"
+
+      - name: Build wheel
+        if: steps.gate.outputs.build == 'true'
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: packages/write
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          args: --release --locked --out dist
+
+      # Installed alone, without the dev extra and away from the checkout: catches a subpackage
+      # missing from the wheel, an extension that does not load on this platform, a broken CLI
+      # entry point, and `__version__` drifting from the metadata (release-please stamps them
+      # separately).
+      - name: Smoke-test the wheel
+        if: steps.gate.outputs.build == 'true' && !matrix.cross
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/wheel-venv"
+          bin="$RUNNER_TEMP/wheel-venv/bin"; [ -d "$bin" ] || bin="$RUNNER_TEMP/wheel-venv/Scripts"
+          "$bin/python" -m pip install packages/write/dist/*.whl
+          cd "$RUNNER_TEMP"
+          "$bin/python" -c "import importlib.metadata as m, co_geoparquet as c, co_geoparquet._writer; v = m.version('co-geoparquet'); assert c.__version__ == v, (c.__version__, v)"
+          "$bin/co-geoparquet" --help > /dev/null
+
+      - uses: actions/upload-artifact@v4
+        if: steps.gate.outputs.build == 'true'
+        with:
+          name: wheels-${{ matrix.platform }}
+          path: packages/write/dist/*.whl
+          if-no-files-found: error
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          working-directory: packages/write
+          command: sdist
+          args: --out dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: packages/write/dist/*.tar.gz
+          if-no-files-found: error
+
+  # The upload PyPI would see, checked here rather than at release time.
+  check:
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: twine check and platform tags
+        run: |
+          python -m pip install twine
+          twine check --strict dist/*
+          ls dist
+          # PyPI rejects a bare `linux_*` platform tag.
+          if ls dist/*-linux_*.whl 2>/dev/null; then
+            echo "::error::wheel with a linux_* platform tag; PyPI requires manylinux"; exit 1
+          fi
