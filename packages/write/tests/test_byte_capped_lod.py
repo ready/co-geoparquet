@@ -455,6 +455,10 @@ def test_default_line_coverage_cuts_whole_strokes_and_keeps_the_same_l0(tmp_path
     GeometryPipeline(cfg).build(src)
     manifest = Manifest.read(cfg.out_manifest)
     policy = manifest.header["line_lod"]
+    grid = policy["vertex_grid"]
+    cells = np.array(grid["counts"])
+    assert cells.shape == (len(manifest.layers), grid["size"] ** 2)
+    np.testing.assert_array_equal(cells.sum(axis=1).cumsum(), policy["cumulative_vertices"])
     assert policy["cumulative_vertices"] == np.cumsum(
         [sum(layer.num_values) for layer in manifest.layers]).tolist()
     assert 0 < policy["overview_level"] < len(manifest.layers) - 1
@@ -475,3 +479,17 @@ def test_line_jump_larger_than_tolerance_gets_its_own_level():
     ends, overview = boundaries([hits], 1, 5)
     assert ends == [1, 2, 3, 4, 5]
     assert ends[overview] == 2
+
+
+@pytest.mark.parametrize("stripe_width,expected_size", [(4, 16), (2, 32), (1, 64)])
+def test_grid_refines_only_until_it_preserves_local_level_choices(stripe_width, expected_size):
+    from co_geoparquet.line_grid import LineVertexGrid
+
+    grid = LineVertexGrid([0, 0, 1, 1])
+    stripes = np.indices((64, 64))[1] // stripe_width % 2
+    grid.levels = {i: (stripes * count).ravel() for i, count in enumerate([1, 2, 4, 8, 16])}
+    selected = grid.select(overview_level=0)
+    assert selected["size"] == expected_size
+    stride = 64 // expected_size
+    expected = stripes.reshape(expected_size, stride, expected_size, stride).sum(axis=(1, 3))
+    np.testing.assert_array_equal(selected["counts"][2], (expected * 4).ravel())

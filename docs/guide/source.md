@@ -148,6 +148,10 @@ const table = await source.query({ boundingBox, zoom: 11 });  // the same, conca
 | `columns` | all of the source's | Narrow the attribute columns (must be among the source's own) |
 | `signal` | none | An `AbortSignal` |
 
+For adaptive line artifacts the planner also applies the manifest’s vertex budget.
+Equally sized views can select different levels in dense and sparse parts of a network.
+See the [adaptive line header](/FORMAT#adaptive-line-overview).
+
 Every batch carries its provenance under the Arrow metadata key `cogeoparquet.provenance`.
 `close()` aborts reads in flight, drops the caches and makes every later call reject.
 
