@@ -3,7 +3,7 @@ import { artifactBase as resolveArtifactBase } from "./artifact-base.mts";
 import { stageViewer, viewerDevServer } from "./stage-viewer.mts";
 
 // Where the site will be served from. `/` for a custom domain or a user/org Pages site,
-// `/co-geoparquet/` for a project Pages site (https://ready.github.io/co-geoparquet/). It has to be known at
+// `/co-geoparquet/` for a project Pages site (e.g. https://<owner>.github.io/co-geoparquet/). It has to be known at
 // BUILD time — VitePress bakes it into every asset URL — so it is an env var the deploy
 // workflow sets, not something detected at runtime.
 // Normalised to exactly one leading and one trailing slash, because the deploy workflow
@@ -35,8 +35,8 @@ const viewerDataAvailable =
 // is public, so a fork gets a viewer with no remote presets rather than a dead link into
 // someone else's account. Two ways to supply it, neither of which commits the hostname:
 //   * `docs/.env.local` (gitignored) for working locally;
-//   * the `COGP_ARTIFACT_BASE` repository variable, which `.github/workflows/docs.yml`
-//     passes to the deploy build.
+//   * the `COGP_ARTIFACT_BASE` environment variable, which the deploy build sets. The site
+//     is deployed from https://github.com/am2222/co-geoparquet-demo.
 // Unset -> only the bundled local artifact is offered.
 const artifactBase = resolveArtifactBase();
 
