@@ -1039,7 +1039,11 @@ function onSource(dataSource) {
       state.fitted = state.datasetId;
       fitToArtifact(bbox);
     }
-  }, showError).catch((e) => {
+  }, (e) => {
+    // Switching dataset closes this source, which ends an open still in flight with an error
+    // that says nothing about the dataset now on screen.
+    if (state.dataSource === dataSource) showError(e);
+  }).catch((e) => {
     // A throw inside the handler above (not a getMetadata rejection, which showError took):
     // log it rather than leave an unhandled rejection.
     console.error("onSource handler failed", e);
@@ -1070,6 +1074,7 @@ async function loadAttributeColumns() {
       ? `${columns.length} columns`
       : `${columns.length} columns, ${fmtB(wire.footerBytes)} of footer read`;
   } catch (e) {
+    if (state.dataSource !== dataSource) return; // the dataset was switched meanwhile
     showError(e);
     $("attrState").textContent = "Could not list columns";
   } finally {
